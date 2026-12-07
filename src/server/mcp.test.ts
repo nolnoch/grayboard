@@ -1132,10 +1132,10 @@ async function legacyWatchFixture(version: string, headers?: Headers) {
 
 for (const version of ["2025-11-25", "2025-06-18"]) for (const kind of ["database", "internal"] as const) test(`${version}: ${kind} observer failure rolls back registration and retry installs exactly one watch`, async () => {
   const { client, gets, hints, uri } = await legacyWatchFixture(version);
-  const original = application.observeBoard;
+  const original = application.observe;
   const fault = kind === "internal" ? new ApplicationError("internal", "SELECT secret FROM private_storage") : new Error("SELECT secret FROM private_storage");
   let failing = true, attempts = 0;
-  application.observeBoard = (...args) => { attempts++; if (failing) throw fault; return original(...args); };
+  application.observe = (...args) => { attempts++; if (failing) throw fault; return original(...args); };
   try {
     await expect(client.subscribeResource({ uri: "grayboard://boards/missing" })).rejects.toMatchObject({ code: -32602 });
     expect(attempts).toBe(0);
@@ -1163,7 +1163,7 @@ for (const version of ["2025-11-25", "2025-06-18"]) for (const kind of ["databas
     expect(await store.repo.cursors.directFor(store.repo.read, "alice@example.com/be")).toBe(0);
     await client.unsubscribeResource({ uri });
     expect(hosted.activeWatches).toBe(0);
-  } finally { application.observeBoard = original; }
+  } finally { application.observe = original; }
 });
 
 for (const version of ["2025-11-25", "2025-06-18"]) for (const kind of ["database", "internal"] as const) test(`${version}: ${kind} fault checking the old GET is an internal error, not a successful registration`, async () => {

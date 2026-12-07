@@ -10,7 +10,7 @@ import pkg from "../../package.json" with { type: "json" };
 // One per capacity refusal site; `count` the refusal where the request is turned away.
 export const REFUSAL_KINDS = [
   "mcp_post", "mcp_listen", "mcp_legacy", "mcp_dormant", "mcp_exchange",
-  "hosted_session", "hosted_child", "delivery_lease", "delivery_receipts", "resource_watch", "board_observer",
+  "hosted_session", "hosted_child", "delivery_lease", "delivery_receipts", "resource_watch", "source_observer",
   "attachment_requests",
 ] as const;
 export type RefusalKind = typeof REFUSAL_KINDS[number];

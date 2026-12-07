@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createApplication, type DeliverySink } from "./application.ts";
 import { openDatabase } from "./db.ts";
 import type { AuthedUser } from "./auth.ts";
+import { boardResourceUri } from "./events.ts";
 import type { Tx } from "./store/tx.ts";
 import { writeAudit } from "./audit.ts";
 import { tokenSessionIn } from "../../tests/support/token_session.ts";
@@ -106,20 +107,20 @@ test("a receipt stamps delivered_at once; a cursor-only delivery shows delivered
   expect(skipped).not.toHaveProperty("delivered_at");
 });
 
-test("board observers are independent hints with concealed access and explicit lifecycle cleanup", async () => {
+test("source observers are independent hints with explicit lifecycle cleanup", async () => {
   const a = (await connect(alice, "be", { push: false })).session;
   await seed(store.repo, tx => application.call(tx, a, "board_create", { name: "e2e", purpose: "tests" }));
+  const uri = boardResourceUri("e2e");
   let changed = 0, closed = 0;
-  const unsubscribe = application.observeBoard(a, "#E2E", { changed: () => { changed++; }, closed: () => { closed++; } });
-  application.observeBoard(a, "e2e", { changed: () => { throw new Error("ignored hint"); } });
+  const unsubscribe = application.observe(a, uri, { changed: () => { changed++; }, closed: () => { closed++; } });
+  application.observe(a, uri, { changed: () => { throw new Error("ignored hint"); } });
   // #1500: commit effects aren't awaited, so wait for the hint; a witness that stays subscribed proves a later post
   // was delivered before the unsubscribed observer's count is read.
   let witnessed = 0;
-  application.observeBoard(a, "e2e", { changed: () => { witnessed++; } });
+  application.observe(a, uri, { changed: () => { witnessed++; } });
   await seed(store.repo, tx => application.call(tx, a, "board_post", { board: "e2e", body: "hello" }));
   await until(() => changed === 1 && witnessed === 1);
   expect((await application.boardSnapshot(store.repo.read, a, "e2e")).posts[0]!.body).toBe("hello");
-  expect((await application.boardCatalog(store.repo.read, a)).boards.map(b => b.name)).toContain("e2e");
   unsubscribe();
   unsubscribe();
   expect(closed).toBe(1);
@@ -127,19 +128,19 @@ test("board observers are independent hints with concealed access and explicit l
   await until(() => witnessed === 2);
   expect(changed).toBe(1);
   application.close(a);
-  expect(() => application.observeBoard(a, "e2e", { changed: () => {} })).toThrow("session is closed");
+  expect(() => application.observe(a, uri, { changed: () => {} })).toThrow("session is closed");
 });
 
-// #831: observers are indexed by board and by session. A post tells only its board's observers, a close ends only
-// its session's, an observer the walk finds dead leaves both indexes without costing the board's others, and a board
-// or session whose last observer left takes new ones.
-test("#831: board and session observer indexes: a post tells its board's observers, a close ends its session's", async () => {
+// #831: observers are indexed by source URI and by session. A post tells only its board's observers, a close ends only
+// its session's, an observer the walk finds dead leaves both indexes without costing the source's others, and a
+// source or session whose last observer left takes new ones.
+test("#831: source and session observer indexes: a post tells its board's observers, a close ends its session's", async () => {
   const a = (await connect(alice, "be", { push: false })).session;
   const b = (await connect(bob, "fe", { push: false })).session;
   await seed(store.repo, async tx => { for (const name of ["one", "two"]) await application.call(tx, a, "board_create", { name, purpose: "tests" }); });
   const seen: string[] = [];
   const watch = (s: typeof a, board: string, tag: string) =>
-    application.observeBoard(s, board, { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
+    application.observe(s, boardResourceUri(board), { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
   watch(a, "one", "a1"); watch(a, "two", "a2"); watch(b, "one", "b1");
   const b2off = watch(b, "two", "b2");
   expect(application.observerCount).toBe(4);
@@ -151,7 +152,7 @@ test("#831: board and session observer indexes: a post tells its board's observe
   application.close(a);
   expect(seen.sort()).toEqual(["a1-", "a2-"]);
   expect(application.observerCount).toBe(2);
-  expect(application.observerIndexKeys).toEqual({ boards: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1 });
   seen.length = 0;
   await seed(store.repo, tx => application.call(tx, b, "board_post", { board: "two", body: "y" }));
   await until(() => seen.length >= 1);
@@ -159,9 +160,9 @@ test("#831: board and session observer indexes: a post tells its board's observe
 
   // "two"'s last observer leaves, emptying its index entry; a new one on the emptied board is told.
   b2off();
-  expect(application.observerIndexKeys).toEqual({ boards: 1, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 1, sessions: 1 });
   watch(b, "two", "b2'");
-  expect(application.observerIndexKeys).toEqual({ boards: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1 });
   seen.length = 0;
   await seed(store.repo, tx => application.call(tx, b, "board_post", { board: "two", body: "u" }));
   await until(() => seen.length >= 1);
@@ -188,64 +189,10 @@ test("#831: board and session observer indexes: a post tells its board's observe
   await until(() => seen.length >= 2);
   expect(seen.sort()).toEqual(["b1+", "c1-"]);
   expect(application.observerCount).toBe(2);
-  expect(application.observerIndexKeys).toEqual({ boards: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1 });
   application.close(b);
   expect(application.observerCount).toBe(0);
-  expect(application.observerIndexKeys).toEqual({ boards: 0, sessions: 0 });
-});
-
-// liveObservers (#807 P3 B5a1, H3; #1214 item 3): a post's observer check reads the board's visibility once, on the
-// pool. Held there, an observer that closes meanwhile isn't told of the change; one that stays is.
-test("#1214: an observer closed while a change's visibility read awaits isn't told; the board's other observer is", async () => {
-  const a = (await connect(alice, "be", { push: false })).session;
-  await seed(store.repo, tx => application.call(tx, a, "board_create", { name: "one", purpose: "tests" }));
-  const seen: string[] = [];
-  const watch = (tag: string) =>
-    application.observeBoard(a, "one", { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
-  const leaving = watch("x");
-  watch("y");
-  const access = application.access;
-  const check = access.canSeeMany;
-  let held = false;
-  let release!: () => void;
-  const released = new Promise<void>(r => { release = r; });
-  access.canSeeMany = async (r, handles, b) => {
-    const seeing = await check.call(access, r, handles, b);
-    if (r === store.repo.read && b.name === "one" && !held) { held = true; await released; }
-    return seeing;
-  };
-  try {
-    await seed(store.repo, tx => application.call(tx, a, "board_post", { board: "one", body: "x" }));
-    await until(() => held, 5000, "the observer check held after its read");
-    leaving();
-    expect(seen).toEqual(["x-"]);
-    release();
-    await until(() => seen.includes("y+"), 5000, "the staying observer was told");
-    expect(seen).toEqual(["x-", "y+"]);
-  } finally { access.canSeeMany = check; release(); }
-});
-
-// A failed visibility read removes every observer it was checking, as a refused check would, and tells none of the change.
-test("#1214: a failed observer visibility read removes the board's observers and tells them nothing changed", async () => {
-  const a = (await connect(alice, "be", { push: false })).session;
-  await seed(store.repo, tx => application.call(tx, a, "board_create", { name: "one", purpose: "tests" }));
-  const seen: string[] = [];
-  for (const tag of ["x", "y"]) application.observeBoard(a, "one", { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
-  expect(application.observerCount).toBe(2);
-  const access = application.access;
-  const check = access.canSeeMany;
-  access.canSeeMany = async (r, handles, b) => {
-    if (r === store.repo.read && b.name === "one") throw new Error("injected visibility read failure");
-    return check.call(access, r, handles, b);
-  };
-  const logged = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    await seed(store.repo, tx => application.call(tx, a, "board_post", { board: "one", body: "x" }));
-    await until(() => application.observerCount === 0, 5000, "the failed check removed the observers");
-    expect(seen.sort()).toEqual(["x-", "y-"]);
-    expect(application.observerIndexKeys).toEqual({ boards: 0, sessions: 0 });
-    expect(logged.mock.calls.some(c => String(c[0]).includes("observer check failed"))).toBe(true);
-  } finally { access.canSeeMany = check; logged.mockRestore(); }
+  expect(application.observerIndexKeys).toEqual({ uris: 0, sessions: 0 });
 });
 
 // The server's catalog walks the async branch of core's catalogWalk (board_reads.ts boardCatalog; #1214 item 5): past a

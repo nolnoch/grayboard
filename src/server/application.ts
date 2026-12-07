@@ -24,6 +24,7 @@ import { atSite } from "./store/queue.ts";
 import { MissingParent } from "./store/errors.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, formatTeamAddress } from "../shared/addressing.ts";
 import { describeLocation } from "../shared/identity.ts";
+import { INBOX_URI, appendedSources, boardUri } from "../shared/source_uri.ts";
 import { authorize, recordDecision, type Actor, type AuthzRequest, type Decision, type HumanReach, type WakePost } from "./policy.ts";
 import { writeAudit } from "./audit.ts";
 import { endSessionServer } from "./session_end.ts";
@@ -109,7 +110,7 @@ export type ApplicationOptions = {
   delegateOpenCap?: number;
   // Names per scope (#347, alias_cap.ts).
   aliasScopeCap?: number;
-  // Board observers server-wide: hosted resource watches are observers, so it is their global cap (#805).
+  // Source observers server-wide: hosted resource watches are observers, so it is their global cap (#805).
   observerCap?: number;
   // The hub's clock: the rate limiters' and the write-dedup window's
   // (src/server/write_dedup.ts). Tests move it instead of sleeping.
@@ -224,7 +225,7 @@ function coreRefusal(e: CoreError): ApplicationError {
   return new ApplicationError(coreRefusalCode(e), e instanceof Undeliverable ? e.detail : e.message);
 }
 
-export type BoardObserver = {
+export type SourceObserver = {
   changed(): void | Promise<void>;
   closed?(): void | Promise<void>;
 };
@@ -689,13 +690,12 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     delegateRows: undefined,
     delegateOpenCap: opts.delegateOpenCap ?? DELEGATE_OPEN_CAP,
     aliasScopeCap: opts.aliasScopeCap ?? ALIAS_SCOPE_CAP,
+    // A board's state changed by anything but an append (its purpose, an archive, a prune, an admin edit): its
+    // observers are told as an append's are (sourceChanged).
     boardChanged(on, board) {
       on(async () => {
-        // A copy: liveObservers removes a dead observer from the set mid-walk.
-        const live = await liveObservers(board, [...observersByBoard.get(board) ?? []]);
         if (testPaused("board-change:observers-read")) await testPauseAsync("board-change:observers-read");
-        // Still observing after the await: a close meanwhile isn't notified.
-        for (const observer of live) if (observers.has(observer)) notify(() => observer.hooks.changed());
+        sourceChanged(boardUri(board));
       });
     },
   };
@@ -716,11 +716,11 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // The service tier's (#270 D4), picked by the principal's kind, which the access read already carries.
   const serviceRequestLimiter = hostedLimiter("native", opts.serviceLimits?.hostedRequest ?? DEFAULT_SERVICE_LIMITS.hostedRequest);
   const serviceSubscriberLimiter = hostedLimiter("subscriber", opts.serviceLimits?.hostedSubscriber ?? DEFAULT_SERVICE_LIMITS.hostedSubscriber);
-  type Observer = { session: ApplicationSession; board: string; hooks: BoardObserver };
-  // Every observer, and the same ones indexed by board and by session, so a post's fan-out walks only its board's
-  // observers and a close only its session's (#831, vision P13): neither grows with the server-wide watch cap.
+  type Observer = { session: ApplicationSession; uri: string; hooks: SourceObserver };
+  // Every observer, and the same ones indexed by source URI and by session, so a change's fan-out walks only its
+  // source's observers and a close only its session's (#831, vision P13): neither grows with the server-wide watch cap.
   const observers = new Set<Observer>();
-  const observersByBoard = new Map<string, Set<Observer>>();
+  const observersByUri = new Map<string, Set<Observer>>();
   const observersBySession = new Map<ApplicationSession, Set<Observer>>();
   function index<K>(map: Map<K, Set<Observer>>, key: K, observer: Observer, add: boolean) {
     let set = map.get(key);
@@ -729,37 +729,34 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   }
   function addObserver(observer: Observer) {
     observers.add(observer);
-    index(observersByBoard, observer.board, observer, true);
+    index(observersByUri, observer.uri, observer, true);
     index(observersBySession, observer.session, observer, true);
   }
   function removeObserver(observer: Observer) {
     if (!observers.delete(observer)) return;
-    index(observersByBoard, observer.board, observer, false);
+    index(observersByUri, observer.uri, observer, false);
     index(observersBySession, observer.session, observer, false);
     notify(observer.hooks.closed);
   }
-  // Of one board's observers, those still live: the session valid and one of its addresses (as they stood before the
-  // read) able to see the board, read once for them all (#807 P3 B5a1, H3). The rest are removed; a failed read
-  // removes them all, as a refused check would.
-  async function liveObservers(board: string, list: Observer[]): Promise<Observer[]> {
-    const checked = list.flatMap((o) => {
-      if (!observers.has(o)) return [];
-      try { validNow(o.session); return [{ o, addresses: [...o.session.addresses] }]; }
-      catch { removeObserver(o); return []; }
-    });
-    if (!checked.length) return [];
-    let seeing = new Set<string>();
-    try {
-      const b = await repo.boards.get(repo.read, board);
-      if (b) seeing = await hub.access.canSeeMany(repo.read, [...new Set(checked.flatMap((c) => c.addresses))], b);
-    } catch (error) { console.error("[grayboard] observer check failed:", error); }
-    const live: Observer[] = [];
-    for (const { o, addresses } of checked) {
-      if (addresses.some((a) => seeing.has(a))) live.push(o);
-      else removeObserver(o);
+  // Tells `uri`'s observers whose session is still valid that it changed; the rest are removed. Synchronous: it runs
+  // in a commit's flush (the appended signal) and reads nothing. Whether the source is still the observer's to see is
+  // its own `changed` hook's check (resources.ts `live`), which reads. `recipient`: a DM's, which also reaches
+  // `grayboard://inbox` observers whose session holds it.
+  function sourceChanged(uri: string, recipient?: string) {
+    const list = [...observersByUri.get(uri) ?? []];
+    if (recipient !== undefined) for (const o of observersByUri.get(INBOX_URI) ?? []) if (o.session.addresses.includes(recipient)) list.push(o);
+    for (const o of list) {
+      if (!observers.has(o)) continue;
+      try { validNow(o.session, true); } catch { removeObserver(o); continue; }
+      notify(() => o.hooks.changed());
     }
-    return live;
   }
+  // The appended signal (docs/server-events.md §5): every row appended to a source's stream tells its observers, the
+  // one path a listen's hint and an events stream's read both take.
+  const unsubscribeAppended = repo.onAppended(a => {
+    const { uris, recipient } = appendedSources(a);
+    for (const uri of uris) sourceChanged(uri, recipient);
+  });
   function boardsChanged(on: Commit, boards: string[]) {
     for (const board of new Set(boards)) hub.boardChanged(on, board);
   }
@@ -774,7 +771,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     next: () => repo.claims.nextExpiry(repo.read),
     sweep: () => atSite("claims", () => repo.write(tx => sweepClaims(repo, hub.access, tx, repo.now()))),
     now: () => repo.now(),
-  }, handles => wake(hub, backgroundCommit("claim expiry wake"), handles), boards => boardsChanged(backgroundCommit("claim expiry board change"), boards));
+  }, handles => wake(hub, backgroundCommit("claim expiry wake"), handles));
   const expiry = { arm: () => detached(() => claimTimer.arm()), stop: () => claimTimer.stop() };
   // The session leaves the hub's registry: superseded, revoked or closed.
   function detach(session: ApplicationSession): void {
@@ -853,6 +850,20 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   }
   // `valid`'s checks that read nothing (#807 P3 A7u1), for a sync caller downstream of a token check that refused a
   // disabled user with no await since, or of one that rechecks (the board observers' `changed` hook).
+  // eventReader for a caller that has just checked the session's user and token itself (mcp's authorize, a resource
+  // watch's check): only the session's own state, no read, so a live's tick adds none (#899).
+  function eventReaderNow(session: ApplicationSession): EventReader {
+    validNow(session, true);
+    const principal = userOf(session);
+    return {
+      principal: session.authed.user_email,
+      addresses: session.readOnly ? [] : [...session.addresses],
+      boardViewer: session.readOnly ? principal : [...session.addresses],
+      claimViewer: session.readOnly ? principal : session.primary,
+      seer: session.writerId ?? session.primary,
+      marks: (h, messageIds, postIds) => writerMarks(repo, h, session, messageIds, postIds),
+    };
+  }
   function validNow(session: ApplicationSession, allowUnbound = false) {
     stillOpen(session);
     if (session.readOnly && !allowUnbound) fail("unbound", UNBOUND_ERROR);
@@ -1617,28 +1628,20 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // session, unbound or bound, and the writer marks every read carries. Checked like a read tool, unbound allowed.
     async eventReader(r: Read, session: ApplicationSession): Promise<EventReader> {
       await valid(session, true, r);
-      const principal = userOf(session);
-      return {
-        principal: session.authed.user_email,
-        addresses: session.readOnly ? [] : [...session.addresses],
-        boardViewer: session.readOnly ? principal : [...session.addresses],
-        claimViewer: session.readOnly ? principal : session.primary,
-        seer: session.writerId ?? session.primary,
-        marks: (h, messageIds, postIds) => writerMarks(repo, h, session, messageIds, postIds),
-      };
+      return eventReaderNow(session);
     },
+    eventReaderNow,
     eventDeps: { repo, access: hub.access, now, retentionMs: (opts.retentionDays ?? DEFAULT_RETENTION_DAYS) * 86_400_000 } satisfies EventDeps,
     // O(1), for the metrics scrape (#805).
     get observerCount() { return observers.size; },
     // Keys in the observer indexes: a board or session with no observers left has none (#831).
-    get observerIndexKeys() { return { boards: observersByBoard.size, sessions: observersBySession.size }; },
-    // The caller has judged the board visible to the session, with no await since (resources.watch, #807 P3 B5a2):
-    // this registers, and each later change's `liveObservers` judges it again.
-    observeBoard(session: ApplicationSession, boardInput: string, hooks: BoardObserver): () => void {
-      validNow(session);
-      const board = normalizeBoard(boardInput);
-      if (observers.size >= (opts.observerCap ?? DEFAULT_HOSTED_CAPS.watches.global)) { countRefusal("board_observer"); fail("bad_request", "board observer capacity reached"); }
-      const observer = { session, board, hooks };
+    get observerIndexKeys() { return { uris: observersByUri.size, sessions: observersBySession.size }; },
+    // The caller has judged the source visible to the session, with no await since (resources.watch, #807 P3 B5a2),
+    // and passes its canonical URI: this registers, and each later change's `changed` hook judges it again.
+    observe(session: ApplicationSession, uri: string, hooks: SourceObserver): () => void {
+      validNow(session, true);
+      if (observers.size >= (opts.observerCap ?? DEFAULT_HOSTED_CAPS.watches.global)) { countRefusal("source_observer"); fail("bad_request", "source observer capacity reached"); }
+      const observer = { session, uri, hooks };
       addObserver(observer);
       return () => removeObserver(observer);
     },
@@ -1730,7 +1733,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // rejected). The users reads await, on the auth cache (#807 P3 A7u2): disconnectUser walks the sessions as they
     // stand after them; one user's failed read skips that user only, and the next tick retries it.
     async revalidate(): Promise<void> {
-      await Promise.all([...observersByBoard].map(([board, set]) => liveObservers(board, [...set])));
       const ids = [...new Set([...hub.sessions].filter(s => !s.human).map(s => s.authed.user_id))];
       const disabled = await Promise.all(ids.map(id => repo.users.isDisabled(repo.read, id).catch(error => {
         console.error("[grayboard] revalidate: user read failed:", error);
@@ -1752,6 +1754,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     stopExpiry(): Promise<void> {
       const running = expiry.stop();
       unsubscribeEnds();
+      unsubscribeAppended();
       for (const observer of [...observers]) removeObserver(observer);
       return running;
     },
@@ -2485,7 +2488,6 @@ async function handleBoardPost(hub: Hub, tx: Tx, session: ApplicationSession, me
   }
   const r = out.fresh.payload;
   tx.afterCommit(() => testPause("write:after-commit"));
-  hub.boardChanged(trackedCommit(hub, tx, "post board change"), r.board);
   if (publish) tx.afterCommit(() => publish(r));
   wake(hub, trackedCommit(hub, tx, "post wake"), out.fresh.wake);
   return r;

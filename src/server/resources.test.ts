@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApplicationError, createApplication, type ApplicationSession } from "./application.ts";
 import { openDatabase, queuedTx } from "./db.ts";
-import { boardResourceUri, createResources, parseBoardResourceUri } from "./resources.ts";
+import { createResources } from "./resources.ts";
+import { boardResourceUri, parseBoardResourceUri } from "./events.ts";
 import { isSubscribed, subscribe, openAccess, setAccess } from "../core/boards.ts";
 import { storeAttachment } from "../core/attachments.ts";
 import { createTouchQueue, type AuthedUser } from "./auth.ts";
@@ -278,7 +279,7 @@ test("real bearer CLI claim route hints committed posts without attention subscr
   const touches = createTouchQueue();
   const server = Bun.serve({
     port: 0,
-    fetch: req => handleHttp(req, store.repo, application.access, config, touches, application.wake, undefined, { disconnectUser: application.disconnectUser, accessChanged: application.accessChanged }, "127.0.0.1", application.boardsChanged),
+    fetch: req => handleHttp(req, store.repo, application.access, config, touches, application.wake, undefined, { disconnectUser: application.disconnectUser, accessChanged: application.accessChanged }, "127.0.0.1"),
   });
   const base = `http://localhost:${server.port}`;
   try {
@@ -480,8 +481,8 @@ for (const background of ["revalidate", "hint", "closed"] as const) test(`backgr
     if (failed) throw new Error("grant storage unavailable");
     return true;
   } });
-  const observe = application.observeBoard;
-  application.observeBoard = (...args) => {
+  const observe = application.observe;
+  application.observe = (...args) => {
     const unsubscribe = observe(...args);
     return () => { unsubscribe(); throw new Error("cleanup failed"); };
   };
@@ -500,7 +501,7 @@ for (const background of ["revalidate", "hint", "closed"] as const) test(`backgr
     expect(await store.repo.cursors.directFor(store.repo.read, b.identityFull)).toBe(0);
     expect(() => resources.close()).not.toThrow();
     expect(closed).toBe(1);
-  } finally { failed = false; application.observeBoard = observe; }
+  } finally { failed = false; application.observe = observe; }
 });
 
 test("resource background session storage faults fail closed, but authoritative refusals still refuse requests", async () => {

@@ -9,7 +9,9 @@ import type { Post } from "../shared/notifications.ts";
 import type { BoardAccess } from "./access.ts";
 import { seenAmong } from "./board_post.ts";
 import { visibleBoards, type BoardViewer } from "./board_reads.ts";
-import { parseBoardResourceUri } from "./resources.ts";
+import { ApplicationError } from "./application.ts";
+import { BOARD_NAME_RE } from "../core/boards.ts";
+import { CLAIMS_URI, INBOX_ADDRESS_PREFIX, INBOX_URI, PEERS_URI, boardUri, inboxAddressUri } from "../shared/source_uri.ts";
 import type { Repo } from "./db.ts";
 import type { MessageRow } from "./store/messages.ts";
 import type { BindingEventRecord } from "./store/bindings.ts";
@@ -59,11 +61,17 @@ export type Source =
   | { kind: "claims"; uri: string }
   | { kind: "peers"; uri: string };
 
-const INBOX = "grayboard://inbox", CLAIMS = "grayboard://claims", PEERS = "grayboard://peers";
-const ADDRESS_PREFIX = `${INBOX}/`;
+const INBOX = INBOX_URI, CLAIMS = CLAIMS_URI, PEERS = PEERS_URI, ADDRESS_PREFIX = INBOX_ADDRESS_PREFIX;
 
-export function inboxAddressUri(address: string): string {
-  return ADDRESS_PREFIX + encodeURIComponent(address);
+export function boardResourceUri(board: string): string {
+  if (!BOARD_NAME_RE.test(board) || board.trim() !== board) throw new ApplicationError("bad_request", "invalid board resource name");
+  return boardUri(board);
+}
+export function parseBoardResourceUri(uri: string): string {
+  // Board names use only unreserved characters; escapes would be noncanonical aliases.
+  const match = /^grayboard:\/\/boards\/([a-z0-9_-]{1,32})$/.exec(uri);
+  if (!match || match[0] !== uri) throw new ApplicationError("not_found", "board resource not found");
+  return match[1]!;
 }
 
 // A URI no source has the shape of is InvalidParams: nothing exists there to hide. One that has a source's shape is
@@ -81,6 +89,12 @@ export function parseSource(uri: unknown): Source {
     return { kind: "address", uri, address };
   }
   try { return { kind: "board", uri, board: parseBoardResourceUri(uri) }; } catch { return invalid(`not a grayboard source: ${uri}`); }
+}
+
+// Whether `uri` has a §1 source's shape (whether or not the source exists).
+export function isSourceUri(uri: string): boolean {
+  try { parseSource(uri); return true; }
+  catch (e) { if (e instanceof EventsRefusal) return false; throw e; }
 }
 
 // §3: opaque base64url JSON, the source URI, one position per stream ("" for a single-stream source, the address for

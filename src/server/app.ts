@@ -220,7 +220,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (!isJsonRequest(req)) return Response.json({ code: "unsupported_media_type", message: "sign-in takes Content-Type: application/json" }, { status: 415 });
       authGate.charge(caller, req, path, "sign-in");
     }
-    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, application.boardsChanged, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
+    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
   }
 
   // Every value an O(1) getter (vision P13): no row count, no walk over sessions.
@@ -232,7 +232,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       hosted_sessions_holding: { help: "Bound hosted sessions this process holds a name for.", values: [{ value: mcp.sessions.holderCount }] },
       delivery_leases: { help: "Open delivery leases.", values: [{ value: mcp.activeLeases }] },
       resource_watches: { help: "Open board resource watches.", values: [{ value: mcp.activeWatches }] },
-      board_observers: { help: "Board observers server-wide (the resource watch global cap bounds them).", values: [{ value: application.observerCount }] },
+      source_observers: { help: "Source observers server-wide (the resource watch global cap bounds them).", values: [{ value: application.observerCount }] },
       hosted_refusal_rows_lost: { help: "Refusal audit rows that failed to write.", values: [{ value: mcp.sessions.refusalRowsLost }] },
     };
   };

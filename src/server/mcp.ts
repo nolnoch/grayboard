@@ -13,7 +13,8 @@ import { testPauseAsync } from "../shared/testpause.ts";
 import { ApplicationError, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
 import { setRequestClient } from "./request_context.ts";
-import { createResources, parseBoardResourceUri } from "./resources.ts";
+import { createResources } from "./resources.ts";
+import { isSourceUri, parseBoardResourceUri } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
 import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, hostedChildInstruction, hostedUnboundInstruction, sessionContext, withoutFacts, type DeclaredDelivery, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
@@ -82,9 +83,10 @@ type Binding = { user: number; email: string; grant: string; role: HostedRole; i
 // `controls`: the tail of this protocol session's subscribe/unsubscribe chain; each runs after the previous settles (#431).
 type Legacy = { ref: string; meta?: unknown; server: McpServer; transport: WebStandardStreamableHTTPServerTransport; binding: Binding; principal: OAuthPrincipal; release(): void; subscriptions: Map<string, string | null>; stream?: Live; posts: number; lastUsed: number; stopped: boolean; controls: Promise<unknown>; pruning?: Promise<void>; dormant?: { since: number; release(): void } };
 // `seq`: the hosted notice number when the read began; a notice since naming one of its rows makes it stale (#807 P3
-// A7h2, `moved`). `boards`: of the boards authorize was asked about, which the session may receive, read with it
-// (#807 P3 B5a2); a sync judge reads them with no await since, and a board it wasn't asked about is refused.
-type Checked = { row: HostedSession | undefined; root?: HostedSession; seq: number; boards?: Map<string, boolean> };
+// A7h2, `moved`). `sources`: of the §1 sources (docs/server-events.md) authorize was asked about, keyed by uri, which
+// the session may see, read with it (#807 P3 B5a2); a sync judge reads them with no await since, and a source it wasn't
+// asked about is refused.
+type Checked = { row: HostedSession | undefined; root?: HostedSession; seq: number; sources?: Map<string, boolean> };
 type Bound = { row: HostedSession | undefined; root?: HostedSession };
 // `bound`: the binding's row and root as the last read or commit notice left them, which a notice judges (#807 P3
 // A7h2). `rechecking`: the context a re-read of them is in flight for. `noted`: per bound row, the seq of the last
@@ -244,41 +246,39 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // The grant and user checks share one auth-generation read (#902). `withRow: false` (a native tool, whose hosted
   // gate reads and settles the row itself) skips the row.
   // `root`: the row's root as read, when no settle wrote since (#899).
-  // `uris`: the resources the caller will judge with the result; a native session's board visibility for them is
+  // `uris`: the resources the caller will judge with the result; a native session's source visibility for them is
   // read first, before the row, so the row's synchronous reuse window stays the last (#807 P3 B5a2).
   async function authorize(context: Context, signal?: AbortSignal, withRow?: true, uris?: Iterable<string>): Promise<Checked>;
   async function authorize(context: Context, signal: AbortSignal | undefined, withRow: false): Promise<void>;
   async function authorize(context: Context, signal?: AbortSignal, withRow = true, uris: Iterable<string> = []): Promise<Checked | void> {
     await authCheck(context, signal);
     if (!withRow) return;
-    const boards = await boardFacts(context, uris);
-    // Holds any row check past its board read (a subscribe's too), where a control may add a uri the read missed and
+    const sources = await sourceFacts(context, uris);
+    // Holds any row check past its source read (a subscribe's too), where a control may add a uri the read missed and
     // `authorizeFor` must read again (#1216).
     await testPauseAsync("mcp:authorize:facts");
     if (cancelled(context, signal)) throw new ApplicationError("unauthenticated", "request cancelled");
     const checked = await rowCheck(context);
     if (cancelled(context, signal)) throw new ApplicationError("unauthenticated", "request cancelled");
-    return { ...checked, boards };
+    return { ...checked, sources };
   }
-  // A native session's boards among `uris` (a uri that names none is refused by `capability` itself).
-  function boardsOf(context: Context, uris: Iterable<string>): string[] {
-    if (context.role !== "native") return [];
-    const out: string[] = [];
-    for (const uri of uris) { try { out.push(parseBoardResourceUri(uri)); } catch { /* capability refuses it */ } }
-    return out;
+  // A native session's sources among `uris` (a uri that names none is refused by `capability` itself).
+  function sourcesOf(context: Context, uris: Iterable<string>): string[] {
+    return context.role === "native" ? [...uris].filter(isSourceUri) : [];
   }
-  // Their visibility for the session's addresses as they stand at the call; `capability` checks the session itself.
-  async function boardFacts(context: Context, uris: Iterable<string>): Promise<Map<string, boolean>> {
-    const boards = boardsOf(context, uris);
-    return boards.length ? application.boardsVisibleTo(application.repo.read, [...context.session.addresses], boards) : new Map();
+  // Their visibility for the session as it stands at the call, by the events view's read rule; `capability` checks
+  // the session itself.
+  async function sourceFacts(context: Context, uris: Iterable<string>): Promise<Map<string, boolean>> {
+    const sources = sourcesOf(context, uris);
+    return sources.length ? resources.sourcesVisible(context.session, sources) : new Map();
   }
   // authorize for a set of uris read after its awaits (a live's, a legacy session's registrations), which a control
-  // may grow meanwhile: read again while a board the set names went unread, up to three times; past that the
-  // unread board is refused, as `capability` refuses one it wasn't asked about.
+  // may grow meanwhile: read again while a source the set names went unread, up to three times; past that the
+  // unread source is refused, as `capability` refuses one it wasn't asked about.
   async function authorizeFor(context: Context, uris: () => Iterable<string>, signal?: AbortSignal): Promise<Checked> {
     for (let attempt = 1; ; attempt++) {
       const checked = await authorize(context, signal, true, uris());
-      if (attempt >= 3 || boardsOf(context, uris()).every(b => checked.boards!.has(b))) return checked;
+      if (attempt >= 3 || sourcesOf(context, uris()).every(u => checked.sources!.has(u))) return checked;
     }
   }
   // authorize's hosted-row part, also a live's recheck (#807 P3 A7h2). The row and root are two pool reads: a commit
@@ -413,12 +413,15 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   function matches(a: Binding, b: Binding) { return a.user === b.user && a.email === b.email && a.grant === b.grant && a.role === b.role; }
   // Judged from rows already read (a Checked, or a live's `bound`): the pair must be the row and the root it names,
   // under one ownership (the readRoot check), so a pair a commit split is refused. Whether the root holds a name is
-  // the stamp's (#807 P3 B1b), read with it: it stands while the root's generation matches the stamp's.
-  function bindingLive(context: Context, bound: Bound) {
+  // the stamp's (#807 P3 B1b), read with it: it stands while the root's generation matches the stamp's. A native
+  // live that isn't legacy may also stand unbound (docs/server-events.md §1): it reads sources by its principal, and
+  // a bind moves the generation, which stops it for one under the name.
+  function bindingLive(context: Context, bound: Bound, legacy: boolean) {
     if (!("id" in context.sessionContext)) return false;
     const { row, root } = bound;
     if (!row || !root || root.session_id !== (row.root_session_id ?? row.session_id) || root.ownership_id !== row.ownership_id) return false;
-    return (context.stamp?.holding || root.writes_as !== null) && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
+    const named = context.stamp?.holding || root.writes_as !== null;
+    return (named || !legacy && context.role === "native") && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
   }
   // The rows a live's binding reads: its own and its root's (from `row`, its own as its creator read it), fixed at
   // creation (#399). A commit names the one row it changed, so only the lives reading it are checked.
@@ -499,7 +502,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   }
   function judge(live: Live) {
     if (live.stopped) return;
-    try { if (!idle(live) && !bindingLive(live.context, live.bound)) live.stop(); }
+    try { if (!idle(live) && !bindingLive(live.context, live.bound, !!live.legacy)) live.stop(); }
     catch (e) { hostedFailure("mcp.binding", e); live.stop(); }
   }
   // A row from a commit (null: gone) into a live's bound: its own, its root's, or both for a root.
@@ -533,13 +536,14 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     },
   });
   // `checked`: authorize's result for this context, awaited by the caller with no await since (#853).
-  function watchable(context: Context, uri: string, checked: Checked): string | null {
-    if (!bindingLive(context, checked)) throw new ApplicationError("unbound", "ownership changed; subscribe again with current session context");
-    return capability(context, uri, checked);
+  // `legacy`: for a legacy protocol session, which watches boards alone, bound.
+  function watchable(context: Context, uri: string, checked: Checked, legacy: boolean): string | null {
+    if (!bindingLive(context, checked, legacy)) throw new ApplicationError("unbound", "ownership changed; subscribe again with current session context");
+    return capability(context, uri, checked, legacy);
   }
   // watchable's check of the resource itself, past the binding: a subscriber's lease (in memory, against
-  // `checked.row`), a native session's board access (`checked.boards`, read with the row).
-  function capability(context: Context, uri: string, checked: Checked): string | null {
+  // `checked.row`), a native session's source access (`checked.sources`, read with the row).
+  function capability(context: Context, uri: string, checked: Checked, legacy: boolean): string | null {
     if (context.role === "subscriber") {
       const cap = context.request.headers.get("X-Grayboard-Lease");
       if (uri !== "grayboard://inbox" || !cap || !/^[A-Za-z0-9_-]{43}$/.test(cap) ||
@@ -548,9 +552,9 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       }
       return cap;
     }
-    const board = parseBoardResourceUri(uri);
-    application.revalidateNow(context.session);
-    if (checked.boards?.get(board) !== true) throw new ApplicationError("not_found", "resource not found");
+    if (legacy) parseBoardResourceUri(uri);
+    application.revalidateNow(context.session, !legacy);
+    if (checked.sources?.get(uri) !== true) throw new ApplicationError("not_found", "resource not found");
     return null;
   }
   // One authorize for the live's every uri: watchable and describe reuse its row (#853). The uris are read after
@@ -564,25 +568,25 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     return checked;
   }
   function validChecked(live: Live, checked: Checked, context = live.context): Checked {
-    for (const [uri, cap] of live.uris) if (watchable(context, uri, checked) !== cap) throw new ApplicationError("not_found", "resource not found");
+    for (const [uri, cap] of live.uris) if (watchable(context, uri, checked, !!live.legacy) !== cap) throw new ApplicationError("not_found", "resource not found");
     return checked;
   }
   // valid for a live whose stamp is fresh (#899), from the auth cache (phase A): every check but the binding's row,
   // root and holds reads, which nothing could have changed; the lease is checked against the stamped row, unchanged
-  // since. Undefined on an auth cache miss, which phase B checks in full. "boards": a native live, whose board
-  // visibility no stamp covers (membership writes move no generation and send no notice), so phase B reads it alone
-  // (`checkBoards`, #807 P3 B5a2), as the sync read here did each tick.
-  function validStamped(live: Live, s: Stamp, peek: AuthPeek): true | "boards" | undefined {
+  // since. Undefined on an auth cache miss, which phase B checks in full. "sources": a native live, whose source
+  // visibility no stamp covers (membership and hold writes move no generation and send no notice), so phase B reads it
+  // alone (`checkSources`, #807 P3 B5a2), as the sync read here did each tick.
+  function validStamped(live: Live, s: Stamp, peek: AuthPeek): true | "sources" | undefined {
     if (!authPeekCheck(live.context, peek)) return undefined;
-    if (live.context.role === "native" && live.uris.size) return "boards";
-    for (const [uri, cap] of live.uris) if (capability(live.context, uri, { row: s.row, seq: s.seq }) !== cap) throw new ApplicationError("not_found", "resource not found");
+    if (live.context.role === "native" && live.uris.size) return "sources";
+    for (const [uri, cap] of live.uris) if (capability(live.context, uri, { row: s.row, seq: s.seq }, !!live.legacy) !== cap) throw new ApplicationError("not_found", "resource not found");
     return true;
   }
   function addWatch(live: Live, uri: string, checked: Checked) {
     // Every caller has just authorized live.context, with no read since (makeLive's callers, the legacy control).
     if (live.context.role === "native") live.watches.push(resources.watch(live.context.session, uri, {
       changed: () => live.hint(uri), closed: () => live.stop(),
-    }, checked.boards?.get(parseBoardResourceUri(uri)) === true));
+    }, checked.sources?.get(uri) === true));
   }
   // A legacy GET with no watched resource carries nothing a binding governs, so it stays
   // open (idle) across bind changes until a resource subscription attaches it (#431).
@@ -712,7 +716,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
           const checked = await authorize(context, ctx.mcpReq.signal, true, [uri]);
           if (subscribe) {
             if (!legacy.subscriptions.has(uri) && legacy.subscriptions.size >= caps.watches.perSession) { countRefusal("resource_watch"); throw new ApplicationError("bad_request", "resource watch capacity reached"); }
-            const cap = watchable(context, uri, checked);
+            const cap = watchable(context, uri, checked, true);
             const previous = sessionContext(context.principal, legacy.meta);
             if (legacy.subscriptions.size && (!("id" in previous) || !("id" in context.sessionContext) || previous.id !== context.sessionContext.id)) {
               throw new ApplicationError("bad_request", "legacy subscriptions require one session context per protocol session");
@@ -743,11 +747,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
             // A session retired or parked meanwhile takes no registration, and the capability is checked again, since
             // an inbox lease may have closed, or the board been lost, while the checks awaited.
             if (legacy.stopped || legacy.dormant) throw new ApplicationError("unauthenticated", "MCP session is closed");
-            if (watchable(context, uri, final) !== cap) throw new ApplicationError("not_found", "resource not found");
+            if (watchable(context, uri, final, true) !== cap) throw new ApplicationError("not_found", "resource not found");
             let compatible = false;
             if (stream && streamChecked && stream.context === streamContext) {
               try {
-                compatible = watchable(streamContext, uri, streamChecked) === cap && (!stream.uris.has(uri) || stream.uris.get(uri) === cap);
+                compatible = watchable(streamContext, uri, streamChecked, true) === cap && (!stream.uris.has(uri) || stream.uris.get(uri) === cap);
               } catch (error) {
                 if (!expected(error)) throw error;
               }
@@ -772,7 +776,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
             legacy.meta = exchanges.getStore()?.meta;
             legacy.subscriptions.set(uri, cap);
           } else {
-            watchable(context, uri, checked);
+            watchable(context, uri, checked, true);
             legacy.subscriptions.delete(uri);
             if (legacy.stream?.uris.has(uri)) {
               // Retire the stream and its watches; SDK recovery gets the remaining registrations.
@@ -922,18 +926,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       stamps.delete(context); unexpected(e); streamClosed(context, e); live.stop();
     }
   }
-  // Phase B's board check for a native live phase A passed (`validStamped`'s "boards"): its uris' visibility read
-  // now, judged with no await since, as `capability` judges a full check's (#807 P3 B5a2). Each uri whose board was read
-  // is judged; one a control added while the read awaited waits for the next tick. A lost board stops the live.
-  async function checkBoards(live: Live, context: Context) {
+  // Phase B's source check for a native live phase A passed (`validStamped`'s "sources"): its uris' visibility read
+  // now, judged with no await since, as `capability` judges a full check's (#807 P3 B5a2). Each uri whose source was
+  // read is judged; one a control added while the read awaited waits for the next tick. A lost source stops the live.
+  async function checkSources(live: Live, context: Context) {
     checking.set(context, seq);
     try {
-      const boards = await boardFacts(context, live.uris.keys());
+      const sources = await sourceFacts(context, live.uris.keys());
       await testPauseAsync("mcp:board:checked");
       if (closed || live.stopped || live.context !== context) return;
       for (const [uri, cap] of live.uris) {
-        if (!boardsOf(context, [uri]).every(b => boards.has(b))) continue;
-        if (capability(context, uri, { row: live.bound.row, seq, boards }) !== cap) throw new ApplicationError("not_found", "resource not found");
+        if (!sources.has(uri)) continue;
+        if (capability(context, uri, { row: live.bound.row, seq, sources }, !!live.legacy) !== cap) throw new ApplicationError("not_found", "resource not found");
       }
     } catch (e) {
       if (closed || live.stopped || live.context !== context) return;
@@ -991,7 +995,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     // A live's stream is in streamContexts too (wrap adds both): valid() just authorized its context (#853).
     // Phase A, synchronous, from the auth cache (#899, #807 P3 A7d): a fresh stamp's checks, which read no hosted row
     // and write nothing. A stale stamp or an auth cache miss waits for phase B's full check, whose settle may commit.
-    const owned = new Set<Context>(), full: [Live, Context][] = [], boardsDue: [Live, Context][] = [], fullStreams: [OwnedStream, Context][] = [];
+    const owned = new Set<Context>(), full: [Live, Context][] = [], sourcesDue: [Live, Context][] = [], fullStreams: [OwnedStream, Context][] = [];
     const t = now();
     let peek: AuthPeek | undefined;
     // A failed generation read leaves every context to phase B, whose own checks close the ones that fail.
@@ -1004,7 +1008,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       try {
         const v = s && validStamped(live, s, peek!);
         if (v === true) continue;
-        if (v === "boards") { boardsDue.push([live, live.context]); checking.set(live.context, seq); continue; }
+        if (v === "sources") { sourcesDue.push([live, live.context]); checking.set(live.context, seq); continue; }
       }
       catch (e) { unexpected(e); streamClosed(live.context, e); live.stop(); continue; }
       full.push([live, live.context]); checking.set(live.context, seq);
@@ -1021,7 +1025,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     // drives the timer by hand, to which it's returned.
     const phaseB = Promise.all([
       bounded(full, ([live, context]) => checkLive(live, context, t)),
-      bounded(boardsDue, ([live, context]) => checkBoards(live, context)),
+      bounded(sourcesDue, ([live, context]) => checkSources(live, context)),
       bounded(fullStreams, ([stream, context]) => checkStream(stream, context, t)),
       bounded(legacies, sweepLegacy),
     ]).then(() => {}, e => hostedFailure("mcp.stream", e));
@@ -1142,7 +1146,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
                 const uris = listen.data.params.notifications.resourceSubscriptions ?? [];
                 if (uris.length > caps.watches.perSession) { countRefusal("resource_watch"); throw new ApplicationError("bad_request", "resource watch capacity reached"); }
                 const checked = await authorize(context, undefined, true, uris);
-                const authorized = new Map(uris.map(uri => [uri, watchable(context, uri, checked)]));
+                const authorized = new Map(uris.map(uri => [uri, watchable(context, uri, checked, false)]));
                 ownHandler = createMcpHandler(modernFactory, { legacy: "reject", keepAliveMs: 5000, bus: isolatedBus(), onerror: error => report(error) });
                 live = makeLive(context, checked, authorized, ownHandler);
                 response = await ownHandler.fetch(req, { parsedBody: body.parsedBody });
@@ -1212,7 +1216,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
                 if (legacy.stream) { context.finish(); releasePost(); return new Response("MCP GET already active", { status: 409 }); }
                 const uris = new Map<string, string | null>();
                 for (const [uri, cap] of legacy.subscriptions) {
-                  if (watchable(context, uri, checked) !== cap) throw new ApplicationError("not_found", "resource not found");
+                  if (watchable(context, uri, checked, true) !== cap) throw new ApplicationError("not_found", "resource not found");
                   uris.set(uri, cap);
                 }
                 live = makeLive(context, checked, uris, undefined, legacy);

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
+import type { AppSession } from "../support/app_session.ts";
 import { exec, row } from "../support/repo_sql.ts";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { issueOAuth } from "../helpers/oauth.ts";
@@ -189,8 +190,8 @@ test("stop() waits for writes queued and not awaited before it closes the store"
 });
 
 // #1493: the work a commit or a pass starts and nobody awaits is background work stop() waits for as it does a pass:
-// a claim expiry sweep's board change and wake, the same fan-out an HTTP route or the retention pass starts, and the
-// wake and blob sweep after a session's end. Each is held at a testPause point inside it; without the wait the store
+// a claim expiry sweep's wake (its announcement is an append, whose hint is the appended signal's, docs/server-events.md
+// §5), the board change an HTTP route or the retention pass starts, and the wake and blob sweep after a session's end. Each is held at a testPause point inside it; without the wait the store
 // closes under it and its reads resume onto it. Once stop has begun, none starts.
 const pauseHits = (point: string) => logs.filter(l => l === `[grayboard] test pause hit: ${point}`).length;
 
@@ -209,13 +210,10 @@ async function stopAround(srv: TestServer, closed: { at: number }, point: string
   expect(logs.filter(l => /closed|failed/i.test(l) && !l.includes("stopping"))).toEqual([]);
 }
 
-for (const { point, name } of [
-  { point: "board-change:observers-read", name: "claim expiry board change" },
-  // Held inside the subscriber's drain, before its read: the wake's tracked promise is its drains'.
-  { point: "server:drain-boards:before-read", name: "claim expiry wake" },
-]) {
-  const boards = name.endsWith("board change");
-  test(`stop() waits for a claim expiry sweep's ${name.slice("claim expiry ".length)}${boards ? ", and starts no other once stopping" : ""}`, async () => {
+// Held inside the subscriber's drain, before its read: the wake's tracked promise is its drains'.
+{
+  const point = "server:drain-boards:before-read", name = "claim expiry wake";
+  test("stop() waits for a claim expiry sweep's wake", async () => {
     const srv = await TestServer.open();
     const token = await srv.login(A);
     const be = await srv.connected(token, "be");
@@ -230,10 +228,7 @@ for (const { point, name } of [
     await exec(srv, "UPDATE claims SET expires_at = ? WHERE key = 'soon'", Date.now() + 200);
     // A call re-arms the timer at the new expiry; it changes no board and wakes nobody.
     await be.call("claim_list");
-    // A board change asked for once stop has begun is skipped, so it never reaches the same pause.
-    await stopAround(srv, closed, point, name, boards ? () => srv.app.application.boardsChanged(["lobby"]) : undefined);
-    // The drain reads once per address of the subscriber's (its alias and its ID), each read held at the pause.
-    if (boards) expect(pauseHits(point)).toBe(1);
+    await stopAround(srv, closed, point, name);
     await srv.stop();
   });
 }
@@ -268,16 +263,13 @@ for (const { point, name } of [
   });
 }
 
-// #1496: the effects a request's own transaction schedules for after its commit (a post's or a call's board change and
-// wakes, the blob sweep after a retract or a replay that released uploads) are background work stop() waits for as it
-// does a pass's, and skips once stopping. Each is held at a testPause point inside it.
-for (const { point, name } of [
-  { point: "board-change:observers-read", name: "post board change" },
-  // Held inside the drain of the subscriber the post wakes, before its read.
-  { point: "server:drain-boards:before-read", name: "post wake" },
-]) {
-  const boards = name.endsWith("board change");
-  test(`stop() waits for the ${name} a board_post's commit starts${boards ? ", and starts no other once stopping" : ""}`, async () => {
+// #1496: the effects a request's own transaction schedules for after its commit (a post's wakes, a call's non-append
+// board change and wakes, the blob sweep after a retract or a replay that released uploads) are background work stop()
+// waits for as it does a pass's, and skips once stopping. Each is held at a testPause point inside it.
+// Held inside the drain of the subscriber the post wakes, before its read.
+{
+  const point = "server:drain-boards:before-read", name = "post wake";
+  test("stop() waits for the post wake a board_post's commit starts", async () => {
     const srv = await TestServer.open();
     const token = await srv.login(A);
     const be = await srv.connected(token, "be");
@@ -291,15 +283,15 @@ for (const { point, name } of [
     let late: Promise<unknown> = Promise.resolve();
     await stopAround(srv, closed, point, name, () => { late = be.call("board_post", { board: "lobby", body: "second" }); });
     await late;
-    // The drain reads once per address of the subscriber's, each read held at the pause.
-    if (boards) expect(pauseHits(point)).toBe(1);
     await srv.stop();
   });
 }
 
-for (const { point, name } of [
-  { point: "board-change:observers-read", name: "call board change" },
-  { point: "server:drain-boards:before-read", name: "call wake" },
+for (const { point, name, act } of [
+  // A board_create changes a board without appending to it: a board change.
+  { point: "board-change:observers-read", name: "call board change", act: (be: AppSession) => be.call("board_create", { name: "lobby2", purpose: "second" }) },
+  // A claim take announces on the board: a wake for its subscriber.
+  { point: "server:drain-boards:before-read", name: "call wake", act: (be: AppSession) => be.call("claim_take", { key: "work", board: "lobby", ttl_minutes: 60 }) },
 ]) {
   test(`stop() waits for the ${name} a board tool call's commit starts`, async () => {
     const srv = await TestServer.open();
@@ -310,8 +302,7 @@ for (const { point, name } of [
     await qa.call("board_subscribe", { board: "lobby", mode: "push" });
     const closed = await closeSpy(srv);
     hold(point);
-    // A claim take announces on the board: a board change, and a wake for its subscriber.
-    await be.call("claim_take", { key: "work", board: "lobby", ttl_minutes: 60 });
+    await act(be);
     await stopAround(srv, closed, point, name);
     await srv.stop();
   });

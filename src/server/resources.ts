@@ -1,23 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
-import { BOARD_NAME_RE, type SnapshotOptions } from "../core/boards.ts";
+import type { SnapshotOptions } from "../core/boards.ts";
 import { ApplicationError, type Application, type ApplicationSession } from "./application.ts";
 import { CoreError } from "../core/errors.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { countRefusal } from "./metrics.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import type { Read } from "./store/tx.ts";
+import { EventsRefusal, authorizeSource, boardResourceUri, parseBoardResourceUri, parseSource, type Source } from "./events.ts";
 
-export function boardResourceUri(board: string): string {
-  if (!BOARD_NAME_RE.test(board) || board.trim() !== board) throw new ApplicationError("bad_request", "invalid board resource name");
-  return `grayboard://boards/${encodeURIComponent(board)}`;
-}
-export function parseBoardResourceUri(uri: string): string {
-  // Board names use only unreserved characters; escapes would be noncanonical aliases.
-  const match = /^grayboard:\/\/boards\/([a-z0-9_-]{1,32})$/.exec(uri);
-  if (!match || match[0] !== uri) throw new ApplicationError("not_found", "board resource not found");
-  return match[1]!;
-}
 export type ResourceHooks = {
   changed(): void | Promise<void>;
   closed?(): void | Promise<void>;
@@ -34,7 +25,8 @@ export type ResourceOptions = {
 type Watch = {
   id: string;
   session: ApplicationSession;
-  board: string;
+  // One of docs/server-events.md §1's sources.
+  source: Source;
   hooks: ResourceHooks;
   unsubscribe?: () => void;
 };
@@ -95,23 +87,35 @@ export function createResources(application: Application, options: ResourceOptio
   async function requireSession(session: ApplicationSession, allowUnbound = false, r?: Read) {
     if (!await authorized(session, allowUnbound, r)) refuse(session);
   }
-  // Runs from a board change (the watch's `changed`, as the background pass "resource watch check"), so a server's stop()
+  // Runs from a source change (the watch's `changed`, as the background pass "resource watch check"), so a server's stop()
   // waits for its reads before it closes the store (#1504, #1506). revalidate() runs it too, untracked: only tests call
   // that. A watch finished while the check awaited stays finished, and gets no notification (#807 P3 A7d2c).
   async function live(watch: Watch): Promise<boolean> {
     if (!watches.has(watch.id)) return false;
     // Background faults close the watch without failing a committed mutation.
     try {
-      const ok = await authorized(watch.session);
+      const ok = await authorized(watch.session, true);
       await testPauseAsync("resources:live:checked");
-      // The board read is the last await: the session and the watch are judged with none since (#807 P3 B5a2).
-      const visible = ok && watches.has(watch.id) && (await application.boardsVisible(application.repo.read, watch.session, [watch.board])).get(watch.board);
-      if (visible && watches.has(watch.id) && current(watch.session)) return true;
+      // The source's read is the last await: the session and the watch are judged with none since (#807 P3 B5a2).
+      const visible = ok && watches.has(watch.id) && (await sourcesVisible(watch.session, [watch.source.uri])).get(watch.source.uri) === true;
+      if (visible && watches.has(watch.id) && current(watch.session, true)) return true;
     } catch (e) { hostedFailure("resources.authorize", e); }
     finishQuietly(watch);
     return false;
   }
+  // Of `uris` (each a §1 source's shape: `isSourceUri`), which the session may see now, by the events view's read rule
+  // (docs/server-events.md §1), on one reader: Forbidden is false, any other failure rejects. The caller has checked
+  // the session's token and user (`authorized`, mcp's authorize), so this adds only the sources' reads (#899).
+  async function sourcesVisible(session: ApplicationSession, uris: Iterable<string>): Promise<Map<string, boolean>> {
+    const r = application.repo.read, reader = application.eventReaderNow(session), out = new Map<string, boolean>();
+    await Promise.all([...new Set(uris)].map(async uri => {
+      try { await authorizeSource(application.eventDeps, r, reader, parseSource(uri)); out.set(uri, true); }
+      catch (e) { if (e instanceof EventsRefusal) out.set(uri, false); else throw e; }
+    }));
+    return out;
+  }
   const service = {
+    sourcesVisible,
     get activeWatchCount() { return watches.size; },
     async list(r: Read, session: ApplicationSession, after?: string) {
       await requireSession(session, true, r);
@@ -123,27 +127,31 @@ export function createResources(application: Application, options: ResourceOptio
       const board = parseBoardResourceUri(uri);
       return { uri: boardResourceUri(board), ...await application.boardSnapshot(r, session, board, options) };
     },
-    // Synchronous, for a caller that has just checked the session's token, with no await since, and read the board's
+    // Synchronous, for a caller that has just checked the session's token, with no await since, and read the source's
     // visibility for it before the hosted row (mcp's makeLive and its legacy control, after `authorize`): `visible` is that read's answer
-    // (`Checked.boards`, #807 P3 B5a2), and only `current` runs here. A caller with no answer passes false: the
-    // watch is refused, never left unchecked (#807 P3 A7d2c).
+    // (`Checked.sources`, `sourcesVisible`, #807 P3 B5a2), and only `current` runs here. A caller with no answer passes
+    // false: the watch is refused, never left unchecked (#807 P3 A7d2c). Any §1 source (docs/server-events.md), for a
+    // bound or an unbound session, judged as its events are.
     watch(session: ApplicationSession, uri: string, hooks: ResourceHooks, visible: boolean): string {
-      if (!current(session)) refuse(session);
-      const board = parseBoardResourceUri(uri);
+      if (!current(session, true)) refuse(session);
+      const source = watchSource(uri);
       // As a content read refuses a board it can't see: as missing, so its existence doesn't leak.
-      if (visible !== true) throw new CoreError(`no such board #${board}; see board_list`);
+      if (visible !== true) {
+        if (source.kind === "board") throw new CoreError(`no such board #${source.board}; see board_list`);
+        throw new ApplicationError("not_found", "resource not found");
+      }
       if (watches.size >= caps.global || (bySession.get(session)?.size ?? 0) >= caps.perSession) {
         countRefusal("resource_watch");
         throw new ApplicationError("bad_request", "resource watch capacity reached");
       }
-      const watch: Watch = { id: randomBytes(32).toString("base64url"), session, board, hooks };
+      const watch: Watch = { id: randomBytes(32).toString("base64url"), session, source, hooks };
       watches.set(watch.id, watch);
       let own = bySession.get(session);
       if (!own) bySession.set(session, own = new Set());
       own.add(watch);
       try {
-        watch.unsubscribe = application.observeBoard(session, board, {
-          // Called from a commit's afterCommit, which doesn't wait for it: the check and its hint are background work
+        watch.unsubscribe = application.observe(session, source.uri, {
+          // Called from a commit's flush, which doesn't wait for it: the check and its hint are background work
           // a server's stop() tracks, bounds by its drain deadline, and skips once stopping (#1506).
           changed: () => application.runBackground("resource watch check", async halted => {
             if (await live(watch) && watches.has(watch.id) && !stopped && !halted()) notify("resources.changed", () => hooks.changed());
@@ -160,8 +168,8 @@ export function createResources(application: Application, options: ResourceOptio
       if (watch.session !== session) throw new ApplicationError("not_found", "resource watch not found");
       finish(watch);
     },
-    // Closes every watch whose session or board access no longer holds. No timer runs it: every watch belongs to a
-    // hosted MCP live (mcp.ts addWatch), whose stream timer rechecks the same token and board access each second and
+    // Closes every watch whose session or source visibility no longer holds. No timer runs it: every watch belongs to a
+    // hosted MCP live (mcp.ts addWatch), whose stream timer rechecks the same token and source visibility each second and
     // stops the live, which ends its session and with it the watch (#807 P3 A7d2c).
     async revalidate(): Promise<void> { await Promise.all([...watches.values()].map(live)); },
     // A check already running is the server's background work: its stop() waits for it (#1506).
@@ -173,3 +181,12 @@ export function createResources(application: Application, options: ResourceOptio
   return service;
 }
 export type Resources = ReturnType<typeof createResources>;
+
+// A watchable URI as its source, or not_found: a URI of no source's shape names nothing to watch.
+function watchSource(uri: string): Source {
+  try { return parseSource(uri); } catch (e) {
+    if (e instanceof EventsRefusal) throw new ApplicationError("not_found", "resource not found");
+    throw e;
+  }
+}
+
