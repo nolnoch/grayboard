@@ -6,6 +6,8 @@ import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
 import { queueFor } from "./store/queue.ts";
 import { isThenable } from "./store/tx_base.ts";
 import { makeNotices } from "./store/notices.ts";
+import { appended, ownAppended } from "../core/appended.ts";
+import { makeAppendedSignal, type AppendedListener } from "../shared/appended.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -291,6 +293,10 @@ export interface Repo {
   // outside writer's notice still in flight). The hosted gate reads equal values as "no auth commit between them"
   // (#807 P3 A7d2b), which only this contract makes sound; authGeneration's equality (#899) promises less.
   commitGeneration(): string | undefined;
+  // The "record appended" signal (shared/appended.ts, docs/server-events.md §5): `fn` is told after each commit that
+  // appended a row to one of the events view's streams. It runs in that commit's flush: it must not write or await the
+  // store there. Returns its unsubscribe.
+  onAppended(fn: AppendedListener): () => void;
   oauth: OAuthStore;
   hosted: RepoHosted;
   users: UsersStore;
@@ -1049,6 +1055,8 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
   // The hosted change notices (store/notices.ts), each waiting on this connection's commit frames.
   const notices = makeNotices((_tx, effect) => afterCommit(db, effect));
   const { change, marks } = notices;
+  const appendedSignal = makeAppendedSignal();
+  ownAppended(db, appendedSignal);
   const hosted = makeHostedStore(db, sessionEnd);
   const { ends: _ends, ...hostedStore } = hosted;
   const oauth = makeOAuthStore(hosted);
@@ -1130,6 +1138,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       return posted(db, fn, committed, what);
     },
     read: sqliteRead(db),
+    onAppended: appendedSignal.subscribe,
     authRead: auth.authRead,
     authPeek: auth.authPeek,
     authGeneration: auth.authGeneration,
@@ -1690,6 +1699,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${MSG_COLS}`,
           ).get(sender, senderId, recipientType, recipient, body, parentId, clock(), pending ? 1 : 0, via, senderUser, human ? 1 : 0)!;
           const attachments = files ? bindAttachments(db, files.ids, files.uploader, { message_id: row.id }, attachmentLimits) : [];
+          if (recipientType === "user") appended(db, { kind: "dm", recipient });
           return attachments.length ? { ...row, attachments } : row;
         })();
       },
@@ -1878,10 +1888,15 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
           ORDER BY m.id`,
       ).all(id),
       // A system DM: never the human mark (#1364). The single writer keeps the parent the end just read.
-      bounce: async (tx, from, to, parentId, body, now) => sqliteOf(tx).query<MessageRow, [string, string, string, number, number]>(
-        `INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, kind, human)
-         VALUES (?1, ?1, 'user', ?2, ?3, ?4, ?5, 0, 'bounce', 0) RETURNING ${MSG_COLS}`,
-      ).get(from, to, body, parentId, now),
+      bounce: async (tx, from, to, parentId, body, now) => {
+        const c = sqliteOf(tx);
+        const row = c.query<MessageRow, [string, string, string, number, number]>(
+          `INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, kind, human)
+           VALUES (?1, ?1, 'user', ?2, ?3, ?4, ?5, 0, 'bounce', 0) RETURNING ${MSG_COLS}`,
+        ).get(from, to, body, parentId, now);
+        if (row) appended(c, { kind: "dm", recipient: to });
+        return row;
+      },
       async dropReader(tx, id) {
         const db = sqliteOf(tx);
         db.run(`DELETE FROM mailbox_cursors WHERE address = ?`, [id]);

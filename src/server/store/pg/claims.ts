@@ -22,7 +22,8 @@ import { holderUserRule } from "../../../core/claim_holder.ts";
 import type { Claim, ClaimEvent, ClaimEventRecord, ClaimEventRow, ClaimRow, ClaimsStore } from "../claims.ts";
 import { int8, int8OrNull } from "./sql.ts";
 import type { Tx } from "../tx_base.ts";
-import { pgOf, refuseKeyed, type PgSql } from "./tx.ts";
+import { appendedOn, pgOf, refuseKeyed, type PgSql } from "./tx.ts";
+import { claimEventSignals } from "../../../shared/appended.ts";
 
 type Row = Record<string, unknown>;
 const toClaim = (r: Row): Claim => ({
@@ -59,6 +60,7 @@ export async function insertClaimEvent(
   await sql`INSERT INTO claim_events (key, handle, event, note, board, expires_at, held_by, at, session_id)
     VALUES (${c.key}, ${handle}, ${event}, ${c.note ?? null}, ${c.board ?? null}, ${c.expires_at ?? null}::int8, ${heldBy ?? null}, ${at},
       COALESCE((SELECT id FROM alias_holds WHERE address = ${handle}), (SELECT id FROM ids WHERE id = ${handle})))`;
+  if (claimEventSignals(event, c.key)) appendedOn(tx, { kind: "claim" });
 }
 
 export function makePgClaims({ clock }: { clock: () => number }): ClaimsStore {

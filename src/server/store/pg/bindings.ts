@@ -34,7 +34,7 @@ import { cleanFact, cleanPlace } from "../../../core/text.ts";
 import type { AliasesStore } from "../aliases.ts";
 import type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingEvent, BindingEventRecord, BindingsStore, IdSessionFacts, UnboundFacts } from "../bindings.ts";
 import { int8, int8OrNull } from "./sql.ts";
-import { pgOf, refuseKeyed } from "./tx.ts";
+import { appendedOn, pgOf, refuseKeyed } from "./tx.ts";
 
 type Row = Record<string, unknown>;
 
@@ -161,6 +161,7 @@ export function makePgBindings({ clock, aliases }: { clock: () => number; aliase
       // exclusive body writes one (docs/server-events.md §1). A refusal isn't in that stream.
       if (event !== "refused") refuseKeyed(tx, "binding_events insert");
       await sql`INSERT INTO binding_events (session_id, name, event, at, detail) VALUES (${id}, ${name}, ${event}, ${at}::int8, ${detail}::text)`;
+      if (event !== "refused") appendedOn(tx, { kind: "binding" });
     },
     async eventsAfter(r, afterId, limit) {
       const rows: Row[] = await pgOf(r)`SELECT id, name, event, at FROM binding_events WHERE id > ${afterId} AND event <> 'refused' ORDER BY id ASC LIMIT ${limit}`;

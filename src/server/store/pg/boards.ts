@@ -68,7 +68,7 @@ import { bindLocked, dropAttachments, lockUnsent, withAttachments } from "./atta
 import { foreignKeyViolation } from "./errors.ts";
 import { int8, int8OrNull } from "./sql.ts";
 import { insertClaimEvent, queueBoardKey } from "./claims.ts";
-import { memoized, pgOf, refuseKeyed, type PgFragment, type PgSql } from "./tx.ts";
+import { appendedOn, memoized, pgOf, refuseKeyed, type PgFragment, type PgSql } from "./tx.ts";
 
 type Row = Record<string, unknown>;
 
@@ -551,6 +551,7 @@ export function makePgBoards({ clock }: { clock: () => number }): BoardsStore {
           VALUES (${p.board}, ${p.author}, ${p.body}, ${p.parentId}::int8, ${p.now}, ${p.expiresAt}::int8, ${p.authorId}::text, ${p.via}::text,
             ${p.authorUser}::text, ${p.human === true},
             COALESCE((SELECT ri.root_id FROM ids ri WHERE ri.id = ${p.authorId}::text), ${p.authorId}::text)) RETURNING ${postCols(sql)}`;
+        appendedOn(tx, { kind: "post", board: p.board });
         return toPost(row);
       } catch (e) {
         if (p.parentId !== null && foreignKeyViolation(e) === POST_PARENT_CONSTRAINT) throw new MissingPost(p.parentId, p.board);

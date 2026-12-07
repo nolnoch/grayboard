@@ -5,6 +5,8 @@ import { holderUserRule } from "./claim_holder.ts";
 import { idRow } from "./bindings.ts";
 import { CoreError } from "./errors.ts";
 import { immediateTx } from "./write_tx.ts";
+import { appended } from "./appended.ts";
+import { claimEventSignals } from "../shared/appended.ts";
 
 export type Claim = {
   key: string;
@@ -126,6 +128,7 @@ export function logEvent(db: Database, event: ClaimEvent, handle: string, c: Par
     `INSERT INTO claim_events (key, handle, event, note, board, expires_at, held_by, at, session_id)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ${holdingSessionSql("?2")})`,
   ).run(c.key, handle, event, c.note ?? null, c.board ?? null, c.expires_at ?? null, heldBy ?? null, at);
+  if (claimEventSignals(event, c.key)) appended(db, { kind: "claim" });
 }
 
 // The calling session (#284): `addresses` is its address set, the primary

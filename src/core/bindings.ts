@@ -7,6 +7,7 @@ import { channelInstructions, COORDINATION_INSTRUCTIONS, boardTools } from "./to
 import { SESSION_ID, crockford13 } from "./session_id.ts";
 import { addressParts, type ScopeKind } from "./addresses.ts";
 import { CoreError } from "./errors.ts";
+import { appended } from "./appended.ts";
 import { HOLD_ORDER, boardAddress, normalizeBoard, type BoardUse, type UnboundPeer } from "./boards.ts";
 
 export type BindingEvent = "bound" | "moved" | "released" | "refused";
@@ -359,6 +360,7 @@ export function logBinding(db: Database, sessionId: string, name: string, event:
     }
   }
   db.prepare(`INSERT INTO binding_events (session_id, name, event, at, detail) VALUES (?, ?, ?, ?, ?)`).run(sessionId, name, event, at, detail);
+  if (event !== "refused") appended(db, { kind: "binding" });
 }
 
 /** How long after a refusal an identical one from the same session joins its row. */
