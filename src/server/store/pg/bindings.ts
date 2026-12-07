@@ -32,9 +32,9 @@ import { addressParts } from "../../../core/addresses.ts";
 import { CoreError, IdCollision } from "../../../core/errors.ts";
 import { cleanFact, cleanPlace } from "../../../core/text.ts";
 import type { AliasesStore } from "../aliases.ts";
-import type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingsStore, IdSessionFacts, UnboundFacts } from "../bindings.ts";
+import type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingEvent, BindingEventRecord, BindingsStore, IdSessionFacts, UnboundFacts } from "../bindings.ts";
 import { int8, int8OrNull } from "./sql.ts";
-import { pgOf } from "./tx.ts";
+import { pgOf, refuseKeyed } from "./tx.ts";
 
 type Row = Record<string, unknown>;
 
@@ -157,7 +157,18 @@ export function makePgBindings({ clock, aliases }: { clock: () => number; aliase
           return;
         }
       }
+      // eventsAfter reads the rows that aren't refusals by id, so their ids must commit in allocation order: only an
+      // exclusive body writes one (docs/server-events.md §1). A refusal isn't in that stream.
+      if (event !== "refused") refuseKeyed(tx, "binding_events insert");
       await sql`INSERT INTO binding_events (session_id, name, event, at, detail) VALUES (${id}, ${name}, ${event}, ${at}::int8, ${detail}::text)`;
+    },
+    async eventsAfter(r, afterId, limit) {
+      const rows: Row[] = await pgOf(r)`SELECT id, name, event, at FROM binding_events WHERE id > ${afterId} AND event <> 'refused' ORDER BY id ASC LIMIT ${limit}`;
+      return rows.map((x): BindingEventRecord => ({ id: int8(x.id), name: x.name as string, event: x.event as Exclude<BindingEvent, "refused">, at: int8(x.at) }));
+    },
+    async lastEventId(r) {
+      const [row] = await pgOf(r)`SELECT COALESCE(MAX(id), 0) AS id FROM binding_events WHERE event <> 'refused'`;
+      return int8(row!.id);
     },
     touchAlias,
     async touchId(tx, id, now = clock()) {

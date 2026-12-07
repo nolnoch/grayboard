@@ -134,6 +134,15 @@ export function makePgMessages({ clock, attachmentLimits }: { clock: () => numbe
       all.sort((a, b) => a.id - b.id);
       return att(sql, all);
     },
+    async after(r, recipient, afterId, limit) {
+      const sql = pgOf(r);
+      return att(sql, await rows(sql`SELECT ${cols(sql)} FROM messages
+        WHERE recipient_type = 'user' AND recipient = ${recipient} AND id > ${afterId} ORDER BY id ASC LIMIT ${limit}`));
+    },
+    async lastTo(r, recipient) {
+      const [row] = await pgOf(r)`SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE recipient_type = 'user' AND recipient = ${recipient}`;
+      return int8(row!.id);
+    },
     async queuedTo(r, recipients) {
       const found: Row[] = await pgOf(r)`SELECT m.recipient, count(*) AS n FROM messages m
         WHERE m.recipient_type = 'user' AND m.recipient = ANY(${recipients}::text[]) AND m.recipient != m.sender

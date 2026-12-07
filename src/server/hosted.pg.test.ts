@@ -2579,6 +2579,19 @@ describePg("keyed board_post (Postgres)", () => {
     expect(await claimEvents(db.sql)).toEqual([{ key: "queue:q1:1", handle: `${ME}/lane`, event: "take" }]);
   });
 
+  // The events view's ordering backstop (docs/server-events.md §1): a binding event other than a refusal refuses every
+  // keyed body, so binding_events ids commit in allocation order. A refusal isn't in that stream and passes. Mutation:
+  // the guard dropped from bindings.log (the bound row is written).
+  test("a keyed binding_events insert is refused unless it is a refusal", async () => {
+    await using db = await pgDatabase({ max: 2 });
+    await using x = await leaseInstance(db.url);
+    const log = (event: "bound" | "refused") => (tx: Tx) => x.repo.bindings.log(tx, "id:0000000000001", `${ME}/fe`, event, event === "refused" ? "held" : null, x.clock);
+    await expect(x.repo.writeKeyedPost!(["root:a"], log("bound"))).rejects.toThrow("binding_events insert");
+    expect((await db.sql`SELECT count(*)::int AS n FROM binding_events`)[0].n).toBe(0);
+    await x.repo.writeKeyedPost!(["root:a"], log("refused"));
+    expect((await db.sql`SELECT event FROM binding_events`).map((r: { event: string }) => r.event)).toEqual(["refused"]);
+  });
+
   // Statements pinned for a rotated queue post (one push lane, after a warm post: 34 statements in 31 round trips) and
   // for an allowed invocation on a service's queue board with no service lane (31 in 27), with keyed tool bodies off.
   // Keyed, the identity memo (#1618) answers the repeated identity reads: 30 in 27 and 26 in 22. A later cut changes them on

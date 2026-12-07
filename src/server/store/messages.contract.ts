@@ -388,6 +388,28 @@ function reads(it: It): void {
     // A pending self-send waits on its sender's ack like any other.
     expect(ids(await h.messages.sentPending(h.read, [B], 0))).toEqual([self.id]);
   });
+
+  // docs/server-events.md §1: the events view's stream.
+  it("after is one recipient's direct messages past an id, oldest first, with attachments; lastTo is its newest", async h => {
+    expect(await h.messages.after(h.read, B, 0, 10)).toEqual([]);
+    expect(await h.messages.lastTo(h.read, B)).toBe(0);
+    const upload = await h.upload(A, "a@example.com", 4);
+    const first = await h.write(tx => h.messages.insert(tx, A, "user", B, "one", null, false, { ids: [upload], uploader: { addresses: [A], principal: "a@example.com" } }));
+    await send(h, A, C, "elsewhere");
+    await h.write(tx => h.messages.insert(tx, A, "team", B, "a team's", null));
+    const second = await send(h, C, B, "two");
+    const third = await send(h, A, B, "three");
+    const all = await h.messages.after(h.read, B, 0, 10);
+    expect(ids(all)).toEqual([first.id, second.id, third.id]);
+    expect(all[0]!.attachments?.map(a => a.id)).toEqual([upload]);
+    expect(all[1]!.attachments).toBeUndefined();
+    expect(ids(await h.messages.after(h.read, B, first.id, 1))).toEqual([second.id]);
+    expect(await h.messages.after(h.read, B, third.id, 10)).toEqual([]);
+    expect(await h.messages.lastTo(h.read, B)).toBe(third.id);
+    // A read: nothing is stamped delivered.
+    expect(all.map(m => m.delivered_at)).toEqual([null, null, null]);
+    expect((await h.messages.after(h.read, B, 0, 10)).map(m => m.delivered_at)).toEqual([null, null, null]);
+  });
 }
 
 function acksAndRetract(it: It): void {

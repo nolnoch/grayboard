@@ -2035,6 +2035,17 @@ export function snapshotPage(db: Database, board: string, opts: SnapshotOptions 
   return { posts: withAttachments(db, "post", posts), next_before_id: more ? posts[0]!.id : null };
 }
 
+/** A board's posts past `afterId`, oldest first, at most `limit`: the events view's read (docs/server-events.md). */
+export function postsAfter(db: Database, board: string, afterId: number, limit: number): Post[] {
+  const rows = db.prepare(`SELECT ${POST_COLS} FROM posts WHERE board = ? AND id > ? ORDER BY id ASC LIMIT ?`).all(board, afterId, limit) as PostRow[];
+  return withAttachments(db, "post", rows.map(showPost));
+}
+
+/** The id of a board's newest post, 0 with none. */
+export function lastPostId(db: Database, board: string): number {
+  return (db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM posts WHERE board = ?`).get(board) as { id: number }).id;
+}
+
 export type ReadResult = { board: string; posts: Post[]; unread_remaining: number };
 
 // Default: your unread posts (oldest first); if none, the latest `limit`

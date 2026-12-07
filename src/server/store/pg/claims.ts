@@ -19,7 +19,7 @@
 // Runtime imports stay off bun:sqlite, db.ts and core/claims.ts, which reaches core/boards.ts (pg/isolation.test.ts):
 // the SQL is restated, and holderUserRule comes from core/claim_holder.ts.
 import { holderUserRule } from "../../../core/claim_holder.ts";
-import type { Claim, ClaimEvent, ClaimEventRow, ClaimRow, ClaimsStore } from "../claims.ts";
+import type { Claim, ClaimEvent, ClaimEventRecord, ClaimEventRow, ClaimRow, ClaimsStore } from "../claims.ts";
 import { int8, int8OrNull } from "./sql.ts";
 import type { Tx } from "../tx_base.ts";
 import { pgOf, refuseKeyed, type PgSql } from "./tx.ts";
@@ -108,6 +108,18 @@ export function makePgClaims({ clock }: { clock: () => number }): ClaimsStore {
     async recentEvents(r, key) {
       const rows: Row[] = await pgOf(r)`SELECT handle, event, note, at FROM claim_events WHERE key = ${key} ORDER BY id DESC LIMIT 2`;
       return rows.map((x): ClaimEventRow => ({ handle: x.handle as string, event: x.event as ClaimEvent, note: x.note as string | null, at: int8(x.at) }));
+    },
+    async eventsAfter(r, afterId, limit) {
+      const rows: Row[] = await pgOf(r)`SELECT id, key, handle, event, note, board, expires_at, held_by, at FROM claim_events
+        WHERE id > ${afterId} AND event <> 'refused' AND left(key, 6) <> 'queue:' ORDER BY id ASC LIMIT ${limit}`;
+      return rows.map((x): ClaimEventRecord => ({
+        id: int8(x.id), key: x.key as string, handle: x.handle as string, event: x.event as ClaimEvent, note: x.note as string | null,
+        board: x.board as string | null, expires_at: int8OrNull(x.expires_at), held_by: x.held_by as string | null, at: int8(x.at),
+      }));
+    },
+    async lastEventId(r) {
+      const [row] = await pgOf(r)`SELECT COALESCE(MAX(id), 0) AS id FROM claim_events WHERE event <> 'refused' AND left(key, 6) <> 'queue:'`;
+      return int8(row!.id);
     },
     async watchers(r, key) {
       const rows: Row[] = await pgOf(r)`SELECT handle FROM claim_watches WHERE key = ${key} ORDER BY handle COLLATE "C"`;

@@ -237,6 +237,8 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       // Every hold the ownership has (#451), oldest first (core HOLD_ORDER), each released: core dropHold and logBinding.
       const holds: { address: string; bound_at: unknown }[] = await sql`DELETE FROM alias_holds WHERE id = ${session} RETURNING address, bound_at`;
       holds.sort((a, b) => int8(a.bound_at) - int8(b.bound_at) || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+      // As bindings.log: a binding event's id commits in allocation order (docs/server-events.md §1).
+      if (holds.length) refuseKeyed(tx, "binding_events insert");
       for (const { address } of holds) {
         await sql`INSERT INTO binding_events (session_id, name, event, at, detail) VALUES (${session}, ${address}, 'released', ${now}, ${reason})`;
       }

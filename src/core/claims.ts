@@ -115,6 +115,8 @@ function validNote(note: string | undefined): void {
 
 export type ClaimEvent = "take" | "renew" | "refused" | "release" | "expire";
 export type ClaimEventRow = { handle: string; event: ClaimEvent; note: string | null; at: number };
+// A claim_events row as the events view reads it (docs/server-events.md): every column but the session id.
+export type ClaimEventRecord = { id: number; key: string; handle: string; event: ClaimEvent; note: string | null; board: string | null; expires_at: number | null; held_by: string | null; at: number };
 
 // One claim_events row; callers are inside the claim's transaction. session_id (#1351) is the session holding `handle`
 // now: the alias's holder, else `handle` itself when it is a session ID (live or ended), else null (an alias no

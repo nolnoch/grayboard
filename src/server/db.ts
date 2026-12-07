@@ -9,7 +9,7 @@ import { makeNotices } from "./store/notices.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
+import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, lastPostId, postsAfter, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
 import { ackQueueClaim, addClaimWatch, claimRow, claimWatchers, expireClaims, holderUser, listClaims, liveClaim, logEvent, recentClaimEvents, releaseClaim, removeClaimWatch, takeClaim, takeClaimWatchers } from "../core/claims.ts";
 import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, logBinding, unendedIds } from "../core/bindings.ts";
 import type { AuditAction } from "./audit.ts";
@@ -39,9 +39,9 @@ import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } 
 import type { Alias, AliasesStore } from "./store/aliases.ts";
 import type { MessageRow, MessagesStore, RetractResult } from "./store/messages.ts";
 import type { AttachmentsStore } from "./store/attachments.ts";
-import type { BindingsStore } from "./store/bindings.ts";
+import type { BindingEventRecord, BindingsStore } from "./store/bindings.ts";
 import type { BoardsStore } from "./store/boards.ts";
-import type { ClaimsStore } from "./store/claims.ts";
+import type { ClaimEventRecord, ClaimsStore } from "./store/claims.ts";
 import type { CursorsStore } from "./store/cursors.ts";
 import type { AdminStore } from "./store/admin.ts";
 import { makeSqliteAdmin } from "./store/admin_sqlite.ts";
@@ -1374,6 +1374,10 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       release: async (tx, address, id) => dropHold(sqliteOf(tx), address, id),
       // A stamp the caller doesn't give is core's default (Date.now), as when the server called core directly.
       log: async (tx, id, name, event, detail = null, at) => logBinding(sqliteOf(tx), id, name, event, detail, at),
+      eventsAfter: async (r, afterId, limit) => sqliteOf(r).query<BindingEventRecord, [number, number]>(
+        `SELECT id, name, event, at FROM binding_events WHERE id > ? AND event != 'refused' ORDER BY id ASC LIMIT ?`).all(afterId, limit),
+      lastEventId: async (r) => sqliteOf(r).query<{ id: number }, []>(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM binding_events WHERE event != 'refused'`).get()!.id,
       touchAlias: async (tx, address, now) => touchAlias(sqliteOf(tx), address, now),
       touchId: async (tx, id, now) => touchId(sqliteOf(tx), id, now),
       registerId: async (tx, facts) => registerId(sqliteOf(tx), facts),
@@ -1417,6 +1421,11 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       take: async (tx, t) => takeClaim(sqliteOf(tx), t),
       release: async (tx, key, holder, now) => releaseClaim(sqliteOf(tx), key, holder, now),
       recentEvents: async (r, key) => recentClaimEvents(sqliteOf(r), key),
+      eventsAfter: async (r, afterId, limit) => sqliteOf(r).query<ClaimEventRecord, [number, number]>(
+        `SELECT id, key, handle, event, note, board, expires_at, held_by, at FROM claim_events
+         WHERE id > ? AND event != 'refused' AND substr(key, 1, 6) != 'queue:' ORDER BY id ASC LIMIT ?`).all(afterId, limit),
+      lastEventId: async (r) => sqliteOf(r).query<{ id: number }, []>(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM claim_events WHERE event != 'refused' AND substr(key, 1, 6) != 'queue:'`).get()!.id,
       watchers: async (r, key) => claimWatchers(sqliteOf(r), key),
       liveForWatch: async (tx, key, now) => liveClaim(sqliteOf(tx), key, now),
       addWatch: async (tx, key, handle) => addClaimWatch(sqliteOf(tx), key, handle),
@@ -1451,6 +1460,8 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       post: async (r, id) => getPost(sqliteOf(r), id),
       catalogPage: async (r, cursor) => catalogPage(sqliteOf(r), cursor),
       snapshotPage: async (r, board, opts) => snapshotPage(sqliteOf(r), board, opts),
+      postsAfter: async (r, board, afterId, limit) => postsAfter(sqliteOf(r), board, afterId, limit),
+      lastPostId: async (r, board) => lastPostId(sqliteOf(r), board),
       pendingPushes: async (r, handle) => pendingPushes(sqliteOf(r), handle),
       pendingDigests: async (r, handle) => pendingDigests(sqliteOf(r), handle),
       acknowledge: async (tx, handle, ref, receiver) => acknowledge(sqliteOf(tx), handle, ref, receiver),
@@ -1773,6 +1784,14 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         all.sort((a, b) => a.id - b.id);
         return att(c, all);
       },
+      async after(r, recipient, afterId, limit) {
+        const c = sqliteOf(r);
+        return att(c, c.query<MessageRow, [string, number, number]>(
+          `SELECT ${MSG_COLS} FROM messages WHERE recipient_type = 'user' AND recipient = ? AND id > ? ORDER BY id ASC LIMIT ?`,
+        ).all(recipient, afterId, limit));
+      },
+      lastTo: async (r, recipient) => sqliteOf(r).query<{ id: number }, [string]>(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE recipient_type = 'user' AND recipient = ?`).get(recipient)!.id,
       async queuedTo(r, recipients) {
         const c = sqliteOf(r);
         const rows = c.query<{ recipient: string; n: number }, [string]>(
