@@ -553,10 +553,13 @@ export function hiddenQueue(c: { key: string; board: string | null }, sees: (boa
   return isQueueKey(c.key) && !(c.board && sees(c.board));
 }
 
-/** A claim as a reader sees it: its board named only when `boardSeen`, its holder and note only when `holderSeen`. */
-export function claimView(c: Claim, boardSeen: boolean, holderSeen: boolean): ClaimView {
+/**
+ * A claim as a reader sees it: its board named only when `boardSeen`, its holder and note only when `holderSeen`. A
+ * live claim or one of its events (the server's events view, docs/server-events.md §2): one redaction for both.
+ */
+export function claimView<C extends { holder: string; note: string | null; board: string | null }>(c: C, boardSeen: boolean, holderSeen: boolean): Omit<C, "holder"> & { holder: string | null } {
   // A claim on a board the viewer can't see shows neither the board nor its note, written for that room (#1257).
-  const v: ClaimView = boardSeen ? c : { ...c, board: null, note: null };
+  const v: Omit<C, "holder"> & { holder: string | null } = boardSeen ? c : { ...c, board: null, note: null };
   return holderSeen ? v : { ...v, holder: null, note: null };
 }
 

@@ -29,7 +29,7 @@ import { writeAudit } from "./audit.ts";
 import { endSessionServer } from "./session_end.ts";
 import { principalOfAuthed, type AuthedUser } from "./auth.ts";
 import {
-  age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
+  DEFAULT_RETENTION_DAYS, age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
   cleanFact, idCollisionText, normalizeBoard, getBoard, mentionTokens, postBranch,
   type AliasMetaSet, type Board, type CoreDb, type PendingRef, type ReadResult, type SnapshotOptions, type UnboundPeer,
 } from "../core/boards.ts";
@@ -53,6 +53,7 @@ import { callBoardTool, claimsSeen, serverBoardActor } from "./boards.ts";
 import { lastSeen as lastSeenOf } from "./presence.ts";
 import { PROMISE_DAYS, STALE_UNDELIVERED_MS, alreadyRetracted, historyLimit, inboxDays, promised, queuedNote, retractRefusal, showMessage, unanswered, undeliveredInstruction, type InboxItem, type PromiseItem } from "../shared/inbox.ts";
 import type { Pending } from "../shared/notifications.ts";
+import type { EventDeps, EventReader } from "./events.ts";
 
 // Every code an operation refuses with is a wire code (src/shared/protocol.ts).
 export type ApplicationCode = ErrorCode;
@@ -117,6 +118,9 @@ export type ApplicationOptions = {
   // blob sweep after ends), so a server's stop() can wait for it or, once stopping, skip it (#1493). `run` never
   // rejects (it logs its own failure); `stopped` says the stop has begun. Absent, it runs at once, untracked.
   runBackground?: (what: string, run: (stopped: () => boolean) => Promise<unknown>) => void;
+  // How long posts, messages and their event rows are kept (config messageRetentionDays): the events view's cursor
+  // older than this may have lost rows, and says so (docs/server-events.md §3).
+  retentionDays?: number;
 };
 // What a session's user facts are: the bridge's human attach answers them.
 export type HelloResult = { id: string } & SessionFacts;
@@ -1609,6 +1613,21 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       const marks = await writerMarks(repo, r, session, [], snap.posts.map((p) => p.id));
       return { ...snap, posts: snap.posts.map((p) => ({ ...p, ...marks.post(p.id) })) };
     },
+    // The events view's reader (docs/server-events.md §1): the read rule of board_read, claim_list and peer_list for this
+    // session, unbound or bound, and the writer marks every read carries. Checked like a read tool, unbound allowed.
+    async eventReader(r: Read, session: ApplicationSession): Promise<EventReader> {
+      await valid(session, true, r);
+      const principal = userOf(session);
+      return {
+        principal: session.authed.user_email,
+        addresses: session.readOnly ? [] : [...session.addresses],
+        boardViewer: session.readOnly ? principal : [...session.addresses],
+        claimViewer: session.readOnly ? principal : session.primary,
+        seer: session.writerId ?? session.primary,
+        marks: (h, messageIds, postIds) => writerMarks(repo, h, session, messageIds, postIds),
+      };
+    },
+    eventDeps: { repo, access: hub.access, now, retentionMs: (opts.retentionDays ?? DEFAULT_RETENTION_DAYS) * 86_400_000 } satisfies EventDeps,
     // O(1), for the metrics scrape (#805).
     get observerCount() { return observers.size; },
     // Keys in the observer indexes: a board or session with no observers left has none (#831).

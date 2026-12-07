@@ -97,7 +97,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     try { running = run(() => stopping); } catch (e) { running = Promise.reject(e); }
     pass(what, running.catch(e => console.error(`[grayboard] ${what} failed:`, e)));
   };
-  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background });
+  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
   const { revalidate, disconnectUser, accessChanged, stopExpiry, wake } = application;
 
   const authGate = new AuthGate(repo, {
