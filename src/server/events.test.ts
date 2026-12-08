@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApplication, type ApplicationSession } from "./application.ts";
 import { openDatabase } from "./db.ts";
-import { EVENT_ERRORS, EventsRefusal, POLL_MAX_EVENTS, decodeCursor, encodeCursor, pageOptions, parseSource, readPage, type EventDeps } from "./events.ts";
+import { EVENT_ERRORS, EventsRefusal, POLL_MAX_EVENTS, POLL_SCAN_ROWS, decodeCursor, encodeCursor, pageOptions, parseSource, readPage, type EventDeps } from "./events.ts";
 import { inboxAddressUri } from "../shared/source_uri.ts";
 import { openAccess, setAccess } from "../core/boards.ts";
 import type { AuthedUser } from "./auth.ts";
@@ -21,6 +21,7 @@ let application: ReturnType<typeof createApplication>;
 let dir: string;
 let alice: AuthedUser;
 let bob: AuthedUser;
+let carol: AuthedUser;
 let clock: number;
 
 const DAY = 86_400_000;
@@ -37,6 +38,7 @@ beforeEach(async () => {
   };
   alice = await user("alice@example.com");
   bob = await user("bob@example.com");
+  carol = await user("carol@example.com");
 });
 afterEach(async () => {
   await application.stopExpiry();
@@ -208,11 +210,91 @@ test("claims and peers: any principal reads them, queue keys and refusals left o
   await open(alice, "fe");
   const c = await page(reader.session, "grayboard://claims", claims.cursor);
   expect(c.events.map(e => e.event.data.record)).toEqual([
-    expect.objectContaining({ key: "ticket:ENG-142", event: "take", holder: "alice@example.com/be", note: "mine", board: "e2e", held_by: null }),
+    expect.objectContaining({ key: "ticket:ENG-142", event: "take", holder: "alice@example.com/be", note: "mine", board: "e2e" }),
     expect.objectContaining({ key: "ticket:ENG-142", event: "release", holder: "alice@example.com/be" }),
   ]);
   expect(c.events.every(e => e.event.eventId.startsWith("claim:"))).toBe(true);
+  expect(Object.keys(c.events[0]!.event.data.record as object).sort()).toEqual(["at", "board", "event", "expires_at", "holder", "key", "note"]);
   const p = await page(reader.session, "grayboard://peers", peers.cursor);
   expect(p.events.map(e => e.event.data.record)).toEqual([expect.objectContaining({ name: "alice@example.com/fe", event: "bound" })]);
   expect(Object.keys(p.events[0]!.event.data.record as object).sort()).toEqual(["at", "event", "name"]);
+});
+
+test("redaction per row: a claim on a hidden board, a hidden holder and a hidden name, as claim_list and peer_list show them", async () => {
+  await collaborate();
+  const a = await open(alice, "be");
+  await a.call("board_create", { name: "eng-room", purpose: "team only", team: "eng" });
+  const outsider = await open(carol, null);
+  const member = await open(alice, null);
+  const claims = { outsider: await page(outsider.session, "grayboard://claims", null), member: await page(member.session, "grayboard://claims", null) };
+  const peers = { outsider: await page(outsider.session, "grayboard://peers", null), member: await page(member.session, "grayboard://peers", null) };
+  // A person's name on the team's board; then a team alias, on no board.
+  await a.call("claim_take", { key: "ticket:ENG-1", note: "board note", board: "eng-room" });
+  const build = await open(bob, null);
+  await build.bind("eng/build", { create: true });
+  await build.call("claim_take", { key: "ticket:ENG-2", note: "team note" });
+  const records = async (who: keyof typeof claims) => (await page((who === "outsider" ? outsider : member).session, "grayboard://claims", claims[who].cursor)).events.map(e => e.event.data.record);
+  expect(await records("outsider")).toEqual([
+    expect.objectContaining({ key: "ticket:ENG-1", holder: "alice@example.com/be", board: null, note: null }),
+    expect.objectContaining({ key: "ticket:ENG-2", holder: null, board: null, note: null }),
+  ]);
+  expect(await records("member")).toEqual([
+    expect.objectContaining({ key: "ticket:ENG-1", holder: "alice@example.com/be", board: "eng-room", note: "board note" }),
+    expect.objectContaining({ key: "ticket:ENG-2", holder: "eng/build", note: "team note" }),
+  ]);
+  // The team alias's binding is skipped for the outsider, its cursor moved past it; a member sees it.
+  const op = await page(outsider.session, "grayboard://peers", peers.outsider.cursor);
+  expect(op.events.map(e => (e.event.data.record as { name: string }).name)).not.toContain("eng/build");
+  expect(op.cursor).not.toBe(peers.outsider.cursor);
+  expect((await page(member.session, "grayboard://peers", peers.member.cursor)).events.map(e => (e.event.data.record as { name: string }).name)).toContain("eng/build");
+});
+
+test("truncated: a cursor from a page that stopped early is complete only to its last row, so it truncates first", async () => {
+  const a = await open(alice, "be");
+  await a.call("board_create", { name: "e2e", purpose: "tests" });
+  const start = await page(a.session, "grayboard://boards/e2e", null);
+  await a.call("board_post", { board: "e2e", body: "one" });
+  await a.call("board_post", { board: "e2e", body: "two" });
+  // Read 30 days less a minute later: one page stops after its first row, the other reads to the head.
+  clock = Date.now() + 30 * DAY - 60_000;
+  const early = await page(a.session, "grayboard://boards/e2e", start.cursor, { maxEvents: 1 });
+  const head = await page(a.session, "grayboard://boards/e2e", start.cursor);
+  expect(early).toMatchObject({ truncated: false, hasMore: true });
+  expect(head).toMatchObject({ truncated: false, hasMore: false });
+  // Two minutes on, the first row is past retention: the early cursor may have lost "two", the head's lost nothing.
+  clock += 120_000;
+  expect((await page(a.session, "grayboard://boards/e2e", early.cursor)).truncated).toBe(true);
+  expect((await page(a.session, "grayboard://boards/e2e", head.cursor)).truncated).toBe(false);
+});
+
+test("a retracted DM is absent from a read from before it", async () => {
+  await collaborate();
+  const a = await open(alice, "be");
+  const reader = await open(alice, null);
+  const uri = inboxAddressUri("alice@example.com/be");
+  const start = await page(reader.session, uri, null);
+  // be's connection is gone (its session still holds the name), so bob can retract what he sends it.
+  a.close();
+  const b = await open(bob, "fe");
+  const gone = await b.send("alice@example.com/be", "retract me");
+  await b.send("alice@example.com/be", "kept");
+  expect(await b.retract(gone.message_id)).toEqual({});
+  expect((await page(reader.session, uri, start.cursor)).events.map(e => (e.event.data.record as { body: string }).body)).toEqual(["kept"]);
+});
+
+test("the scan limit: a page of only hidden rows returns no events, hasMore and a moved cursor; the next drains the rest", async () => {
+  const a = await open(alice, "be");
+  const b = await open(bob, "fe");
+  await a.call("board_create", { name: "e2e", purpose: "tests" });
+  const start = await page(b.session, "grayboard://boards/e2e", null);
+  // No shared team: each post is ungranted for bob.
+  for (let i = 0; i < POLL_SCAN_ROWS + 5; i++) await a.call("board_post", { board: "e2e", body: `p${i}` });
+  const first = await page(b.session, "grayboard://boards/e2e", start.cursor);
+  expect(first).toMatchObject({ events: [], hasMore: true });
+  expect(first.cursor).not.toBe(start.cursor);
+  const rest = await page(b.session, "grayboard://boards/e2e", first.cursor);
+  expect(rest).toMatchObject({ events: [], hasMore: false });
+  // The writer sees the same rows: the limit is the scan's, not the shown events'.
+  const own = await page(a.session, "grayboard://boards/e2e", start.cursor, { maxEvents: POLL_MAX_EVENTS });
+  expect(own.events).toHaveLength(POLL_MAX_EVENTS);
 });

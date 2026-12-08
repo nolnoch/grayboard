@@ -240,4 +240,25 @@ describePg("boards store races (Postgres)", () => {
       async () => { await p.db.sql`UPDATE alias_holds SET id = 'S1' WHERE address = ${FE}`; });
     expect(await row()).toEqual([{ delivered_at: null, session_id: "S2" }]);
   });
+
+  // #1683 §8 item 12, the events view's per-board cursor: a post held open on one board takes its id, and a post on
+  // another board commits a later id meanwhile. The second board's read from its own cursor isn't held back, the first
+  // board's head doesn't count the held row, and the held post is past the first board's cursor once it commits.
+  // Mutation: postsAfter without its board filter shows beta's later post on alpha's cursor while the held id is open.
+  test("#1683: a post held open on one board hides nothing on another, and arrives on its own board once committed", async () => {
+    await using p = await pgPair();
+    for (const name of ["alpha", "beta"]) await p.a.write(tx => bs.create(tx, { name, purpose: "p", scope: null, kind: "broadcast", createdBy: BE, now: T0 }));
+    const alpha = await bs.lastPostId(p.a.read, "alpha"), beta = await bs.lastPostId(p.a.read, "beta");
+    const r = await race(p, tx => bs.insertPost(tx, np("held", T0 + 1, null, "alpha")),
+      tx => bs.insertPost(tx, np("later", T0 + 2, null, "beta")),
+      async () => ({ head: await bs.lastPostId(p.a.read, "alpha"), alpha: await bs.postsAfter(p.a.read, "alpha", alpha, 10), beta: await bs.postsAfter(p.a.read, "beta", beta, 10) }));
+    const held = committed(r.a), later = committed(r.b);
+    expect(r.waited).toBe(false);
+    expect(held.id).toBeLessThan(later.id);
+    expect(r.seen!.head).toBe(alpha);
+    expect(r.seen!.alpha).toEqual([]);
+    expect(r.seen!.beta.map(x => x.body)).toEqual(["later"]);
+    expect((await bs.postsAfter(p.a.read, "alpha", alpha, 10)).map(x => [x.id, x.body])).toEqual([[held.id, "held"]]);
+    expect(await bs.lastPostId(p.a.read, "alpha")).toBe(held.id);
+  });
 });

@@ -252,12 +252,9 @@ function streamOf(deps: EventDeps, reader: EventReader, source: Source): Stream<
         at: (e) => e.at,
         async render(r, rows) {
           const boards = await visibleBoards(repo, access, r, reader.claimViewer, rows.flatMap((e) => (e.board ? [e.board] : [])));
-          const seen = await seenAmong(repo, access, r, reader.seer, rows.flatMap((e) => [e.handle, ...(e.held_by ? [e.held_by] : [])]));
-          return rows.map((e) => {
-            const v = claimView({ key: e.key, event: e.event, at: e.at, expires_at: e.expires_at, holder: e.handle, note: e.note, board: e.board }, !e.board || boards.has(e.board), seen.has(e.handle));
-            // held_by names a second handle: judged on its own, as the holder is.
-            return { kind: "claim", record: { ...v, held_by: e.held_by && seen.has(e.held_by) ? e.held_by : null } };
-          });
+          const seen = await seenAmong(repo, access, r, reader.seer, rows.map((e) => e.handle));
+          // No held_by: only a refused row has one, and refusals aren't in this stream.
+          return rows.map((e) => ({ kind: "claim", record: claimView({ key: e.key, event: e.event, at: e.at, expires_at: e.expires_at, holder: e.handle, note: e.note, board: e.board }, !e.board || boards.has(e.board), seen.has(e.handle)) }));
         },
       };
       return s as Stream<{ id: number }>;
