@@ -1,21 +1,21 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { isTx, type Tx } from "./store/tx.ts";
 import { gateCount, refusalCount } from "./metrics.ts";
-import { hostedPause } from "../../tests/support/hosted-pause.ts";
 import { until } from "../../tests/support/until.ts";
 import { AppSession } from "../../tests/support/app_session.ts";
 import { hostedRowCount } from "../../tests/support/hosted_rows.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createApplication } from "./application.ts";
+import { ApplicationError, createApplication } from "./application.ts";
 import { openDatabase, USER_BY_ID_SQL } from "./db.ts";
 import { CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
-import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, OTHER_USER_NOTE, sessionContext, withoutFacts } from "./hosted.ts";
+import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, OTHER_USER_NOTE, requestFacts, SESSION_HANDLE, withoutFacts } from "./hosted.ts";
+import { child, mint, resolved, UNBOUND, type Minted } from "../../tests/support/hosted_mint.ts";
 import { cleanFact } from "../core/boards.ts";
 import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
-import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META, GRAYBOARD_WRITES_AS_META } from "../shared/session_meta.ts";
+import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META } from "../shared/session_meta.ts";
 import { aliasUser, boundInstructions, childCapacity, dropHold } from "../core/bindings.ts";
 import { COORDINATION_INSTRUCTIONS, DEFAULT_CHANNEL_SOURCE } from "../core/tools.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "./rate_limit.ts";
@@ -38,7 +38,10 @@ let principal: OAuthPrincipal;
 let now: number;
 let authorized: boolean;
 let blobDir: string;
-const context = (raw: string) => sessionContext(principal, { [OPENCODE_SESSION_META]: raw });
+// A resolved context with the facts a request's `_meta` reports, as the exchange routes them (mcp.ts route).
+const withFacts = (p: OAuthPrincipal, context: Minted, meta: Record<string, unknown>) => ({ ...context, ...requestFacts(p, meta) });
+// A minting bind's context carrying those facts, which the session it opens records.
+const declaring = (p: OAuthPrincipal, meta: Record<string, unknown>) => ({ ...UNBOUND, ...requestFacts(p, meta) });
 beforeEach(async () => {
   blobDir = mkdtempSync(join(tmpdir(), "gb-hosted-"));
   database = openDatabase(scratchDbPath(), { blobDir , sessionEnd: sessionEndPort("team") });
@@ -90,15 +93,15 @@ test("#807 audit: withGate authorizes outside the transaction (the auth cache se
   const inTxn: boolean[] = [];
   const service = createHostedSessions(application, { now: () => now, isAuthorized: () => { inTxn.push(database.db.inTransaction); return true; } }); await service.ready;
   try {
-    await service.bind(principal, context("auth-root"), { name: "auth-peer", create: true });
+    const root = await mint(service, principal, "auth-peer");
     inTxn.length = 0;
-    await service.whoami(principal, context("auth-root"));
+    await service.whoami(principal, root);
     expect(inTxn.length).toBeGreaterThan(0);
     expect(inTxn).not.toContain(true);
     inTxn.length = 0;
     let release!: () => void;
     const holder = queueFor(database.db).run(() => new Promise<void>(r => { release = r; }));
-    const call = service.whoami(principal, context("auth-root"));
+    const call = service.whoami(principal, root);
     await Bun.sleep(0);
     const queuedAt = inTxn.length;
     expect(queuedAt).toBeGreaterThan(0);
@@ -117,15 +120,15 @@ test("#998: an access check inside a hosted body reads on that body's Tx, one ou
   } });
   await service.ready;
   try {
-    await service.bind(principal, context("check-root"), { name: "check-peer", create: true });
-    await service.register(principal, context("check-root"), "check-child");
-    await service.run(principal, context("check-child"), "dm_send", (session, tx) => application.send(tx, session, "check-peer", "checked"));
+    const root = await mint(service, principal, "check-peer");
+    const sub = await child(service, principal, root, "check-child");
+    await service.run(principal, sub, "dm_send", (session, tx) => application.send(tx, session, "check-peer", "checked"));
     // A register under another grant reattaches the root (attach), which checks again after its fence.
-    await service.register({ ...principal, grantId: "G2" }, context("check-root"), "check-child-2");
+    await service.register({ ...principal, grantId: "G2" }, root, "check-child-2");
     // A gate that waited behind another body checks again inside its own.
     let release!: () => void;
     const holder = queueFor(database.db).run(() => new Promise<void>(r => { release = r; }));
-    const call = service.whoami(principal, context("check-root"));
+    const call = service.whoami(principal, root);
     await Bun.sleep(0);
     const queuedAt = checks.length;
     release();
@@ -144,11 +147,11 @@ test("#998 audit: delivery's access check inside the renew, receipt and release 
     return true;
   } });
   try {
-    await hosted.bind(principal, context("lease-root"), { name: "lease-peer", create: true });
-    const lease = await service.open(principal, context("lease-root"));
-    for (const [name, step] of [["renew", () => service.renew(principal, context("lease-root"), lease.capability)],
-      ["receipt", () => service.receipt(principal, context("lease-root"), lease.capability, [])],
-      ["release", () => service.release(principal, context("lease-root"), lease.capability)]] as const) {
+    const root = await mint(hosted, principal, "lease-peer");
+    const lease = await service.open(principal, root);
+    for (const [name, step] of [["renew", () => service.renew(principal, root, lease.capability)],
+      ["receipt", () => service.receipt(principal, root, lease.capability, [])],
+      ["release", () => service.release(principal, root, lease.capability)]] as const) {
       op = name;
       await step();
     }
@@ -158,7 +161,7 @@ test("#998 audit: delivery's access check inside the renew, receipt and release 
 });
 
 // #807 P1c-13: the alias reads and writes a hosted body makes (bind's lazy create and cap, alias_held's holder,
-// a tools-only root's writes_as, a send's peer, a create:false bind's unknown name, a bare name outside the sender's
+// a send's peer, a create:false bind's unknown name, a bare name outside the sender's
 // scope, unbind's candidates) run on that body's Tx. access.ts's mention resolver reads aliases on its caller's
 // handle (#807 P3 C10d2-a deleted repo.policyNow); the attachment guard moved to its body's handle in #1053.
 test("#807 P1c-13: alias reads inside hosted bodies run on that body's Tx", async () => {
@@ -178,23 +181,20 @@ test("#807 P1c-13: alias reads inside hosted bodies run on that body's Tx", asyn
     return get(r, id);
   });
   try {
-    await hosted.bind(principal, context("p13-root"), { name: "p13", create: true });
+    const root = await mint(hosted, principal, "p13");
     expect(checks.filter(c => c.op === "create" && c.inTxn)).toHaveLength(1);
     expect(checks.some(c => c.op === "countForScope" && c.inTxn)).toBe(true);
-    await expect(hosted.bind(principal, context("p13-other"), { name: "p13" })).rejects.toHaveProperty("code", "alias_held");
+    await expect(hosted.bind(principal, UNBOUND, { name: "p13" })).rejects.toHaveProperty("code", "alias_held");
     expect(described).toEqual(["tx"]);
-    const { generic, meta } = toolsOnly();
-    const before = checks.length;
-    await hosted.whoami(generic, meta("p13-tools", "p13-scribe"));
-    expect(checks.slice(before).some(c => c.inTxn && c.handle === "tx")).toBe(true);
-    await hosted.run(principal, context("p13-root"), "dm_send", (session, tx) => application.send(tx, session, "p13-scribe", "hi"));
+    await mint(hosted, principal, "p13-peer");
+    await hosted.run(principal, root, "dm_send", (session, tx) => application.send(tx, session, "p13-peer", "hi"));
     const typo = checks.length;
-    await expect(hosted.bind(principal, context("p13-other"), { name: "p13-typo", create: false })).rejects.toHaveProperty("code", "identity_unknown");
+    await expect(hosted.bind(principal, UNBOUND, { name: "p13-typo", create: false })).rejects.toHaveProperty("code", "identity_unknown");
     expect(checks.slice(typo).filter(c => c.inTxn).map(c => `${c.op}:${c.handle}`)).toEqual(expect.arrayContaining(["find:tx", "listForScope:tx"]));
     const stranger = checks.length;
-    await expect(hosted.run(principal, context("p13-root"), "dm_send", (session, tx) => application.send(tx, session, "p13-nobody", "hi"))).rejects.toHaveProperty("code", "not_found");
+    await expect(hosted.run(principal, root, "dm_send", (session, tx) => application.send(tx, session, "p13-nobody", "hi"))).rejects.toHaveProperty("code", "not_found");
     expect(checks.slice(stranger).filter(c => c.op === "findAllByName").map(c => c.handle)).toEqual(["tx"]);
-    await hosted.unbind(principal, context("p13-other"), { name: "p13" });
+    await hosted.unbind(principal, root, { name: "p13" });
     expect(checks.filter(c => c.inTxn).length).toBeGreaterThan(4);
     expect(checks.filter(c => c.inTxn !== (c.handle === "tx"))).toEqual([]);
   } finally {
@@ -226,10 +226,8 @@ function spyMessageReads() {
 
 test("#807 P1c-14b: messages reads inside hosted bodies run on that body's Tx", async () => {
   const { checks, restore } = spyMessageReads();
-  const a = context("p14-a"), b = context("p14-b");
+  const a = await mint(hosted, principal, "p14a"), b = await mint(hosted, principal, "p14b");
   try {
-    await hosted.bind(principal, a, { name: "p14a", create: true });
-    await hosted.bind(principal, b, { name: "p14b", create: true });
     const sent = await hosted.run(principal, a, "dm_send", (session, tx) => application.send(tx, session, "p14b", "question", { pending: true })) as { message_id: number };
     await hosted.run(principal, b, "dm_send", (session, tx) => application.send(tx, session, "p14a", "answer", { parent_id: sent.message_id }));
     await hosted.run(principal, a, "dm_history", (session, tx) => application.history(tx, session, {}));
@@ -260,10 +258,8 @@ test("#807 P1c-14b: messages reads inside hosted bodies run on that body's Tx", 
 // #807 P1c-14b: a lease's pull reads on the pool; its receipt's unread check reads on the receipt body's Tx (the stamp is one set-based `deliver`, #1510, with no per-message read).
 test("#807 P1c-14b: a delivery receipt's messages reads run on its body's Tx", async () => {
   const { checks, restore } = spyMessageReads();
-  const a = context("p14-lease"), b = context("p14-sender");
+  const a = await mint(hosted, principal, "p14r"), b = await mint(hosted, principal, "p14s");
   try {
-    await hosted.bind(principal, a, { name: "p14r", create: true });
-    await hosted.bind(principal, b, { name: "p14s", create: true });
     const lease = await delivery.open(principal, a);
     await hosted.run(principal, b, "dm_send", (session, tx) => application.send(tx, session, "p14r", "hello"));
     const pulled = checks.length;
@@ -293,10 +289,8 @@ test("#807 P1c-15b: core helpers inside hosted bodies run on that body's Tx, out
     const own = (group[name] as (...a: unknown[]) => unknown).bind(group);
     return spyOn(group, name as never).mockImplementation(((h: unknown, ...rest: unknown[]) => { log(`boards.${name}`, h); return own(h, ...rest); }) as never);
   });
-  const a = context("p15-a"), b = context("p15-b");
+  const a = await mint(hosted, principal, "p15a"), b = await mint(hosted, principal, "p15b");
   try {
-    await hosted.bind(principal, a, { name: "p15a", create: true });
-    await hosted.bind(principal, b, { name: "p15b", create: true });
     // P3 B1c/B2: bind reaches core no more (its binding writes are repo.bindings', its claims read repo.claims').
     const bound = checks.length;
     await hosted.run(principal, a, "dm_send", (session, tx) => application.send(tx, session, "p15b", "question", { pending: true }));
@@ -359,10 +353,8 @@ test("#807 P3 B5b1b: the ported board tools and the actor pick read and write th
       spies.push(spyOn(group, name as never).mockImplementation(((h: unknown, ...rest: unknown[]) => { log(`${g}.${name}`, h); return own(h, ...rest); }) as never));
     }
   }
-  const a = context("b5b1b1-a"), lane = context("b5b2-lane");
+  const a = await mint(hosted, principal, "b5b1b1a"), lane = await mint(hosted, principal, "b5b2lane");
   try {
-    await hosted.bind(principal, a, { name: "b5b1b1a", create: true });
-    await hosted.bind(principal, lane, { name: "b5b2lane", create: true });
     const ported: typeof checks = [];
     let last: unknown;
     const call = async (tool: string, args: Record<string, unknown>, as = a) => {
@@ -431,10 +423,8 @@ test("#807 P3 B4a: a send to an id: address checks deliverability through repo.s
   const refusal = spyOn(group, "refusal").mockImplementation(((h: never, id: string) => { log("refusal", h); return own(h, id); }) as never);
   const original = database.repo.coreOn.bind(database.repo);
   const core = spyOn(database.repo, "coreOn").mockImplementation(((h: Parameters<typeof original>[0]) => { log("coreOn", h); return original(h); }) as never);
-  const a = context("b4a-a"), b = context("b4a-b");
+  const a = await mint(hosted, principal, "b4aa"), b = await mint(hosted, principal, "b4ab");
   try {
-    await hosted.bind(principal, a, { name: "b4aa", create: true });
-    await hosted.bind(principal, b, { name: "b4ab", create: true });
     const to = await hosted.run(principal, b, "dm_history", session => session.sessionId);
     expect(to.startsWith("id:")).toBe(true);
     const mark = checks.length;
@@ -456,10 +446,10 @@ test("#807 P3 B1a: binding reads inside hosted bodies run on that body's Tx, out
       return original(r, ...rest);
     }) as never);
   });
-  const a = context("b1a-a"), b = context("b1a-b"), idle = context("b1a-idle");
+  // An unbound root: one whose last hold was unbound.
+  const a = await mint(hosted, principal, "b1a"), b = await mint(hosted, principal, "b1b"), idle = await mint(hosted, principal, "b1a-idle");
+  await hosted.unbind(principal, idle, { name: "b1a-idle" });
   try {
-    await hosted.bind(principal, a, { name: "b1a", create: true });
-    await hosted.bind(principal, b, { name: "b1b", create: true });
     await hosted.run(principal, a, "dm_send", (session, tx) => application.send(tx, session, "b1b", "question", { pending: true }));
     await hosted.run(principal, b, "dm_inbox", (session, tx) => application.inbox(tx, session));
     await hosted.run(principal, idle, "peer_list", (session, tx) => application.call(tx, session, "peer_list", {}));
@@ -476,7 +466,6 @@ test("#807 P3 B1a: binding reads inside hosted bodies run on that body's Tx, out
 // that flushes it; bind's place, unbind, a request's facts and a receipt's board check run on their body's `Tx`.
 test("#807 P1c-15b-2: refusal rows, place, unbind, facts and board checks run on a body's Tx", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = (raw: string, extra: Record<string, unknown> = {}) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: raw, ...extra });
   const checks: { inTxn: boolean; handle: "pool" | "tx" }[] = [];
   const original = database.repo.coreOn.bind(database.repo);
   const spy = spyOn(database.repo, "coreOn").mockImplementation(((h: Parameters<typeof original>[0]) => {
@@ -499,20 +488,19 @@ test("#807 P1c-15b-2: refusal rows, place, unbind, facts and board checks run on
       return fn(h, ...rest);
     }) as never);
   });
-  const holder = ctx("p15b2-holder"), other = ctx("p15b2-other");
-  const refused = () => database.db.prepare("SELECT name FROM binding_events WHERE session_id = ? AND event = 'refused'").all((other as { id: string }).id);
   try {
-    await hosted.bind(generic, holder, { name: "p15b2", create: true, where: "repo on main" });
-    expect(database.db.prepare("SELECT place FROM ids WHERE id = ?").get((holder as { id: string }).id)).toEqual({ place: "repo on main" });
+    const holder = await mint(hosted, generic, "p15b2", { where: "repo on main" });
+    expect(database.db.prepare("SELECT place FROM ids WHERE id = ?").get(holder.id)).toEqual({ place: "repo on main" });
     await delivery.open(generic, holder);
-    await hosted.bind(generic, other, { name: "p15b2-other", create: true });
+    const other = await mint(hosted, generic, "p15b2-other");
+    const refused = () => database.db.prepare("SELECT name FROM binding_events WHERE session_id = ? AND event = 'refused'").all(other.id);
     const before = logs.length;
     await expect(hosted.bind(generic, other, { name: "p15b2" })).rejects.toHaveProperty("code", "alias_held");
     expect(refused()).toEqual([{ name: "you@example.com/p15b2" }]);
     // The refused bind's row is written by flushQueued's own body, on its Tx.
     expect(logs.slice(before)).toEqual([{ inTxn: true, handle: "tx" }]);
-    await hosted.whoami(generic, ctx("p15b2-other", { [GRAYBOARD_MODEL_META]: "claude-opus-5-5" }));
-    expect(database.db.prepare("SELECT model FROM ids WHERE id = ?").get((other as { id: string }).id)).toEqual({ model: "claude-opus-5-5" });
+    await hosted.whoami(generic, withFacts(generic, other, { [GRAYBOARD_MODEL_META]: "claude-opus-5-5" }));
+    expect(database.db.prepare("SELECT model FROM ids WHERE id = ?").get(other.id)).toEqual({ model: "claude-opus-5-5" });
     await hosted.run(generic, holder, "board_create", (session, tx) => application.call(tx, session, "board_create", { name: "p15b2", purpose: "tests" }));
     await hosted.run(generic, holder, "board_subscribe", (session, tx) => application.call(tx, session, "board_subscribe", { board: "p15b2", mode: "push" }));
     await hosted.run(generic, other, "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "p15b2", body: "x" }));
@@ -542,17 +530,16 @@ test("#807 P3 A2: audit rows inside hosted bodies write on that body's Tx, and t
     if (new Error().stack?.split("\n").some(l => /\bat audit \(.*\/hosted\.ts:/.test(l))) reads.push({ inTxn: database.db.inTransaction, handle: r === database.repo.read ? "pool" : "tx" });
     return get(r, id);
   });
-  const a = context("a2-root"), b = context("a2-other");
   const rows = (action: string) => (database.db.prepare("SELECT COUNT(*) AS n FROM access_log WHERE action = ?").get(action) as { n: number }).n;
   try {
-    await hosted.bind(principal, a, { name: "a2", create: true });
+    const a = await mint(hosted, principal, "a2");
     await delivery.open(principal, a);
     // A second hold with the lease open closes it: an audit with no principal, which reads the root's row for its actor.
     await hosted.bind(principal, a, { name: "a2-second", create: true });
     expect(rows("hosted.lease_closed")).toBe(1);
     await hosted.run(principal, a, "board_create", (session, tx) => application.call(tx, session, "board_create", { name: "a2", purpose: "tests" }));
     expect(rows("hosted.write")).toBeGreaterThan(0);
-    await expect(hosted.bind(principal, b, { name: "a2" })).rejects.toHaveProperty("code", "alias_held");
+    await expect(hosted.bind(principal, UNBOUND, { name: "a2" })).rejects.toHaveProperty("code", "alias_held");
     await hosted.unbind(principal, a, { name: "a2-second" });
     expect(reads.length).toBeGreaterThan(0);
     expect(reads.filter(r => !(r.inTxn && r.handle === "tx"))).toEqual([]);
@@ -561,7 +548,7 @@ test("#807 P3 A2: audit rows inside hosted bodies write on that body's Tx, and t
 });
 
 test("one reconciliation invalidates listeners once, not once per root", async () => {
-  for (let i = 0; i < 4; i++) await hosted.bind(principal, context(`root-${i}`), { name: `peer-${i}`, create: true });
+  for (let i = 0; i < 4; i++) await mint(hosted, principal, `peer-${i}`);
   const invalidations: (string | null)[] = [];
   const unlisten = hosted.listen(changed => { invalidations.push(changed); });
   try {
@@ -572,9 +559,9 @@ test("one reconciliation invalidates listeners once, not once per root", async (
 });
 
 test("a commit invalidates only the rows it changed; a touch or an empty commit tells nothing (#399)", async () => {
-  for (let i = 0; i < 4; i++) await hosted.bind(principal, context(`root-${i}`), { name: `peer-${i}`, create: true });
-  const target = context("root-2");
-  if (!("id" in target)) throw new Error("fixture context");
+  const roots: Minted[] = [];
+  for (let i = 0; i < 4; i++) roots.push(await mint(hosted, principal, `peer-${i}`));
+  const target = roots[2]!;
   const invalidations: (string | null)[] = [];
   const unlisten = hosted.listen(changed => { invalidations.push(changed); });
   try {
@@ -588,9 +575,7 @@ test("a commit invalidates only the rows it changed; a touch or an empty commit 
 });
 
 test("startup opens no holder session for a root its first sweep ends (#424 item 7)", async () => {
-  const root = context("lapsed-root");
-  if (!("id" in root)) throw new Error("fixture context");
-  await hosted.bind(principal, root, { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   await delivery.open(principal, root);
   await hosted.close();
   // The lease lapsed while the server was still up: no credit, and the startup sweep ends the root.
@@ -605,60 +590,60 @@ test("startup opens no holder session for a root its first sweep ends (#424 item
 });
 
 test("hosted source IDs attribute child writes and release only the root alias hold", async () => {
-  const root = context("root"), child = context("child");
-  if (!("id" in root) || !("id" in child)) throw new Error("fixture context");
-  await hosted.bind(principal, root, { name: "be", create: true });
-  await hosted.register(principal, root, "child");
-  for (const id of [root.id, child.id]) {
+  const root = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
+  for (const id of [root.id, sub.id]) {
     expect(id).toMatch(/^id:[0-9a-hjkmnp-tv-z]{13}$/);
     expect(database.db.query("SELECT principal, keyed, launcher FROM ids WHERE id=?").get(id)).toEqual({ principal: "you@example.com", keyed: 0, launcher: 0 });
   }
   expect(database.db.query("SELECT address, id FROM alias_holds").all()).toEqual([{ address: "you@example.com/be", id: root.id }]);
-  await hosted.run(principal, child, "dm_send", (session, tx) => application.send(tx, session, "be", "child attribution"));
-  expect(database.db.query("SELECT sender_id FROM messages WHERE body='child attribution'").get()).toEqual({ sender_id: child.id });
+  await hosted.run(principal, sub, "dm_send", (session, tx) => application.send(tx, session, "be", "child attribution"));
+  expect(database.db.query("SELECT sender_id FROM messages WHERE body='child attribution'").get()).toEqual({ sender_id: sub.id });
   await hosted.end(principal, root);
   expect(database.db.query("SELECT * FROM alias_holds").all()).toEqual([]);
-  expect(database.db.query("SELECT id FROM ids WHERE id IN (?, ?)").all(root.id, child.id)).toHaveLength(2);
+  expect(database.db.query("SELECT id FROM ids WHERE id IN (?, ?)").all(root.id, sub.id)).toHaveLength(2);
 });
 
 test("unbound row quota survives service restart, idle cleanup frees rows and gates", async () => {
-  for (let i = 0; i < hosted.limits.user; i++) await hosted.whoami(principal, context(`unbound-${i}`));
+  await roomy();
+  for (let i = 0; i < hosted.limits.user; i++) await unheld(`unbound-${i}`);
   expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(hosted.limits.user);
   expect(hosted.gateCount).toBe(0);
   const before = database.db.query<{ count: number }, []>("SELECT count(*) AS count FROM hosted_ownerships").get()?.count;
-  await expect(hosted.whoami(principal, context("overflow"))).rejects.toHaveProperty("code", "bad_request");
+  await expect(mint(hosted, principal, "overflow")).rejects.toHaveProperty("code", "bad_request");
   expect(database.db.query<{ count: number }, []>("SELECT count(*) AS count FROM hosted_ownerships").get()?.count).toBe(before);
   await hosted.close();
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
-  await expect(hosted.whoami(principal, context("overflow"))).rejects.toHaveProperty("code", "bad_request");
+  await expect(mint(hosted, principal, "overflow")).rejects.toHaveProperty("code", "bad_request");
   now += 900_001; await hosted.sweep();
   expect(hostedRowCount(database.db)).toBe(0);
-  await hosted.whoami(principal, context("overflow"));
+  const overflow = await mint(hosted, principal, "overflow");
   expect(hosted.gateCount).toBe(0);
-  await hosted.end(principal, context("overflow"));
+  await hosted.end(principal, overflow);
   expect(hostedRowCount(database.db)).toBe(0);
 });
 
 test("child quota refusal leaves grant, lease and graph unchanged; ending a child frees capacity", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, context("root"), `child-${i}`);
-  const lease = await delivery.open(principal, context("root"));
+  const root = await mint(hosted, principal, "be");
+  const children: Minted[] = [];
+  for (let i = 0; i < hosted.limits.children; i++) children.push(await child(hosted, principal, root, `child-${i}`));
+  const lease = await delivery.open(principal, root);
   const otherGrant = { ...principal, grantId: "G2" };
   const counted = refusalCount("hosted_child");
-  await expect(hosted.register(otherGrant, context("root"), "overflow")).rejects.toHaveProperty("code", "bad_request");
+  await expect(hosted.register(otherGrant, root, "overflow")).rejects.toHaveProperty("code", "bad_request");
   expect(refusalCount("hosted_child")).toBe(counted + 1);
   expect((await database.repo.hosted.all(database.repo.read)).every(row => row.grant_id === "G1")).toBe(true);
-  expect(delivery.describe(principal, context("root"), lease.capability, { row: await database.repo.hosted.get(database.repo.read, hostedId("root")) }).capability).toBe(lease.capability);
-  await hosted.end(principal, context("child-0"));
-  await hosted.register(principal, context("root"), "overflow");
+  expect(delivery.describe(principal, root, lease.capability, { row: await database.repo.hosted.get(database.repo.read, root.id) }).capability).toBe(lease.capability);
+  await hosted.end(principal, children[0]!);
+  await hosted.register(principal, root, "overflow");
   expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(1 + hosted.limits.children);
   expect(hosted.gateCount).toBe(0);
 });
 
 test("global quota applies across users transactionally without creating an overflow ownership", async () => {
-  await hosted.whoami(principal, context("template"));
+  const templateRoot = await mint(hosted, principal, "template");
   const template = (await database.repo.hosted.all(database.repo.read))[0]!;
-  await hosted.end(principal, context("template"));
+  await hosted.end(principal, templateRoot);
   await seed(database.repo, async tx => {
     for (let userIndex = 0; userIndex < hosted.limits.global / hosted.limits.user; userIndex++) {
       const user = await database.repo.users.upsertByEmail(tx, `user${userIndex}@example.com`, null);
@@ -669,12 +654,12 @@ test("global quota applies across users transactionally without creating an over
       }
     }
   });
-  await expect(hosted.whoami(principal, context("overflow"))).rejects.toHaveProperty("code", "bad_request");
+  await expect(mint(hosted, principal, "overflow")).rejects.toHaveProperty("code", "bad_request");
   expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(hosted.limits.global);
   expect(hosted.gateCount).toBe(0);
 });
 
-test("queued readers and writers retain one gate through retirement and root conversion", async () => {
+test("queued readers and writers retain one gate through retirement", async () => {
   const lock = hosted.gate("ordered");
   let release!: () => void, entered = false;
   const held = lock.call(async () => { entered = true; await new Promise<void>(resolve => { release = resolve; }); });
@@ -686,19 +671,13 @@ test("queued readers and writers retain one gate through retirement and root con
   release(); await Promise.all([held, writer, reader]);
   expect(order).toEqual(["writer", "reader"]);
   expect(hosted.gateCount).toBe(0);
-  await hosted.whoami(principal, context("child"));
-  await hosted.register(principal, context("root"), "child");
-  await hosted.whoami(principal, context("child"));
+  const root = await mint(hosted, principal, "fe");
+  await hosted.whoami(principal, root);
+  await hosted.whoami(principal, await child(hosted, principal, root, "child"));
   expect(hosted.gateCount).toBe(0);
 });
 
-test("native metadata is mapped only for the registered client", () => {
-  expect(context("one")).not.toEqual(context("two"));
-  expect(sessionContext({ ...principal, sourceKey: null }, { [OPENCODE_SESSION_META]: "one" })).toHaveProperty("missing");
-  expect(sessionContext(principal, {})).toHaveProperty("missing");
-});
-
-test("the authenticated client selects the source key and harness; nothing else maps", async () => {
+test("the authenticated client selects the source key and harness", async () => {
   const oauth = createOAuthServer(database.repo, { store: { kind: "sqlite" as const, path: scratchDbPath() }, blobDir, httpPort: 0, googleClientId: "dev", googleClientSecret: "", orgDomain: "example.com", publicUrl: "https://grayboard.example.com", messageRetentionDays: 90, auditRetentionDays: 90, devAuth: false, admins: [], helloLimit: DEFAULT_HELLO_LIMIT, authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES, oauthClients: [
     { clientId: "broker", name: "Broker", redirectUris: ["http://127.0.0.1/callback"], scopes: ["grayboard:tools", "grayboard:delivery"], tokenEndpointAuthMethod: "none", sessionSource: true },
     { clientId: "plain", name: "Plain", redirectUris: ["http://127.0.0.1/callback"], scopes: ["grayboard:tools", "grayboard:delivery"], tokenEndpointAuthMethod: "none" },
@@ -713,33 +692,14 @@ test("the authenticated client selects the source key and harness; nothing else 
     const [broker, opencode, plain, cimd, ...builtins] = await Promise.all(["broker", OPENCODE_CLIENT, "plain", "https://client.example/client.json", ...BUILTIN_CLIENT_IDS].map(authenticate));
     expect([broker!.sourceKey, opencode!.sourceKey, plain!.sourceKey, cimd!.sourceKey]).toEqual([GRAYBOARD_SESSION_META, OPENCODE_SESSION_META, null, null]);
     expect(builtins.map(p => [p.clientId, p.sourceKey])).toEqual(BUILTIN_CLIENT_IDS.map(id => [id, GRAYBOARD_SESSION_META]));
-    const both = { [GRAYBOARD_SESSION_META]: "generic", [OPENCODE_SESSION_META]: "opencode" };
-    expect(sessionContext(broker!, both)).toMatchObject({ raw: "generic" });
-    expect(sessionContext(opencode!, both)).toMatchObject({ raw: "opencode" });
-    expect(sessionContext(broker!, { [OPENCODE_SESSION_META]: "root" })).toEqual({ missing: `the key _meta["${GRAYBOARD_SESSION_META}"] is missing` });
-    expect(sessionContext(opencode!, { [GRAYBOARD_SESSION_META]: "root" })).toEqual({ missing: `the key _meta["${OPENCODE_SESSION_META}"] is missing` });
-    for (const p of [plain!, cimd!]) expect(sessionContext(p, both)).toEqual({ missing: "the client has no mapped source" });
-    const brokerRoot = sessionContext(broker!, { [GRAYBOARD_SESSION_META]: "same" }), opencodeRoot = sessionContext(opencode!, { [OPENCODE_SESSION_META]: "same" });
-    if (!("id" in brokerRoot) || !("id" in opencodeRoot)) throw new Error("fixture source mapping");
-    expect(brokerRoot.id).not.toBe(opencodeRoot.id);
-    await hosted.bind(broker!, brokerRoot, { name: "broker-run", create: true });
-    await hosted.register(broker!, brokerRoot, "broker-child");
-    await hosted.bind(opencode!, opencodeRoot, { name: "oc-run", create: true });
+    // Each session carries its client's harness label (#429), its children too; a built-in's is its label, not its client ID.
+    const brokerRoot = await mint(hosted, broker!, "broker-run");
+    const brokerChild = await child(hosted, broker!, brokerRoot, "broker-child");
+    const opencodeRoot = await mint(hosted, opencode!, "oc-run");
     const harness = (id: string) => database.db.query<{ harness: string }, [string]>("SELECT harness FROM ids WHERE id = ?").get(id)?.harness;
-    const child = sessionContext(broker!, { [GRAYBOARD_SESSION_META]: "broker-child" });
-    if (!("id" in child)) throw new Error("fixture source mapping");
-    expect([harness(brokerRoot.id), harness(child.id), harness(opencodeRoot.id)]).toEqual(["broker", "broker", "opencode"]);
-    // Built-ins (#429): with no operator registration, the generic key binds and each
-    // session carries its harness label, not its client ID.
+    expect([harness(brokerRoot.id), harness(brokerChild.id), harness(opencodeRoot.id)]).toEqual(["broker", "broker", "opencode"]);
     const roots: string[] = [];
-    for (const p of builtins) {
-      expect(sessionContext(p, { [OPENCODE_SESSION_META]: "root" })).toEqual({ missing: `the key _meta["${GRAYBOARD_SESSION_META}"] is missing` });
-      const root = sessionContext(p, both);
-      if (!("id" in root)) throw new Error("fixture source mapping");
-      expect(root.raw).toBe("generic");
-      await hosted.bind(p, root, { name: `${p.clientId}-run`, create: true });
-      roots.push(root.id);
-    }
+    for (const p of builtins) roots.push((await mint(hosted, p, `${p.clientId}-run`)).id);
     expect(new Set(roots).size).toBe(BUILTIN_CLIENT_IDS.length);
     expect(roots.map(harness)).toEqual(["pi", "omp", "claude-code"]);
   } finally { oauth.close(); }
@@ -767,17 +727,20 @@ test("a bind result follows the declared delivery: push has no lease note, poll 
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
   // Every session is told what other_user and ungranted mean (security audit F-10): a poll session's reads carry them too (#825).
   const general = (_source: string | null) => () => [OTHER_USER_NOTE];
-  const expected = (name: string, source: string | null, notes: string[]) => [`Bound to "${name}"; the instructions' note that this session has no bus name no longer applies.`, ...notes, ...boundInstructions(name, source, true, general(source), [])].join(" ");
+  // A minting bind's text names its handle first (#1690 §2).
+  const expected = (name: string, handle: string, source: string | null, notes: string[]) => [`Bound to "${name}"; the instructions' note that this session has no bus name no longer applies.`, `Your session handle is ${handle}; pass it as "session" to every tool.`, ...notes, ...boundInstructions(name, source, true, general(source), [])].join(" ");
   const cases = [
     ["push-run", { mode: "push", source: "grayboard-pi" }, "grayboard-pi", []],
     ["poll-run", { mode: "poll", source: "grayboard-pi" }, null, ["No pushes reach this session; check dm_inbox and board_read yourself."]],
     ["absent-run", undefined, DEFAULT_CHANNEL_SOURCE, [`No delivery lease is open for this session, so DMs to "absent-run" wait until the client opens one (delivery_open).`]],
   ] as const;
-  const texts: Record<string, string> = {};
+  const texts: Record<string, string> = {}, sessions: Record<string, Minted> = {};
   for (const [name, declared, source, notes] of cases) {
-    const result = await hosted.bind(generic, sessionContext(generic, { [GRAYBOARD_SESSION_META]: name }), { name, create: true }, declared);
+    const result = await hosted.bind(generic, UNBOUND, { name, create: true }, declared);
+    const handle = result.structuredContent.session!;
+    sessions[name] = await resolved(hosted, generic, handle);
     texts[name] = result.content[0]!.text;
-    expect(texts[name]).toBe(expected(name, source, [...notes]));
+    expect(texts[name]).toBe(expected(name, handle, source, [...notes]));
     expect(result.structuredContent.instructions).toEqual(boundInstructions(name, source, true, general(source), []));
   }
   expect(texts["push-run"]).toContain(`<channel source="grayboard-pi" message_id="..."`);
@@ -788,7 +751,7 @@ test("a bind result follows the declared delivery: push has no lease note, poll 
   for (const line of COORDINATION_INSTRUCTIONS) expect(texts["poll-run"]).toContain(line);
   // Unbind's result under a remaining name carries the same general lines, the other_user line included.
   for (const [name, declared, source] of cases) {
-    const ctx = sessionContext(generic, { [GRAYBOARD_SESSION_META]: name });
+    const ctx = sessions[name]!;
     await hosted.bind(generic, ctx, { name: `${name}-2`, create: true }, declared);
     const released = await hosted.unbind(generic, ctx, { name }, declared);
     const text = (released.structuredContent as { instructions: string[] }).instructions.join(" ");
@@ -797,163 +760,163 @@ test("a bind result follows the declared delivery: push has no lease note, poll 
 });
 
 test("unbound context cannot write or implicitly create names", async () => {
-  await expect(hosted.run(principal, context("one"), "dm_send", () => true)).rejects.toHaveProperty("code", "unbound");
-  await expect(hosted.bind(principal, context("one"), { name: "fe" })).rejects.toHaveProperty("code", "identity_unknown");
-  await expect(hosted.bind(principal, { missing: "metadata missing" }, { name: "fe", create: true })).rejects.toHaveProperty("code", "unbound");
+  await expect(hosted.run(principal, UNBOUND, "dm_send", () => true)).rejects.toHaveProperty("code", "unbound");
+  await expect(hosted.bind(principal, UNBOUND, { name: "fe" })).rejects.toHaveProperty("code", "identity_unknown");
+  // A context the exchange refused (an invalid handle) mints nothing, even for a bind.
+  await expect(hosted.bind(principal, { missing: "unknown", refusal: new ApplicationError("session_unknown", "unknown session") }, { name: "fe", create: true })).rejects.toHaveProperty("code", "session_unknown");
+  expect(hostedRowCount(database.db)).toBe(0);
   expect((await database.repo.aliases.listForScope(database.repo.read, "person", principal.authed.user_email))).toEqual([]);
 });
 
 test("two contexts execute tools under distinct bound identities", async () => {
-  await hosted.bind(principal, context("one"), { name: "fe", create: true });
-  await hosted.bind(principal, context("two"), { name: "be", create: true });
-  const identities = await Promise.all(["one", "two"].map(raw => hosted.run(principal, context(raw), "dm_history", session => session.identityFull)));
+  const one = await mint(hosted, principal, "fe");
+  const two = await mint(hosted, principal, "be");
+  const identities = await Promise.all([one, two].map(ctx => hosted.run(principal, ctx, "dm_history", session => session.identityFull)));
   expect(identities).toEqual(["you@example.com/fe", "you@example.com/be"]);
 });
 
 test("a hosted bind refused for a live holder leaves its refused binding row (the row survives the rolled-back transaction)", async () => {
-  await hosted.bind(principal, context("one"), { name: "fe", create: true });
-  await delivery.open(principal, context("one"));
-  await expect(hosted.bind(principal, context("two"), { name: "fe" })).rejects.toHaveProperty("code", "alias_held");
-  const two = context("two");
-  if (!("id" in two)) throw new Error("fixture has no mapped source");
+  const one = await mint(hosted, principal, "fe");
+  await delivery.open(principal, one);
+  const two = await mint(hosted, principal, "be");
+  await expect(hosted.bind(principal, two, { name: "fe" })).rejects.toHaveProperty("code", "alias_held");
   expect(database.db.prepare("SELECT name, event FROM binding_events WHERE session_id = ? AND event = 'refused'").all(two.id)).toEqual([{ name: "you@example.com/fe", event: "refused" }]);
 });
 
 test("a second bind adds a hold, keeps ownership, children and the first hold's claims, and fences old delivery", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.register(principal, context("root"), "child");
-  const before = await hosted.whoami(principal, context("root"));
-  const lease = await delivery.open(principal, context("root"));
+  const root = await mint(hosted, principal, "fe");
+  const sub = await child(hosted, principal, root, "child");
+  const before = await hosted.whoami(principal, root);
+  const lease = await delivery.open(principal, root);
   await seed(database.repo, () => claim(database.db, "you@example.com/fe", "ticket:ENG-142"));
-  const root = context("root");
-  if (!("id" in root)) throw new Error("fixture has no mapped source");
   await seed(database.repo, () => {
     database.db.prepare("UPDATE ids SET status = ?, status_at = ? WHERE id = ?").run("reviewing", now, root.id);
     database.db.prepare("UPDATE aliases SET queue_off = 1 WHERE address = ?").run("you@example.com/fe");
   });
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
+  await hosted.bind(principal, root, { name: "be", create: true });
   expect(database.db.prepare("SELECT status, status_at FROM ids WHERE id = ?").get(root.id)).toEqual({ status: "reviewing", status_at: now });
   expect(database.db.prepare("SELECT queue_off FROM aliases WHERE address = ?").get("you@example.com/fe")).toEqual({ queue_off: 1 });
   expect(database.db.prepare("SELECT queue_off FROM aliases WHERE address = ?").get("you@example.com/be")).toEqual({ queue_off: null });
   expect(listClaims(database.db)).toMatchObject([{ key: "ticket:ENG-142", holder: "you@example.com/fe" }]);
-  expect(await hosted.whoami(principal, context("child"))).toMatchObject({ primary: "you@example.com/fe", held: ["you@example.com/fe", "you@example.com/be"], ownership: before.ownership, child: true });
-  await expect(delivery.receipt(principal, context("root"), lease.capability, [])).rejects.toHaveProperty("code", "not_found");
+  expect(await hosted.whoami(principal, sub)).toMatchObject({ primary: "you@example.com/fe", held: ["you@example.com/fe", "you@example.com/be"], ownership: before.ownership, child: true });
+  await expect(delivery.receipt(principal, root, lease.capability, [])).rejects.toHaveProperty("code", "not_found");
   expect(delivery.activeLeaseCount).toBe(0);
 });
 
 test("children cannot bind or own delivery, and child end leaves root", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.register(principal, context("root"), "child");
-  await expect(hosted.bind(principal, context("child"), { name: "be", create: true })).rejects.toHaveProperty("code", "child_session");
-  await expect(delivery.open(principal, context("child"))).rejects.toHaveProperty("code", "child_session");
-  await hosted.end(principal, context("child"));
-  expect(await hosted.whoami(principal, context("root"))).toHaveProperty("primary", "you@example.com/fe");
-  expect(await hosted.whoami(principal, context("child"))).toHaveProperty("unbound", true);
+  const root = await mint(hosted, principal, "fe");
+  const sub = await child(hosted, principal, root, "child");
+  await expect(hosted.bind(principal, sub, { name: "be", create: true })).rejects.toHaveProperty("code", "child_session");
+  await expect(delivery.open(principal, sub)).rejects.toHaveProperty("code", "child_session");
+  await hosted.end(principal, sub);
+  expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/fe");
+  // An ended child's handle never revives (#1690 §4).
+  await expect(hosted.whoami(principal, sub)).rejects.toHaveProperty("code", "session_ended");
+  await expect(hosted.resolve(principal, sub.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: sub.id, reason: "closed" } } });
 });
 
 // #523: the root's inbox is its own; a child neither lists nor acks it, while the
 // root's dm_inbox, dm_ack and a child's explicit reads go on as before.
 test("a child's dm_inbox, dm_ack and board_subscribe are refused child_session; its dm_history and dm_thread aren't", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("peer"), { name: "be", create: true });
-  const { child } = await hosted.register(principal, context("root"), "child") as { child: string };
-  const sent = await hosted.run(principal, context("peer"), "dm_send", (s, tx) => application.send(tx, s, "you@example.com/fe", "owed by the root"));
-  const message = `${child} is a subagent of you@example.com/fe; its root owns this inbox. dm_thread a thread you wrote to see its replies.`;
-  await expect(hosted.run(principal, context("child"), "dm_inbox", (s, tx) => application.inbox(tx, s))).rejects.toMatchObject({ code: "child_session", message });
-  await expect(hosted.run(principal, context("child"), "dm_ack", (s, tx) => application.acknowledgeDm(tx, s, sent.message_id))).rejects.toMatchObject({ code: "child_session", message });
-  await hosted.run(principal, context("peer"), "board_create", (s, tx) => application.call(tx, s, "board_create", { name: "e2e", purpose: "test" }));
-  const subs = { code: "child_session", message: `${child} is a subagent of you@example.com/fe; its root owns its board subscriptions and thread mutes. board_read reads a board without marking anything read.` };
-  await expect(hosted.run(principal, context("child"), "board_subscribe", (s, tx) => application.call(tx, s, "board_subscribe", { board: "e2e", mode: "push" }))).rejects.toMatchObject(subs);
-  await expect(hosted.run(principal, context("child"), "board_subscribe", (s, tx) => application.call(tx, s, "board_subscribe", { board: "e2e", mode: "off", thread: 1 }))).rejects.toMatchObject(subs);
+  const root = await mint(hosted, principal, "fe");
+  const peer = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
+  const sent = await hosted.run(principal, peer, "dm_send", (s, tx) => application.send(tx, s, "you@example.com/fe", "owed by the root"));
+  const message = `${sub.id} is a subagent of you@example.com/fe; its root owns this inbox. dm_thread a thread you wrote to see its replies.`;
+  await expect(hosted.run(principal, sub, "dm_inbox", (s, tx) => application.inbox(tx, s))).rejects.toMatchObject({ code: "child_session", message });
+  await expect(hosted.run(principal, sub, "dm_ack", (s, tx) => application.acknowledgeDm(tx, s, sent.message_id))).rejects.toMatchObject({ code: "child_session", message });
+  await hosted.run(principal, peer, "board_create", (s, tx) => application.call(tx, s, "board_create", { name: "e2e", purpose: "test" }));
+  const subs = { code: "child_session", message: `${sub.id} is a subagent of you@example.com/fe; its root owns its board subscriptions and thread mutes. board_read reads a board without marking anything read.` };
+  await expect(hosted.run(principal, sub, "board_subscribe", (s, tx) => application.call(tx, s, "board_subscribe", { board: "e2e", mode: "push" }))).rejects.toMatchObject(subs);
+  await expect(hosted.run(principal, sub, "board_subscribe", (s, tx) => application.call(tx, s, "board_subscribe", { board: "e2e", mode: "off", thread: 1 }))).rejects.toMatchObject(subs);
   expect(database.db.query("SELECT COUNT(*) AS n FROM subscriptions WHERE board = 'e2e' AND handle = 'you@example.com/fe'").get()).toEqual({ n: 0 });
-  expect((await hosted.run(principal, context("child"), "dm_history", (s, tx) => application.history(tx, s))).map((m) => m.id)).toEqual([sent.message_id]);
-  expect((await hosted.run(principal, context("child"), "dm_thread", (s, tx) => application.thread(tx, s, sent.message_id))).map((m) => m.id)).toEqual([sent.message_id]);
+  expect((await hosted.run(principal, sub, "dm_history", (s, tx) => application.history(tx, s))).map((m) => m.id)).toEqual([sent.message_id]);
+  expect((await hosted.run(principal, sub, "dm_thread", (s, tx) => application.thread(tx, s, sent.message_id))).map((m) => m.id)).toEqual([sent.message_id]);
   // The root's inbox still owes it, and the root's own ack settles it.
-  expect((await hosted.run(principal, context("root"), "dm_inbox", (s, tx) => application.inbox(tx, s))).unanswered.map((m) => m.id)).toEqual([sent.message_id]);
-  await hosted.run(principal, context("root"), "dm_ack", (s, tx) => application.acknowledgeDm(tx, s, sent.message_id));
-  expect((await hosted.run(principal, context("root"), "dm_inbox", (s, tx) => application.inbox(tx, s))).unanswered).toEqual([]);
+  expect((await hosted.run(principal, root, "dm_inbox", (s, tx) => application.inbox(tx, s))).unanswered.map((m) => m.id)).toEqual([sent.message_id]);
+  await hosted.run(principal, root, "dm_ack", (s, tx) => application.acknowledgeDm(tx, s, sent.message_id));
+  expect((await hosted.run(principal, root, "dm_inbox", (s, tx) => application.inbox(tx, s))).unanswered).toEqual([]);
 });
 
-// #523 audit 2: under a root with no name yet, a child is offered no names to
+// #523 audit 2: under a root with no name (its last one unbound), a child is offered no names to
 // bind, and its write is refused naming the root, not with "bind a name first".
 test("a child of an unbound root gets no bind candidates, and its write is refused naming its root", async () => {
-  const { child, root } = await hosted.register(principal, context("root"), "child") as { child: string; root: string };
-  const who = await hosted.whoami(principal, context("child"));
-  expect(who).toMatchObject({ id: child, root, child: true, unbound: true });
+  const root = await mint(hosted, principal, "fe");
+  const sub = await child(hosted, principal, root, "child");
+  await hosted.unbind(principal, root, { name: "fe" });
+  const who = await hosted.whoami(principal, sub);
+  expect(who).toMatchObject({ id: sub.id, root: root.id, child: true, unbound: true });
   expect(who).not.toHaveProperty("candidates");
-  expect(await hosted.whoami(principal, context("root"))).toHaveProperty("candidates");
-  await expect(hosted.run(principal, context("child"), "dm_send", (s, tx) => application.send(tx, s, "you@example.com/be", "x")))
-    .rejects.toMatchObject({ code: "unbound", message: `unbound; this session is a subagent of ${root}, which has no bus name yet. Its writes work once ${root} binds one; binding is the root's.` });
-  await expect(hosted.run(principal, context("other"), "dm_send", (s, tx) => application.send(tx, s, "you@example.com/be", "x")))
+  expect(await hosted.whoami(principal, root)).toHaveProperty("candidates");
+  await expect(hosted.run(principal, sub, "dm_send", (s, tx) => application.send(tx, s, "you@example.com/be", "x")))
+    .rejects.toMatchObject({ code: "unbound", message: `unbound; this session is a subagent of ${root.id}, which has no bus name yet. Its writes work once ${root.id} binds one; binding is the root's.` });
+  const other = await mint(hosted, principal, "other");
+  await hosted.unbind(principal, other, { name: "other" });
+  await expect(hosted.run(principal, other, "dm_send", (s, tx) => application.send(tx, s, "you@example.com/be", "x")))
     .rejects.toMatchObject({ code: "unbound", message: "unbound; bind a name first, or have this session's root register it as a child (session_register)" });
 });
 
 // #523 audit 6: a child's delegation audit rows name it under `child`, beside the routing `via`; a root's name none.
 test("a child's delegate request and refusal are audited naming the child; the root's name none", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("peer"), { name: "be", create: true });
-  const { child } = await hosted.register(principal, context("root"), "child") as { child: string };
+  const root = await mint(hosted, principal, "fe");
+  const peer = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
   const ask = { persona: "a reviewer", task: "review", to: "be" };
-  await expect(hosted.run(principal, context("child"), "delegate", (s, tx) => application.delegate(tx, s, ask))).rejects.toThrow("isn't a launcher session");
-  await expect(hosted.run(principal, context("root"), "delegate", (s, tx) => application.delegate(tx, s, { ...ask, task: "the root's own" }))).rejects.toThrow("isn't a launcher session");
+  await expect(hosted.run(principal, sub, "delegate", (s, tx) => application.delegate(tx, s, ask))).rejects.toThrow("isn't a launcher session");
+  await expect(hosted.run(principal, root, "delegate", (s, tx) => application.delegate(tx, s, { ...ask, task: "the root's own" }))).rejects.toThrow("isn't a launcher session");
   const rows = (database.db.query("SELECT actor, target, detail FROM access_log WHERE action = 'delegation.refused' ORDER BY rowid").all() as { actor: string; target: string; detail: string }[])
     .map((r) => ({ ...r, detail: JSON.parse(r.detail) as Record<string, unknown> }));
   expect(rows.map((r) => [r.actor, r.target, r.detail.to, r.detail.child])).toEqual([
-    ["you@example.com", "you@example.com/fe", "be", child],
+    ["you@example.com", "you@example.com/fe", "be", sub.id],
     ["you@example.com", "you@example.com/fe", "be", undefined],
   ]);
   // be declares itself a launcher and goes live: the child's request lands, audited naming it.
-  await hosted.whoami(principal, sessionContext(principal, { [OPENCODE_SESSION_META]: "peer", [GRAYBOARD_LAUNCHER_META]: true }));
-  await delivery.open(principal, context("peer"));
-  const sent = await hosted.run(principal, context("child"), "delegate", (s, tx) => application.delegate(tx, s, { ...ask, task: "now a launcher" }));
+  await hosted.whoami(principal, withFacts(principal, peer, { [GRAYBOARD_LAUNCHER_META]: true }));
+  await delivery.open(principal, peer);
+  const sent = await hosted.run(principal, sub, "delegate", (s, tx) => application.delegate(tx, s, { ...ask, task: "now a launcher" }));
   const requested = database.db.query("SELECT actor, target, detail FROM access_log WHERE action = 'delegation.requested'").all() as { actor: string; target: string; detail: string }[];
   expect(requested.map((r) => ({ ...r, detail: JSON.parse(r.detail) }))).toEqual([
-    { actor: "you@example.com", target: "you@example.com/be", detail: { requester: "you@example.com/fe", via: "explicit", message_id: sent.message_id, child } },
+    { actor: "you@example.com", target: "you@example.com/be", detail: { requester: "you@example.com/fe", via: "explicit", message_id: sent.message_id, child: sub.id } },
   ]);
 });
 
 test("registration rejects invalid ownership graphs without moving an existing child", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("other"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
-  await expect(hosted.register(principal, context("root"), "root")).rejects.toHaveProperty("code", "invalid_registration");
-  await expect(hosted.register(principal, context("child"), "grandchild")).rejects.toHaveProperty("code", "root_is_child");
-  await expect(hosted.register(principal, context("root"), "other")).rejects.toHaveProperty("code", "child_bound");
-  // The message names when it bound as a date, not a raw epoch, and leaves out an unknown place (#387 item 17).
-  await expect(hosted.register(principal, context("root"), "other")).rejects.toThrow(/holds "you@example.com\/be" as its own root \(bound \d{4}-\d\d-\d\dT[^,)]*\);/);
-  await expect(hosted.register(principal, context("other"), "child")).rejects.toHaveProperty("code", "child_registered_elsewhere");
-  await hosted.register(principal, context("unbound"), "grandchild");
-  await expect(hosted.register(principal, context("root"), "unbound")).rejects.toHaveProperty("code", "has_children");
-  const rootContext = context("root");
-  if (!("id" in rootContext)) throw new Error("fixture context missing");
-  await expect(hosted.end(principal, context("child"), rootContext.id)).rejects.toHaveProperty("code", "child_session");
-  expect(await hosted.whoami(principal, context("child"))).toMatchObject({ primary: "you@example.com/fe", child: true });
+  const root = await mint(hosted, principal, "fe");
+  const sub = await child(hosted, principal, root, "child");
+  await expect(hosted.register(principal, sub, "grandchild")).rejects.toHaveProperty("code", "root_is_child");
+  await expect(hosted.register(principal, UNBOUND, "grandchild")).rejects.toHaveProperty("code", "unbound");
+  // A root must hold a name before it registers a child (#1690 §4).
+  const other = await mint(hosted, principal, "be");
+  await hosted.unbind(principal, other, { name: "be" });
+  await expect(hosted.register(principal, other, "grandchild")).rejects.toHaveProperty("code", "unbound");
+  for (const bad of ["", "x".repeat(10_000)]) await expect(hosted.register(principal, root, bad)).rejects.toHaveProperty("code", "invalid_registration");
+  await expect(hosted.end(principal, sub, root.id)).rejects.toHaveProperty("code", "child_session");
+  expect(await hosted.whoami(principal, sub)).toMatchObject({ primary: "you@example.com/fe", child: true });
+  // A handle names its session only to its own authContext: another user's, or another client's, is unknown.
   const foreign = await seed(database.repo, tx => database.repo.users.upsertByEmail(tx, "peer@example.com", null));
   const outsider = { ...principal, authed: { user_id: foreign.id, user_email: foreign.email, kind: "user" as const, session_id: 0 } };
-  const outsiderContext = sessionContext(outsider, { [OPENCODE_SESSION_META]: "root" });
-  expect(await hosted.whoami(outsider, outsiderContext)).toHaveProperty("unbound", true);
-  await hosted.bind(outsider, outsiderContext, { name: "fe", create: true });
-  expect(await hosted.whoami(principal, context("root"))).toHaveProperty("primary", "you@example.com/fe");
+  await expect(hosted.resolve(outsider, root.session)).rejects.toHaveProperty("code", "session_unknown");
+  await mint(hosted, outsider, "fe");
+  expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/fe");
   const wrongClient = { ...principal, clientId: "https://other.example/client.json", sourceKey: null };
-  await expect(hosted.bind(wrongClient, sessionContext(wrongClient, { [OPENCODE_SESSION_META]: "root" }), { name: "fe" })).rejects.toHaveProperty("code", "unbound");
+  await expect(hosted.resolve(wrongClient, root.session)).rejects.toHaveProperty("code", "session_unknown");
 });
 
 test("a second grant write does not attach; successful owning call does", async () => {
-  const root = context("root");
-  await hosted.bind(principal, root, { name: "fe", create: true });
+  const root = await mint(hosted, principal, "fe");
   const second = { ...principal, grantId: "G2" };
   await hosted.run(second, root, "peer_status", () => true);
-  expect((await hosted.readRow("id" in root ? root.id : ""))?.grant_id).toBe("G1");
+  expect((await hosted.readRow(root.id))?.grant_id).toBe("G1");
   await expect(hosted.bind(second, root, { name: "missing" })).rejects.toHaveProperty("code", "identity_unknown");
-  expect((await hosted.readRow("id" in root ? root.id : ""))?.grant_id).toBe("G1");
+  expect((await hosted.readRow(root.id))?.grant_id).toBe("G1");
   await hosted.register(second, root, "child");
-  expect((await hosted.readRow("id" in root ? root.id : ""))?.grant_id).toBe("G2");
+  expect((await hosted.readRow(root.id))?.grant_id).toBe("G2");
 });
 
 test("durable lease deadline expires once without a contender", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.register(principal, context("root"), "child");
-  await delivery.open(principal, context("root"));
+  const root = await mint(hosted, principal, "fe");
+  await hosted.register(principal, root, "child");
+  await delivery.open(principal, root);
   now += 30_001;
   await hosted.sweep(); await hosted.sweep();
   expect(delivery.activeLeaseCount).toBe(0);
@@ -986,47 +949,47 @@ async function paused<T>(point: string, start: () => Promise<T>, overlap: () => 
 }
 
 test("pending holds the reader gate while rebind waits; stale receipt cannot move the old cursor", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  const lease = await delivery.open(principal, context("root"));
+  const root = await mint(hosted, principal, "fe");
+  const lease = await delivery.open(principal, root);
   const sender = new AppSession(application, database.repo, principal.authed, "sender", { push: false });
   await sender.connect();
   await sender.send("you@example.com/fe", "old mailbox");
   let binding!: ReturnType<typeof hosted.bind>, finished = false;
-  const issued = await paused("hosted:pending:in-gate", () => delivery.pending(principal, context("root"), lease.capability), async () => {
-    binding = hosted.bind(principal, context("root"), { name: "be", create: true }).then(value => { finished = true; return value; });
+  const issued = await paused("hosted:pending:in-gate", () => delivery.pending(principal, root, lease.capability), async () => {
+    binding = hosted.bind(principal, root, { name: "be", create: true }).then(value => { finished = true; return value; });
     await Promise.resolve(); await Promise.resolve();
     expect(finished).toBe(false);
     expect([...(await application.holdsByOwner(database.repo.read)).values()].flat().map(a => a.slice(a.lastIndexOf("/") + 1))).toEqual(["fe"]);
   });
   await binding;
   expect(issued).toHaveLength(1);
-  await expect(delivery.receipt(principal, context("root"), lease.capability, issued.map(item => item.id))).rejects.toHaveProperty("code", "not_found");
+  await expect(delivery.receipt(principal, root, lease.capability, issued.map(item => item.id))).rejects.toHaveProperty("code", "not_found");
   expect(await database.repo.cursors.directFor(database.repo.read, "you@example.com/fe")).toBe(0);
-  await expect(delivery.renew(principal, context("root"), lease.capability)).rejects.toHaveProperty("code", "not_found");
-  await expect(delivery.release(principal, context("root"), lease.capability)).rejects.toHaveProperty("code", "not_found");
+  await expect(delivery.renew(principal, root, lease.capability)).rejects.toHaveProperty("code", "not_found");
+  await expect(delivery.release(principal, root, lease.capability)).rejects.toHaveProperty("code", "not_found");
 });
 
 // #1473: a lease that pulled an item before its root unbound the item's name can neither pull again nor receipt it, so
 // a stale lease never credits or repushes a name it lost; the item stays undelivered for whoever holds the name next.
 test("after an unbind, the old lease's pull and its receipt of the pulled item are both refused; the cursor stays (#1473)", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  const lease = await delivery.open(principal, context("root"));
+  const root = await mint(hosted, principal, "fe");
+  await hosted.bind(principal, root, { name: "be", create: true });
+  const lease = await delivery.open(principal, root);
   const sender = new AppSession(application, database.repo, principal.authed, "sender", { push: false });
   await sender.connect();
   await sender.send("you@example.com/fe", "to fe");
-  const issued = await delivery.pending(principal, context("root"), lease.capability);
+  const issued = await delivery.pending(principal, root, lease.capability);
   expect(issued).toHaveLength(1);
-  await hosted.unbind(principal, context("root"), { name: "fe" });
-  await expect(delivery.pending(principal, context("root"), lease.capability)).rejects.toHaveProperty("code", "not_found");
-  await expect(delivery.receipt(principal, context("root"), lease.capability, issued.map(item => item.id))).rejects.toHaveProperty("code", "not_found");
+  await hosted.unbind(principal, root, { name: "fe" });
+  await expect(delivery.pending(principal, root, lease.capability)).rejects.toHaveProperty("code", "not_found");
+  await expect(delivery.receipt(principal, root, lease.capability, issued.map(item => item.id))).rejects.toHaveProperty("code", "not_found");
   expect(await database.repo.cursors.directFor(database.repo.read, "you@example.com/fe")).toBe(0);
 });
 
 test("tool reader gate excludes rebind and revoke during its pause prevents the write", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
+  const root = await mint(hosted, principal, "fe");
   let wrote = false;
-  const operation = paused("hosted:tool:in-gate", () => hosted.run(principal, context("root"), "dm_send", () => { wrote = true; }), async () => { authorized = false; });
+  const operation = paused("hosted:tool:in-gate", () => hosted.run(principal, root, "dm_send", () => { wrote = true; }), async () => { authorized = false; });
   await expect(operation).rejects.toHaveProperty("code", "unauthenticated");
   expect(wrote).toBe(false);
 });
@@ -1036,14 +999,14 @@ test("tool reader gate excludes rebind and revoke during its pause prevents the 
 // the call rejects RequestAbortedError before the holder releases, the tool never ran and wrote no `hosted.write` row,
 // and the end-of-call touch, which the aborted request queues after, still commits.
 test("an aborted tool call's queued body is skipped; its end-of-call touch still runs (#1535)", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  const id = (context("root") as { id: string }).id;
+  const root = await mint(hosted, principal, "fe");
+  const id = root.id;
   const q = queueFor(database.db);
   const writes = () => (database.db.query("SELECT count(*) AS n FROM access_log WHERE action = 'hosted.write'").get() as { n: number }).n;
   const before = writes();
   const ac = new AbortController();
   let wrote = false, release!: () => void, holder!: Promise<void>, rejectedWhileHeld = false;
-  const call = paused("hosted:tool:in-gate", () => hosted.run(principal, context("root"), "dm_send", () => { wrote = true; }, undefined, undefined, ac.signal), async () => {
+  const call = paused("hosted:tool:in-gate", () => hosted.run(principal, root, "dm_send", () => { wrote = true; }, undefined, undefined, ac.signal), async () => {
     holder = q.run(() => new Promise<void>(r => { release = r; }));
     // Past the touch window, so the end-of-call touch writes.
     now += 10_000;
@@ -1064,24 +1027,24 @@ test("an aborted tool call's queued body is skipped; its end-of-call touch still
   await until(async () => (await database.repo.hosted.get(database.repo.read, id))?.last_seen_at === now, 5000, "the end-of-call touch to commit");
 });
 
-// The gate's own body, behind a held queue: skipped, so a new session's row is never created.
-test("an aborted request's queued gate body is skipped and creates no row (#1535)", async () => {
+// A minting bind's body, behind a held queue: skipped, so a new session's row is never created.
+test("an aborted minting bind's queued body is skipped and creates no row (#1535)", async () => {
   const q = queueFor(database.db);
   let release!: () => void;
   const holder = q.run(() => new Promise<void>(r => { release = r; }));
   const rows = hostedRowCount(database.db);
   const ac = new AbortController();
-  const call = hosted.run(principal, context("fresh"), "whoami", () => "ok", undefined, undefined, ac.signal);
+  const call = hosted.bind(principal, UNBOUND, { name: "fresh", create: true }, undefined, ac.signal);
   const failed = call.catch(e => e);
-  await until(() => q.waitingAt("gate") === 1, 5000, "the gate body to queue behind the holder");
+  await until(() => q.waitingAt("owning") === 1, 5000, "the minting body to queue behind the holder");
   ac.abort();
   expect(await failed).toBeInstanceOf(RequestAbortedError);
   release();
   await holder;
   await database.repo.write(() => {});
   expect(hostedRowCount(database.db)).toBe(rows);
-  // Without a signal the same call creates its row.
-  await hosted.run(principal, context("fresh"), "whoami", () => "ok");
+  // Without a signal the same bind creates its row.
+  await mint(hosted, principal, "fresh");
   expect(hostedRowCount(database.db)).toBe(rows + 1);
 });
 
@@ -1089,13 +1052,13 @@ test("an aborted request's queued gate body is skipped and creates no row (#1535
 // behind a holder and aborted: each rejects RequestAbortedError and leaves the holds as they were. Mutation: owning's
 // write without its signal (the bind holds, the unbind releases).
 for (const op of ["bind", "unbind"] as const) test(`an aborted ${op}'s queued body is skipped and leaves the holds as they were (#1535)`, async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
+  const root = await mint(hosted, principal, "fe");
   const q = queueFor(database.db);
   const ac = new AbortController();
   let release!: () => void, holder!: Promise<void>;
   const start = () => op === "bind"
-    ? hosted.bind(principal, context("root"), { name: "skipme", create: true }, undefined, ac.signal)
-    : hosted.unbind(principal, context("root"), { name: "fe" }, undefined, ac.signal);
+    ? hosted.bind(principal, root, { name: "skipme", create: true }, undefined, ac.signal)
+    : hosted.unbind(principal, root, { name: "fe" }, undefined, ac.signal);
   const call = paused("hosted:owning:before-txn", start, async () => {
     holder = q.run(() => new Promise<void>(r => { release = r; }));
     void until(() => q.waitingAt("owning") === 1, 5000, `the ${op} body to queue behind the holder`).then(() => ac.abort());
@@ -1113,8 +1076,8 @@ for (const op of ["bind", "unbind"] as const) test(`an aborted ${op}'s queued bo
 // RequestAbortedError, without falling back to the full gate, and the tool never runs. Mutation: withPrior's write
 // without its signal (the touch runs and the tool after it).
 test("an aborted call's queued prior touch is skipped, with no fallback to the gate (#1535)", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  const verdict = (await hosted.snapshot(principal, context("root"), false)).verdict;
+  const root = await mint(hosted, principal, "fe");
+  const verdict = (await hosted.snapshot(principal, root, false)).verdict;
   expect(verdict).toBeDefined();
   now += 10_000;
   const q = queueFor(database.db);
@@ -1122,7 +1085,7 @@ test("an aborted call's queued prior touch is skipped, with no fallback to the g
   const holder = q.run(() => new Promise<void>(r => { release = r; }));
   const ac = new AbortController();
   let ran = false;
-  const call = hosted.run(principal, context("root"), "whoami", () => { ran = true; }, undefined, verdict, ac.signal).then(() => undefined, (e: unknown) => e);
+  const call = hosted.run(principal, root, "whoami", () => { ran = true; }, undefined, verdict, ac.signal).then(() => undefined, (e: unknown) => e);
   try {
     await until(() => q.waitingAt("prior") === 1, 5000, "the prior touch to queue behind the holder");
     ac.abort();
@@ -1135,84 +1098,65 @@ test("an aborted call's queued prior touch is skipped, with no fallback to the g
 });
 
 test("bind publishes its new hold before the after-commit pause and the first hold's mail still reaches the root", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
+  const root = await mint(hosted, principal, "fe");
   const sender = new AppSession(application, database.repo, principal.authed, "sender", { push: false });
   await sender.connect();
-  await paused("hosted:bind:after-commit", () => hosted.bind(principal, context("root"), { name: "be", create: true }), async () => {
+  await paused("hosted:bind:after-commit", () => hosted.bind(principal, root, { name: "be", create: true }), async () => {
     await sender.send("you@example.com/fe", "not for be");
     expect(await application.aliasHolderId(application.repo.read, "you@example.com/fe")).not.toBeNull();
     expect(await application.aliasHolderId(application.repo.read, "you@example.com/be")).toBe(await application.aliasHolderId(application.repo.read, "you@example.com/fe"));
   });
-  const lease = await delivery.open(principal, context("root"));
-  expect(await delivery.pending(principal, context("root"), lease.capability)).toHaveLength(1);
+  const lease = await delivery.open(principal, root);
+  expect(await delivery.pending(principal, root, lease.capability)).toHaveLength(1);
 });
 
 test("a hosted contender releases a never-leased hosted owner only after the idle window", async () => {
   // Rehomed from a WSS contender (#282): hello's idle-window release was removed with the socket; hosted.bind keeps it between two hosted roots.
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await expect(hosted.bind(principal, context("contender"), { name: "fe" })).rejects.toHaveProperty("code", "alias_held");
+  const root = await mint(hosted, principal, "fe");
+  await expect(hosted.bind(principal, UNBOUND, { name: "fe" })).rejects.toHaveProperty("code", "alias_held");
   now += 900_001;
-  await hosted.bind(principal, context("contender"), { name: "fe" });
-  expect((await database.repo.hosted.all(database.repo.read)).map(row => row.session_id)).toEqual([(context("contender") as { id: string }).id]);
+  const contender = await mint(hosted, principal, "fe", { create: false });
+  expect((await database.repo.hosted.all(database.repo.read)).map(row => row.session_id)).toEqual([contender.id]);
 });
 
 test("a hosted root holds several names: bind adds, unbind releases one and promotes the oldest, the last leaves it owning but unbound (#451)", async () => {
   const at = (name: string) => `you@example.com/${name}`;
-  for (const name of ["fe", "be", "ce"]) await hosted.bind(principal, context("root"), { name, create: true });
-  const first = await hosted.whoami(principal, context("root"));
+  const root = await mint(hosted, principal, "fe");
+  for (const name of ["be", "ce"]) await hosted.bind(principal, root, { name, create: true });
+  const first = await hosted.whoami(principal, root);
   expect(first).toMatchObject({ held: [at("fe"), at("be"), at("ce")], primary: at("fe") });
   // A repeated bind of a held name adds nothing and doesn't bump the generation.
-  expect(await hosted.bind(principal, context("root"), { name: "be" })).toMatchObject({ content: [{ text: 'already bound to "be"' }] });
-  const rootId = (context("root") as { id: string }).id, gen = (await database.repo.hosted.get(database.repo.read, rootId))!.bind_gen;
-  await hosted.bind(principal, context("root"), { name: "be", where: "laptop" });
-  expect(await database.repo.hosted.get(database.repo.read, rootId)).toMatchObject({ place: "laptop", bind_gen: gen });
-  const released = await hosted.unbind(principal, context("root"), { name: "fe" });
+  expect(await hosted.bind(principal, root, { name: "be" })).toMatchObject({ content: [{ text: 'already bound to "be"' }] });
+  const gen = (await database.repo.hosted.get(database.repo.read, root.id))!.bind_gen;
+  await hosted.bind(principal, root, { name: "be", where: "laptop" });
+  expect(await database.repo.hosted.get(database.repo.read, root.id)).toMatchObject({ place: "laptop", bind_gen: gen });
+  const released = await hosted.unbind(principal, root, { name: "fe" });
   expect(released.content[0]!.text).toContain('Released "fe"');
   expect(released.content[0]!.text).toContain('You now send as "be"');
-  expect(await hosted.whoami(principal, context("root"))).toMatchObject({ held: [at("be"), at("ce")], primary: at("be"), ownership: first.ownership });
-  expect(await hosted.unbind(principal, context("root"), { name: "fe" })).toMatchObject({ content: [{ text: 'not holding "fe"' }] });
-  await hosted.unbind(principal, context("root"), { name: "be" });
-  await hosted.unbind(principal, context("root"), { name: "ce" });
+  expect(await hosted.whoami(principal, root)).toMatchObject({ held: [at("be"), at("ce")], primary: at("be"), ownership: first.ownership });
+  expect(await hosted.unbind(principal, root, { name: "fe" })).toMatchObject({ content: [{ text: 'not holding "fe"' }] });
+  await hosted.unbind(principal, root, { name: "be" });
+  await hosted.unbind(principal, root, { name: "ce" });
   expect((await application.holdsByOwner(database.repo.read)).size).toBe(0);
-  const unbound = await hosted.whoami(principal, context("root"));
+  const unbound = await hosted.whoami(principal, root);
   expect(unbound).toMatchObject({ held: [], ownership: first.ownership });
-  await expect(hosted.run(principal, context("root"), "dm_send", () => true)).rejects.toHaveProperty("code", "unbound");
+  await expect(hosted.run(principal, root, "dm_send", () => true)).rejects.toHaveProperty("code", "unbound");
   // The released names' mail still queues for their next holder.
   expect(await database.repo.aliases.find(database.repo.read, at("fe"))).toBeDefined();
 });
 
 const at = (name: string) => `you@example.com/${name}`;
 test("ending a hosted root releases every hold in one transaction and audits each release (#451)", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
+  const root = await mint(hosted, principal, "fe");
+  await hosted.bind(principal, root, { name: "be", create: true });
   expect((await application.holdsByOwner(database.repo.read)).size).toBe(1);
-  await hosted.end(principal, context("root"));
+  await hosted.end(principal, root);
   expect((await application.holdsByOwner(database.repo.read)).size).toBe(0);
   expect(hostedRowCount(database.db)).toBe(0);
   expect(database.db.query("SELECT count(*) AS n FROM alias_holds").get()).toEqual({ n: 0 });
   // Another session can take either name at once.
-  await hosted.bind(principal, context("other"), { name: "be", create: false });
-  expect(await hosted.whoami(principal, context("other"))).toMatchObject({ primary: at("be") });
-});
-
-test("a generic-key poll root's writes_as is recorded, makes it tools-only, and a different later declaration is refused (#451)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const meta = (as: string) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: "poll-root", [GRAYBOARD_WRITES_AS_META]: as });
-  await seed(database.repo, tx => application.hostedWritesAs(tx, generic.authed, "id:probe", "fe", true));
-  const first = await hosted.whoami(generic, meta("fe"));
-  expect(first).toMatchObject({ held: [], writes_as: "you@example.com/fe" });
-  expect((await database.repo.hosted.all(database.repo.read)).map(r => r.writes_as)).toEqual(["you@example.com/fe"]);
-  await expect(hosted.whoami(generic, meta("be"))).rejects.toHaveProperty("code", "id_collision");
-  // A plain principal's declaration is never read.
-  expect(sessionContext(principal, { [OPENCODE_SESSION_META]: "root", [GRAYBOARD_WRITES_AS_META]: "fe" })).not.toHaveProperty("writesAs");
-});
-
-test("a refused writes_as declaration through the hosted gate keeps its refused row after the transaction rolls back (#452)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = sessionContext(generic, { [GRAYBOARD_SESSION_META]: "poll-human", [GRAYBOARD_WRITES_AS_META]: "human" });
-  await expect(hosted.whoami(generic, ctx)).rejects.toHaveProperty("code", "forbidden");
-  expect(hostedRowCount(database.db)).toBe(0);
-  expect(database.db.query("SELECT event FROM binding_events WHERE event = 'refused' AND detail LIKE '%human%'").all()).toHaveLength(1);
+  const other = await mint(hosted, principal, "be", { create: false });
+  expect(await hosted.whoami(principal, other)).toMatchObject({ primary: at("be") });
 });
 
 test("a rate-limited hosted bind keeps its bind.rate_limited row after the transaction rolls back, and the streak's end is written once (#467)", async () => {
@@ -1220,24 +1164,28 @@ test("a rate-limited hosted bind keeps its bind.rate_limited row after the trans
   const service = createHostedSessions(limited, { now: () => now, isAuthorized: () => true }); await service.ready;
   const rows = (action: string) => (database.db.query("SELECT count(*) AS n FROM access_log WHERE action = ?").get(action) as { n: number }).n;
   try {
-    await service.bind(principal, context("root"), { name: "fe", create: true });
-    await expect(service.bind(principal, context("root"), { name: "be", create: true })).rejects.toHaveProperty("code", "rate_limited");
+    const root = await mint(service, principal, "fe");
+    await expect(service.bind(principal, root, { name: "be", create: true })).rejects.toHaveProperty("code", "rate_limited");
     expect(rows("bind.rate_limited")).toBe(1);
     // The bucket refills; the bind that ends the streak commits, so its row is written there and not again.
     now += 200_000;
-    await service.bind(principal, context("other"), { name: "ops", create: true });
+    await mint(service, principal, "ops");
     expect(rows("bind.rate_limit_ended")).toBe(1);
     expect(service.refusalRowsLost).toBe(0);
   } finally { await service.close(); await limited.stopExpiry(); }
 });
 
 test("a refusal row whose write after the rollback fails is counted, and the refusal is still what the caller sees (#467)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = sessionContext(generic, { [GRAYBOARD_SESSION_META]: "poll-human", [GRAYBOARD_WRITES_AS_META]: "human" });
-  const write = spyOn(application, "hostedRefused").mockImplementation(() => { throw new Error("disk full"); });
+  const root = await mint(hosted, principal, "fe");
+  const log = database.repo.bindings.log.bind(database.repo.bindings);
+  const write = spyOn(database.repo.bindings, "log").mockImplementation(((h: Parameters<typeof log>[0], ...rest: unknown[]) => {
+    if (rest[2] === "refused") throw new Error("disk full");
+    return (log as (...a: unknown[]) => Promise<void>)(h, ...rest);
+  }) as never);
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
-    await expect(hosted.whoami(generic, ctx)).rejects.toHaveProperty("code", "forbidden");
+    // The reserved name, a policy refusal whose binding row is written after the rollback.
+    await expect(hosted.bind(principal, root, { name: "human", create: true })).rejects.toHaveProperty("code", "forbidden");
     expect(hosted.refusalRowsLost).toBe(1);
     expect(quiet.mock.calls.some(([line]) => String(line).includes('"operation":"hosted.refusal_row"'))).toBe(true);
   } finally { write.mockRestore(); quiet.mockRestore(); }
@@ -1261,7 +1209,7 @@ test("refusal rows whose queued write fails as a whole are all counted lost, onc
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
     // The reserved name, a policy refusal: its binding row and its decision row, two rows in one flush.
-    await expect(hosted.bind(principal, context("root"), { name: "human", create: true })).rejects.toHaveProperty("code", "forbidden");
+    await expect(hosted.bind(principal, UNBOUND, { name: "human", create: true })).rejects.toHaveProperty("code", "forbidden");
     expect(rows).toBe(2);
     expect(hosted.refusalRowsLost).toBe(2);
     expect(database.db.query("SELECT event FROM binding_events WHERE event = 'refused'").all()).toHaveLength(0);
@@ -1270,38 +1218,22 @@ test("refusal rows whose queued write fails as a whole are all counted lost, onc
   } finally { writes.mockRestore(); quiet.mockRestore(); }
 });
 
-test("ending a tools-only hosted root frees its alias for other users and restores writes_as when the same ID starts again (#451)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const meta = sessionContext(generic, { [GRAYBOARD_SESSION_META]: "poll-root", [GRAYBOARD_WRITES_AS_META]: "fe" });
-  const id = (meta as { id: string }).id;
-  await hosted.whoami(generic, meta);
-  const used = () => database.db.prepare("SELECT writes_as FROM ids WHERE id = ?").get(id);
-  expect(used()).toEqual({ writes_as: "you@example.com/fe" });
-  expect(aliasUser(database.db, "you@example.com/fe")).toBe(id);
-  await hosted.end(generic, meta);
-  expect(used()).toEqual({ writes_as: null });
-  expect(aliasUser(database.db, "you@example.com/fe")).toBeNull();
-  await hosted.whoami(generic, meta);
-  expect(used()).toEqual({ writes_as: "you@example.com/fe" });
-  expect(aliasUser(database.db, "you@example.com/fe")).toBe(id);
-});
-
 // #807 P3 B1b: mcp.ts bindingLive judges whether a root holds a name from its stamp, read with its generation, so
 // every change to a hosted root's holds must move bind_gen (or end the row). Bind and unbind here; the revoke and the
 // contender's end are pinned by the tests below and above ("revoking one hosted hold", "a hosted contender").
 test("#807 P3 B1b: each hosted bind or unbind that changes a root's holds moves its generation; a no-op bind doesn't", async () => {
-  const gen = async () => (await database.repo.hosted.get(database.repo.read, (context("root") as { id: string }).id))!.bind_gen;
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
+  const root = await mint(hosted, principal, "fe");
+  const gen = async () => (await database.repo.hosted.get(database.repo.read, root.id))!.bind_gen;
   const g0 = await gen();
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
+  await hosted.bind(principal, root, { name: "be", create: true });
   const g1 = await gen();
   expect(g1).toBeGreaterThan(g0);
-  await hosted.bind(principal, context("root"), { name: "be" });
+  await hosted.bind(principal, root, { name: "be" });
   expect(await gen()).toBe(g1);
-  await hosted.unbind(principal, context("root"), { name: "be" });
+  await hosted.unbind(principal, root, { name: "be" });
   const g2 = await gen();
   expect(g2).toBeGreaterThan(g1);
-  await hosted.unbind(principal, context("root"), { name: "fe" });
+  await hosted.unbind(principal, root, { name: "fe" });
   expect(await gen()).toBeGreaterThan(g2);
 });
 
@@ -1311,19 +1243,19 @@ test("revoking one hosted hold releases only it, bumps the generation and closes
     await database.repo.teams.addMember(tx, t.id, principal.authed.user_id, NO_MEMBER_AUTHORITY);
     return t;
   });
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("root"), { name: "ops/lead", create: true });
-  const lease = await delivery.open(principal, context("root"));
-  const before = (await database.repo.hosted.get(database.repo.read, (context("root") as { id: string }).id))!;
+  const root = await mint(hosted, principal, "fe");
+  await hosted.bind(principal, root, { name: "ops/lead", create: true });
+  const lease = await delivery.open(principal, root);
+  const before = (await database.repo.hosted.get(database.repo.read, root.id))!;
   await seed(database.repo, (tx) => database.repo.teams.removeMember(tx, team.id, principal.authed.user_id, NO_MEMBER_AUTHORITY));
   await application.accessChanged(database.repo.read, principal.authed.user_email, "admin@example.com");
   const after = (await database.repo.hosted.get(database.repo.read, before.session_id))!;
   expect(after.bind_gen).toBeGreaterThan(before.bind_gen);
   expect(after.ownership_id).toBe(before.ownership_id);
   expect(delivery.activeLeaseCount).toBe(0); // closed by the revocation itself, before any hosted request could notice
-  expect(await hosted.whoami(principal, context("root"))).toMatchObject({ held: ["you@example.com/fe"], primary: "you@example.com/fe", ownership: before.ownership_id });
+  expect(await hosted.whoami(principal, root)).toMatchObject({ held: ["you@example.com/fe"], primary: "you@example.com/fe", ownership: before.ownership_id });
   expect(database.db.query("SELECT count(*) AS n FROM access_log WHERE action = 'alias.revoked'").get()).toEqual({ n: 1 });
-  await expect(delivery.receipt(principal, context("root"), lease.capability, [])).rejects.toHaveProperty("code", "not_found");
+  await expect(delivery.receipt(principal, root, lease.capability, [])).rejects.toHaveProperty("code", "not_found");
 });
 
 test("an alias revoke issued while another body holds the write queue waits behind it, then revokes and closes the lease (#807 P1b-4b)", async () => {
@@ -1332,9 +1264,9 @@ test("an alias revoke issued while another body holds the write queue waits behi
     await database.repo.teams.addMember(tx, t.id, principal.authed.user_id, NO_MEMBER_AUTHORITY);
     return t;
   });
-  await hosted.bind(principal, context("root"), { name: "ops/lead", create: true });
-  await delivery.open(principal, context("root"));
-  const before = (await database.repo.hosted.get(database.repo.read, (context("root") as { id: string }).id))!;
+  const root = await mint(hosted, principal, "ops/lead");
+  await delivery.open(principal, root);
+  const before = (await database.repo.hosted.get(database.repo.read, root.id))!;
   await seed(database.repo, (tx) => database.repo.teams.removeMember(tx, team.id, principal.authed.user_id, NO_MEMBER_AUTHORITY));
   let release!: () => void;
   const holder = queueFor(database.db).run(() => new Promise<void>(r => { release = r; }));
@@ -1355,9 +1287,9 @@ test("one alias revoke that throws rolls back alone, audited alias.revoke_failed
     await database.repo.teams.addMember(tx, t.id, principal.authed.user_id, NO_MEMBER_AUTHORITY);
     return t;
   });
-  await hosted.bind(principal, context("root"), { name: "ops/lead", create: true });
-  await hosted.bind(principal, context("other"), { name: "ops/dev", create: true });
-  const ids = ["root", "other"].map(r => (context(r) as { id: string }).id);
+  const root = await mint(hosted, principal, "ops/lead");
+  const other = await mint(hosted, principal, "ops/dev");
+  const ids = [root.id, other.id];
   const before = await Promise.all(ids.map(async id => (await database.repo.hosted.get(database.repo.read, id))!.bind_gen));
   await seed(database.repo, (tx) => database.repo.teams.removeMember(tx, team.id, principal.authed.user_id, NO_MEMBER_AUTHORITY));
   const lose = database.repo.hosted.lose.bind(database.repo.hosted);
@@ -1376,39 +1308,12 @@ test("one alias revoke that throws rolls back alone, audited alias.revoke_failed
   expect(aliasUser(database.db, failedTarget)).toBe(ids[bumped.indexOf(false)]!);
 });
 
-test("a revoked tools-only hosted root's ownership ends, audited once: a later recheck finds nothing to revoke again (#454)", async () => {
-  const team = await seed(database.repo, async (tx) => {
-    const t = await database.repo.teams.create(tx, "ops", principal.authed.user_id);
-    await database.repo.teams.addMember(tx, t.id, principal.authed.user_id, NO_MEMBER_AUTHORITY);
-    return t;
-  });
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const meta = sessionContext(generic, { [GRAYBOARD_SESSION_META]: "poll-root", [GRAYBOARD_WRITES_AS_META]: "ops/lead" });
-  const id = (meta as { id: string }).id;
-  await seed(database.repo, tx => application.hostedWritesAs(tx, generic.authed, "id:probe", "ops/lead", true));
-  expect(await hosted.whoami(generic, meta)).toMatchObject({ held: [], writes_as: "ops/lead" });
-  const before = (await database.repo.hosted.get(database.repo.read, id))!;
-  const audits = () => database.db.query("SELECT actor, target, detail FROM access_log WHERE action = 'alias.revoked'").all().map((r: any) => ({ ...r, detail: JSON.parse(r.detail) }));
-  await seed(database.repo, (tx) => database.repo.teams.removeMember(tx, team.id, principal.authed.user_id, NO_MEMBER_AUTHORITY));
-  await application.accessChanged(database.repo.read, principal.authed.user_email, "admin@example.com");
-  const revoked = [{ actor: "admin@example.com", target: "ops/lead", detail: { session: id, principal: "you@example.com", writes_as: true, reason: expect.any(String) } }];
-  expect(audits()).toEqual(revoked);
-  expect(await database.repo.hosted.get(database.repo.read, id)).toBeUndefined();
-  expect(database.db.query("SELECT ended_at, end_reason FROM hosted_ownerships WHERE id = ?").get(before.ownership_id)).toMatchObject({ end_reason: "revoked" });
-  expect(database.db.query("SELECT writes_as FROM ids WHERE id = ?").get(id)).toEqual({ writes_as: null });
-  expect(aliasUser(database.db, "ops/lead")).toBeNull();
-  // Both rechecks, the principal's and the server's sweep, find the use gone.
-  await application.accessChanged(database.repo.read, principal.authed.user_email, "admin@example.com");
-  await application.revalidate();
-  expect(audits()).toEqual(revoked);
-});
-
 test("a hosted root holding two names sends as either with as:, its ID too, and is refused any other address (#454)", async () => {
-  await hosted.bind(principal, context("root"), { name: "fe", create: true });
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.bind(principal, context("peer"), { name: "peer", create: true });
-  const id = (context("root") as { id: string }).id;
-  const send = (as: string | undefined, body: string) => hosted.run(principal, context("root"), "dm_send", (s, tx) => application.send(tx, s, "peer", body, as === undefined ? {} : { as }));
+  const root = await mint(hosted, principal, "fe");
+  await hosted.bind(principal, root, { name: "be", create: true });
+  const peer = await mint(hosted, principal, "peer");
+  const id = root.id;
+  const send = (as: string | undefined, body: string) => hosted.run(principal, root, "dm_send", (s, tx) => application.send(tx, s, "peer", body, as === undefined ? {} : { as }));
   await send(undefined, "primary");
   await send("be", "second");
   await send("you@example.com/fe", "full");
@@ -1432,93 +1337,79 @@ test("a root whose last hold is revoked or unbound has no lease, so the sweep le
     await database.repo.teams.addMember(tx, t.id, principal.authed.user_id, NO_MEMBER_AUTHORITY);
     return t;
   });
-  const id = (raw: string) => (context(raw) as { id: string }).id;
-  await hosted.bind(principal, context("revoked"), { name: "ops/lead", create: true });
-  await delivery.open(principal, context("revoked"));
-  await hosted.bind(principal, context("unbound"), { name: "fe", create: true });
-  await delivery.open(principal, context("unbound"));
-  await hosted.unbind(principal, context("unbound"), { name: "fe" });
+  const revoked = await mint(hosted, principal, "ops/lead");
+  await delivery.open(principal, revoked);
+  const unbound = await mint(hosted, principal, "fe");
+  await delivery.open(principal, unbound);
+  await hosted.unbind(principal, unbound, { name: "fe" });
   await seed(database.repo, (tx) => database.repo.teams.removeMember(tx, team.id, principal.authed.user_id, NO_MEMBER_AUTHORITY));
   await application.accessChanged(database.repo.read, principal.authed.user_email, "admin@example.com");
   expect(delivery.activeLeaseCount).toBe(0);
-  for (const raw of ["revoked", "unbound"]) expect(await database.repo.hosted.get(database.repo.read, id(raw))).toMatchObject({ lease_deadline: null });
+  for (const c of [revoked, unbound]) expect(await rowOf(c)).toMatchObject({ lease_deadline: null });
   now += 300_000; // past any lease, short of the idle window
   await hosted.sweep();
-  for (const raw of ["revoked", "unbound"]) expect(await database.repo.hosted.get(database.repo.read, id(raw))).toBeDefined();
+  for (const c of [revoked, unbound]) expect(await rowOf(c)).toBeDefined();
 });
 
-test("a request's model and effort are the session's latest: registered, updated on a change, never cleared by absence, restated by a new ownership, audited (#364)", async () => {
+test("a request's model and effort are the session's latest: registered at its bind, updated on a change, never cleared by absence, audited (#364)", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = (extra: Record<string, unknown> = {}) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: "facts-root", ...extra });
-  const id = (ctx() as { id: string }).id;
-  const facts = () => database.db.prepare("SELECT model, effort FROM ids WHERE id = ?").get(id);
+  const root = await mint(hosted, generic, "facts", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: "claude-opus-5-5", [GRAYBOARD_EFFORT_META]: "high" }));
+  const facts = (id = root.id) => database.db.prepare("SELECT model, effort FROM ids WHERE id = ?").get(id);
   const changes = () => database.db.query<{ detail: string }, []>("SELECT detail FROM access_log WHERE action = 'id.facts_changed'").all().map(r => JSON.parse(r.detail));
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_MODEL_META]: "claude-opus-5-5", [GRAYBOARD_EFFORT_META]: "high" }));
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: "high" });
   // No facts, or one of them: the other keeps its value.
-  await hosted.whoami(generic, ctx());
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_MODEL_META]: "claude-sonnet-5-5" }));
+  await hosted.whoami(generic, root);
+  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_MODEL_META]: "claude-sonnet-5-5" }));
   expect(facts()).toEqual({ model: "claude-sonnet-5-5", effort: "high" });
   // An unchanged value writes nothing to audit; a change records before and after.
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_MODEL_META]: "claude-sonnet-5-5" }));
+  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_MODEL_META]: "claude-sonnet-5-5" }));
   expect(changes()).toMatchObject([
     { before: { model: "claude-opus-5-5", effort: "high" }, after: { model: "claude-sonnet-5-5", effort: "high" }, why: "request" },
   ]);
-  // A new ownership of the same ID reports its own: the last one's model is stale. Audited like a request's change.
-  await hosted.end(generic, ctx());
-  await hosted.whoami(generic, ctx());
-  expect(facts()).toEqual({ model: null, effort: null });
-  await hosted.end(generic, ctx());
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_MODEL_META]: "claude-haiku-5-5" }));
-  expect(facts()).toEqual({ model: "claude-haiku-5-5", effort: null });
-  expect(changes().slice(1)).toEqual([
-    { before: { model: "claude-sonnet-5-5", effort: "high" }, after: { model: null, effort: null }, why: "ownership" },
-    { before: { model: null, effort: null }, after: { model: "claude-haiku-5-5", effort: null }, why: "ownership" },
-  ]);
+  // A new session reports its own: an ID never recurs (#1690 §2), so the last one's facts are never its.
+  await hosted.end(generic, root);
+  const next = await mint(hosted, generic, "facts");
+  expect(facts(next.id)).toEqual({ model: null, effort: null });
+  expect(changes()).toHaveLength(1);
 });
 
-test("an empty model or effort clears the stored one, audited once; an absent key keeps it; a first request or a new ownership with one stores none (#558)", async () => {
+test("an empty model or effort clears the stored one, audited once; an absent key keeps it; a bind with one stores none (#558)", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = (extra: Record<string, unknown> = {}) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: "facts-clear", ...extra });
-  const id = (ctx() as { id: string }).id;
-  const facts = () => database.db.prepare("SELECT model, effort FROM ids WHERE id = ?").get(id);
-  const audit = (action: string) => database.db.query<{ detail: string }, [string, string]>("SELECT detail FROM access_log WHERE action = ? AND target = ?").all(action, id).map(r => JSON.parse(r.detail));
-  // A first request's empty effort registers none, with no change row.
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_MODEL_META]: "claude-opus-5-5", [GRAYBOARD_EFFORT_META]: "" }));
+  // A minting bind's empty effort registers none, with no change row.
+  const root = await mint(hosted, generic, "facts-clear", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: "claude-opus-5-5", [GRAYBOARD_EFFORT_META]: "" }));
+  const facts = (id = root.id) => database.db.prepare("SELECT model, effort FROM ids WHERE id = ?").get(id);
+  const audit = (action: string) => database.db.query<{ detail: string }, [string, string]>("SELECT detail FROM access_log WHERE action = ? AND target = ?").all(action, root.id).map(r => JSON.parse(r.detail));
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: null });
   expect(audit("id.registered")).toEqual([{ harness: expect.any(String), model: "claude-opus-5-5" }]);
   expect(audit("id.facts_changed")).toEqual([]);
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_EFFORT_META]: "high" }));
+  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_EFFORT_META]: "high" }));
   // Absent keeps it; empty clears it, once.
-  await hosted.whoami(generic, ctx());
+  await hosted.whoami(generic, root);
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: "high" });
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_EFFORT_META]: "" }));
+  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_EFFORT_META]: "" }));
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: null });
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_EFFORT_META]: "" }));
+  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_EFFORT_META]: "" }));
   expect(audit("id.facts_changed")).toEqual([
     { before: { model: "claude-opus-5-5", effort: null }, after: { model: "claude-opus-5-5", effort: "high" }, why: "request" },
     { before: { model: "claude-opus-5-5", effort: "high" }, after: { model: "claude-opus-5-5", effort: null }, why: "request" },
   ]);
-  // A new ownership's first request with an empty model stores none.
-  await hosted.end(generic, ctx());
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_MODEL_META]: "", [GRAYBOARD_EFFORT_META]: "low" }));
-  expect(facts()).toEqual({ model: null, effort: "low" });
-  expect(audit("id.facts_changed").at(-1)).toEqual({ before: { model: "claude-opus-5-5", effort: null }, after: { model: null, effort: "low" }, why: "ownership" });
+  // A new session's bind with an empty model stores none.
+  await hosted.end(generic, root);
+  const next = await mint(hosted, generic, "facts-clear", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: "", [GRAYBOARD_EFFORT_META]: "low" }));
+  expect(facts(next.id)).toEqual({ model: null, effort: "low" });
   // A legacy replay never carries a clear.
   expect(withoutFacts({ [GRAYBOARD_SESSION_META]: "r", [GRAYBOARD_EFFORT_META]: "" })).toEqual({ [GRAYBOARD_SESSION_META]: "r" });
 });
 
 test("a model or effort that isn't a string is refused, an empty one is a clear, and format characters and length are cut when stored (#364)", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const meta = (extra: Record<string, unknown>) => ({ [GRAYBOARD_SESSION_META]: "facts-bad", ...extra });
-  expect(() => sessionContext(generic, meta({ [GRAYBOARD_MODEL_META]: 5 }))).toThrow(`_meta["${GRAYBOARD_MODEL_META}"] must be a string`);
+  expect(() => requestFacts(generic, { [GRAYBOARD_MODEL_META]: 5 })).toThrow(`_meta["${GRAYBOARD_MODEL_META}"] must be a string`);
   // An empty one is a clear (#558), kept so the server can tell it from an absent key.
-  expect(sessionContext(generic, meta({ [GRAYBOARD_MODEL_META]: "" }))).toMatchObject({ facts: { model: "" } });
+  expect(requestFacts(generic, { [GRAYBOARD_MODEL_META]: "" })).toMatchObject({ facts: { model: "" } });
   // Any client's facts are read, not only a generic key's.
-  expect(sessionContext(principal, { [OPENCODE_SESSION_META]: "root", [GRAYBOARD_EFFORT_META]: "low" })).toMatchObject({ facts: { effort: "low" } });
-  const ctx = sessionContext(generic, meta({ [GRAYBOARD_MODEL_META]: `a\u202eb\u2066c\u200e\u200b\n${"x".repeat(200)}` }));
-  await hosted.whoami(generic, ctx);
-  const stored = (database.db.prepare("SELECT model FROM ids WHERE id = ?").get((ctx as { id: string }).id) as { model: string }).model;
+  expect(requestFacts(principal, { [GRAYBOARD_EFFORT_META]: "low" })).toMatchObject({ facts: { effort: "low" } });
+  const root = await mint(hosted, generic, "facts-bad", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: `a\u202eb\u2066c\u200e\u200b\n${"x".repeat(200)}` }));
+  const stored = (database.db.prepare("SELECT model FROM ids WHERE id = ?").get(root.id) as { model: string }).model;
   expect(stored).toMatch(/^abc x+$/);
   expect(stored.length).toBe(64);
 });
@@ -1530,110 +1421,92 @@ test("cleanFact drops format characters before folding the line, and stores NFC,
   expect(cleanFact("\u200b")).toBeNull();
 });
 
-test("a root's suggested name is its first request's, offered first among its unbound candidates while free, refused when not a string, and no suggestion when not an identity name (#443)", async () => {
-  const ctx = (raw: string, suggested?: unknown) => sessionContext(principal, { [OPENCODE_SESSION_META]: raw, ...(suggested === undefined ? {} : { [GRAYBOARD_SUGGESTED_META]: suggested }) });
-  await hosted.bind(principal, ctx("other"), { name: "older", create: true });
-  await hosted.unbind(principal, ctx("other"), { name: "older" });
-  const first = await hosted.whoami(principal, ctx("root", "Grayboard-GB-Aux"));
-  expect(first.candidates).toEqual([{ name: "grayboard-gb-aux", queued: 0, claims: 0, where: null, fresh: true, create: true, suggested: true }, expect.objectContaining({ name: "older" })]);
-  expect(first.candidates![1]).not.toHaveProperty("create");
-  // Fixed for the root's life: a later request's suggestion, or none, changes nothing.
-  expect((await hosted.whoami(principal, ctx("root", "elsewhere"))).candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true });
-  expect((await hosted.whoami(principal, ctx("root"))).candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true });
-  expect(await database.repo.hosted.get(database.repo.read, (ctx("root") as { id: string }).id)).toMatchObject({ suggested: "grayboard-gb-aux" });
-  // After an unbind the instructions offer it again; while another session holds it, it isn't offered.
-  await hosted.bind(principal, ctx("root"), { name: "fe", create: true });
-  const released = await hosted.unbind(principal, ctx("root"), { name: "fe" });
+test("a root's suggested name is its bind's, offered first among its unbound candidates while free, refused when not a string, and no suggestion when not an identity name (#443)", async () => {
+  const suggesting = (suggested: unknown) => withFacts(principal, root, { [GRAYBOARD_SUGGESTED_META]: suggested });
+  const other = await mint(hosted, principal, "older");
+  await hosted.unbind(principal, other, { name: "older" });
+  const root = await mint(hosted, principal, "fe", {}, declaring(principal, { [GRAYBOARD_SUGGESTED_META]: "Grayboard-GB-Aux" }));
+  expect(await database.repo.hosted.get(database.repo.read, root.id)).toMatchObject({ suggested: "grayboard-gb-aux" });
+  // After an unbind the instructions offer it; while another session holds it, it isn't offered.
+  const released = await hosted.unbind(principal, root, { name: "fe" });
   expect(released.content[0]!.text).toContain("grayboard-gb-aux (this checkout's default: ");
-  await hosted.bind(principal, ctx("other"), { name: "grayboard-gb-aux", create: true });
-  expect((await hosted.whoami(principal, ctx("root"))).candidates?.map(c => c.name)).not.toContain("grayboard-gb-aux");
-  expect(() => ctx("root", 5)).toThrow(`_meta["${GRAYBOARD_SUGGESTED_META}"] must be a string`);
-  for (const bad of ["", "a/b", "human", "x".repeat(33)]) expect(ctx("root", bad)).not.toHaveProperty("suggested");
+  const first = await hosted.whoami(principal, root);
+  expect(first.candidates![0]).toEqual({ name: "grayboard-gb-aux", queued: 0, claims: 0, where: null, fresh: true, create: true, suggested: true });
+  expect(first.candidates!.find(c => c.name === "older")).not.toHaveProperty("create");
+  // Fixed for the root's life: a later request's suggestion, or none, changes nothing.
+  expect((await hosted.whoami(principal, suggesting("elsewhere"))).candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true });
+  expect((await hosted.whoami(principal, root)).candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true });
+  await mint(hosted, principal, "grayboard-gb-aux");
+  expect((await hosted.whoami(principal, root)).candidates?.map(c => c.name)).not.toContain("grayboard-gb-aux");
+  expect(() => suggesting(5)).toThrow(`_meta["${GRAYBOARD_SUGGESTED_META}"] must be a string`);
+  for (const bad of ["", "a/b", "human", "x".repeat(33)]) expect(suggesting(bad)).not.toHaveProperty("suggested");
   // The ownership's start audit records its suggestion (#522), so the trail says why a session was offered a name.
-  const id = (ctx("root") as { id: string }).id;
-  const started = () => database.db.query<{ detail: string }, [string]>("SELECT detail FROM access_log WHERE action = 'hosted.ownership_started' AND target = ? ORDER BY rowid").all(id).map(r => JSON.parse(r.detail) as { suggested?: string });
-  expect(started().map(d => d.suggested)).toEqual(["grayboard-gb-aux"]);
-  // A new ownership of the same source ID takes its own suggestion, and one with none records none.
-  await hosted.end(principal, ctx("root"));
-  await hosted.whoami(principal, ctx("root", "second"));
-  expect(await database.repo.hosted.get(database.repo.read, id)).toMatchObject({ suggested: "second" });
-  await hosted.end(principal, ctx("root"));
-  await hosted.whoami(principal, ctx("root"));
-  expect(await database.repo.hosted.get(database.repo.read, id)).toMatchObject({ suggested: null });
-  expect(started().map(d => d.suggested)).toEqual(["grayboard-gb-aux", "second", undefined]);
+  const started = (id: string) => database.db.query<{ detail: string }, [string]>("SELECT detail FROM access_log WHERE action = 'hosted.ownership_started' AND target = ? ORDER BY rowid").all(id).map(r => JSON.parse(r.detail) as { suggested?: string });
+  expect(started(root.id).map(d => d.suggested)).toEqual(["grayboard-gb-aux"]);
+  // A session whose bind suggests nothing records none.
+  const plain = await mint(hosted, principal, "plain");
+  expect(await database.repo.hosted.get(database.repo.read, plain.id)).toMatchObject({ suggested: null });
+  expect(started(plain.id).map(d => d.suggested)).toEqual([undefined]);
   // A child row's is null, whatever its requests suggest: a child never binds.
-  await hosted.register(principal, ctx("root"), "suggest-child");
-  const child = ctx("suggest-child", "kid");
-  await hosted.whoami(principal, child);
-  expect(await database.repo.hosted.get(database.repo.read, (child as { id: string }).id)).toMatchObject({ suggested: null, root_session_id: id });
+  const sub = await child(hosted, principal, plain, "suggest-child");
+  await hosted.whoami(principal, withFacts(principal, sub, { [GRAYBOARD_SUGGESTED_META]: "kid" }));
+  expect(await database.repo.hosted.get(database.repo.read, sub.id)).toMatchObject({ suggested: null, root_session_id: plain.id });
 });
 
-test("a request's launcher declaration is the ownership's: set by any root request and audited once, restated by a new ownership, cleared and audited at its end, ignored on session_end and for a child, refused unless a boolean (#473, #520, #532)", async () => {
+test("a request's launcher declaration is the ownership's: set by its bind or any later root request and audited once, cleared and audited at its end, ignored on session_end and for a child, refused unless a boolean (#473, #520, #532)", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = (extra: Record<string, unknown> = {}) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: "launcher-root", ...extra });
-  const id = (ctx() as { id: string }).id;
-  const flag = () => (database.db.prepare("SELECT launcher FROM ids WHERE id = ?").get(id) as { launcher: number }).launcher;
+  const launching = { [GRAYBOARD_LAUNCHER_META]: true };
+  const flag = (id: string) => (database.db.prepare("SELECT launcher FROM ids WHERE id = ?").get(id) as { launcher: number }).launcher;
   const audited = () => database.db.query<{ target: string; detail: string }, []>("SELECT target, detail FROM access_log WHERE action = 'handle.launcher_set' ORDER BY id").all();
   const trail = () => audited().map(a => (JSON.parse(a.detail) as { on: boolean }).on);
-  expect(() => sessionContext(generic, { [GRAYBOARD_SESSION_META]: "x", [GRAYBOARD_LAUNCHER_META]: "yes" })).toThrow(`_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
-  expect(ctx({ [GRAYBOARD_LAUNCHER_META]: false })).not.toHaveProperty("launcher");
+  expect(() => requestFacts(generic, { [GRAYBOARD_LAUNCHER_META]: "yes" })).toThrow(`_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
+  expect(requestFacts(generic, { [GRAYBOARD_LAUNCHER_META]: false })).not.toHaveProperty("launcher");
   // A built-in client's declaration is read, whatever its source key; a third-party client's never is.
-  expect(sessionContext(principal, { [OPENCODE_SESSION_META]: "root", [GRAYBOARD_LAUNCHER_META]: true })).toMatchObject({ launcher: true });
-  expect(sessionContext({ ...generic, clientId: "third-party" }, { [GRAYBOARD_SESSION_META]: "x", [GRAYBOARD_LAUNCHER_META]: true })).not.toHaveProperty("launcher");
-  // A tools-only root can't receive pushes, so its declaration is ignored.
-  const toolsOnly = ctx({ [GRAYBOARD_LAUNCHER_META]: true, [GRAYBOARD_WRITES_AS_META]: "scribe" });
-  await hosted.whoami(generic, toolsOnly);
-  expect(flag()).toBe(0);
-  await hosted.end(generic, toolsOnly);
-  await hosted.bind(generic, ctx({ [GRAYBOARD_LAUNCHER_META]: true }), { name: "lead", create: true });
-  expect(flag()).toBe(1);
-  expect(audited().map(a => ({ target: a.target, ...JSON.parse(a.detail) }))).toEqual([{ target: id, on: true, ownership: expect.any(Number), client_id: "grayboard-pi" }]);
-  // The ownership's end clears it, audited `on: false` under the session with the user as actor (#532); a new
-  // ownership that declares nothing isn't one, and one that declares restates it.
-  await hosted.end(generic, ctx());
-  expect(flag()).toBe(0);
+  expect(requestFacts(principal, launching)).toMatchObject({ launcher: true });
+  expect(requestFacts({ ...generic, clientId: "third-party" }, launching)).not.toHaveProperty("launcher");
+  const root = await mint(hosted, generic, "lead", {}, declaring(generic, launching));
+  expect(flag(root.id)).toBe(1);
+  expect(audited().map(a => ({ target: a.target, ...JSON.parse(a.detail) }))).toEqual([{ target: root.id, on: true, ownership: expect.any(Number), client_id: "grayboard-pi" }]);
+  // The ownership's end clears it, audited `on: false` under the session with the user as actor (#532).
+  await hosted.end(generic, root);
+  expect(flag(root.id)).toBe(0);
   const cleared = database.db.query<{ actor: string; target: string; detail: string }, []>("SELECT actor, target, detail FROM access_log WHERE action = 'handle.launcher_set' ORDER BY rowid DESC LIMIT 1").get()!;
-  expect({ actor: cleared.actor, target: cleared.target, ...JSON.parse(cleared.detail) }).toEqual({ actor: principal.authed.user_email, target: id, on: false, ownership: expect.any(Number), reason: "closed", client_id: "grayboard-pi" });
-  await hosted.whoami(generic, ctx());
-  expect(flag()).toBe(0);
-  // An ownership that was never a launcher ends with no row.
-  await hosted.end(generic, ctx());
+  expect({ actor: cleared.actor, target: cleared.target, ...JSON.parse(cleared.detail) }).toEqual({ actor: principal.authed.user_email, target: root.id, on: false, ownership: expect.any(Number), reason: "closed", client_id: "grayboard-pi" });
+  // A session whose bind declares nothing isn't one, and ends with no row.
+  const plain = await mint(hosted, generic, "plain");
+  expect(flag(plain.id)).toBe(0);
+  await hosted.end(generic, plain);
   expect(trail()).toEqual([true, false]);
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_LAUNCHER_META]: true }));
-  expect(flag()).toBe(1);
-  expect(trail()).toEqual([true, false, true]);
-  // A later request of the ownership turns it on (#520: OpenCode's native client starts the ownership without the
-  // plugin's `_meta`), audited once; a repeat, or a request that declares nothing, changes nothing.
-  await hosted.end(generic, ctx());
-  await hosted.whoami(generic, ctx());
-  expect(flag()).toBe(0);
   // session_end's declaration doesn't count (#532): it would set the flag only for the end to clear it, leaving a
   // `true, false` pair for a launcher that never was one.
-  await hosted.end(generic, ctx({ [GRAYBOARD_LAUNCHER_META]: true }));
-  expect(flag()).toBe(0);
-  expect(trail()).toEqual([true, false, true, false]);
-  await hosted.whoami(generic, ctx());
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_LAUNCHER_META]: true }));
-  await hosted.whoami(generic, ctx({ [GRAYBOARD_LAUNCHER_META]: true }));
-  await hosted.whoami(generic, ctx());
-  expect(flag()).toBe(1);
-  expect(trail()).toEqual([true, false, true, false, true]);
+  const ending = await mint(hosted, generic, "ending");
+  await hosted.end(generic, withFacts(generic, ending, launching));
+  expect(flag(ending.id)).toBe(0);
+  expect(trail()).toEqual([true, false]);
+  // A later request of the ownership turns it on (#520: OpenCode's native client starts the ownership without the
+  // plugin's `_meta`), audited once; a repeat, or a request that declares nothing, changes nothing.
+  const later = await mint(hosted, generic, "later");
+  await hosted.whoami(generic, later);
+  await hosted.whoami(generic, withFacts(generic, later, launching));
+  await hosted.whoami(generic, withFacts(generic, later, launching));
+  await hosted.whoami(generic, later);
+  expect(flag(later.id)).toBe(1);
+  expect(trail()).toEqual([true, false, true]);
   // A child's declaration is ignored: the root launches, not its subagent.
-  await hosted.register(generic, ctx(), "launcher-child");
-  const child = sessionContext(generic, { [GRAYBOARD_SESSION_META]: "launcher-child", [GRAYBOARD_LAUNCHER_META]: true });
-  await hosted.whoami(generic, child);
-  expect((database.db.prepare("SELECT launcher FROM ids WHERE id = ?").get((child as { id: string }).id) as { launcher: number }).launcher).toBe(0);
-  expect(audited()).toHaveLength(5);
+  const sub = await child(hosted, generic, later, "launcher-child");
+  await hosted.whoami(generic, withFacts(generic, sub, launching));
+  expect(flag(sub.id)).toBe(0);
+  expect(audited()).toHaveLength(3);
 });
 
 test("a declared launcher is a delegation target, and only its own session's initialize and bind text carry the launcher instruction (#473)", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = (raw: string, extra: Record<string, unknown> = {}) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: raw, ...extra });
-  const bound = await hosted.bind(generic, ctx("lead-root", { [GRAYBOARD_LAUNCHER_META]: true }), { name: "lead", create: true });
-  const plain = await hosted.bind(generic, ctx("plain-root"), { name: "plain", create: true });
+  const bound = await hosted.bind(generic, declaring(generic, { [GRAYBOARD_LAUNCHER_META]: true }), { name: "lead", create: true });
+  const plain = await hosted.bind(generic, UNBOUND, { name: "plain", create: true });
+  const lead = await resolved(hosted, generic, bound.structuredContent.session!), plainRoot = await resolved(hosted, generic, plain.structuredContent.session!);
   // A launcher is a target while its delivery is live.
-  await delivery.open(generic, ctx("lead-root", { [GRAYBOARD_LAUNCHER_META]: true }));
-  await delivery.open(generic, ctx("plain-root"));
+  await delivery.open(generic, lead);
+  await delivery.open(generic, plainRoot);
   const instructions = (r: { structuredContent?: unknown }) => ((r.structuredContent as { instructions: string[] }).instructions).join(" ");
   expect(instructions(bound)).toContain("You're a launcher session");
   expect(instructions(plain)).not.toContain("You're a launcher session");
@@ -1645,17 +1518,17 @@ test("a declared launcher is a delegation target, and only its own session's ini
   expect(hostedBoundInstruction(info, undefined, true, true, true)).not.toContain("your own user's handle");
   expect(hostedBoundInstruction(info, undefined, true, true)).toContain("from your own user's handle");
   // The requester is a third session of the same user: the declared launcher takes the request, the other is not a target.
-  await hosted.bind(generic, ctx("req-root"), { name: "req", create: true });
-  const result = await hosted.run(generic, ctx("req-root"), "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: "inspect it" }));
+  const req = await mint(hosted, generic, "req");
+  const result = await hosted.run(generic, req, "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: "inspect it" }));
   expect(result).toMatchObject({ to: "you@example.com/lead" });
-  await expect(hosted.run(generic, ctx("req-root"), "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: "inspect it", to: "plain" }))).rejects.toThrow("isn't a launcher session");
+  await expect(hosted.run(generic, req, "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: "inspect it", to: "plain" }))).rejects.toThrow("isn't a launcher session");
   // The text follows the stored flag, not the later request: a restart without the declaration still gets the rule.
-  const later = await hosted.bind(generic, ctx("lead-root"), { name: "lead2", create: true });
+  const later = await hosted.bind(generic, lead, { name: "lead2", create: true });
   expect(instructions(later)).toContain("You're a launcher session");
   // Unbind's text follows the same flag (#521 item 7): the launcher keeps the sentence under its remaining name, the plain session never gets it.
-  expect(instructions(await hosted.unbind(generic, ctx("lead-root"), { name: "lead" }))).toContain("You're a launcher session");
-  await hosted.bind(generic, ctx("plain-root"), { name: "plain2", create: true });
-  const plainUnbound = await hosted.unbind(generic, ctx("plain-root"), { name: "plain" });
+  expect(instructions(await hosted.unbind(generic, lead, { name: "lead" }))).toContain("You're a launcher session");
+  await hosted.bind(generic, plainRoot, { name: "plain2", create: true });
+  const plainUnbound = await hosted.unbind(generic, plainRoot, { name: "plain" });
   expect(instructions(plainUnbound)).toContain('"plain2"');
   expect(instructions(plainUnbound)).not.toContain("You're a launcher session");
 });
@@ -1664,18 +1537,16 @@ test("a declared launcher is a delegation target, and only its own session's ini
 // unenrolled or polling root), it's neither auto-picked nor accepted by name; once its delivery opens, it is.
 test("a declared launcher with no live delivery is no delegation target until its delivery opens (#521 4)", async () => {
   const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const ctx = (raw: string, extra: Record<string, unknown> = {}) => sessionContext(generic, { [GRAYBOARD_SESSION_META]: raw, ...extra });
-  const lead = ctx("idle-lead", { [GRAYBOARD_LAUNCHER_META]: true });
-  await hosted.bind(generic, lead, { name: "idle-lead", create: true });
-  await hosted.bind(generic, ctx("idle-req"), { name: "idle-req", create: true });
-  const delegate = (to?: string) => hosted.run(generic, ctx("idle-req"), "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: `t ${to ?? "auto"}`, ...(to ? { to } : {}) }));
+  const lead = await mint(hosted, generic, "idle-lead", {}, declaring(generic, { [GRAYBOARD_LAUNCHER_META]: true }));
+  const req = await mint(hosted, generic, "idle-req");
+  const delegate = (to?: string) => hosted.run(generic, req, "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: `t ${to ?? "auto"}`, ...(to ? { to } : {}) }));
   await expect(delegate("idle-lead")).rejects.toThrow('"you@example.com/idle-lead" is a launcher but offline');
   await expect(delegate()).rejects.toThrow("no live launcher session");
   await delivery.open(generic, lead);
   expect(await delegate("idle-lead")).toMatchObject({ to: "you@example.com/idle-lead" });
   expect(await delegate()).toMatchObject({ to: "you@example.com/idle-lead" });
   // A launcher declared poll is told nothing about launching: its bind text carries no launcher lines.
-  const polled = await hosted.bind(generic, ctx("poll-lead", { [GRAYBOARD_LAUNCHER_META]: true }), { name: "poll-lead", create: true }, { mode: "poll", source: "x" });
+  const polled = await hosted.bind(generic, declaring(generic, { [GRAYBOARD_LAUNCHER_META]: true }), { name: "poll-lead", create: true }, { mode: "poll", source: "x" });
   expect((polled.structuredContent as { instructions: string[] }).instructions.join(" ")).not.toContain("You're a launcher session");
 });
 
@@ -1710,203 +1581,207 @@ test("a bound session with no delivery declaration (OpenCode) gets initialize te
 // #566: hosted child rows are parked once idle past the window, so a long-lived root's finished subagents stop
 // counting against its child capacity, and a parked child's next request makes it active under the same root.
 const childAudits = (action: string) => database.db.query<{ target: string; detail: string }, [string]>("SELECT target, detail FROM access_log WHERE action = ? ORDER BY id").all(action).map(r => ({ target: r.target, ...JSON.parse(r.detail) }));
-const hostedId = (raw: string) => { const c = context(raw); if (!("id" in c)) throw new Error("fixture context"); return c.id; };
+const rowOf = (c: { id: string }) => database.repo.hosted.get(database.repo.read, c.id);
 
 test("the sweep parks children idle past the window, audited; parked children free the root's capacity (#566)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, context("root"), `child-${i}`);
-  await expect(hosted.register(principal, context("root"), "overflow")).rejects.toHaveProperty("code", "bad_request");
+  const root = await mint(hosted, principal, "be");
+  for (let i = 0; i < hosted.limits.children; i++) await child(hosted, principal, root, `child-${i}`);
+  await expect(hosted.register(principal, root, "overflow")).rejects.toHaveProperty("code", "bad_request");
   now += 900_001; await hosted.sweep();
   const parked = childAudits("hosted.child_parked");
   expect(parked).toHaveLength(hosted.limits.children);
-  expect(parked.every(a => a.target === hostedId("root") && a.idle_ms > 900_000)).toBe(true);
+  expect(parked.every(a => a.target === root.id && a.idle_ms > 900_000)).toBe(true);
   expect((await database.repo.hosted.all(database.repo.read)).filter(r => r.root_session_id)).toHaveLength(0);
-  expect(await database.repo.hosted.children(database.repo.read, hostedId("root"))).toHaveLength(hosted.limits.children);
-  await hosted.register(principal, context("root"), "overflow");
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("overflow")))?.parked_at).toBeNull();
-  expect(await hosted.whoami(principal, context("root"))).toHaveProperty("primary", "you@example.com/be");
+  expect(await database.repo.hosted.children(database.repo.read, root.id)).toHaveLength(hosted.limits.children);
+  const overflow = await child(hosted, principal, root, "overflow");
+  expect((await rowOf(overflow))?.parked_at).toBeNull();
+  expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/be");
 });
 
 test("a parked child's next call runs as its root's child under the same ownership, audited (#566)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
+  const root = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
   const ownerships = () => database.db.query<{ n: number }, []>("SELECT count(*) AS n FROM hosted_ownerships").get()!.n;
   const before = ownerships();
   now += 900_001; await hosted.sweep();
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("child")))?.parked_at).not.toBeNull();
-  await hosted.run(principal, context("child"), "dm_send", (session, tx) => application.send(tx, session, "be", "after parking"));
-  expect(database.db.query("SELECT sender_id FROM messages WHERE body='after parking'").get()).toEqual({ sender_id: hostedId("child") });
-  const row = (await database.repo.hosted.get(database.repo.read, hostedId("child")))!;
-  expect(row).toMatchObject({ parked_at: null, root_session_id: hostedId("root"), last_seen_at: now });
+  expect((await rowOf(sub))?.parked_at).not.toBeNull();
+  await hosted.run(principal, sub, "dm_send", (session, tx) => application.send(tx, session, "be", "after parking"));
+  expect(database.db.query("SELECT sender_id FROM messages WHERE body='after parking'").get()).toEqual({ sender_id: sub.id });
+  expect(await rowOf(sub)).toMatchObject({ parked_at: null, root_session_id: root.id, last_seen_at: now });
   expect(ownerships()).toBe(before);
-  expect(childAudits("hosted.child_unparked")).toEqual([expect.objectContaining({ target: hostedId("root"), child: hostedId("child"), parked_ms: 0 })]);
-  expect(await hosted.whoami(principal, context("child"))).toHaveProperty("child", true);
+  expect(childAudits("hosted.child_unparked")).toEqual([expect.objectContaining({ target: root.id, child: sub.id, parked_ms: 0 })]);
+  expect(await hosted.whoami(principal, sub)).toHaveProperty("child", true);
 });
 
-test("register of an existing child moves the child's last_seen_at; of a parked one unparks it (#566)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
+// #1690 §4: a handle is returned once, so a repeat registration can't answer "already registered": it replaces.
+test("a repeat register of a child source ends the earlier child, replaced and audited, and mints a new ID and handle; a parked one's too", async () => {
+  const root = await mint(hosted, principal, "be");
+  const first = await hosted.register(principal, root, "child");
+  expect(first).toEqual({ message: "registered", child: expect.any(String), root: root.id, session: expect.stringMatching(SESSION_HANDLE) });
+  expect(await rowOf({ id: first.child })).toMatchObject({ root_session_id: root.id, source_session_id: "child" });
   now += 600_000;
-  expect(await hosted.register(principal, context("root"), "child")).toEqual({ message: "already registered" });
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("child")))?.last_seen_at).toBe(now);
-  now += 600_000; await hosted.sweep();
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("child")))?.parked_at).toBeNull();
+  const second = await hosted.register(principal, root, "child");
+  expect(second).toMatchObject({ message: "registered", root: root.id });
+  expect(second.child).not.toBe(first.child);
+  expect(second.session).not.toBe(first.session);
+  expect(await rowOf({ id: first.child })).toBeUndefined();
+  expect(await rowOf({ id: second.child })).toMatchObject({ root_session_id: root.id, source_session_id: "child", last_seen_at: now, parked_at: null });
+  await expect(hosted.resolve(principal, first.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.child, reason: "replaced" } } });
+  expect(childAudits("hosted.child_replaced")).toEqual([expect.objectContaining({ target: root.id, child: first.child, source_session_id: "child" })]);
   now += 900_001; await hosted.sweep();
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("child")))?.parked_at).not.toBeNull();
-  expect(await hosted.register(principal, context("root"), "child")).toEqual({ message: "already registered" });
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("child"))).toMatchObject({ parked_at: null, last_seen_at: now });
-  expect(childAudits("hosted.child_unparked")).toHaveLength(1);
+  expect((await rowOf({ id: second.child }))?.parked_at).not.toBeNull();
+  const third = await hosted.register(principal, root, "child");
+  expect(await rowOf({ id: second.child })).toBeUndefined();
+  expect(await rowOf({ id: third.child })).toMatchObject({ parked_at: null, last_seen_at: now });
+  expect(childAudits("hosted.child_replaced").map(a => a.child)).toEqual([first.child, second.child]);
+  expect(await database.repo.hosted.children(database.repo.read, root.id)).toHaveLength(1);
 });
 
 test("an unpark at full child capacity is refused and leaves the child parked; its session_end still ends it (#566)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "sleeper");
+  const root = await mint(hosted, principal, "be");
+  const sleeper = await child(hosted, principal, root, "sleeper");
   now += 900_001; await hosted.sweep();
-  for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, context("root"), `child-${i}`);
-  await expect(hosted.whoami(principal, context("sleeper"))).rejects.toHaveProperty("code", "bad_request");
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("sleeper")))?.parked_at).not.toBeNull();
+  for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, root, `child-${i}`);
+  await expect(hosted.whoami(principal, sleeper)).rejects.toHaveProperty("code", "bad_request");
+  expect((await rowOf(sleeper))?.parked_at).not.toBeNull();
   expect(childAudits("hosted.child_unparked")).toHaveLength(0);
-  expect(await hosted.end(principal, context("sleeper"))).toEqual({ ended: true });
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("sleeper"))).toBeUndefined();
-  expect(await database.repo.hosted.children(database.repo.read, hostedId("root"))).toHaveLength(hosted.limits.children);
+  expect(await hosted.end(principal, sleeper)).toEqual({ ended: true });
+  expect(await rowOf(sleeper)).toBeUndefined();
+  expect(await database.repo.hosted.children(database.repo.read, root.id)).toHaveLength(hosted.limits.children);
 });
 
-test("a parked child goes with its root's ownership; it and an ended child start as roots when they call again (#566)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "parked");
-  await hosted.register(principal, context("root"), "ended");
-  await hosted.end(principal, context("ended"));
+test("a parked child goes with its root's ownership; its handle and an ended child's answer session_ended (#566, #1690 §4)", async () => {
+  const root = await mint(hosted, principal, "be");
+  const parked = await child(hosted, principal, root, "parked");
+  const ended = await child(hosted, principal, root, "ended");
+  await hosted.end(principal, ended);
   now += 900_001; await hosted.sweep();
-  await hosted.end(principal, context("root"));
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("parked"))).toBeUndefined();
-  for (const raw of ["parked", "ended"]) {
-    expect(await hosted.whoami(principal, context(raw))).toHaveProperty("unbound", true);
-    expect(await database.repo.hosted.get(database.repo.read, hostedId(raw))).toMatchObject({ root_session_id: null, parked_at: null });
+  await hosted.end(principal, root);
+  expect(await rowOf(parked)).toBeUndefined();
+  for (const c of [parked, ended]) {
+    await expect(hosted.whoami(principal, c)).rejects.toHaveProperty("code", "session_ended");
+    await expect(hosted.resolve(principal, c.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: c.id, reason: "closed" } } });
   }
 });
 
-test("a root that holds parked children can't become a child (#566)", async () => {
-  await hosted.register(principal, context("middle"), "leaf");
-  now += 600_000; await hosted.whoami(principal, context("middle"));
-  now += 300_001; await hosted.sweep();
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("leaf")))?.parked_at).not.toBeNull();
-  await expect(hosted.register(principal, context("top"), "middle")).rejects.toHaveProperty("code", "has_children");
-});
-
 test("after an outage past the window the startup sweep parks children; each returning one unparks once (#566 audit 2)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
+  const root = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
   await hosted.close();
   now += 900_001;
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
-  expect((await database.repo.hosted.get(database.repo.read, hostedId("child")))?.parked_at).toBe(now);
+  expect((await rowOf(sub))?.parked_at).toBe(now);
   expect(childAudits("hosted.child_parked")).toHaveLength(1);
-  expect(await hosted.whoami(principal, context("child"))).toHaveProperty("child", true);
-  expect(await hosted.whoami(principal, context("child"))).toHaveProperty("child", true);
+  expect(await hosted.whoami(principal, sub)).toHaveProperty("child", true);
+  expect(await hosted.whoami(principal, sub)).toHaveProperty("child", true);
   expect(childAudits("hosted.child_unparked")).toHaveLength(1);
-  expect(await hosted.whoami(principal, context("root"))).toHaveProperty("primary", "you@example.com/be");
+  expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/be");
 });
 
 // #584: the parked ceiling, one child-capacity refusal text, and no idle end or park while a call runs.
-test("past the parked ceiling the sweep evicts a root's oldest parked children, audited; an evicted one returns as a root (#584)", async () => {
+test("past the parked ceiling the sweep evicts a root's oldest parked children, audited; an evicted one's handle answers session_ended (#584)", async () => {
   hosted.limits.parked = 2;
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  for (const raw of ["first", "second"]) { await hosted.register(principal, context("root"), raw); now += 1000; }
+  const root = await mint(hosted, principal, "be");
+  const kids: Minted[] = [];
+  for (const raw of ["first", "second"]) { kids.push(await child(hosted, principal, root, raw)); now += 1000; }
   now += 900_001; await hosted.sweep();
-  expect((await database.repo.hosted.children(database.repo.read, hostedId("root"))).filter(r => r.parked_at !== null)).toHaveLength(2);
-  await hosted.register(principal, context("root"), "third");
+  expect((await database.repo.hosted.children(database.repo.read, root.id)).filter(r => r.parked_at !== null)).toHaveLength(2);
+  kids.push(await child(hosted, principal, root, "third"));
+  const [first, second, third] = kids as [Minted, Minted, Minted];
   now += 900_001; await hosted.sweep();
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("first"))).toBeUndefined();
-  expect((await database.repo.hosted.children(database.repo.read, hostedId("root"))).map(r => r.session_id).sort()).toEqual([hostedId("second"), hostedId("third")].sort());
-  expect(childAudits("hosted.child_parked").map(a => a.child)).toEqual([hostedId("first"), hostedId("second"), hostedId("third")]);
-  expect(childAudits("hosted.child_released")).toEqual([expect.objectContaining({ target: hostedId("root"), child: hostedId("first"), reason: "evicted" })]);
-  expect(await hosted.whoami(principal, context("first"))).toHaveProperty("unbound", true);
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("first"))).toMatchObject({ root_session_id: null, parked_at: null });
+  expect(await rowOf(first)).toBeUndefined();
+  expect((await database.repo.hosted.children(database.repo.read, root.id)).map(r => r.session_id).sort()).toEqual([second.id, third.id].sort());
+  expect(childAudits("hosted.child_parked").map(a => a.child)).toEqual([first.id, second.id, third.id]);
+  expect(childAudits("hosted.child_released")).toEqual([expect.objectContaining({ target: root.id, child: first.id, reason: "evicted" })]);
+  await expect(hosted.resolve(principal, first.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.id, reason: "evicted" } } });
 });
 
 test("children parked in one sweep past the ceiling are evicted by last activity, then ID (#584)", async () => {
   hosted.limits.parked = 1;
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  for (const raw of ["c", "a", "b"]) await hosted.register(principal, context("root"), raw);
+  const root = await mint(hosted, principal, "be");
+  const c = await child(hosted, principal, root, "c"), a = await child(hosted, principal, root, "a"), b = await child(hosted, principal, root, "b");
   // Past the touch window (5 s, #912): activity inside it doesn't move last_seen_at.
-  now += 10_000; await hosted.whoami(principal, context("c"));
+  now += 10_000; await hosted.whoami(principal, c);
   now += 900_001; await hosted.sweep();
-  expect((await database.repo.hosted.children(database.repo.read, hostedId("root"))).map(r => r.session_id)).toEqual([hostedId("c")]);
+  expect((await database.repo.hosted.children(database.repo.read, root.id)).map(r => r.session_id)).toEqual([c.id]);
   const evicted = childAudits("hosted.child_released").map(a => a.child);
-  expect(evicted).toEqual([hostedId("a"), hostedId("b")].sort());
+  expect(evicted).toEqual([a.id, b.id].sort());
   // Parked and evicted in one sweep: both audits.
-  expect(childAudits("hosted.child_parked").map(a => a.child).sort()).toEqual([hostedId("a"), hostedId("b"), hostedId("c")].sort());
+  expect(childAudits("hosted.child_parked").map(a => a.child).sort()).toEqual([a.id, b.id, c.id].sort());
 });
 
-test("a refused unpark, new register and convert each say local mode's child-capacity text (#584)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "sleeper");
+test("a refused unpark and a refused new register each say local mode's child-capacity text (#584)", async () => {
+  const root = await mint(hosted, principal, "be");
+  const sleeper = await child(hosted, principal, root, "sleeper");
   now += 900_001; await hosted.sweep();
-  await hosted.whoami(principal, context("loose"));
-  for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, context("root"), `child-${i}`);
-  const text = childCapacity(hostedId("root"));
-  await expect(hosted.whoami(principal, context("sleeper"))).rejects.toMatchObject({ code: "bad_request", message: text });
-  await expect(hosted.register(principal, context("root"), "overflow")).rejects.toMatchObject({ code: "bad_request", message: text });
-  await expect(hosted.register(principal, context("root"), "loose")).rejects.toMatchObject({ code: "bad_request", message: text });
+  for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, root, `child-${i}`);
+  const text = childCapacity(root.id);
+  await expect(hosted.whoami(principal, sleeper)).rejects.toMatchObject({ code: "bad_request", message: text });
+  await expect(hosted.register(principal, root, "overflow")).rejects.toMatchObject({ code: "bad_request", message: text });
 });
 
-const toolsOnly = () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  return { generic, meta: (raw: string, as?: string) => sessionContext(generic, as ? { [GRAYBOARD_SESSION_META]: raw, [GRAYBOARD_WRITES_AS_META]: as } : { [GRAYBOARD_SESSION_META]: raw }) };
-};
-const rowOf = async (c: ReturnType<typeof context>) => { if (!("id" in c)) throw new Error("fixture context"); return await database.repo.hosted.get(database.repo.read, c.id); };
+// A service whose bind limiter admits the many mints a capacity test makes; `caps`, its session caps.
+async function roomy(caps?: { global: number; perUser: number }) {
+  delivery.close(); await hosted.close(); await application.stopExpiry();
+  application = createApplication(database.repo, { helloLimit: { burst: 10_000, perSec: 10_000 } });
+  hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized, ...(caps ? { caps } : {}) }); await hosted.ready;
+  delivery = createDelivery(hosted, { isAuthorized: () => authorized });
+}
+// An unheld root: one whose last name was unbound, which the idle sweep may end.
+const unheld = async (name: string) => { const root = await mint(hosted, principal, name); await hosted.unbind(principal, root, { name }); return root; };
 
 test("a child's call past the idle window neither parks it nor ends its unheld root; the window restarts at the call's end (#584)", async () => {
-  const { generic, meta } = toolsOnly();
-  await seed(database.repo, tx => application.hostedWritesAs(tx, generic.authed, "id:probe", "fe", true));
-  await hosted.whoami(generic, meta("root", "fe"));
-  await hosted.register(generic, meta("root", "fe"), "kid");
-  const during = await hosted.transfer(generic, meta("kid"), async () => {
+  const root = await mint(hosted, principal, "fe");
+  const kid = await child(hosted, principal, root, "kid");
+  await hosted.unbind(principal, root, { name: "fe" });
+  // Held in its gate, before its tool body: the call is in flight while the sweep runs.
+  let during: unknown;
+  await paused("hosted:tool:in-gate", () => hosted.run(principal, kid, "whoami", () => null).catch(() => null), async () => {
     now += 900_001; await hosted.sweep();
-    return { kid: (await rowOf(meta("kid")))?.parked_at, root: await rowOf(meta("root", "fe")) !== undefined };
+    during = { kid: (await rowOf(kid))?.parked_at, root: await rowOf(root) !== undefined };
   });
   expect(during).toEqual({ kid: null, root: true });
-  expect((await rowOf(meta("kid")))?.last_seen_at).toBe(now);
-  expect((await rowOf(meta("root", "fe")))?.last_seen_at).toBe(now);
+  expect((await rowOf(kid))?.last_seen_at).toBe(now);
+  expect((await rowOf(root))?.last_seen_at).toBe(now);
   now += 600_000; await hosted.sweep();
-  expect((await rowOf(meta("kid")))?.parked_at).toBeNull();
+  expect((await rowOf(kid))?.parked_at).toBeNull();
   expect(childAudits("hosted.child_parked")).toHaveLength(0);
   expect(hosted.inflightCount).toBe(0);
 });
 
 test("an unheld root's own call past the idle window doesn't end it (#584)", async () => {
-  const { generic, meta } = toolsOnly();
-  await seed(database.repo, tx => application.hostedWritesAs(tx, generic.authed, "id:probe", "fe", true));
-  await hosted.whoami(generic, meta("root", "fe"));
-  const alive = await hosted.transfer(generic, meta("root", "fe"), async () => { now += 900_001; await hosted.sweep(); return await rowOf(meta("root", "fe")) !== undefined; });
+  const root = await unheld("fe");
+  const alive = await hosted.control(principal, root, false, async () => { now += 900_001; await hosted.sweep(); return await rowOf(root) !== undefined; });
   expect(alive).toBe(true);
-  expect((await rowOf(meta("root", "fe")))?.last_seen_at).toBe(now);
+  expect((await rowOf(root))?.last_seen_at).toBe(now);
 });
 
 test("a bind of a name whose holder is mid-call past the idle window doesn't end the holder (#584)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  const taken = await hosted.transfer(principal, context("root"), async () => {
+  const root = await mint(hosted, principal, "be");
+  const taken = await hosted.transfer(principal, root, async () => {
     now += 900_001;
-    return hosted.bind(principal, context("other"), { name: "be", create: false }).then(() => "bound", (e: { code?: string }) => e.code ?? "error");
+    return hosted.bind(principal, UNBOUND, { name: "be", create: false }).then(() => "bound", (e: { code?: string }) => e.code ?? "error");
   });
   expect(taken).not.toBe("bound");
-  expect(await rowOf(context("root"))).toBeDefined();
-  expect(database.db.query("SELECT id FROM alias_holds WHERE address = 'you@example.com/be'").get()).toEqual({ id: hostedId("root") });
+  expect(await rowOf(root)).toBeDefined();
+  expect(database.db.query("SELECT id FROM alias_holds WHERE address = 'you@example.com/be'").get()).toEqual({ id: root.id });
 });
 
-test("a call whose root's ownership ended and restarted before it returns keeps its result and leaves the new ownership as it is (#584)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  const before = (await rowOf(context("root")))!.ownership_id;
-  const value = await hosted.control(principal, context("root"), false, async () => {
+test("a call whose root's ownership ended, and whose name a new session took, before it returns keeps its result and leaves the new ownership as it is (#584)", async () => {
+  const root = await mint(hosted, principal, "be");
+  const before = (await rowOf(root))!.ownership_id;
+  let next!: Minted;
+  const value = await hosted.control(principal, root, false, async () => {
     await seed(database.repo, () => database.db.run("UPDATE users SET disabled_at = ? WHERE id = ?", [now, principal.authed.user_id]));
     await hosted.sweep();
     await seed(database.repo, () => database.db.run("UPDATE users SET disabled_at = NULL WHERE id = ?", [principal.authed.user_id]));
     now += 1000;
-    await hosted.whoami(principal, context("root"));
+    next = await mint(hosted, principal, "be", { create: false });
     return "done";
   });
   expect(value).toBe("done");
-  const after = (await rowOf(context("root")))!;
+  expect(await rowOf(root)).toBeUndefined();
+  const after = (await rowOf(next))!;
   expect(after.ownership_id).toBeGreaterThan(before);
   expect(database.db.query("SELECT ended_at FROM hosted_ownerships WHERE id = ?").get(after.ownership_id)).toEqual({ ended_at: null });
   expect(hosted.inflightCount).toBe(0);
@@ -1917,9 +1792,7 @@ const creditRows = () => database.db.query<{ detail: string }, []>("SELECT detai
 const lastStart = () => JSON.parse(database.db.query<{ detail: string }, []>("SELECT detail FROM access_log WHERE action='server.started' ORDER BY id DESC LIMIT 1").get()!.detail);
 
 test("the restart credit is what keeps an unbound idle root alive across a long outage", async () => {
-  const root = context("idle-root");
-  if (!("id" in root)) throw new Error("fixture context");
-  await hosted.whoami(principal, root);
+  const root = await unheld("idle-root");
   const seen = (await database.repo.hosted.get(database.repo.read, root.id))!.last_seen_at;
   await hosted.close();
   // 20 minutes down: without the credit, the unbound root is past the 15-minute idle window at startup.
@@ -1931,9 +1804,7 @@ test("the restart credit is what keeps an unbound idle root alive across a long 
 });
 
 test("a disabled user's root earns no restart credit", async () => {
-  const root = context("disabled-root");
-  if (!("id" in root)) throw new Error("fixture context");
-  await hosted.bind(principal, root, { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   await delivery.open(principal, root);
   expect((await database.repo.hosted.get(database.repo.read, root.id))?.lease_deadline).not.toBeNull();
   await hosted.close();
@@ -1967,45 +1838,31 @@ test("a failed heartbeat write is reported and retried on the next tick", async 
   } finally { write.mockRestore(); errors.mockRestore(); }
 });
 
-// #475 items 1 and 7a: a released child's ID ends with the release's own reason, and an ID that comes back
-// as a root reopens its row, so every session holding an alias has an unended row (revocation,
-// deletion and retention all filter on ended_at IS NULL).
+// #475 item 1: a released child's ID ends with the release's own reason, so every session holding an alias has an
+// unended row (revocation, deletion and retention all filter on ended_at IS NULL).
 const idEnd = (id: string) => database.db.query<{ ended_at: number | null }, [string]>("SELECT ended_at FROM ids WHERE id = ?").get(id)?.ended_at ?? null;
 const endedWhy = (id: string) => childAudits("id.ended").filter(a => a.target === id).map(a => a.why);
 test("a released child's ID ends with the release's reason, not at the next start (#475 item 1)", async () => {
   hosted.limits.parked = 1;
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  for (const raw of ["closed", "evicted", "kept"]) { await hosted.register(principal, context("root"), raw); now += 1000; }
-  await hosted.end(principal, context("closed"));
-  expect(idEnd(hostedId("closed"))).toBe(now);
-  expect(endedWhy(hostedId("closed"))).toEqual(["closed"]);
+  const root = await mint(hosted, principal, "be");
+  const kids: Minted[] = [];
+  for (const raw of ["closed", "evicted", "kept"]) { kids.push(await child(hosted, principal, root, raw)); now += 1000; }
+  const [closed, evicted, kept] = kids as [Minted, Minted, Minted];
+  await hosted.end(principal, closed);
+  expect(idEnd(closed.id)).toBe(now);
+  expect(endedWhy(closed.id)).toEqual(["closed"]);
   now += 900_001; await hosted.sweep();
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("evicted"))).toBeUndefined();
-  expect(endedWhy(hostedId("evicted"))).toEqual(["evicted"]);
+  expect(await rowOf(evicted)).toBeUndefined();
+  expect(endedWhy(evicted.id)).toEqual(["evicted"]);
   // A root's end takes its children with it, each ended with the root's reason.
-  await hosted.end(principal, context("root"));
-  expect(endedWhy(hostedId("kept"))).toEqual(["closed"]);
-  expect(idEnd(hostedId("root"))).toBeNull();
+  await hosted.end(principal, root);
+  expect(endedWhy(kept.id)).toEqual(["closed"]);
+  expect(idEnd(root.id)).toBeNull();
   // Nothing is left for the startup sweep to label a WSS leftover.
   await hosted.close(); await application.stopExpiry();
   application = createApplication(database.repo);
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
   expect(childAudits("id.ended").filter(a => a.why === "wss_removed")).toEqual([]);
-});
-
-test("an ended ID that comes back as a root reopens its row, audited, and its alias is revocable (#475 item 7a)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
-  await hosted.end(principal, context("child"));
-  // A row an earlier release ended at a restart (`wss_removed`) reopens the same way.
-  const endedAt = now - 60_000;
-  await seed(database.repo, () => database.db.run("UPDATE ids SET ended_at = ? WHERE id = ?", [endedAt, hostedId("child")]));
-  now += 1000;
-  await hosted.bind(principal, context("child"), { name: "fe", create: true });
-  expect(idEnd(hostedId("child"))).toBeNull();
-  expect(database.db.query("SELECT held_aliases_json, root_id FROM ids WHERE id = ?").get(hostedId("child"))).toEqual({ held_aliases_json: null, root_id: null });
-  expect(childAudits("id.reopened")).toEqual([expect.objectContaining({ target: hostedId("child"), ended_at: endedAt })]);
-  expect(aliasUser(database.db, "you@example.com/fe")).toBe(hostedId("child"));
 });
 
 // #399: a request's hosted bookkeeping reads O(its own rows), not O(the fleet). The row lists the store hands back
@@ -2022,16 +1879,16 @@ async function rowsReadDuring(call: () => Promise<unknown>) {
   return read;
 }
 async function withOthers(others: number, tag: string, measure: () => Promise<number>) {
-  for (let i = 0; i < others; i++) await hosted.bind(principal, context(`${tag}-${others}-${i}`), { name: `${tag}-${others}-${i}`, create: true });
+  const sessions: Minted[] = [];
+  for (let i = 0; i < others; i++) sessions.push(await mint(hosted, principal, `${tag}-${others}-${i}`));
   const read = await measure();
-  for (let i = 0; i < others; i++) await hosted.end(principal, context(`${tag}-${others}-${i}`));
+  for (const session of sessions) await hosted.end(principal, session);
   return read;
 }
 test("one hosted call reads the same rows however many other sessions exist (#399)", async () => {
   async function rowsRead(others: number) {
     return withOthers(others, "other", async () => {
-      const caller = context(`caller-${others}`);
-      await hosted.bind(principal, caller, { name: `caller-${others}`, create: true });
+      const caller = await mint(hosted, principal, `caller-${others}`);
       const read = await rowsReadDuring(() => hosted.run(principal, caller, "dm_history", session => session.identityFull));
       await hosted.end(principal, caller);
       return read;
@@ -2045,9 +1902,9 @@ test("one hosted call reads the same rows however many other sessions exist (#39
 test("admitting a new session reads the same rows however many other sessions exist (#805)", async () => {
   async function rowsRead(others: number) {
     return withOthers(others, "admit", async () => {
-      const caller = context(`fresh-${others}`);
-      const read = await rowsReadDuring(() => hosted.whoami(principal, caller));
-      expect(await database.repo.hosted.get(database.repo.read, hostedId(`fresh-${others}`))).toBeDefined();
+      let caller!: Minted;
+      const read = await rowsReadDuring(async () => { caller = await mint(hosted, principal, `fresh-${others}`); });
+      expect(await rowOf(caller)).toBeDefined();
       await hosted.end(principal, caller);
       return read;
     });
@@ -2059,38 +1916,36 @@ test("admitting a new session reads the same rows however many other sessions ex
 // #399: the timer, not the request, ends idle rows; a request refused at capacity sweeps first (at most once a
 // tick) and is admitted when the sweep freed a row.
 test("a user at capacity with idle rows is admitted after the refusal's re-sweep, at most once per tick (#399)", async () => {
-  for (let i = 0; i < hosted.limits.user; i++) await hosted.whoami(principal, context(`unbound-${i}`));
+  await roomy();
+  for (let i = 0; i < hosted.limits.user; i++) await unheld(`unbound-${i}`);
   const idle = spyOn(database.repo.hosted, "idle");
   try {
     now += 1_000;
     const counted = refusalCount("hosted_session");
-    await expect(hosted.whoami(principal, context("refused-1"))).rejects.toHaveProperty("code", "bad_request");
+    await expect(mint(hosted, principal, "refused-1")).rejects.toHaveProperty("code", "bad_request");
     expect(refusalCount("hosted_session")).toBe(counted + 1);
     const swept = idle.mock.calls.length;
     expect(swept).toBeGreaterThan(0);
-    await expect(hosted.whoami(principal, context("refused-2"))).rejects.toHaveProperty("code", "bad_request");
+    await expect(mint(hosted, principal, "refused-2")).rejects.toHaveProperty("code", "bad_request");
     expect(idle.mock.calls.length).toBe(swept);
     now += 900_001;
-    await hosted.whoami(principal, context("admitted"));
+    const admitted = await mint(hosted, principal, "admitted");
     expect(idle.mock.calls.length).toBeGreaterThan(swept);
-    expect(await database.repo.hosted.get(database.repo.read, hostedId("admitted"))).toBeDefined();
+    expect(await rowOf(admitted)).toBeDefined();
   } finally { idle.mockRestore(); }
 });
 
 test("a configured per-user session cap admits past the default and refuses at its size (#805 F-06)", async () => {
-  await hosted.close();
-  hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized, caps: { global: 4096, perUser: 300 } }); await hosted.ready;
+  await roomy({ global: 4096, perUser: 300 });
   expect(hosted.limits).toMatchObject({ user: 300, global: 4096 });
-  for (let i = 0; i < 300; i++) await hosted.whoami(principal, context(`unbound-${i}`));
+  for (let i = 0; i < 300; i++) await mint(hosted, principal, `bound-${i}`);
   expect(hostedRowCount(database.db)).toBe(300);
-  await expect(hosted.whoami(principal, context("overflow"))).rejects.toHaveProperty("code", "bad_request");
+  await expect(mint(hosted, principal, "overflow")).rejects.toHaveProperty("code", "bad_request");
 });
 
 test("#881: a request reads its row once and skips its own user's disabled read; the sweep's settle still ends a disabled user's root", async () => {
   const { Database } = await import("bun:sqlite");
-  const root = context("one-read");
-  if (!("id" in root)) throw new Error("fixture context");
-  await hosted.bind(principal, root, { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   const query = spyOn(Database.prototype, "query");
   try {
     const count = (sql: string) => query.mock.calls.filter(([s]) => String(s) === sql).length;
@@ -2111,26 +1966,22 @@ test("#881: a request reads its row once and skips its own user's disabled read;
 });
 
 test("#881: a settle that ends a lapsed root stands when the same request is then refused", async () => {
-  const lapsed = context("lapsed"), other = context("other");
-  if (!("id" in lapsed)) throw new Error("fixture context");
-  await hosted.bind(principal, lapsed, { name: "be", create: true });
+  const lapsed = await mint(hosted, principal, "be");
   await delivery.open(principal, lapsed);
-  await hosted.whoami(principal, other);
+  await mint(hosted, principal, "other");
   delivery.close(); await hosted.close();
-  hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized, caps: { global: 4096, perUser: 1 } }); await hosted.ready;
+  hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
   delivery = createDelivery(hosted, { isAuthorized: () => authorized });
   await seed(database.repo, () => database.db.run("UPDATE hosted_sessions SET lease_deadline = ? WHERE session_id = ?", [now - 1, lapsed.id]));
-  // settle ends the lapsed root; rowFor then starts a new row there, which the one-row cap refuses.
-  await expect(hosted.whoami(principal, lapsed)).rejects.toHaveProperty("code", "bad_request");
+  // settle ends the lapsed root; the request then finds no row, and its handle answers session_ended.
+  await expect(hosted.whoami(principal, lapsed)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: lapsed.id, reason: "expired" } } });
   expect(await database.repo.hosted.get(database.repo.read, lapsed.id)).toBeUndefined();
   expect(hostedRowCount(database.db)).toBe(1);
 });
 
 test("#902: a bound native call reads its root's holds once, for the bound check and its session alike", async () => {
   const { Database } = await import("bun:sqlite");
-  const root = context("one-holds");
-  if (!("id" in root)) throw new Error("fixture context");
-  await hosted.bind(principal, root, { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   // `prepare(sql)` hands out the connection's cached statement through `query` (#912).
   const prepare = spyOn(Database.prototype, "query");
   try {
@@ -2143,44 +1994,43 @@ test("#902: a bound native call reads its root's holds once, for the bound check
 // #907: a native tool call's gate reuses its exchange's verdict (`run`'s `prior`) only while the rows still read as
 // the exchange left them. Each change in the window between the two gates ends as it does with no verdict at all:
 // the same refusal, recovery, unpark and sender.
-const windows: [string, (m: { root: string; child: string; other: string; name: string }) => Promise<void> | void][] = [
+const windows: [string, (m: { root: Minted; child: Minted; other: Minted; name: string }) => Promise<void> | void][] = [
   ["nothing", () => {}],
   // The child alone goes idle: the root stays live (touched, its lease renewed), so a miss here is the child's.
-  ["the child parked", async ({ root, child }) => { now += 900_001; await keepLive(root); await hosted.sweep(); const row = await database.repo.hosted.get(database.repo.read, hostedId(child)); expect(row).toBeDefined(); expect(row!.parked_at).not.toBeNull(); }],
-  ["the root's lease lapsed", async ({ root }) => { await seed(database.repo, () => database.db.run("UPDATE hosted_sessions SET lease_deadline = ? WHERE session_id = ?", [now - 1, hostedId(root)])); }],
-  ["the root's generation moved", async ({ root }) => { await seed(database.repo, async tx => { const r = (await database.repo.hosted.get(tx, hostedId(root)))!; return database.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); }); }],
-  ["the root ended and started again", async ({ root }) => { await hosted.end(principal, context(root)); await hosted.whoami(principal, context(root)); }],
-  ["the child moved to another root", async ({ root, other, child }) => { await hosted.end(principal, context(root), hostedId(child)); await hosted.register(principal, context(other), child); }],
-  ["the child's idle window passed", async ({ root, child }) => { now += 900_001; await keepLive(root); expect(await database.repo.hosted.get(database.repo.read, hostedId(child))).toBeDefined(); }],
+  ["the child parked", async ({ root, child }) => { now += 900_001; await keepLive(root); await hosted.sweep(); const row = await rowOf(child); expect(row).toBeDefined(); expect(row!.parked_at).not.toBeNull(); }],
+  ["the root's lease lapsed", async ({ root }) => { await seed(database.repo, () => database.db.run("UPDATE hosted_sessions SET lease_deadline = ? WHERE session_id = ?", [now - 1, root.id])); }],
+  ["the root's generation moved", async ({ root }) => { await seed(database.repo, async tx => { const r = (await database.repo.hosted.get(tx, root.id))!; return database.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); }); }],
+  ["the root ended", async ({ root }) => { await hosted.end(principal, root); }],
+  ["the child ended", async ({ root, child }) => { await hosted.end(principal, root, child.id); }],
+  ["the child's idle window passed", async ({ root, child }) => { now += 900_001; await keepLive(root); expect(await rowOf(child)).toBeDefined(); }],
 ];
-function keepLive(root: string) {
+function keepLive(root: Minted) {
   return seed(database.repo, async tx => {
-    await database.repo.hosted.touch(tx, hostedId(root), now);
-    database.db.run("UPDATE hosted_sessions SET lease_deadline = ? WHERE session_id = ? AND lease_deadline IS NOT NULL", [now + 30_000, hostedId(root)]);
+    await database.repo.hosted.touch(tx, root.id, now);
+    database.db.run("UPDATE hosted_sessions SET lease_deadline = ? WHERE session_id = ? AND lease_deadline IS NOT NULL", [now + 30_000, root.id]);
   });
 }
 for (const [change, apply] of windows) for (const caller of ["root", "child"] as const) {
   test(`#907: a ${caller}'s call with its exchange's verdict ends as one without it when, between the gates, ${change}`, async () => {
     const outcome = async (mode: "prior" | "full", parkedFirst: boolean) => {
       const tag = `${mode}-${parkedFirst ? "p" : "a"}`;
-      const m = { root: `root-${tag}`, child: `child-${tag}`, other: `other-${tag}`, name: `be-${tag}` };
-      await hosted.bind(principal, context(m.root), { name: m.name, create: true });
-      await hosted.bind(principal, context(m.other), { name: `${m.name}-other`, create: true });
+      const name = `be-${tag}`;
+      const root = await mint(hosted, principal, name), other = await mint(hosted, principal, `${name}-other`);
       // A lease would lapse over the parking's idle window and end the root with it.
-      if (!parkedFirst) await delivery.open(principal, context(m.root));
-      await hosted.register(principal, context(m.root), m.child);
+      if (!parkedFirst) await delivery.open(principal, root);
+      const m = { root, other, child: await child(hosted, principal, root, `child-${tag}`), name };
       const self = caller === "root" ? m.root : m.child;
       if (parkedFirst) { now += 900_001; await hosted.sweep(); }
-      const { verdict } = await hosted.snapshot(principal, context(self), false);
+      const { verdict } = await hosted.snapshot(principal, self, false);
       await apply(m);
       const body = `${mode} ${change} ${caller} ${parkedFirst}`;
       // Row reads, locked or not (#807 P3 C8a: settle and fence read with `lock`).
       const get = spyOn(database.repo.hosted, "get"), lock = spyOn(database.repo.hosted, "lock");
-      const result = await hosted.run(principal, context(self), "dm_send", (session, tx) => application.send(tx, session, m.name, body), undefined, mode === "prior" ? verdict : undefined)
+      const result = await hosted.run(principal, self, "dm_send", (session, tx) => application.send(tx, session, m.name, body), undefined, mode === "prior" ? verdict : undefined)
         .then(() => "ok", (e: { code?: string }) => e.code ?? "error").finally(() => { reads.push(get.mock.calls.length + lock.mock.calls.length); get.mockRestore(); lock.mockRestore(); });
       const sent = database.db.query<{ sender_id: string }, [string]>("SELECT sender_id FROM messages WHERE body = ?").get(body)?.sender_id;
-      const row = await database.repo.hosted.get(database.repo.read, hostedId(self));
-      return { result, sender: sent === undefined ? null : sent === hostedId(self), parked: row?.parked_at ?? null, root: row?.root_session_id === null ? "self" : row?.root_session_id === hostedId(m.root) ? "root" : row?.root_session_id === hostedId(m.other) ? "other" : "none", inflight: hosted.inflightCount };
+      const row = await rowOf(self);
+      return { result, sender: sent === undefined ? null : sent === self.id, parked: row?.parked_at ?? null, root: row?.root_session_id === null ? "self" : row?.root_session_id === m.root.id ? "root" : row?.root_session_id === m.other.id ? "other" : "none", inflight: hosted.inflightCount };
     };
     const reads: number[] = [];
     for (const parkedFirst of caller === "child" ? [false, true] : [false]) {
@@ -2201,21 +2051,20 @@ for (const [change, apply] of windows) for (const caller of ["root", "child"] as
 for (const [change, apply] of windows) for (const caller of ["root", "child"] as const) for (const op of ["renew", "receipt", "pending", "open", "bind"] as const) {
   test(`#1537: a ${caller}'s ${op} with its exchange's verdict ends as one without it when, between the selection and the call, ${change}`, async () => {
     const outcome = async (mode: "prior" | "full") => {
-      const m = { root: `root-${mode}`, child: `child-${mode}`, other: `other-${mode}`, name: `be-${mode}` };
-      await hosted.bind(principal, context(m.root), { name: m.name, create: true });
-      await hosted.bind(principal, context(m.other), { name: `${m.name}-other`, create: true });
-      const lease = await delivery.open(principal, context(m.root));
+      const name = `be-${mode}`;
+      const root = await mint(hosted, principal, name), other = await mint(hosted, principal, `${name}-other`);
+      const lease = await delivery.open(principal, root);
       delivery.accept(lease);
-      await hosted.run(principal, context(m.other), "dm_send", (session, tx) => application.send(tx, session, m.name, `${mode} ${change}`));
-      const items = await delivery.pending(principal, context(m.root), lease.capability);
-      await hosted.register(principal, context(m.root), m.child);
+      await hosted.run(principal, other, "dm_send", (session, tx) => application.send(tx, session, name, `${mode} ${change}`));
+      const items = await delivery.pending(principal, root, lease.capability);
+      const m = { root, other, child: await child(hosted, principal, root, `child-${mode}`), name };
       const self = caller === "root" ? m.root : m.child;
-      const { verdict } = await hosted.snapshot(principal, context(self));
+      const { verdict } = await hosted.snapshot(principal, self);
       await apply(m);
       const prior = mode === "prior" ? verdict : undefined;
       const mark = database.db.query<{ n: number }, []>("SELECT coalesce(max(id), 0) AS n FROM access_log").get()!.n;
       const leases = delivery.activeLeaseCount, at = { gate: gateCount("gate", "skipped", op), prior: gateCount("prior", "skipped", op) };
-      const c = context(self);
+      const c = self;
       const call = op === "renew" ? delivery.renew(principal, c, lease.capability, undefined, prior)
         : op === "receipt" ? delivery.receipt(principal, c, lease.capability, items.map(i => i.id), prior)
         : op === "pending" ? delivery.pending(principal, c, lease.capability, 100, prior)
@@ -2223,13 +2072,13 @@ for (const [change, apply] of windows) for (const caller of ["root", "child"] as
         : hosted.bind(principal, c, { name: `qa-${mode}`, create: true }, undefined, undefined, prior);
       const result = await call.then(() => "ok", (e: { code?: string }) => e.code ?? "error");
       const counts = { gate: gateCount("gate", "skipped", op) - at.gate, prior: gateCount("prior", "skipped", op) - at.prior };
-      const names = new Map([[hostedId(m.root), "root"], [hostedId(m.child), "child"], [hostedId(m.other), "other"]]);
+      const names = new Map([[m.root.id, "root"], [m.child.id, "child"], [m.other.id, "other"]]);
       const audits = database.db.query<{ action: string; target: string | null }, [number]>("SELECT action, target FROM access_log WHERE id > ? ORDER BY id").all(mark).map(r => `${r.action}@${names.get(r.target ?? "") ?? r.target?.replace(`-${mode}`, "-<mode>")}`);
-      const row = await database.repo.hosted.get(database.repo.read, hostedId(self));
-      const root = await database.repo.hosted.get(database.repo.read, hostedId(m.root));
+      const row = await rowOf(self);
+      const rootRow = await rowOf(m.root);
       // Its lease finished either way before the next arm, so lease counts compare as a change.
-      for (const r of [m.root, m.child, m.other]) await hosted.end(principal, context(r)).catch(() => {});
-      return { result, audits, leases: delivery.activeLeaseCount - leases, parked: row?.parked_at ?? null, gen: root?.bind_gen ?? null, ownership: root ? "kept" : "none", counts, lost: hosted.refusalRowsLost };
+      for (const r of [m.root, m.child, m.other]) await hosted.end(principal, r).catch(() => {});
+      return { result, audits, leases: delivery.activeLeaseCount - leases, parked: row?.parked_at ?? null, gen: rootRow?.bind_gen ?? null, ownership: rootRow ? "kept" : "none", counts, lost: hosted.refusalRowsLost };
     };
     const full = await outcome("full"), got = await outcome("prior");
     // The full arm runs the gate (twice where a lapsed root retries it), the prior arm the prior, then on a miss the
@@ -2242,68 +2091,68 @@ for (const [change, apply] of windows) for (const caller of ["root", "child"] as
 }
 
 test("a call within the touch window leaves last_seen_at; one past it moves it, and the window shrinks to a tenth of a short idle (#912)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  const seen = async (raw: string) => (await database.repo.hosted.get(database.repo.read, hostedId(raw)))!.last_seen_at;
+  const root = await mint(hosted, principal, "be");
+  const seen = async (c: { id: string }) => (await rowOf(c))!.last_seen_at;
   const touches = spyOn(database.repo.hosted, "touch");
-  const start = await seen("root");
-  now += 4_999; await hosted.whoami(principal, context("root"));
-  expect(await seen("root")).toBe(start);
+  const start = await seen(root);
+  now += 4_999; await hosted.whoami(principal, root);
+  expect(await seen(root)).toBe(start);
   expect(touches).not.toHaveBeenCalled();
-  now += 1; await hosted.whoami(principal, context("root"));
-  expect(await seen("root")).toBe(now);
+  now += 1; await hosted.whoami(principal, root);
+  expect(await seen(root)).toBe(now);
   touches.mockRestore();
 
   await hosted.close();
   hosted = createHostedSessions(application, { now: () => now, idleSeconds: 2, isAuthorized: () => authorized }); await hosted.ready;
-  const before = await seen("root");
-  now += 199; await hosted.whoami(principal, context("root"));
-  expect(await seen("root")).toBe(before);
-  now += 1; await hosted.whoami(principal, context("root"));
-  expect(await seen("root")).toBe(before + 200);
+  const before = await seen(root);
+  now += 199; await hosted.whoami(principal, root);
+  expect(await seen(root)).toBe(before);
+  now += 1; await hosted.whoami(principal, root);
+  expect(await seen(root)).toBe(before + 200);
 });
 
 test("a call's end touches a child whose own last_seen_at left the touch window while its root's hadn't, under either gate (#998)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
-  const seen = async (raw: string) => (await database.repo.hosted.get(database.repo.read, hostedId(raw)))!.last_seen_at;
+  const root = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
+  const seen = async (c: { id: string }) => (await rowOf(c))!.last_seen_at;
   for (const mode of ["full", "prior"] as const) {
     now += 60_000;
     // The child last acted 4 s ago, its root just now: the call's start touches neither, and its end must touch the child.
     await seed(database.repo, () => {
-      database.db.run("UPDATE hosted_sessions SET last_seen_at = ? WHERE session_id = ?", [now - 4_000, hostedId("child")]);
-      database.db.run("UPDATE hosted_sessions SET last_seen_at = ? WHERE session_id = ?", [now, hostedId("root")]);
+      database.db.run("UPDATE hosted_sessions SET last_seen_at = ? WHERE session_id = ?", [now - 4_000, sub.id]);
+      database.db.run("UPDATE hosted_sessions SET last_seen_at = ? WHERE session_id = ?", [now, root.id]);
     });
-    const verdict = mode === "prior" ? (await hosted.snapshot(principal, context("child"), false)).verdict : undefined;
+    const verdict = mode === "prior" ? (await hosted.snapshot(principal, sub, false)).verdict : undefined;
     const start = now;
-    await hosted.run(principal, context("child"), "dm_send", (session, tx) => { now += 2_000; return application.send(tx, session, "be", `${mode} end`); }, undefined, verdict);
-    expect([mode, await seen("child"), await seen("root")]).toEqual([mode, now, start]);
+    await hosted.run(principal, sub, "dm_send", (session, tx) => { now += 2_000; return application.send(tx, session, "be", `${mode} end`); }, undefined, verdict);
+    expect([mode, await seen(sub), await seen(root)]).toEqual([mode, now, start]);
   }
 });
 
 test("a child's native tool call under its exchange's verdict coalesces its touches and its root's (#912)", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.register(principal, context("root"), "child");
-  const seen = async (raw: string) => (await database.repo.hosted.get(database.repo.read, hostedId(raw)))!.last_seen_at;
+  const root = await mint(hosted, principal, "be");
+  const sub = await child(hosted, principal, root, "child");
+  const seen = async (c: { id: string }) => (await rowOf(c))!.last_seen_at;
   const call = async () => {
-    const { verdict } = await hosted.snapshot(principal, context("child"), false);
+    const { verdict } = await hosted.snapshot(principal, sub, false);
     const touches = spyOn(database.repo.hosted, "touch");
-    try { await hosted.run(principal, context("child"), "dm_send", (session, tx) => application.send(tx, session, "be", `at ${now}`), undefined, verdict); return touches.mock.calls.map(c => c[1]); }
+    try { await hosted.run(principal, sub, "dm_send", (session, tx) => application.send(tx, session, "be", `at ${now}`), undefined, verdict); return touches.mock.calls.map(c => c[1]); }
     finally { touches.mockRestore(); }
   };
-  const start = [await seen("root"), await seen("child")];
+  const start = [await seen(root), await seen(sub)];
   now += 4_999;
   // The exchange's selection is past the window's start, so this call's own touches are the gate's only writes.
   expect(await call()).toEqual([]);
-  expect([await seen("root"), await seen("child")]).toEqual(start);
+  expect([await seen(root), await seen(sub)]).toEqual(start);
   now += 5_000;
-  const { verdict } = await hosted.snapshot(principal, context("child"), false);
+  const { verdict } = await hosted.snapshot(principal, sub, false);
   now += 5_000;
   const touches = spyOn(database.repo.hosted, "touch");
-  await hosted.run(principal, context("child"), "dm_send", (session, tx) => application.send(tx, session, "be", "late"), undefined, verdict);
+  await hosted.run(principal, sub, "dm_send", (session, tx) => application.send(tx, session, "be", "late"), undefined, verdict);
   const touched = touches.mock.calls.map(c => c[1]).sort();
   touches.mockRestore();
-  expect(touched).toEqual([hostedId("child"), hostedId("root")].sort());
-  expect([await seen("root"), await seen("child")]).toEqual([now, now]);
+  expect(touched).toEqual([sub.id, root.id].sort());
+  expect([await seen(root), await seen(sub)]).toEqual([now, now]);
 });
 
 // #807 P3 A7d2b: the hosted and delivery checks await. A check the test holds: after arm(n), the nth call waits for
@@ -2323,11 +2172,11 @@ test("#807 P3 A7d2b: delivery's pending refuses a lease finished while its token
   const held = heldAuth();
   const service = createDelivery(hosted, { isAuthorized: held.isAuthorized });
   try {
-    await hosted.bind(principal, context("lease-root"), { name: "lease-peer", create: true });
-    const lease = await service.open(principal, context("lease-root"));
+    const leaseRoot = await mint(hosted, principal, "lease-peer");
+    const lease = await service.open(principal, leaseRoot);
     // pending checks twice: the second check, after which nothing reads the lease map again before items go out.
     held.arm(2);
-    const call = service.pending(principal, context("lease-root"), lease.capability);
+    const call = service.pending(principal, leaseRoot, lease.capability);
     await held.reached;
     await seed(database.repo, tx => database.repo.users.setDisabled(tx, principal.authed.user_id, true));
     // The disable's full pass finishes the lease (#807 P3 A7h2).
@@ -2342,13 +2191,13 @@ test("#807 P3 A7d2b: fence reads the binding after its token check's await: a re
   const held = heldAuth();
   const service = createHostedSessions(application, { now: () => now, isAuthorized: held.isAuthorized }); await service.ready;
   try {
-    await service.bind(principal, context("fence-root"), { name: "fence-peer", create: true });
+    const fenceRoot = await mint(service, principal, "fence-peer");
     let verdict: string | undefined;
-    const transfer = service.transfer(principal, context("fence-root"), async (_session, guard) => {
+    const transfer = service.transfer(principal, fenceRoot, async (_session, guard) => {
       held.arm(1);
       const checked = guard(database.repo.read);
       await held.reached;
-      const row = (await rowOf(context("fence-root")))!;
+      const row = (await rowOf(fenceRoot))!;
       await seed(database.repo, tx => database.repo.hosted.update(tx, row.session_id, { bind_gen: row.bind_gen + 1 }));
       held.release(true);
       verdict = await checked.then(() => "passed", (e: { code?: string }) => e.code ?? "error");
@@ -2363,7 +2212,7 @@ test("#807 P3 A7d2b: a close while a hosted token check awaits refuses the call"
   const service = createHostedSessions(application, { now: () => now, isAuthorized: held.isAuthorized }); await service.ready;
   held.arm(1);
   // No session context: nothing after the entry check would check again.
-  const call = service.whoami(principal, sessionContext(principal, {}));
+  const call = service.whoami(principal, UNBOUND);
   await held.reached;
   await service.close();
   held.release(true);
@@ -2372,52 +2221,51 @@ test("#807 P3 A7d2b: a close while a hosted token check awaits refuses the call"
 
 // #807 P3 A7g1: a named commit's holder facts are read on its committing transaction, and a full reconcile reads and
 // applies inside one queued body.
-const rootId = () => (context("root") as { id: string }).id;
-const bumpGen = () => seed(database.repo, async tx => {
-  const r = (await database.repo.hosted.get(tx, rootId()))!;
+const bumpGen = (id: string) => seed(database.repo, async tx => {
+  const r = (await database.repo.hosted.get(tx, id))!;
   return database.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 });
 });
 
 test("#807 P3 A7g1: a full reconcile's read holds the write queue; two commits during it land after its apply and the holder matches the last", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  const start = (await database.repo.hosted.get(database.repo.read, rootId()))!.bind_gen;
-  expect(hosted.holder(rootId())?.generation).toBe(start);
+  const root = await mint(hosted, principal, "be");
+  const start = (await database.repo.hosted.get(database.repo.read, root.id))!.bind_gen;
+  expect(hosted.holder(root.id)?.generation).toBe(start);
   let bumps: Promise<void>[] = [];
   await paused("hosted:reconcile:read", () => hosted.reconcile(), async () => {
     expect(queueFor(database.db).held).toBe(true);
-    bumps = [bumpGen(), bumpGen()];
+    bumps = [bumpGen(root.id), bumpGen(root.id)];
   });
   await Promise.all(bumps);
-  const row = (await database.repo.hosted.get(database.repo.read, rootId()))!;
+  const row = (await database.repo.hosted.get(database.repo.read, root.id))!;
   expect(row.bind_gen).toBe(start + 2);
-  expect(hosted.holder(rootId())).toEqual({ ownership: row.ownership_id, generation: row.bind_gen });
+  expect(hosted.holder(root.id)).toEqual({ ownership: row.ownership_id, generation: row.bind_gen });
 });
 
 test("#807 P3 A7g1: a named commit's facts are read at COMMIT, so a hold dropped after the mark in the same body leaves no holder", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   expect(hosted.holderCount).toBe(1);
   await seed(database.repo, async tx => {
-    const r = (await database.repo.hosted.get(tx, rootId()))!;
+    const r = (await database.repo.hosted.get(tx, root.id))!;
     await database.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 });
-    dropHold(database.repo.coreOn(tx), at("be"), rootId());
+    dropHold(database.repo.coreOn(tx), at("be"), root.id);
   });
-  expect(hosted.holder(rootId())).toBeUndefined();
+  expect(hosted.holder(root.id)).toBeUndefined();
   expect(hosted.holderCount).toBe(0);
 });
 
 test("#807 P3 A7g1 (#899): a named apply whose build throws still tells the listeners, and the commit stands", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   const seen: (string | null)[] = [];
   hosted.listen(changed => { seen.push(changed); });
   const build = spyOn(application, "hostedBuild").mockImplementation(() => { throw new Error("build failed"); });
   const log = spyOn(console, "error").mockImplementation(() => {});
   try {
-    const before = (await database.repo.hosted.get(database.repo.read, rootId()))!.bind_gen;
-    await bumpGen();
+    const before = (await database.repo.hosted.get(database.repo.read, root.id))!.bind_gen;
+    await bumpGen(root.id);
     expect(build).toHaveBeenCalled();
-    expect(seen).toContain(rootId());
-    expect((await database.repo.hosted.get(database.repo.read, rootId()))!.bind_gen).toBe(before + 1);
-    expect(hosted.holder(rootId())).toBeUndefined();
+    expect(seen).toContain(root.id);
+    expect((await database.repo.hosted.get(database.repo.read, root.id))!.bind_gen).toBe(before + 1);
+    expect(hosted.holder(root.id)).toBeUndefined();
   } finally { build.mockRestore(); log.mockRestore(); }
 });
 
@@ -2429,11 +2277,11 @@ test("#807 P3 A7g1 (#899): a full reconcile tells the listeners null before its 
 });
 
 test("#807 P3 A7g1: close() during a held full read applies nothing", async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
+  const root = await mint(hosted, principal, "be");
   // A held root with no holder: the rebuild after a generation bump fails once.
   const failing = spyOn(application, "hostedBuild").mockImplementation(() => { throw new Error("build failed"); });
   const log = spyOn(console, "error").mockImplementation(() => {});
-  try { await bumpGen(); } finally { failing.mockRestore(); log.mockRestore(); }
+  try { await bumpGen(root.id); } finally { failing.mockRestore(); log.mockRestore(); }
   expect(hosted.holderCount).toBe(0);
   const build = spyOn(application, "hostedBuild");
   let closing!: Promise<void>;
@@ -2483,9 +2331,9 @@ test("#807 P3 A7g1 audit: a full reconcile whose write is refused before its bod
 // fan-out handing every watcher every row read; missing IDs left out of a watcher's map; the per-ID loop back (the
 // getMany count).
 test("#1572: a full reconcile reads the watched rows in one call and hands each watcher its own: live, ended, missing, shared", async () => {
-  const idFor = (raw: string) => (context(raw) as { id: string }).id;
-  for (const raw of ["w-a", "w-b", "w-c"]) await hosted.run(principal, context(raw), "whoami", async () => null);
-  const [a, b, c] = ["w-a", "w-b", "w-c"].map(idFor) as [string, string, string];
+  const ids: string[] = [];
+  for (const raw of ["w-a", "w-b", "w-c"]) ids.push((await mint(hosted, principal, raw)).id);
+  const [a, b, c] = ids as [string, string, string];
   await hosted.release(b, "closed");
   const seen = new Map<string, Map<string, string | undefined>[]>();
   const watcher = (name: string, ids: string[]) => hosted.watchRows({
@@ -2526,70 +2374,42 @@ function seamCalls(): { calls: SeamCall[]; restore(): void } {
 const seamAt = (calls: SeamCall[], name: string, id?: string, from = 0) => calls.findIndex((c, i) => i >= from && c.name === name && (id === undefined || c.id === id));
 const order = (calls: SeamCall[]) => calls.map(c => c.id ? `${c.name} ${c.id}` : c.name).join(", ");
 
-test("#807 P3 C8a: a creating request reads its grant first, then takes the capacity lock and reads its row again before it counts or inserts", async () => {
-  const id = hostedId("seam-new");
+test("#807 P3 C8a: a minting bind reads its grant first, then takes the capacity lock before it counts, draws its ID or inserts", async () => {
   const seams = seamCalls();
-  try { await hosted.whoami(principal, context("seam-new")); } finally { seams.restore(); }
+  let id!: string;
+  try { id = (await mint(hosted, principal, "seam-new")).id; } finally { seams.restore(); }
   const { calls } = seams, capacity = seamAt(calls, "lockCapacity");
   expect(order(calls)).toStartWith("grantLive");
   expect(capacity).toBeGreaterThan(0);
-  const reread = seamAt(calls, "get", id, capacity);
-  expect(reread, order(calls)).toBeGreaterThan(capacity);
-  expect(reread, order(calls)).toBeLessThan(seamAt(calls, "counts"));
+  expect(seamAt(calls, "counts"), order(calls)).toBeGreaterThan(capacity);
+  // The ID's draw reads it under the lock, before the insert.
+  const drawn = seamAt(calls, "get", id, capacity);
+  expect(drawn, order(calls)).toBeGreaterThan(capacity);
   expect(seamAt(calls, "counts"), order(calls)).toBeLessThan(seamAt(calls, "insert", id));
+  expect(drawn, order(calls)).toBeLessThan(seamAt(calls, "insert", id));
 });
 
-test("#807 P3 C8a: a same-ID row committed while a creating request waited for the capacity lock is found, not inserted twice (scope R1)", async () => {
-  const id = hostedId("seam-racer");
-  const store = database.repo.hosted, lockCapacity = store.lockCapacity.bind(store);
-  // The racer's insert lands while this request waits for the lock: on SQLite, inside it, in the same body.
-  const spy = spyOn(store, "lockCapacity").mockImplementationOnce(async tx => {
-    await lockCapacity(tx);
-    const ownership = await store.start(tx, id, principal.authed.user_id, principal.clientId, now);
-    await store.insert(tx, { session_id: id, ownership_id: ownership, user_id: principal.authed.user_id, client_id: principal.clientId, grant_id: principal.grantId,
-      source_session_id: "seam-racer", writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null, grant_expires_at: null });
+test("#1690 §2: a minted ID already taken is drawn again, never inserted twice", async () => {
+  const store = database.repo.hosted, get = store.get.bind(store), drawn: string[] = [];
+  // The first ID the mint draws reads as taken.
+  const spy = spyOn(store, "get").mockImplementation(async (r, id) => {
+    if (!isTx(r) || drawn.length >= 2) return get(r, id);
+    drawn.push(id);
+    return drawn.length === 1 ? { ...(await get(r, id)), session_id: id } as never : get(r, id);
   });
-  try { await hosted.whoami(principal, context("seam-racer")); } finally { spy.mockRestore(); }
-  expect(database.db.query("SELECT count(*) AS n FROM hosted_ownerships WHERE session_id = ?").get(id)).toEqual({ n: 1 });
-  expect(await store.get(database.repo.read, id)).toBeDefined();
-});
-
-// #1537a: the second wire's wait is Postgres only (hosted.ts `creating`, keyedFast). On SQLite, where every gate body
-// is exclusive, a second first contact of an ID being created reads the row once and runs its own exclusive body,
-// which finds the row under the capacity lock: one row, one ownership. The first is held at its gate's
-// `hosted:gate:checked` pause until the second has read no row. Mutation: the wait without its keyedFast condition (the
-// second reads the row twice).
-test("#1537a: on SQLite a second first contact of an ID being created runs its own exclusive gate body, with no wait", async () => {
-  const id = hostedId("storm-a");
-  const store = database.repo.hosted, get = store.get.bind(store);
-  let reads = 0, absent = 0;
-  const spy = spyOn(store, "get").mockImplementation(async (r, key) => {
-    const row = await get(r, key);
-    if (key === id && !isTx(r)) { reads++; if (!row) absent++; }
-    return row;
-  });
-  const skipped = gateCount("gate", "skipped"), keyed = gateCount("gate", "keyed");
-  try {
-    // The pause's file outlives both requests: the second also stops at the pause, and leaves it after the first.
-    let second!: Promise<unknown>, started!: () => void;
-    const ready = new Promise<void>(resolve => { started = resolve; });
-    await hostedPause("hosted:gate:checked", () => Promise.all([hosted.whoami(principal, context("storm-a")), ready.then(() => second)]), async () => {
-      second = hosted.whoami(principal, context("storm-a"));
-      started();
-      await until(() => absent === 2, 10_000, "the second request read no row while the first was held");
-    });
-  } finally { spy.mockRestore(); }
-  expect({ reads, skipped: gateCount("gate", "skipped") - skipped, keyed: gateCount("gate", "keyed") - keyed }).toEqual({ reads: 2, skipped: 2, keyed: 0 });
-  expect(database.db.query("SELECT count(*) AS n FROM hosted_ownerships WHERE session_id = ?").get(id)).toEqual({ n: 1 });
-  expect(database.db.query("SELECT count(*) AS n FROM hosted_sessions WHERE session_id = ?").get(id)).toEqual({ n: 1 });
+  let minted!: Minted;
+  try { minted = await mint(hosted, principal, "seam-racer"); } finally { spy.mockRestore(); }
+  expect(drawn).toHaveLength(2);
+  expect(drawn[1]).not.toBe(drawn[0]);
+  expect(minted.id).toBe(drawn[1]!);
+  expect(database.db.query("SELECT count(*) AS n FROM hosted_ownerships WHERE session_id = ?").get(drawn[0]!)).toEqual({ n: 0 });
 });
 
 test("#807 P3 C8a: a call on a live root reads its grant first and locks the row before settle writes it", async () => {
-  const id = hostedId("seam-live");
-  await hosted.whoami(principal, context("seam-live"));
+  const root = await mint(hosted, principal, "seam-live"), id = root.id;
   now += 1_000;
   const seams = seamCalls();
-  try { await hosted.whoami(principal, context("seam-live")); } finally { seams.restore(); }
+  try { await hosted.whoami(principal, root); } finally { seams.restore(); }
   const { calls } = seams;
   expect(order(calls)).toStartWith("grantLive");
   const locked = seamAt(calls, "lock", id);
@@ -2600,10 +2420,9 @@ test("#807 P3 C8a: a call on a live root reads its grant first and locks the row
 });
 
 test("#807 P3 C8a: bind reads its grant first and attach locks the root before it reads it for the update", async () => {
-  const id = hostedId("seam-bind");
-  await hosted.whoami(principal, context("seam-bind"));
+  const root = await mint(hosted, principal, "seam-first"), id = root.id;
   const seams = seamCalls();
-  try { await hosted.bind(principal, context("seam-bind"), { name: "seam-fe", create: true }); } finally { seams.restore(); }
+  try { await hosted.bind(principal, root, { name: "seam-fe", create: true }); } finally { seams.restore(); }
   const { calls } = seams;
   // Two bodies: the gate's settle, then the owning body that writes the bind; each starts with the grant.
   expect(calls[0]?.name, order(calls)).toBe("grantLive");
@@ -2617,7 +2436,7 @@ test("#807 P3 C8a: bind reads its grant first and attach locks the root before i
 });
 
 test("#807 P3 C8a audit: attach locks the root before its fence reads it", async () => {
-  await hosted.whoami(principal, context("seam-attach"));
+  const root = await mint(hosted, principal, "seam-attach");
   const store = database.repo.hosted, lock = store.lock.bind(store), callers: string[] = [];
   // Which function asked: the frame just above the spy's.
   const spy = spyOn(store, "lock").mockImplementation((tx, id) => {
@@ -2625,67 +2444,42 @@ test("#807 P3 C8a audit: attach locks the root before its fence reads it", async
     callers.push(/\bat (?:async )?fence\b/.test(stack) ? "fence" : /\bat (?:async )?attach\b/.test(stack) ? "attach" : "other");
     return lock(tx, id);
   });
-  try { await hosted.bind(principal, context("seam-attach"), { name: "seam-at", create: true }); } finally { spy.mockRestore(); }
+  try { await hosted.bind(principal, root, { name: "seam-at", create: true }); } finally { spy.mockRestore(); }
   const attach = callers.indexOf("attach"), fence = callers.indexOf("fence");
   expect(attach, callers.join(", ")).toBeGreaterThanOrEqual(0);
   expect(fence, callers.join(", ")).toBeGreaterThan(attach);
 });
 
-test("#807 P3 C8a: register reads its grant first, then locks the root before it inserts the child", async () => {
-  const root = hostedId("seam-root"), child = hostedId("seam-child");
-  await hosted.bind(principal, context("seam-root"), { name: "seam-be", create: true });
+test("#807 P3 C8a: register reads its grant first, then locks the root before the capacity lock and the child's insert", async () => {
+  const root = await mint(hosted, principal, "seam-be");
   const seams = seamCalls();
-  try { await hosted.register(principal, context("seam-root"), "seam-child"); } finally { seams.restore(); }
-  const { calls } = seams;
-  // Its body's first store call: before rowFor reads the root.
-  const body = seamAt(calls, "grantLive");
-  expect(body, order(calls)).toBe(0);
+  let registered!: { child: string };
+  try { registered = await hosted.register(principal, root, "seam-child"); } finally { seams.restore(); }
+  const { calls } = seams, child = registered.child;
+  // Two bodies: the gate's settle, then the register body; each starts with the grant.
+  expect(calls[0]?.name, order(calls)).toBe("grantLive");
+  const body = seamAt(calls, "grantLive", undefined, 1);
+  expect(body, order(calls)).toBeGreaterThan(0);
   const insert = seamAt(calls, "insert", child, body);
   expect(insert, order(calls)).toBeGreaterThan(body);
-  expect(seamAt(calls, "lock", root, body), order(calls)).toBeGreaterThan(body);
-  expect(seamAt(calls, "lock", root, body), order(calls)).toBeLessThan(insert);
-  // admit's lock, before its count (admitChild takes it again).
+  const locked = seamAt(calls, "lock", root.id, body);
+  expect(locked, order(calls)).toBeGreaterThan(body);
+  // The lock order (store/hosted.ts): grant, root, capacity; admit's lock comes before its count.
   const capacity = seamAt(calls, "lockCapacity", undefined, body);
-  expect(capacity, order(calls)).toBeGreaterThan(body);
+  expect(locked, order(calls)).toBeLessThan(capacity);
   expect(capacity, order(calls)).toBeLessThan(seamAt(calls, "counts", undefined, body));
   expect(capacity, order(calls)).toBeLessThan(insert);
-  expect(seamAt(calls, "lock", child, body), order(calls)).toBeGreaterThan(body);
-  expect(seamAt(calls, "lock", child, body), order(calls)).toBeLessThan(insert);
-  // The lock order (store/hosted.ts): root, then child, then capacity; attach's later root lock is re-entrant.
-  expect(seamAt(calls, "lock", root, body), order(calls)).toBeLessThan(seamAt(calls, "lock", child, body));
-  expect(seamAt(calls, "lock", child, body), order(calls)).toBeLessThan(capacity);
-});
-
-test("#807 P3 C8a: registering an unbound root as a child takes the capacity lock before it ends that root and inserts the child", async () => {
-  const child = hostedId("seam-convert");
-  await hosted.bind(principal, context("seam-root2"), { name: "seam-r2", create: true });
-  await hosted.whoami(principal, context("seam-convert"));
-  const seams = seamCalls();
-  try { await hosted.register(principal, context("seam-root2"), "seam-convert"); } finally { seams.restore(); }
-  const { calls } = seams;
-  const body = seamAt(calls, "grantLive"), end = seamAt(calls, "end", child, body);
-  expect(end, order(calls)).toBeGreaterThan(body);
-  const capacity = seamAt(calls, "lockCapacity", undefined, body);
-  expect(capacity, order(calls)).toBeGreaterThan(body);
-  expect(capacity, order(calls)).toBeLessThan(end);
-  expect(seamAt(calls, "insert", child, end), order(calls)).toBeGreaterThan(end);
-  // The lock order: the root, then the root being converted, then capacity.
-  const root = hostedId("seam-root2"), lockedRoot = seamAt(calls, "lock", root, body), lockedChild = seamAt(calls, "lock", child, body);
-  expect(lockedRoot, order(calls)).toBeGreaterThan(body);
-  expect(lockedRoot, order(calls)).toBeLessThan(lockedChild);
-  expect(lockedChild, order(calls)).toBeLessThan(capacity);
 });
 
 test("#807 P3 C8a audit: a parked child's call locks it (its root first) before unpark takes the capacity lock", async () => {
-  const child = hostedId("seam-wake-child");
-  await hosted.bind(principal, context("seam-wake-root"), { name: "seam-wk", create: true });
-  await hosted.register(principal, context("seam-wake-root"), "seam-wake-child");
+  const root = await mint(hosted, principal, "seam-wk");
+  const sub = await child(hosted, principal, root, "seam-wake-child"), id = sub.id;
   now += 900_001;
   await hosted.sweep();
-  expect((await database.repo.hosted.get(database.repo.read, child))!.parked_at).not.toBeNull();
+  expect((await rowOf(sub))!.parked_at).not.toBeNull();
   const seams = seamCalls();
-  try { await hosted.whoami(principal, context("seam-wake-child")); } finally { seams.restore(); }
-  const { calls } = seams, locked = seamAt(calls, "lock", child), capacity = seamAt(calls, "lockCapacity"), unparked = seamAt(calls, "unpark", child);
+  try { await hosted.whoami(principal, sub); } finally { seams.restore(); }
+  const { calls } = seams, locked = seamAt(calls, "lock", id), capacity = seamAt(calls, "lockCapacity"), unparked = seamAt(calls, "unpark", id);
   expect(locked, order(calls)).toBeGreaterThan(0);
   expect(capacity, order(calls)).toBeGreaterThan(locked);
   expect(unparked, order(calls)).toBeGreaterThan(capacity);
@@ -2693,55 +2487,26 @@ test("#807 P3 C8a audit: a parked child's call locks it (its root first) before 
   expect(calls.slice(capacity, unparked).some(c => c.name === "lock"), order(calls)).toBe(false);
 });
 
-test("#807 P3 C8a audit: register on an unknown root takes the capacity lock and reads the root again before it creates it", async () => {
-  const root = hostedId("seam-fresh-root");
-  const seams = seamCalls();
-  try { await hosted.register(principal, context("seam-fresh-root"), "seam-fresh-child"); } finally { seams.restore(); }
-  const { calls } = seams, capacity = seamAt(calls, "lockCapacity"), insert = seamAt(calls, "insert", root);
-  expect(capacity, order(calls)).toBeGreaterThan(0);
-  const reread = seamAt(calls, "get", root, capacity);
-  expect(reread, order(calls)).toBeGreaterThan(capacity);
-  expect(reread, order(calls)).toBeLessThan(insert);
-  expect(seamAt(calls, "counts"), order(calls)).toBeGreaterThan(reread);
-});
-
-test("#807 P3 C8b2: register that creates its root and converts an existing root locks that root before any capacity lock", async () => {
-  const root = hostedId("seam-new-root"), child = hostedId("seam-old-root");
-  await hosted.whoami(principal, context("seam-old-root"));
-  const seams = seamCalls();
-  try { await hosted.register(principal, context("seam-new-root"), "seam-old-root"); } finally { seams.restore(); }
-  const { calls } = seams, body = seamAt(calls, "grantLive"), capacity = seamAt(calls, "lockCapacity", undefined, body);
-  // The path: rowFor creates the root under the capacity lock, then the old root is ended and inserted as its child.
-  expect(seamAt(calls, "insert", root, body), order(calls)).toBeGreaterThan(capacity);
-  expect(seamAt(calls, "end", child, body), order(calls)).toBeGreaterThan(capacity);
-  expect(seamAt(calls, "insert", child, body), order(calls)).toBeGreaterThan(seamAt(calls, "end", child, body));
-  // The lock order (store/hosted.ts): grant, root, child, capacity.
-  const lockedChild = seamAt(calls, "lock", child, body);
-  expect(lockedChild, order(calls)).toBeGreaterThan(body);
-  expect(lockedChild, order(calls)).toBeLessThan(capacity);
-});
-
 test("#807 P3 C8a: delivery's renew, receipt and release lock the row before they read it; a tool call's fence in its body locks it", async () => {
-  const id = hostedId("seam-lease");
-  await hosted.bind(principal, context("seam-lease"), { name: "seam-dl", create: true });
-  const lease = await delivery.open(principal, context("seam-lease"));
+  const root = await mint(hosted, principal, "seam-dl"), id = root.id;
+  const lease = await delivery.open(principal, root);
   const run = async (fn: () => Promise<unknown>) => {
     const seams = seamCalls();
     try { await fn(); } finally { seams.restore(); }
     return seams.calls;
   };
-  const renew = await run(() => delivery.renew(principal, context("seam-lease"), lease.capability));
+  const renew = await run(() => delivery.renew(principal, root, lease.capability));
   expect(seamAt(renew, "lock", id), order(renew)).toBeGreaterThanOrEqual(0);
   expect(seamAt(renew, "lock", id), order(renew)).toBeLessThan(seamAt(renew, "update", id));
   expect(renew.slice(0, seamAt(renew, "update", id)).some(c => c.name === "get" && c.id === id), order(renew)).toBe(false);
-  const receipt = await run(() => delivery.receipt(principal, context("seam-lease"), lease.capability, []));
+  const receipt = await run(() => delivery.receipt(principal, root, lease.capability, []));
   expect(seamAt(receipt, "lock", id), order(receipt)).toBeGreaterThanOrEqual(0);
   expect(receipt.some(c => c.name === "get" && c.id === id), order(receipt)).toBe(false);
   // A tool call: settle's lock, then the fence's, both in the body; neither reads the row unlocked there.
-  const tool = await run(() => hosted.run(principal, context("seam-lease"), "dm_send", (session, tx) => application.send(tx, session, "seam-dl", "hi")));
+  const tool = await run(() => hosted.run(principal, root, "dm_send", (session, tx) => application.send(tx, session, "seam-dl", "hi")));
   expect(tool.filter(c => c.name === "lock" && c.id === id).length, order(tool)).toBeGreaterThanOrEqual(2);
   expect(tool.filter(c => c.name === "get" && c.id === id).length, order(tool)).toBe(0);
-  const release = await run(() => delivery.release(principal, context("seam-lease"), lease.capability));
+  const release = await run(() => delivery.release(principal, root, lease.capability));
   expect(seamAt(release, "lock", id), order(release)).toBeGreaterThanOrEqual(0);
   expect(release.slice(0, seamAt(release, "end", id)).some(c => c.name === "get" && c.id === id), order(release)).toBe(false);
 });
@@ -2752,8 +2517,7 @@ test("#807 P3 C8a: a revoked hold's root is locked on the recheck's Tx, before t
     await database.repo.teams.addMember(tx, t.id, principal.authed.user_id, NO_MEMBER_AUTHORITY);
     return t;
   });
-  const id = hostedId("seam-revoke");
-  await hosted.bind(principal, context("seam-revoke"), { name: "ops/seam", create: true });
+  const id = (await mint(hosted, principal, "ops/seam")).id;
   await seed(database.repo, tx => database.repo.teams.removeMember(tx, team.id, principal.authed.user_id, NO_MEMBER_AUTHORITY));
   const handles: { name: string; tx: unknown }[] = [];
   const store = database.repo.hosted;
@@ -2772,9 +2536,8 @@ test("#807 P3 C8a: a revoked hold's root is locked on the recheck's Tx, before t
 });
 
 test("#807 P3 C8a: a cancelled creating open locks the row before it ends the session", async () => {
-  const id = hostedId("seam-cancel");
-  await hosted.bind(principal, context("seam-cancel"), { name: "seam-cx", create: true });
-  const created = await delivery.open(principal, context("seam-cancel"));
+  const root = await mint(hosted, principal, "seam-cx"), id = root.id;
+  const created = await delivery.open(principal, root);
   const seams = seamCalls();
   try { await delivery.cancel(created); } finally { seams.restore(); }
   const { calls } = seams;
@@ -2785,9 +2548,8 @@ test("#807 P3 C8a: a cancelled creating open locks the row before it ends the se
 });
 
 test("#807 P3 C8a: a restart's downtime credit locks each root before it reads the column it credits", async () => {
-  const id = hostedId("seam-credit");
   // An unleased root seen during the outage's idle window: the restart credits its last_seen_at.
-  await hosted.whoami(principal, context("seam-credit"));
+  const id = (await unheld("seam-credit")).id;
   delivery.close(); await hosted.close();
   await seed(database.repo, async tx => { await database.repo.hosted.heartbeat(tx, now - 600_000); await database.repo.hosted.touch(tx, id, now - 300_000); });
   const seams = seamCalls();
@@ -2803,10 +2565,8 @@ test("#807 P3 C8a: a restart's downtime credit locks each root before it reads t
 });
 
 test("#807 P3 C8a audit: a restart's downtime credit is computed from the locked row, and skips one parked since the listing", async () => {
-  const bumped = hostedId("credit-bumped"), parked = hostedId("credit-parked");
   // Two unleased roots seen during the outage's idle window; the listing reads them so, the lock reads them changed.
-  await hosted.whoami(principal, context("credit-bumped"));
-  await hosted.whoami(principal, context("credit-parked"));
+  const bumped = (await unheld("credit-bumped")).id, parked = (await unheld("credit-parked")).id;
   delivery.close(); await hosted.close();
   // A lease still live at the last heartbeat, whose credit stays under the one-TTL cap.
   const alive = now - 600_000, deadline = now - 590_000;
@@ -2836,9 +2596,8 @@ test("#807 P3 C8a audit: a restart's downtime credit is computed from the locked
 });
 
 test("#807 P3 C8a audit: a park the store refuses writes no child_parked audit and evicts nothing", async () => {
-  const child = hostedId("refused-park-child");
-  await hosted.bind(principal, context("refused-park-root"), { name: "refused-pk", create: true });
-  await hosted.register(principal, context("refused-park-root"), "refused-park-child");
+  const root = await mint(hosted, principal, "refused-pk");
+  const sub = await child(hosted, principal, root, "refused-park-child");
   now += 900_001;
   const store = database.repo.hosted;
   const parks = spyOn(store, "park").mockImplementation(async () => false), childEnds = spyOn(store, "childEnd");
@@ -2847,24 +2606,23 @@ test("#807 P3 C8a audit: a park the store refuses writes no child_parked audit a
   finally { parks.mockRestore(); childEnds.mockRestore(); }
   expect(ended).toBe(0);
   expect(database.db.query("SELECT count(*) AS n FROM access_log WHERE action = 'hosted.child_parked'").get()).toEqual({ n: 0 });
-  expect((await store.get(database.repo.read, child))!.parked_at).toBeNull();
+  expect((await rowOf(sub))!.parked_at).toBeNull();
 });
 
 test("#807 P3 C8a audit: a delivery open and a renew move the root's last_seen_at", async () => {
-  const id = hostedId("seen-lease");
-  await hosted.bind(principal, context("seen-lease"), { name: "seen-ls", create: true });
-  const seen = async () => (await database.repo.hosted.get(database.repo.read, id))!.last_seen_at;
+  const root = await mint(hosted, principal, "seen-ls"), id = root.id;
+  const seen = async () => (await rowOf(root))!.last_seen_at;
   // Calls that touch the row on their own are kept out: only the store's update is observed.
   const updates = spyOn(database.repo.hosted, "update");
   let opened: unknown[][], renewed: unknown[][];
   try {
     now += 1_000;
-    const lease = await delivery.open(principal, context("seen-lease"));
+    const lease = await delivery.open(principal, root);
     opened = updates.mock.calls.filter(([, u]) => u === id).map(([, , patch]) => [patch]);
     expect(await seen()).toBe(now);
     updates.mockClear();
     now += 1_000;
-    await delivery.renew(principal, context("seen-lease"), lease.capability);
+    await delivery.renew(principal, root, lease.capability);
     renewed = updates.mock.calls.filter(([, u]) => u === id).map(([, , patch]) => [patch]);
     expect(await seen()).toBe(now);
   } finally { updates.mockRestore(); }
@@ -2874,13 +2632,13 @@ test("#807 P3 C8a audit: a delivery open and a renew move the root's last_seen_a
 
 test("#807 P3 C8a: the sweep hands each end and park the value it judged, for the store to check on the row it acts on", async () => {
   // An idle unleased root, a lapsed lease and an idle child.
-  await hosted.whoami(principal, context("sweep-idle"));
-  await hosted.bind(principal, context("sweep-lease"), { name: "sweep-ls", create: true });
-  await delivery.open(principal, context("sweep-lease"));
+  const idle = await unheld("sweep-idle");
+  const leased = await mint(hosted, principal, "sweep-ls");
+  await delivery.open(principal, leased);
   // The child's root holds a name and has no lease: neither idle nor expired, so the child parks.
-  await hosted.bind(principal, context("sweep-held"), { name: "sweep-hd", create: true });
-  await hosted.register(principal, context("sweep-held"), "sweep-child");
-  const deadline = (await database.repo.hosted.get(database.repo.read, hostedId("sweep-lease")))!.lease_deadline!;
+  const held = await mint(hosted, principal, "sweep-hd");
+  const sub = await child(hosted, principal, held, "sweep-child");
+  const deadline = (await rowOf(leased))!.lease_deadline!;
   now += 900_001;
   const store = database.repo.hosted;
   const ends = spyOn(store, "end"), parks = spyOn(store, "park");
@@ -2891,24 +2649,23 @@ test("#807 P3 C8a: the sweep hands each end and park the value it judged, for th
     parkArgs = parks.mock.calls.map(([, id, at, i]) => [id, at, i]);
   } finally { ends.mockRestore(); parks.mockRestore(); }
   const idleBefore = now - 900_000;
-  expect(endArgs).toContainEqual([hostedId("sweep-idle"), "idle", now, undefined, idleBefore]);
-  expect(endArgs).toContainEqual([hostedId("sweep-lease"), "expired", now, deadline, undefined]);
-  expect(parkArgs).toContainEqual([hostedId("sweep-child"), now, idleBefore]);
+  expect(endArgs).toContainEqual([idle.id, "idle", now, undefined, idleBefore]);
+  expect(endArgs).toContainEqual([leased.id, "expired", now, deadline, undefined]);
+  expect(parkArgs).toContainEqual([sub.id, now, idleBefore]);
 });
 
 test("#807 P3 C8a: a grant revoked after the request's auth check refuses its write body, whatever the auth cache says", async () => {
-  await hosted.bind(principal, context("seam-revoked"), { name: "seam-rv", create: true });
-  const id = hostedId("seam-revoked"), before = (await database.repo.hosted.get(database.repo.read, id))!;
+  const root = await mint(hosted, principal, "seam-rv"), before = (await rowOf(root))!;
   await seed(database.repo, tx => { database.db.run("UPDATE oauth_grants SET revoked_at = ? WHERE id = 'G1'", [now]); return Promise.resolve(); });
-  // A new root: refused before its insert.
-  await expect(hosted.whoami(principal, context("seam-new-under-revoked"))).rejects.toThrow("unauthenticated");
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("seam-new-under-revoked"))).toBeUndefined();
+  // A minting bind: refused before its insert.
+  await expect(hosted.bind(principal, UNBOUND, { name: "seam-new", create: true })).rejects.toThrow("unauthenticated");
+  expect(hostedRowCount(database.db)).toBe(1);
   // The live root: refused before its bind writes.
-  await expect(hosted.bind(principal, context("seam-revoked"), { name: "seam-rv2", create: true })).rejects.toThrow("unauthenticated");
-  expect((await database.repo.hosted.get(database.repo.read, id))!.bind_gen).toBe(before.bind_gen);
+  await expect(hosted.bind(principal, root, { name: "seam-rv2", create: true })).rejects.toThrow("unauthenticated");
+  expect((await rowOf(root))!.bind_gen).toBe(before.bind_gen);
   // A child's register: refused before its insert.
-  await expect(hosted.register(principal, context("seam-revoked"), "seam-rv-child")).rejects.toThrow("unauthenticated");
-  expect(await database.repo.hosted.get(database.repo.read, hostedId("seam-rv-child"))).toBeUndefined();
+  await expect(hosted.register(principal, root, "seam-rv-child")).rejects.toThrow("unauthenticated");
+  expect(await database.repo.hosted.children(database.repo.read, root.id)).toEqual([]);
 });
 
 // The ends a request makes of an idle or lapsed root hand the store the value they judged, as the sweep's do.
@@ -2918,73 +2675,69 @@ async function endArgsOf(fn: () => Promise<unknown>): Promise<unknown[][]> {
 }
 
 test("#807 P3 C8a: settle's end of an idle root it was called on passes the idle cutoff it judged", async () => {
-  const id = hostedId("seam-settle-idle");
-  await hosted.whoami(principal, context("seam-settle-idle"));
+  const root = await unheld("seam-settle-idle");
   now += 900_001;
-  const args = await endArgsOf(() => hosted.whoami(principal, context("seam-settle-idle")));
-  expect(args).toContainEqual([id, "idle", now, undefined, now - 900_000]);
+  const args = await endArgsOf(() => hosted.whoami(principal, root).catch(() => {}));
+  expect(args).toContainEqual([root.id, "idle", now, undefined, now - 900_000]);
 });
 
 test("#807 P3 C8a audit: settle whose idle end the store refused keeps the row it read rather than reading it again", async () => {
-  const id = hostedId("seam-settle-refused");
-  await hosted.whoami(principal, context("seam-settle-refused"));
+  const root = await unheld("seam-settle-refused"), id = root.id;
   now += 900_001;
   const store = database.repo.hosted, get = store.get.bind(store), calls: string[] = [];
   const ends = spyOn(store, "end").mockImplementation(async (_tx, session, reason) => { calls.push(`end ${session} ${reason}`); return false; });
   const gets = spyOn(store, "get").mockImplementation((r, session) => { if (r !== database.repo.read) calls.push(`get ${session}`); return get(r, session); });
-  try { await hosted.whoami(principal, context("seam-settle-refused")); } finally { ends.mockRestore(); gets.mockRestore(); }
+  try { await hosted.whoami(principal, root); } finally { ends.mockRestore(); gets.mockRestore(); }
   expect(calls, calls.join(", ")).toContain(`end ${id} idle`);
   // Nothing was written, so rowFor takes settle's row: no second read of it.
   expect(calls, calls.join(", ")).not.toContain(`get ${id}`);
-  expect(await database.repo.hosted.get(database.repo.read, id)).toBeDefined();
+  expect(await rowOf(root)).toBeDefined();
 });
 
 test("#807 P3 C8a: a bind's end of an idle or lapsed contender passes the cutoff or deadline it judged", async () => {
-  const idleHolder = hostedId("seam-idle-holder"), leased = hostedId("seam-leased-holder");
-  await hosted.bind(principal, context("seam-idle-holder"), { name: "seam-idle-name", create: true });
-  await hosted.bind(principal, context("seam-leased-holder"), { name: "seam-lease-name", create: true });
-  await delivery.open(principal, context("seam-leased-holder"));
-  const deadline = (await database.repo.hosted.get(database.repo.read, leased))!.lease_deadline!;
-  await hosted.whoami(principal, context("seam-taker"));
+  const idleHolder = await mint(hosted, principal, "seam-idle-name");
+  const leased = await mint(hosted, principal, "seam-lease-name");
+  await delivery.open(principal, leased);
+  const deadline = (await rowOf(leased))!.lease_deadline!;
+  const taker = await mint(hosted, principal, "seam-taker");
   now += 900_001;
   // The taker stays active: only the holders went quiet.
-  await seed(database.repo, tx => database.repo.hosted.touch(tx, hostedId("seam-taker"), now));
-  const idleArgs = await endArgsOf(() => hosted.bind(principal, context("seam-taker"), { name: "seam-idle-name" }));
-  expect(idleArgs).toContainEqual([idleHolder, "idle", now, undefined, now - 900_000]);
-  const leaseArgs = await endArgsOf(() => hosted.bind(principal, context("seam-taker"), { name: "seam-lease-name" }));
-  expect(leaseArgs).toContainEqual([leased, "expired", now, deadline, undefined]);
+  await seed(database.repo, tx => database.repo.hosted.touch(tx, taker.id, now));
+  const idleArgs = await endArgsOf(() => hosted.bind(principal, taker, { name: "seam-idle-name" }));
+  expect(idleArgs).toContainEqual([idleHolder.id, "idle", now, undefined, now - 900_000]);
+  const leaseArgs = await endArgsOf(() => hosted.bind(principal, taker, { name: "seam-lease-name" }));
+  expect(leaseArgs).toContainEqual([leased.id, "expired", now, deadline, undefined]);
 });
 
 // #1298: only a generic-source principal's request has its declared MCP client read; any other principal's is ignored.
-test("#1298: sessionContext reads the declared client for a generic source only", () => {
-  const meta = { [GRAYBOARD_SESSION_META]: "declared-1298", [CLIENT_INFO_META_KEY]: { name: "grayboard-omp" } };
+test("#1298: requestFacts reads the declared client for a generic source only", () => {
+  const meta = { [CLIENT_INFO_META_KEY]: { name: "grayboard-omp" } };
   const svc: OAuthPrincipal = { ...principal, clientId: `svc_${"c".repeat(32)}`, sourceKey: GRAYBOARD_SESSION_META };
-  expect(sessionContext({ ...svc, source: "generic" }, meta)).toHaveProperty("client", "grayboard-omp");
-  for (const source of [null, undefined, "opencode"] as const) expect(sessionContext({ ...svc, source }, meta)).not.toHaveProperty("client");
-  expect(sessionContext({ ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META }, meta)).not.toHaveProperty("client");
-  expect(sessionContext({ ...svc, source: "generic" }, { ...meta, [CLIENT_INFO_META_KEY]: { name: 7 } })).not.toHaveProperty("client");
+  expect(requestFacts({ ...svc, source: "generic" }, meta)).toHaveProperty("client", "grayboard-omp");
+  for (const source of [null, undefined, "opencode"] as const) expect(requestFacts({ ...svc, source }, meta)).not.toHaveProperty("client");
+  expect(requestFacts({ ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META }, meta)).not.toHaveProperty("client");
+  expect(requestFacts({ ...svc, source: "generic" }, { ...meta, [CLIENT_INFO_META_KEY]: { name: 7 } })).not.toHaveProperty("client");
 });
 
 // #1299: a launcher declaration is read for a built-in client, OpenCode's, and a service credential of either source;
 // an operator-configured third-party client's (no credential source) is ignored.
-test("#1299: sessionContext reads a launcher declaration for a service credential of either source, never a third-party client's", () => {
-  const meta = { [GRAYBOARD_SESSION_META]: "declared-1299", [OPENCODE_SESSION_META]: "declared-1299", [GRAYBOARD_LAUNCHER_META]: true };
+test("#1299: requestFacts reads a launcher declaration for a service credential of either source, never a third-party client's", () => {
+  const meta = { [GRAYBOARD_LAUNCHER_META]: true };
   const svc: OAuthPrincipal = { ...principal, clientId: `svc_${"c".repeat(32)}`, sourceKey: GRAYBOARD_SESSION_META };
-  expect(sessionContext({ ...svc, source: "generic" }, meta)).toHaveProperty("launcher", true);
-  expect(sessionContext({ ...svc, source: "opencode", sourceKey: OPENCODE_SESSION_META }, meta)).toHaveProperty("launcher", true);
-  for (const source of [null, undefined] as const) expect(sessionContext({ ...svc, source }, meta)).not.toHaveProperty("launcher");
-  expect(sessionContext({ ...principal, clientId: "brokered-agents", sourceKey: GRAYBOARD_SESSION_META }, meta)).not.toHaveProperty("launcher");
-  expect(sessionContext({ ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META }, meta)).toHaveProperty("launcher", true);
+  expect(requestFacts({ ...svc, source: "generic" }, meta)).toHaveProperty("launcher", true);
+  expect(requestFacts({ ...svc, source: "opencode", sourceKey: OPENCODE_SESSION_META }, meta)).toHaveProperty("launcher", true);
+  for (const source of [null, undefined] as const) expect(requestFacts({ ...svc, source }, meta)).not.toHaveProperty("launcher");
+  expect(requestFacts({ ...principal, clientId: "brokered-agents", sourceKey: GRAYBOARD_SESSION_META }, meta)).not.toHaveProperty("launcher");
+  expect(requestFacts({ ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META }, meta)).toHaveProperty("launcher", true);
   // The same checks as a built-in client's: a non-boolean is refused, false is no declaration.
-  expect(() => sessionContext({ ...svc, source: "generic" }, { ...meta, [GRAYBOARD_LAUNCHER_META]: "yes" })).toThrow(`_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
-  expect(sessionContext({ ...svc, source: "generic" }, { ...meta, [GRAYBOARD_LAUNCHER_META]: false })).not.toHaveProperty("launcher");
+  expect(() => requestFacts({ ...svc, source: "generic" }, { ...meta, [GRAYBOARD_LAUNCHER_META]: "yes" })).toThrow(`_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
+  expect(requestFacts({ ...svc, source: "generic" }, { ...meta, [GRAYBOARD_LAUNCHER_META]: false })).not.toHaveProperty("launcher");
 });
 
 // #1355: the server records a post's human mark on its row when written: a post and a claim's system posts written
 // before the handle is marked human stay 0; the marked handle's own words are 1.
 test("#1355: the server records the human mark at write time; a system post never bears it", async () => {
-  const a = context("h1355");
-  await hosted.bind(principal, a, { name: "h1355", create: true });
+  const a = await mint(hosted, principal, "h1355");
   const call = (tool: string, args: Record<string, unknown>) => hosted.run(principal, a, tool, (session, tx) => application.call(tx, session, tool, args));
   const mark = () => database.db.query<{ body: string; human: number | null }, []>("SELECT body, human FROM posts WHERE board = 'h1355' ORDER BY id").all();
   await call("board_create", { name: "h1355", purpose: "tests" });
@@ -3003,10 +2756,8 @@ test("#1355: the server records the human mark at write time; a system post neve
 // #1364: the server records a DM's human mark on its row when written: one sent before its sender bears the mark
 // stays 0, one sent after is 1.
 test("#1364: the server records a DM's human mark at write time", async () => {
-  const a = context("h1364");
-  await hosted.bind(principal, a, { name: "h1364", create: true });
-  const b = context("h1364b");
-  await hosted.bind(principal, b, { name: "h1364b", create: true });
+  const a = await mint(hosted, principal, "h1364");
+  const b = await mint(hosted, principal, "h1364b");
   const send = (body: string) => hosted.run(principal, a, "dm_send", (session, tx) => application.send(tx, session, "h1364b", body)) as Promise<{ message_id: number }>;
   const human = (id: number) => database.db.query<{ human: number | null }, [number]>("SELECT human FROM messages WHERE id = ?").get(id)!.human;
   const before = await send("before");
@@ -3020,8 +2771,8 @@ test("#1364: the server records a DM's human mark at write time", async () => {
 // for the root's calls in flight, and calls arriving meanwhile wait for them. Mutation: withPrior entering `call` for
 // a writer (the open runs beside the held call and never drains).
 for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" : ""} ${op} with its exchange's verdict waits for the root's calls in flight, as a writer`, async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  const { verdict } = await hosted.snapshot(principal, context("root"));
+  const root = await mint(hosted, principal, "be");
+  const { verdict } = await hosted.snapshot(principal, root);
   const lines: string[] = [];
   const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(" ")); });
   const released = join(blobDir, "released");
@@ -3031,10 +2782,10 @@ for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" 
   process.env.BUS_TEST_PAUSE_FILE = released;
   try {
     let release!: () => void;
-    const held = hosted.gate(hostedId("root")).call(() => new Promise<void>(resolve => { release = resolve; }));
+    const held = hosted.gate(root.id).call(() => new Promise<void>(resolve => { release = resolve; }));
     const at = gateCount("prior", "skipped", op);
     let done = false;
-    const call = (op === "open" ? delivery.open(principal, context("root"), {}, {}, verdict) : hosted.bind(principal, context("root"), { name: "qa", create: true }, undefined, undefined, verdict))
+    const call = (op === "open" ? delivery.open(principal, root, {}, {}, verdict) : hosted.bind(principal, root, { name: "qa", create: true }, undefined, undefined, verdict))
       .finally(() => { done = true; });
     await until(() => lines.some(l => l.includes("test pause hit: bindgate:bind:drain")), 5000, `the ${op} to wait for the held call as a writer`);
     expect(done).toBe(false);
@@ -3055,20 +2806,19 @@ for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" 
 for (const op of ["renew", "receipt", "pending", "open", "bind"] as const) test(`#1537: ${op} with its exchange's verdict ends as one without it when authorization is lost while its body waits in the queue`, async () => {
   const outcome = async (mode: "prior" | "full") => {
     authorized = true;
-    const m = { root: `root-${mode}`, other: `other-${mode}`, name: `be-${mode}` };
-    await hosted.bind(principal, context(m.root), { name: m.name, create: true });
-    await hosted.bind(principal, context(m.other), { name: `${m.name}-other`, create: true });
-    const lease = await delivery.open(principal, context(m.root));
+    const name = `be-${mode}`;
+    const root = await mint(hosted, principal, name), other = await mint(hosted, principal, `${name}-other`);
+    const lease = await delivery.open(principal, root);
     delivery.accept(lease);
-    await hosted.run(principal, context(m.other), "dm_send", (session, tx) => application.send(tx, session, m.name, `${mode}`));
-    const items = await delivery.pending(principal, context(m.root), lease.capability);
-    const { verdict } = await hosted.snapshot(principal, context(m.root));
+    await hosted.run(principal, other, "dm_send", (session, tx) => application.send(tx, session, name, `${mode}`));
+    const items = await delivery.pending(principal, root, lease.capability);
+    const { verdict } = await hosted.snapshot(principal, root);
     const prior = mode === "prior" ? verdict : undefined;
     const mark = database.db.query<{ n: number }, []>("SELECT coalesce(max(id), 0) AS n FROM access_log").get()!.n;
     const q = queueFor(database.db);
     let release!: () => void;
     const holder = q.run(() => new Promise<void>(r => { release = r; }));
-    const c = context(m.root);
+    const c = root;
     const call = op === "renew" ? delivery.renew(principal, c, lease.capability, undefined, prior)
       : op === "receipt" ? delivery.receipt(principal, c, lease.capability, items.map(i => i.id), prior)
       : op === "pending" ? delivery.pending(principal, c, lease.capability, 100, prior)
@@ -3082,7 +2832,7 @@ for (const op of ["renew", "receipt", "pending", "open", "bind"] as const) test(
     const result = await call.then(() => "ok", (e: { code?: string }) => e.code ?? "error");
     const audits = database.db.query<{ action: string }, [number]>("SELECT action FROM access_log WHERE id > ? ORDER BY id").all(mark).map(r => r.action);
     authorized = true;
-    for (const r of [m.root, m.other]) await hosted.end(principal, context(r)).catch(() => {});
+    for (const r of [root, other]) await hosted.end(principal, r).catch(() => {});
     return { result, audits };
   };
   const full = await outcome("full"), got = await outcome("prior");
@@ -3092,9 +2842,9 @@ for (const op of ["renew", "receipt", "pending", "open", "bind"] as const) test(
 // #1537 C7: a verdict the call can't use (here another session's) runs the caller's full gate, which keeps `owning`'s
 // writer: it waits for the root's calls in flight. Mutation: withPrior's fallback `full()` entering the gate as a reader.
 for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" : ""} ${op} whose verdict falls back to the full gate still waits for the root's calls in flight, as a writer`, async () => {
-  await hosted.bind(principal, context("root"), { name: "be", create: true });
-  await hosted.bind(principal, context("other"), { name: "fe", create: true });
-  const { verdict } = await hosted.snapshot(principal, context("other"));
+  const root = await mint(hosted, principal, "be");
+  const other = await mint(hosted, principal, "fe");
+  const { verdict } = await hosted.snapshot(principal, other);
   const lines: string[] = [];
   const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(" ")); });
   const released = join(blobDir, "released");
@@ -3104,10 +2854,10 @@ for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" 
   process.env.BUS_TEST_PAUSE_FILE = released;
   try {
     let release!: () => void;
-    const held = hosted.gate(hostedId("root")).call(() => new Promise<void>(resolve => { release = resolve; }));
+    const held = hosted.gate(root.id).call(() => new Promise<void>(resolve => { release = resolve; }));
     const at = { gate: gateCount("gate", "skipped", op), prior: gateCount("prior", "skipped", op) };
     let done = false;
-    const call = (op === "open" ? delivery.open(principal, context("root"), {}, {}, verdict) : hosted.bind(principal, context("root"), { name: "qa", create: true }, undefined, undefined, verdict))
+    const call = (op === "open" ? delivery.open(principal, root, {}, {}, verdict) : hosted.bind(principal, root, { name: "qa", create: true }, undefined, undefined, verdict))
       .finally(() => { done = true; });
     await until(() => lines.some(l => l.includes("test pause hit: bindgate:bind:drain")), 5000, `the ${op}'s full gate to wait for the held call as a writer`);
     expect(done).toBe(false);

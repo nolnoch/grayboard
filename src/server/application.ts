@@ -1678,7 +1678,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       validNow(session);
       return boardsVisibleTo(r, [...session.addresses], boards);
     },
-    boardsVisibleTo,
     // handed: false is a give-up (Slack refused the message): the cursor
     // moves so it isn't retried, but nothing reached the harness to stamp.
     async receiptDirect(tx: Tx, session: ApplicationSession, ids: number[], opts: { handed: boolean } = { handed: true }) {

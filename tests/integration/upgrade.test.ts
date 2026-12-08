@@ -199,14 +199,29 @@ function pluginWriter(s: Session, cwd: string): Writer {
   };
 }
 
-function hostedWriter(s: HostedSession): Writer {
+// A release's attachment upload: before #1690 the routes named the session by its raw source ID, URI-encoded in
+// X-Grayboard-Session (the ID the wires send in `_meta`); HostedSession sends this tree's handle there.
+async function releaseUpload(url: string, s: HostedSession, filename: string, data: Uint8Array<ArrayBuffer>): Promise<number> {
+  const r = await fetch(`${url}/attachments?filename=${encodeURIComponent(filename)}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${s.token}`, "X-Grayboard-Session": encodeURIComponent(s.sessionId), "Content-Type": "application/octet-stream" },
+    body: data,
+  });
+  if (!r.ok) throw new Error(`POST attachments?filename=${filename} answered ${r.status}: ${await r.text()}`);
+  const stored: unknown = await r.json();
+  if (stored && typeof stored === "object" && "id" in stored && typeof stored.id === "number") return stored.id;
+  throw new Error(`the attachment upload answered ${JSON.stringify(stored)}`);
+}
+
+// `url`: the release server's MCP endpoint, which the session's wires reach.
+function hostedWriter(url: string, s: HostedSession): Writer {
   const tools = async () => surface(await s.native.listTools());
   return {
     call: (tool, args) => s.call(tool, args),
     tools,
     withFile: async (tool, args) => {
       if (!(await tools()).get(tool)!.has("attachment_ids")) return undefined;
-      const id = await s.upload("shot.png", PNG);
+      const id = await releaseUpload(url, s, "shot.png", PNG);
       await s.call(tool, { ...args, attachment_ids: [id] });
       return id;
     },
@@ -437,7 +452,7 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
     const s = new HostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
     releaseHosted.push(s);
     await s.connect();
-    return hostedWriter(s);
+    return hostedWriter(`${old!.base}/mcp`, s);
   };
   const be = await session("alice@example.com", "be");
   const fe = await session("bob@example.com", "fe");

@@ -17,7 +17,6 @@ import { CallAborted, hostTools, unlessAborted, loadMode, snapshotTools, ToolPro
 import { ConnectProbeFailed, connectProbe, NativeWire, OutcomeUnknown, ServerBusy, ServerUnreachable } from "../../adapters/hosted-core/src/wire.ts";
 import { failureText } from "../../adapters/hosted-core/src/client.ts";
 import { hashToken } from "../../src/server/auth.ts";
-import { hostedSessionId } from "../../src/server/hosted.ts";
 import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { ATTACHMENT_LIMITS_CAPABILITY, ATTACHMENTS_PARAM, attachRoots, publishedLimits } from "../../src/shared/attachments.ts";
 import { sha256Hex } from "../../src/shared/hash.ts";
@@ -26,6 +25,7 @@ import { seed } from "../support/seed.ts";
 import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
 import { drained, row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
+import { holderOf } from "../support/hosted_rows.ts";
 
 const CLIENT = "grayboard-pi";
 let srv: TestServer, dir: string;
@@ -67,10 +67,12 @@ const textOf = (result: CallToolResult) => {
   return only.text;
 };
 const tool = (tools: NativeTool[], name: string) => tools.find(t => t.name === name)!;
-// The session's row with its primary (oldest) hold's name: ties by address in byte order (SQLite's BINARY collation).
-const hostedRow = async (raw: string, user: number) => {
-  const id = hostedSessionId(user, CLIENT, raw);
-  const r = await sqlRow<{ source_session_id: string; client_id: string }>(srv, "SELECT source_session_id, client_id FROM hosted_sessions WHERE session_id = ?", id);
+// The row of the session holding `address` (#1690 §2: found through the name, its ID being random), with its primary
+// (oldest) hold's name: ties by address in byte order (SQLite's BINARY collation).
+const hostedRow = async (address: string) => {
+  const id = await holderOf(srv, address);
+  if (id === null) return null;
+  const r = await sqlRow<{ client_id: string }>(srv, "SELECT client_id FROM hosted_sessions WHERE session_id = ?", id);
   if (!r) return null;
   const holds = await sqlRows<{ address: string; bound_at: number }>(srv, "SELECT address, bound_at FROM alias_holds WHERE id = ?", id);
   const hold = holds.sort((x, y) => Number(x.bound_at) - Number(y.bound_at) || (x.address < y.address ? -1 : x.address > y.address ? 1 : 0))[0];
@@ -129,12 +131,12 @@ test("a write tool round trip binds the calling session through _meta; results c
   expect(Number.isSafeInteger(output.ownership)).toBe(true);
   expect(output.instructions.length).toBeGreaterThan(0);
   expect(textOf(bound)).toStartWith(`Bound to "proxy-run"`);
-  // The server's own record: the session named in `_meta`, under the pi client.
-  expect(await hostedRow("pi-root", authed.user_id)).toEqual({ name: "proxy-run", source_session_id: "pi-root", client_id: CLIENT });
+  // The server's own record: the session the bind minted, under the pi client.
+  expect(await hostedRow("alice@example.com/proxy-run")).toEqual({ name: "proxy-run", client_id: CLIENT });
   expect(JSON.parse(textOf(await p.call("whoami", {}, "pi-root")))).toMatchObject({ primary: "alice@example.com/proxy-run" });
   // The shared connection routes per call: another session is still unbound.
   expect(JSON.parse(textOf(await p.call("whoami", {}, "pi-other")))).toMatchObject({ unbound: true });
-  expect((await hostedRow("pi-other", authed.user_id))?.name ?? null).toBeNull();
+  expect(await sqlRow(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE user_id = ?", authed.user_id)).toEqual({ n: 1 });
   // A refusal comes back as the server wrote it, and afterCall sees an error.
   const taken = await p.call("bind", { name: "proxy-run", create: true }, "pi-other");
   expect(taken.isError).toBe(true);

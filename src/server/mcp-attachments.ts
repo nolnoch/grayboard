@@ -1,5 +1,5 @@
 import { ApplicationError } from "./application.ts";
-import { sourceContext, type HostedSessions } from "./hosted.ts";
+import type { HostedSessions } from "./hosted.ts";
 import type { Repo } from "./db.ts";
 import type { Read } from "./store/tx.ts";
 import { attachmentDownload, attachmentRelease, attachmentUpload } from "./http.ts";
@@ -43,15 +43,9 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
         if (!allowed.includes(key) || seen.has(key) || /[\x00-\x1f\x7f\ufffd]/u.test(value)) return error("bad_request", "invalid query", 400);
         seen.add(key);
       }
-      const source = req.headers.get("X-Grayboard-Session");
-      let raw: string | undefined;
-      try {
-        if (source && source.length <= 12288) {
-          raw = decodeURIComponent(source);
-          if (encodeURIComponent(raw) !== source) return error("bad_request", "noncanonical source context", 400);
-        }
-      } catch { return error("bad_request", "invalid source context", 400); }
-      const context = sourceContext(principal, raw);
+      // The session's handle (#1690 §2), validated as a tool call's `session` is; none acts as no session, which
+      // transfer refuses unbound.
+      const context = await opts.sessions.resolve(principal, req.headers.get("X-Grayboard-Session") ?? undefined);
       if (id !== undefined && (!/^[1-9]\d{0,14}$/.test(id) || !Number.isSafeInteger(Number(id)))) return error("bad_request", "invalid attachment id", 400);
       if (req.method === "POST") {
         const filename = url.searchParams.get("filename");

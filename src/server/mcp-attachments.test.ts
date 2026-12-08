@@ -11,8 +11,8 @@ import { S3StoreError } from "./s3_blobs.ts";
 import { queueFor } from "./store/queue.ts";
 import { UploadGate } from "./uploads.ts";
 import { createApplication } from "./application.ts";
-import { createHostedSessions, sessionContext } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { createHostedSessions } from "./hosted.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { sessionEndPort } from "./session_end.ts";
 
 // Run once, after the next hosted token check's await (the binding guard's `fence`, once armed past the route's own).
@@ -24,6 +24,7 @@ import { getAttachment, bindAttachments } from "../core/attachments.ts";
 import { stubAuthRead } from "../../tests/support/auth_stub.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
+import { child, mint, type Minted } from "../../tests/support/hosted_mint.ts";
 
 let store: ReturnType<typeof openDatabase>;
 let oauth: ReturnType<typeof createOAuthServer>;
@@ -32,6 +33,8 @@ let gate: UploadGate;
 let issued: IssuedOAuth;
 let dir: string;
 let now: number;
+// The fixture root bound to `be`; its handle is every request's X-Grayboard-Session (#1690 §2).
+let root: Minted;
 const origin = "https://grayboard.example.com";
 const resource = `${origin}/hosted/mcp`;
 const bytes = new TextEncoder().encode("attachment bytes\n");
@@ -58,7 +61,7 @@ beforeEach(async () => {
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: async (p, r) => { const valid = await oauth.isAuthorized(p, r); const hook = onCheck; onCheck = undefined; hook?.(); return valid; } }); await hosted.ready;
   const principal = await oauth.authenticate(new Request(resource, { headers: { Authorization: `Bearer ${issued.token}` } }), ["grayboard:tools"]);
   if (principal instanceof Response) throw new Error("fixture auth failed");
-  await hosted.bind(principal, sessionContext(principal, { [OPENCODE_SESSION_META]: "attachment-root" }), { name: "be" });
+  root = await mint(hosted, principal, "be", { create: false });
   router = createMcpAttachments(store.repo, oauth, gate, { trustedOrigin: origin, sessions: hosted });
 });
 afterEach(async () => {
@@ -68,7 +71,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 function request(method = "POST", path = "/hosted/mcp/attachments?identity=be&filename=report.txt", body: BodyInit | null = bytes, token = issued.token, extra: RequestInit = {}) {
-  return new Request(`${origin}${path}`, { method, headers: { Authorization: `Bearer ${token}`, "X-Grayboard-Session": encodeURIComponent("attachment-root"), ...(method === "POST" ? { "Content-Length": String(bytes.length) } : {}) }, ...(method === "POST" ? { body } : {}), ...extra });
+  return new Request(`${origin}${path}`, { method, headers: { Authorization: `Bearer ${token}`, "X-Grayboard-Session": root.session, ...(method === "POST" ? { "Content-Length": String(bytes.length) } : {}) }, ...(method === "POST" ? { body } : {}), ...extra });
 }
 async function send(req = request()) { return (await router.fetch(req))!; }
 async function uploaded() {
@@ -107,38 +110,46 @@ async function principal() {
   return p;
 }
 
-async function external(operation: "bind" | "end", rawSession: string) {
+async function external(operation: "bind" | "end", session: string) {
   const p = await principal();
-  const result = Bun.spawnSync([process.execPath, "tests/support/hosted-operation.ts", join(dir, "bus.db"), dir, JSON.stringify({ now, operation, principal: p, rawSession, name: "fe" })], { stdin: Buffer.from(""), env: { ...process.env, BUS_TEST_PAUSE: "", BUS_TEST_PAUSE_FILE: "" } });
+  const result = Bun.spawnSync([process.execPath, "tests/support/hosted-operation.ts", join(dir, "bus.db"), dir, JSON.stringify({ now, operation, principal: p, session, name: "fe" })], { stdin: Buffer.from(""), env: { ...process.env, BUS_TEST_PAUSE: "", BUS_TEST_PAUSE_FILE: "" } });
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout.toString().trim().split("\n").at(-1)!).ok).toBe(true);
 }
 
-test("all private attachment methods require mapped bound context, not a name override", async () => {
+test("all private attachment methods require a valid session handle, not a name override", async () => {
   const id = await uploaded();
-  const unmapped = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now);
+  // The same user's read-only grant names no session; its writable other client is another authContext, whose calls
+  // never resolve this root's handle.
+  const readOnly = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now);
+  const otherClient = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now, "grayboard-pi");
   for (const method of ["POST", "GET", "DELETE"]) {
     const path = method === "POST" ? "/mcp/attachments?identity=be&filename=report.txt" : `/mcp/attachments/${id}?identity=be`;
-    for (const raw of [undefined, "never-bound", "%61ttachment-root", "%FF"]) {
+    for (const [handle, code] of [[undefined, "unbound"], ["never-bound", "session_unknown"], [`gbs_${"A".repeat(43)}`, "session_unknown"], [root.session.replace("gbs_", "gbs%5F"), "session_unknown"]] as const) {
       const req = request(method, path);
-      if (raw === undefined) req.headers.delete("X-Grayboard-Session"); else req.headers.set("X-Grayboard-Session", raw);
-      expect((await send(req)).status).toBe(raw?.startsWith("%") ? 400 : 403);
+      if (handle === undefined) req.headers.delete("X-Grayboard-Session"); else req.headers.set("X-Grayboard-Session", handle);
+      const response = await send(req);
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code: string }).code).toBe(code);
     }
-    expect((await send(request(method, path, bytes, unmapped.token))).status).toBe(403);
+    for (const [token, code] of [[readOnly.token, "read_only"], [otherClient.token, "session_unknown"]] as const) {
+      const other = await send(request(method, path, bytes, token));
+      expect(other.status).toBe(403);
+      expect(((await other.json()) as { code: string }).code).toBe(code);
+    }
   }
   expect(count()).toBe(1);
 });
 
 test("registered child attachments resolve the root; query name is only an assertion", async () => {
-  const p = await principal(), root = sessionContext(p, { [OPENCODE_SESSION_META]: "attachment-root" });
-  await hosted.register(p, root, "attachment-child");
-  const upload = request("POST", "/mcp/attachments?filename=child.txt"); upload.headers.set("X-Grayboard-Session", "attachment-child");
+  const sub = await child(hosted, await principal(), root, "attachment-child");
+  const upload = request("POST", "/mcp/attachments?filename=child.txt"); upload.headers.set("X-Grayboard-Session", sub.session);
   const response = await send(upload); expect(response.status).toBe(201);
   const id = (await response.json() as { id: number }).id;
   expect(getAttachment(store.db, id)?.uploader).toBe("alice@example.com/be");
-  const download = request("GET", `/mcp/attachments/${id}`); download.headers.set("X-Grayboard-Session", "attachment-child");
+  const download = request("GET", `/mcp/attachments/${id}`); download.headers.set("X-Grayboard-Session", sub.session);
   expect((await send(download)).status).toBe(200);
-  const mismatch = request("POST", "/mcp/attachments?identity=fe&filename=child.txt"); mismatch.headers.set("X-Grayboard-Session", "attachment-child");
+  const mismatch = request("POST", "/mcp/attachments?identity=fe&filename=child.txt"); mismatch.headers.set("X-Grayboard-Session", sub.session);
   expect((await send(mismatch)).status).toBe(403);
 });
 
@@ -146,7 +157,6 @@ test("registered child attachments resolve the root; query name is only an asser
 test("#807 P1c-14b: a download's message read runs on the pool, its recheck on the body's Tx", async () => {
   const id = await uploaded();
   await seed(store.repo, tx => store.repo.aliases.create(tx, { scope_kind: "person", scope_ref: issued.authed.user_email, name: "fe" }, issued.authed.user_email));
-  const root = sessionContext(await principal(), { [OPENCODE_SESSION_META]: "attachment-root" });
   await hosted.run(await principal(), root, "dm_send", (session, tx) => application.send(tx, session, "fe", "the file", { attachment_ids: [id] }));
   const checks: { inTxn: boolean; handle: "pool" | "tx" }[] = [];
   const original = store.repo.messages.getById.bind(store.repo.messages);
@@ -160,21 +170,17 @@ test("#807 P1c-14b: a download's message read runs on the pool, its recheck on t
   expect(checks).toEqual([{ inTxn: false, handle: "pool" }, { inTxn: true, handle: "tx" }]);
 });
 
-// A registration's `via` names the ancestry for routing only: it never maps the intermediate. (The OpenCode
+// A registration's `via` names the ancestry for routing only: it never registers the intermediate. (The OpenCode
 // host suites can't show this since #535: there every subagent of an enrolled root registers on its own.)
-test("via ancestry is not registration or attachment mapping authority", async () => {
-  const p = await principal(), root = sessionContext(p, { [OPENCODE_SESSION_META]: "attachment-root" });
-  await hosted.register(p, root, "attachment-grandchild", ["attachment-mid"]);
+test("via ancestry is not registration authority", async () => {
+  const grandchild = await child(hosted, await principal(), root, "attachment-grandchild", ["attachment-mid"]);
   expect(store.db.query("SELECT 1 FROM hosted_sessions WHERE source_session_id = ?").get("attachment-mid")).toBeNull();
-  const upload = request("POST", "/mcp/attachments?filename=mid.txt"); upload.headers.set("X-Grayboard-Session", "attachment-mid");
-  expect((await send(upload)).status).toBe(403);
-  const own = request("POST", "/mcp/attachments?filename=grandchild.txt"); own.headers.set("X-Grayboard-Session", "attachment-grandchild");
+  const own = request("POST", "/mcp/attachments?filename=grandchild.txt"); own.headers.set("X-Grayboard-Session", grandchild.session);
   expect((await send(own)).status).toBe(201);
 });
 
 for (const boundary of ["body", "store", "download"] as const) for (const operation of ["bind", "end"] as const) test(`external ${operation} during attachment ${boundary} fences root and child snapshots`, async () => {
-  const p = await principal();
-  await hosted.register(p, sessionContext(p, { [OPENCODE_SESSION_META]: "attachment-root" }), "attachment-child");
+  const sub = await child(hosted, await principal(), root, "attachment-child");
   const entered = deferred(), resume = deferred();
   let id: number | undefined, req: Request;
   if (boundary === "download") {
@@ -189,10 +195,10 @@ for (const boundary of ["body", "store", "download"] as const) for (const operat
     store.repo.blobs.put = async (hash, data) => { entered.resolve(); await resume.promise; return put(hash, data); };
     req = request();
   }
-  req.headers.set("X-Grayboard-Session", "attachment-child");
+  req.headers.set("X-Grayboard-Session", sub.session);
   const pending = send(req);
   await entered.promise;
-  await external(operation, operation === "bind" ? "attachment-root" : "attachment-child");
+  await external(operation, operation === "bind" ? root.session : sub.session);
   resume.resolve();
   const response = await pending;
   expect(response.status).toBe(403);

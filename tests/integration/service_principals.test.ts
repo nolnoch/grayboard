@@ -349,11 +349,11 @@ describe("audit fixes (#270 step 2)", () => {
     await service();
     const s = await srv.hosted(SVC, "w-1");
     await s.call("board_create", { name: "svc-out", purpose: "a service's board" });
-    const u = await srv.hosted(SVC, null);
-    await u.call("peer_list");
+    // An unbound session of the service's: it bound a name and unbound it (#1690 §2: only a bind mints one).
+    const u = await srv.hosted(SVC, "tmp");
+    await u.call("unbind", { name: "tmp" });
     const a = await srv.hosted(A, "fe");
-    const ids = await sqlRows(srv, `SELECT id FROM ids WHERE principal = ? ORDER BY started_at`, SVC) as { id: string }[];
-    const unboundId = ids.find(r => r.id === u.sessionId)?.id ?? ids.at(-1)!.id;
+    const unboundId = u.id!;
     await seed(srv.app.repo, async tx => {
       await execOn(tx, `INSERT INTO subscriptions (board, handle, mode, cursor, notified_id) VALUES ('svc-out', ?, 'push', 0, 0)`, unboundId);
       await execOn(tx, `UPDATE ids SET place = 'host:/src/pipeline (main)', harness = 'svc_x', model = 'model-s', effort = 'high', status = 'on a run', status_at = ? WHERE id = ?`, Date.now(), unboundId);

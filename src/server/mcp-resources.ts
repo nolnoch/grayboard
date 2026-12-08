@@ -27,7 +27,7 @@ export const HOSTED_UNBIND_INPUT = z.strictObject({ name: z.string().max(160).de
 // ~6% of server CPU at 1000 sessions (#912), since every hosted request builds its own McpServer.
 const EMPTY_INPUT = z.strictObject({});
 const REGISTER_INPUT = z.strictObject({ child: z.string().min(1).max(1024), via: z.array(z.string().min(1).max(1024)).max(16).optional() });
-const END_INPUT = z.strictObject({ session: z.string().regex(SESSION_ID).optional() });
+const END_INPUT = z.strictObject({ child: z.string().regex(SESSION_ID).optional() });
 const OPEN_INPUT = z.strictObject({ context: z.boolean().optional() });
 const RECEIPT_INPUT = z.strictObject({ ids: z.array(z.string().min(1).max(128)).max(100).refine(ids => new Set(ids).size === ids.length, "IDs must be distinct") });
 
@@ -130,6 +130,8 @@ export function registerHostedResources(server: McpServer, context: {
   // `checked`: the authorization its caller awaited with no await since (#881), so it isn't made twice.
   const leaseCapability = (checked: { row: HostedSession | undefined }) => {
     const { principal, sessionContext, session, request } = context.current();
+    // A refused handle (unknown, ended, read-only) answers as itself, ahead of the lease it can no longer name.
+    if (!("id" in sessionContext) && sessionContext.refusal) throw sessionContext.refusal;
     const capability = request.headers.get("X-Grayboard-Lease");
     if (!capability || !/^[A-Za-z0-9_-]{43}$/.test(capability) ||
         delivery.identityFull(principal, sessionContext, capability, checked) !== session.identityFull) {
@@ -220,7 +222,7 @@ export function registerHostedResources(server: McpServer, context: {
   server.registerTool("session_end", {
     description: "End this ownership, or remove one registered child without ending its root.",
     inputSchema: END_INPUT,
-  }, (args, ctx) => run(ctx, () => hosted.end(context.current().principal, context.current().sessionContext, args.session)));
+  }, (args, ctx) => run(ctx, () => hosted.end(context.current().principal, context.current().sessionContext, args.child)));
   server.registerTool("delivery_open", {
     description: "Explicitly acquire delivery ownership for this identity. Reads do not acknowledge items. context: false for a host that starts a turn for every item: non-waking items then wait for a waking one.",
     inputSchema: OPEN_INPUT,

@@ -4,7 +4,12 @@
     "description": "whoami(): your session ID, the names you hold (held; you send as primary) and, while unbound, names you can bind.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false
     }
@@ -15,6 +20,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "name": {
           "type": "string",
           "maxLength": 160,
@@ -54,6 +63,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "name": {
           "type": "string",
           "maxLength": 160,
@@ -61,6 +74,7 @@
         }
       },
       "required": [
+        "session",
         "name"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -72,7 +86,12 @@
     "description": "board_list(): boards with their purpose, your subscription mode, and your unread count.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        }
+      },
       "additionalProperties": false
     }
   },
@@ -82,6 +101,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "name": {
           "type": "string",
           "description": "Board name, e.g. \"e2e\" or \"#e2e\". [a-z0-9_-], max 32."
@@ -104,6 +127,7 @@
         }
       },
       "required": [
+        "session",
         "name",
         "purpose"
       ],
@@ -116,6 +140,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "board": {
           "type": "string",
           "description": "Board name, with or without the \"#\": \"e2e\" or \"#e2e\"."
@@ -126,6 +154,7 @@
         }
       },
       "required": [
+        "session",
         "board"
       ],
       "additionalProperties": false
@@ -137,6 +166,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "board": {
           "type": "string",
           "description": "Board name, with or without the \"#\": \"e2e\" or \"#e2e\"."
@@ -168,6 +201,7 @@
         }
       },
       "required": [
+        "session",
         "board",
         "body"
       ],
@@ -183,6 +217,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "board": {
           "type": "string",
           "description": "Board name, with or without the \"#\": \"e2e\" or \"#e2e\"."
@@ -212,6 +250,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "board": {
           "type": "string",
           "description": "Board name, with or without the \"#\": \"e2e\" or \"#e2e\"."
@@ -231,6 +273,7 @@
         }
       },
       "required": [
+        "session",
         "board",
         "mode"
       ],
@@ -243,6 +286,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "board": {
           "type": "string",
           "description": "Optional. Only this board's subscribers."
@@ -265,6 +312,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "text": {
           "type": "string",
           "description": "At most 200 chars. Empty clears."
@@ -279,6 +330,7 @@
         }
       },
       "required": [
+        "session",
         "text"
       ],
       "additionalProperties": false
@@ -293,6 +345,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "key": {
           "type": "string"
         },
@@ -318,6 +374,7 @@
         }
       },
       "required": [
+        "session",
         "key"
       ],
       "additionalProperties": false
@@ -329,6 +386,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "key": {
           "type": "string"
         },
@@ -338,6 +399,7 @@
         }
       },
       "required": [
+        "session",
         "key"
       ],
       "additionalProperties": false
@@ -349,6 +411,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "key": {
           "type": "string"
         },
@@ -358,6 +424,7 @@
         }
       },
       "required": [
+        "session",
         "key"
       ],
       "additionalProperties": false
@@ -369,6 +436,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "prefix": {
           "type": "string",
           "description": "Optional. Only keys starting with this, e.g. \"ticket:\"."
@@ -386,6 +457,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "to": {
           "type": "string",
           "description": "A handle as peer_list shows it (scope/name), a bare name in your own scope, or a session ID (id:…)."
@@ -423,6 +498,7 @@
         }
       },
       "required": [
+        "session",
         "to",
         "body"
       ],
@@ -438,6 +514,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "persona": {
           "type": "string",
           "description": "The role needed, e.g. \"a researcher\". One line, at most 80 chars."
@@ -460,6 +540,7 @@
         }
       },
       "required": [
+        "session",
         "persona",
         "task"
       ],
@@ -472,6 +553,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "peer": {
           "type": "string",
           "description": "Optional. Only return messages between you and this peer identity."
@@ -487,6 +572,9 @@
           "description": "Return messages with id strictly less than this; use for pagination."
         }
       },
+      "required": [
+        "session"
+      ],
       "additionalProperties": false
     }
   },
@@ -496,6 +584,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "thread": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -504,6 +596,7 @@
         }
       },
       "required": [
+        "session",
         "thread"
       ],
       "additionalProperties": false
@@ -518,12 +611,19 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "days": {
           "type": "number",
           "exclusiveMinimum": 0,
           "maximum": 30
         }
       },
+      "required": [
+        "session"
+      ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false
     },
@@ -537,6 +637,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "message_id": {
           "anyOf": [
             {
@@ -557,6 +661,7 @@
         }
       },
       "required": [
+        "session",
         "message_id"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -572,6 +677,10 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string",
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         "message_id": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -579,6 +688,7 @@
         }
       },
       "required": [
+        "session",
         "message_id"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",

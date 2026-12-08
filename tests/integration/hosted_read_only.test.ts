@@ -1,14 +1,12 @@
 // A grant that isn't writable lists only what it can call, and a write tool it calls anyway is refused `read_only`,
 // audited and counted (#1683 B, docs/server-hosted-mcp.md, spec §3-§4 and §7 items 2, 8 and 10). Writability is the
 // grant's consent-time bit AND the startup config's trust of its client: an untrusted client's grant, and a grant
-// consented before its CIMD ID was listed, are both read-only; a built-in's grant lists every tool, keyless or keyed.
+// consented before its CIMD ID was listed, are both read-only; a built-in's grant lists every tool.
 import { afterEach, expect, test } from "bun:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { READ_ONLY_TOOLS } from "../../src/server/mcp.ts";
 import { hostedRefusalCount } from "../../src/server/metrics.ts";
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
-import { withMeta } from "../helpers/hosted.ts";
 import { accessAudits } from "../support/audit.ts";
 import { HOSTED_CLIENT, HOSTED_SCOPES } from "../support/hosted_session.ts";
 import { TestServer } from "../support/server.ts";
@@ -24,13 +22,13 @@ afterEach(async () => {
 });
 
 const issue = (server: TestServer, clientId: string, writeCapable = true) => issueOAuth(server.app.repo, server.app.oauth.resource, A, HOSTED_SCOPES, Date.now(), clientId, undefined, writeCapable);
-// One MCP connection under `token`: native, or the subscriber role; `key` sends a session key on every request.
-async function connect(server: TestServer, token: string, role: "native" | "subscriber" = "native", key?: string) {
+// One MCP connection under `token`: native, or the subscriber role.
+async function connect(server: TestServer, token: string, role: "native" | "subscriber" = "native") {
   const client = new Client({ name: "read-only-test", version: "1" });
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${server.base}/mcp`), {
     fetch: async (input, init) => {
-      const request = key === undefined ? new Request(input, init) : await withMeta(new Request(input, init), GRAYBOARD_SESSION_META, key);
+      const request = new Request(input, init);
       request.headers.set("Authorization", `Bearer ${token}`);
       if (role === "subscriber") request.headers.set("X-Grayboard-Client", "subscriber");
       return fetch(request);
@@ -40,7 +38,7 @@ async function connect(server: TestServer, token: string, role: "native" | "subs
 }
 const names = async (client: Client) => (await client.listTools()).tools.map(t => t.name).sort();
 
-test("a read-only grant lists five native tools and whoami on the subscriber; a writable one lists all, keyless and keyed", async () => {
+test("a read-only grant lists five native tools and whoami on the subscriber; a writable one lists all", async () => {
   srv = await TestServer.open();
   const readOnly = await issue(srv, "test-native");
   expect(await names(await connect(srv, readOnly.token))).toEqual([...READ_ONLY_TOOLS.native].sort());
@@ -55,8 +53,7 @@ test("a read-only grant lists five native tools and whoami on the subscriber; a 
   const all = await names(await connect(srv, writable.token));
   expect(all).toEqual(expect.arrayContaining(["bind", "board_post", "dm_send", "claim_take", "delegate", "dm_inbox"]));
   expect(all.length).toBeGreaterThan(READ_ONLY_TOOLS.native.size);
-  expect(await names(await connect(srv, writable.token, "native", "test-keyed"))).toEqual(all);
-  expect(await names(await connect(srv, writable.token, "subscriber", "test-keyed"))).toEqual(["bind", "delivery_open", "delivery_receipt", "delivery_release", "delivery_renew", "session_end", "session_register", "unbind", "whoami"]);
+  expect(await names(await connect(srv, writable.token, "subscriber"))).toEqual(["bind", "delivery_open", "delivery_receipt", "delivery_release", "delivery_renew", "session_end", "session_register", "unbind", "whoami"]);
 });
 
 test("a write tool under a read-only grant is refused read_only with one audit row per budget; every refusal counts", async () => {
@@ -91,7 +88,7 @@ test("a grant consented before its CIMD ID was write-listed stays read-only afte
   expect(await old.callTool({ name: "bind", arguments: { name: "be", create: true } })).toMatchObject({ isError: true, structuredContent: { code: "read_only" } });
   expect((await accessAudits(srv.app.repo, "hosted.write_refused")).map(a => a.detail)).toEqual([{ tool: "bind", reason: "read_only", grant: before.grantId, client_id: CIMD }]);
   const after = await issue(srv, CIMD, true);
-  const fresh = await connect(srv, after.token, "native", "test-cimd");
+  const fresh = await connect(srv, after.token);
   expect(await names(fresh)).toContain("bind");
   expect((await fresh.callTool({ name: "bind", arguments: { name: "be", create: true } })).isError).toBeFalsy();
 });

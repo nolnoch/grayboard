@@ -2,18 +2,14 @@
 // F-19): every deny, and the allows of team management and admin routes. A
 // hosted tool call's deny row survives the call's rollback.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { TestServer } from "../support/server.ts";
 import { accessAudits } from "../support/audit.ts";
 import { until } from "../support/until.ts";
-import { HOSTED_CLIENT, HOSTED_SCOPES, HostedToolError } from "../support/hosted_session.ts";
-import { Client, StreamableHTTPClientTransport, type CallToolResult } from "@modelcontextprotocol/client";
-import { MCP_PROTOCOL_VERSIONS } from "../../src/server/mcp.ts";
+import { HOSTED_CLIENT, HostedToolError } from "../support/hosted_session.ts";
 import { DENY_ROW_LIMIT, recordDecision } from "../../src/server/policy.ts";
-import { hostedSessionId } from "../../src/server/hosted.ts";
+import { asSessionId } from "../../src/core/bindings.ts";
 import { HUMAN_RESERVED } from "../../src/shared/addressing.ts";
-import { GRAYBOARD_SESSION_META, GRAYBOARD_WRITES_AS_META } from "../../src/shared/session_meta.ts";
-import { issueOAuth } from "../helpers/oauth.ts";
-import { withMeta } from "../helpers/hosted.ts";
 import { seed } from "../support/seed.ts";
 import { exec, rows as sqlRows } from "../support/repo_sql.ts";
 import { hostedPause } from "../support/hosted-pause.ts";
@@ -27,31 +23,9 @@ let srv: TestServer;
 beforeEach(async () => {
   srv = await TestServer.open({ admins: [ROOT], hostedRequestLimit: { burst: 10_000, perSec: 10_000 } });
 });
-const clients: Client[] = [];
 afterEach(async () => {
-  await Promise.allSettled(clients.splice(0).map((c) => c.close()));
   await srv.stop();
 });
-
-// A hosted tools-only root over real HTTP (#451): every request carries the
-// generic session key and the alias it writes as (`writesAs`, changeable
-// between calls), so the server's own transaction and `later` hook decide.
-async function toolsOnly(email: string, sessionId: string, writesAs: () => string): Promise<(tool: string, args?: Record<string, unknown>) => Promise<CallToolResult>> {
-  const { token } = await issueOAuth(srv.app.repo, srv.app.oauth.resource, email, HOSTED_SCOPES, Date.now(), HOSTED_CLIENT);
-  const version = MCP_PROTOCOL_VERSIONS[0]!;
-  const client = new Client({ name: "tools-only", version: "1" }, { supportedProtocolVersions: [version], versionNegotiation: { mode: version === "2026-07-28" ? { pin: version } : "legacy" } });
-  clients.push(client);
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${srv.base}/mcp`), {
-    fetch: async (input, init) => {
-      let request = new Request(input, init);
-      request = await withMeta(request, GRAYBOARD_SESSION_META, sessionId);
-      request = await withMeta(request, GRAYBOARD_WRITES_AS_META, writesAs());
-      request.headers.set("Authorization", `Bearer ${token}`);
-      return fetch(request);
-    },
-  }));
-  return async (tool, args = {}) => (await client.callTool({ name: tool, arguments: args })) as CallToolResult;
-}
 
 const rows = async () =>
   (await accessAudits(srv, "authz.decision")).map((r) => ({
@@ -221,27 +195,6 @@ describe("session acts", () => {
     expect(got[0].detail).toMatchObject({ address: "eng/build", session: expect.stringMatching(/^id:/) });
   });
 
-  test("a hosted tools-only root's writes_as into a team one isn't in leaves a row, after the hosted rollback", async () => {
-    const a = await srv.login(A);
-    expect((await srv.api(a, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    // The connect's first request is refused (the hosted session is never created).
-    await expect(toolsOnly(B, "tools-new", () => "eng/build")).rejects.toThrow();
-    const got = await accessAudits(srv, "authz.decision");
-    expect(got.map((x) => [x.actor, x.target, x.detail.verb, x.detail.allow, x.detail.rule])).toEqual([[B, "team:eng", "alias.bind", false, "scope.team_member"]]);
-    expect(got[0].detail).toMatchObject({ address: "eng/build", session: expect.stringMatching(/^id:/) });
-  });
-
-  test("an existing tools-only root that later declares a team one isn't in leaves a row", async () => {
-    const a = await srv.login(A);
-    expect((await srv.api(a, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    let writesAs = "ci";
-    const call = await toolsOnly(B, "tools-old", () => writesAs);
-    expect((await call("whoami")).isError).not.toBe(true);
-    writesAs = "eng/build";
-    await expect(call("whoami")).rejects.toThrow();
-    const got = await accessAudits(srv, "authz.decision");
-    expect(got.map((x) => [x.actor, x.detail.verb, x.detail.allow, x.detail.address])).toEqual([[B, "alias.bind", false, "eng/build"]]);
-  });
 });
 
 // #851: the refusals that decided inline before the seam now go through it,
@@ -311,8 +264,8 @@ describe("pre-seam refusals", () => {
     ]);
   });
 
-  // A hosted session's own row: its server-side ID, from the user, the client and the raw ID it sends.
-  const hostedId = async (email: string, raw: string) => hostedSessionId((await srv.app.repo.users.findByEmail(srv.app.repo.read, email))!.id, HOSTED_CLIENT, raw);
+  // A public session ID no session has (#1690 §2: IDs are random).
+  const freshId = () => asSessionId(randomBytes(8).toString("hex"));
   // A copy of row `from` under ID `id`, with `set`'s columns changed: the state only a hash collision (or another
   // client's session) could give.
   const forgeRow = async (id: string, from: string, set: Record<string, string | number>) => {
@@ -325,13 +278,13 @@ describe("pre-seam refusals", () => {
 
   test("session_end naming another user's or another client's hosted session reads as not found and leaves one row each, after the hosted rollback", async () => {
     const [a, b] = await Promise.all([srv.hosted(A, "fe"), srv.hosted(B, "be")]);
-    const [theirs, mine] = [await hostedId(A, a.sessionId), await hostedId(B, b.sessionId)];
-    // B's session through another OAuth client: a copy of B's row under that client's ID.
-    const otherClient = hostedSessionId((await srv.app.repo.users.findByEmail(srv.app.repo.read, B))!.id, "another-client", b.sessionId);
+    const [theirs, mine] = [a.id!, b.id!];
+    // A session of B's through another OAuth client: a copy of B's row under another ID and that client.
+    const otherClient = freshId();
     await forgeRow(otherClient, mine, { client_id: "another-client" });
-    const unknown = hostedSessionId(1, HOSTED_CLIENT, "nobody");
+    const unknown = freshId();
     for (const id of [theirs, otherClient, unknown]) {
-      await expect(b.subscriber.call("session_end", { session: id })).rejects.toMatchObject({ code: "not_found" });
+      await expect(b.subscriberCall("session_end", { child: id })).rejects.toMatchObject({ code: "not_found" });
       expect((await srv.app.repo.hosted.get(srv.app.repo.read, id))?.session_id ?? null).toBe(id === unknown ? null : id);
     }
     const got = await accessAudits(srv, "authz.decision");
@@ -343,30 +296,15 @@ describe("pre-seam refusals", () => {
     expect(JSON.stringify(got[0].detail)).not.toContain(A);
   });
 
-  test("a request whose own hosted row is another user's reads as not found and leaves a row per request", async () => {
-    await srv.login(A);
-    const b = await srv.hosted(B, "be");
-    // Forged under the ID B's next session will send, owned by A.
-    const forged = await hostedId(B, "forged");
-    await forgeRow(forged, await hostedId(B, b.sessionId), { user_id: (await srv.app.repo.users.findByEmail(srv.app.repo.read, A))!.id });
-    // Refused while the exchange selects its row, before any tool runs: the HTTP 404 it always was.
-    const e = await srv.hosted(B, null, { sessionId: "forged" }).then(() => null, (x: Error) => x);
-    expect(e?.message).toContain(`{"code":"not_found","message":"resource not found"}`);
-    // One row per refused request: the session's native wire and its subscriber each sent one.
-    const row = { actor: B, target: forged, verb: "hosted.session", allow: false, rule: "hosted.other_user" };
-    // connect() rejects on the first refusal; the second request's row may land after.
-    await until(async () => (await rows()).filter((r) => r.verb === "hosted.session").length === 2);
-    expect((await rows()).filter((r) => r.verb === "hosted.session")).toEqual([row, row]);
-  });
-
-  test("registering a child whose hosted row is another user's reads as not found and leaves one row, after the hosted rollback", async () => {
-    await srv.login(A);
-    const b = await srv.hosted(B, "be");
-    const mine = await hostedId(B, b.sessionId), forged = await hostedId(B, "child");
-    await forgeRow(forged, mine, { user_id: (await srv.app.repo.users.findByEmail(srv.app.repo.read, A))!.id });
-    await expect(b.subscriber.call("session_register", { child: "child" })).rejects.toMatchObject({ code: "not_found" });
-    const got = (await accessAudits(srv, "authz.decision")).filter((r) => r.detail.verb === "hosted.session");
-    expect(got.map((r) => [r.actor, r.target, r.detail.rule, r.detail.session])).toEqual([[B, forged, "hosted.other_user", mine]]);
+  // #1690 §2: a handle of another authContext's live session is unknown to the caller, and its refusal names the target.
+  test("a call presenting another user's session handle is refused session_unknown and leaves one row", async () => {
+    const [a, b] = await Promise.all([srv.hosted(A, "fe"), srv.hosted(B, "be")]);
+    const result = await b.callRaw("whoami", { session: a.handle });
+    expect(result.isError).toBe(true);
+    expect(new HostedToolError("whoami", result).code).toBe("session_unknown");
+    expect(JSON.stringify(result)).not.toContain(A);
+    await until(async () => (await rows()).some((r) => r.verb === "hosted.session"));
+    expect((await rows()).filter((r) => r.verb === "hosted.session")).toEqual([{ actor: B, target: a.id!, verb: "hosted.session", allow: false, rule: "hosted.other_user" }]);
   });
 
   test("a download another identity can't read reads as missing, as before, and leaves its download_refused row and one decision row; a readable one leaves none", async () => {

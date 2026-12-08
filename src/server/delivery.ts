@@ -196,6 +196,13 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
   const describe = (l: Lease): DeliveryLease => ({ capability: l.capability, identity: structuredClone(l.identity), expiresAt: l.expiresAt, ownership: l.ownership, bind_gen: l.generation });
   const service = {
     get activeLeaseCount() { return leases.size; },
+    // The session a subscriber's non-tool request reaches through its lease (#1690 §5): the lease `capability` names,
+    // if `p` opened it; the methods that use it check it again (getChecked).
+    sessionOf(p: DeliveryPrincipal, capability: string | null): string | undefined {
+      const lease = capability === null ? undefined : leases.get(capability);
+      if (!lease || p.authed.user_id !== lease.principal.authed.user_id || p.clientId !== lease.principal.clientId || p.grantId !== lease.principal.grantId) return undefined;
+      return lease.sessionId;
+    },
     // `checked`: the caller's row for context.id, read after it authorized p with no await since (#853). Required: a
     // caller without one has no synchronous way to check the token (#807 P3 A7d2b).
     describe(p: DeliveryPrincipal, context: SessionContext, capability: string, checked: { row: HostedSession | undefined }) {

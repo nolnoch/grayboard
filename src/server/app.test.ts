@@ -11,8 +11,8 @@ import { Database } from "bun:sqlite";
 import { until } from "../../tests/support/until.ts";
 
 import { issueOAuth } from "../../tests/helpers/oauth.ts";
-import { sessionContext } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
+import { child, mint } from "../../tests/support/hosted_mint.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
 
@@ -54,9 +54,8 @@ async function leasedRoot(app: ReturnType<typeof startServer>) {
   const issued = await issueOAuth(app.repo, app.oauth.resource, "you@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
   const principal = await app.oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${issued.token}` } }));
   if (principal instanceof Response) throw new Error("fixture unauthorized");
-  const context = sessionContext(principal, { [OPENCODE_SESSION_META]: "root" });
-  await app.mcp.sessions.bind(principal, context, { name: "be", create: true });
-  await app.mcp.sessions.register(principal, context, "child");
+  const context = await mint(app.mcp.sessions, principal, "be");
+  await child(app.mcp.sessions, principal, context, "child");
   const lease = await app.mcp.delivery.open(principal, context);
   return { principal, context, lease };
 }

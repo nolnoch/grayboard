@@ -31,7 +31,6 @@ import { NotStarted, RootDelivery } from "../../adapters/hosted-core/src/root.ts
 import { AccessExpired } from "../../adapters/hosted-core/src/model.ts";
 import { CallAborted, ToolProxy, type NativeTool } from "../../adapters/hosted-core/src/proxy.ts";
 import { deliveryPath, FileStorage, sessionPath } from "../../adapters/hosted-core/src/storage.ts";
-import { hostedSessionId } from "../../src/server/hosted.ts";
 import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { describeLocation } from "../../src/shared/identity.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
@@ -39,6 +38,7 @@ import { browse, hostedServer, seedGrant, storeLogin, type HostedServer } from "
 import { seed } from "../support/seed.ts";
 import { accessAudits } from "../support/audit.ts";
 import { row as sqlRow } from "../support/repo_sql.ts";
+import { childOf, holderOf } from "../support/hosted_rows.ts";
 import { until } from "../support/until.ts";
 
 const CLIENT = "grayboard-pi";
@@ -131,11 +131,20 @@ const texts = (result: CallToolResult) => result.content.flatMap(block => block.
 const payload = (result: CallToolResult) => result.structuredContent ?? JSON.parse(texts(result).at(-1)!);
 
 type Row = { name: string | null; root_session_id: string | null; ownership_id: number; lease_deadline: number | null };
-const hostedId = (raw: string) => hostedSessionId(user, CLIENT, raw);
+// The root holding the user's `name` (#1690 §2: a root's ID is random, so it is found through the name it bound).
+const rootId = (name: string) => holderOf(srv, `${EMAIL}/${name}`);
+const row = async (name: string): Promise<Row | null> => rowOf(await rootId(name));
+// The child registered under the root holding `rootName` for pi session `raw` (#1690 §4: its row keeps the pi
+// session ID as its source).
+const childRow = async (rootName: string, raw: string): Promise<Row | null> => {
+  const root = await rootId(rootName);
+  return rowOf(root === null ? null : await childOf(srv, root, raw));
+};
 // `name` is the session's first alias, less its user's prefix (sliced here: no instr on Postgres).
-const row = async (raw: string): Promise<Row | null> => {
+const rowOf = async (id: string | null): Promise<Row | null> => {
+  if (id === null) return null;
   const r = await sqlRow<Omit<Row, "name"> & { address: string | null }>(srv,
-    "SELECT (SELECT address FROM alias_holds WHERE id = session_id ORDER BY bound_at, address LIMIT 1) AS address, root_session_id, ownership_id, lease_deadline FROM hosted_sessions WHERE session_id = ?", hostedId(raw));
+    "SELECT (SELECT address FROM alias_holds WHERE id = session_id ORDER BY bound_at, address LIMIT 1) AS address, root_session_id, ownership_id, lease_deadline FROM hosted_sessions WHERE session_id = ?", id);
   if (!r) return null;
   const { address, ...rest } = r;
   return { name: address === null ? null : address.slice(address.indexOf("/") + 1), ...rest };
@@ -199,9 +208,9 @@ test("a root binds through its bind tool; a DM arrives once as a waking <channel
   const bound = await alpha.call("bind", { name: "alpha", create: true });
   expect(bound.isError).toBeUndefined();
   expect(texts(bound)[0]).toStartWith(`Bound to "alpha"`);
-  expect(await row("root-alpha")).toMatchObject({ name: "alpha", root_session_id: null });
+  expect(await row("alpha")).toMatchObject({ name: "alpha", root_session_id: null });
   await active(alpha, "root-alpha", "alpha");
-  expect((await row("root-alpha"))!.lease_deadline).not.toBeNull();
+  expect((await row("alpha"))!.lease_deadline).not.toBeNull();
 
   const beta = await root("root-beta", "beta");
   const sent = await beta.call("dm_send", { to: "alpha", body: "hello from beta" });
@@ -254,7 +263,7 @@ test("a root's model and effort show in peer_list and follow a switch; its child
   const child = instance({ child: true, root: "facts-root" }, undefined, () => ({ model: "anthropic/claude-haiku-5-5" }));
   await child.ext.start({ id: "facts-child", reason: "startup" });
   await child.call("whoami");
-  expect((await sqlRow<{ model: string | null }>(srv, "SELECT model FROM ids WHERE id = ?", hostedId("facts-child")))?.model).toBe("anthropic/claude-haiku-5-5");
+  expect((await sqlRow<{ model: string | null }>(srv, "SELECT model FROM ids WHERE id = ?", await childOf(srv, (await rootId("lead"))!, "facts-child")))?.model).toBe("anthropic/claude-haiku-5-5");
   expect(await peers(lead)).toContainEqual(expect.objectContaining({ handle: `${EMAIL}/lead`, model: "openai/gpt-6" }));
   expect([...asked]).toEqual(["facts-root"]);
   broken = true;
@@ -273,7 +282,7 @@ test("an explicit BUS_IDENTITY binds at a new root's start (#443), created if ne
     const i = instance();
     await i.ext.start({ id: "conf-root", reason: "startup" });
     await active(i, "conf-root", "pi-conf");
-    expect(await row("conf-root")).toMatchObject({ name: "pi-conf" });
+    expect(await row("pi-conf")).toMatchObject({ name: "pi-conf" });
     expect(i.notices.filter(n => n.level !== "info")).toEqual([]);
   } finally {
     if (saved === undefined) delete process.env.BUS_IDENTITY; else process.env.BUS_IDENTITY = saved;
@@ -287,8 +296,8 @@ test("a BUS_IDENTITY the naming rule refuses is said, and the extension still lo
     const i = instance();
     await i.ext.start({ id: "conf-bad-root", reason: "startup" });
     expect(i.notices).toContainEqual(expect.objectContaining({ level: "warning", message: expect.stringContaining('BUS_IDENTITY is ignored: invalid identity name "no spaces"') }));
-    await until(async () => (await row("conf-bad-root")) !== null, 10_000, "the root's session row");
-    expect((await row("conf-bad-root"))?.name ?? null).toBeNull();
+    // Unbound, it has no session (#1690 §2: only a bind mints one), so the user holds no name.
+    expect(await sqlRow(srv, "SELECT count(*) AS n FROM alias_holds WHERE address LIKE ?", `${EMAIL}/%`)).toEqual({ n: 0 });
   } finally {
     if (saved === undefined) delete process.env.BUS_IDENTITY; else process.env.BUS_IDENTITY = saved;
   }
@@ -299,13 +308,13 @@ test("/new carries the outgoing root's name, bound with this checkout as its pla
   const first = await root("carry-1", "carrier");
   await first.ext.shutdown("new");
   // The outgoing session released its ownership.
-  expect(await row("carry-1")).toBeNull();
+  expect(await row("carrier")).toBeNull();
 
   const second = instance();
   await second.ext.start({ id: "carry-2", reason: "new" });
-  expect(await row("carry-2")).toMatchObject({ name: "carrier", root_session_id: null });
+  expect(await row("carrier")).toMatchObject({ name: "carrier", root_session_id: null });
   // The Controller's bind says where, as server mode's `grayboard mcp` did.
-  expect(await sqlRow<{ place: string | null }>(srv, "SELECT place FROM hosted_sessions WHERE session_id = ?", hostedId("carry-2"))).toEqual({ place: describeLocation(process.cwd()) });
+  expect(await sqlRow<{ place: string | null }>(srv, "SELECT place FROM hosted_sessions WHERE session_id = ?", await rootId("carrier"))).toEqual({ place: describeLocation(process.cwd()) });
   await active(second, "carry-2", "carrier");
   await sender.call("dm_send", { to: "carrier", body: "to the carried name" });
   await until(() => second.deliveries.length === 1);
@@ -320,9 +329,10 @@ test("/new carries the outgoing root's name, bound with this checkout as its pla
   const thief = await elsewhere();
   try { expect((await thief.call("bind", { name: "carrier", create: false }, "carry-thief")).isError).toBeUndefined(); }
   finally { await thief.close(); }
+  const thiefId = (await rootId("carrier"))!;
   const third = instance();
   await third.ext.start({ id: "carry-3", reason: "new" });
-  expect((await row("carry-3"))?.name ?? null).toBeNull();
+  expect(await rootId("carrier")).toBe(thiefId);
   const result = await third.call("whoami");
   expect(texts(result)).toHaveLength(2);
   expect(texts(result)[0]).toMatch(/^grayboard: this session couldn't take the name \S+\/carrier it carried over \(.*alias_held.*\); it is unbound$/);
@@ -331,37 +341,38 @@ test("/new carries the outgoing root's name, bound with this checkout as its pla
 
   // The session keeps the carried name, so the resume its notice names takes
   // it once the holder lets go.
-  await srv.app.mcp.sessions.release(hostedId("carry-thief"), "expired");
+  await srv.app.mcp.sessions.release(thiefId, "expired");
   await third.ext.command("resume");
   await active(third, "carry-3", "carrier");
-  expect(await row("carry-3")).toMatchObject({ name: "carrier" });
+  expect(await row("carrier")).toMatchObject({ name: "carrier" });
+  expect(await rootId("carrier")).not.toBe(thiefId);
 });
 
 test("reload detaches, keeping the lease the reloaded instance resumes; quit releases, and a later resume rebinds the remembered name", async () => {
   const sender = await root("reload-sender", "sender");
   const before = await root("reload-1", "reloader");
-  const leased = (await row("reload-1"))!;
+  const leased = (await row("reloader"))!;
   expect(leased.lease_deadline).not.toBeNull();
   await before.ext.shutdown("reload");
-  expect(await row("reload-1")).toMatchObject({ name: "reloader", ownership_id: leased.ownership_id });
-  expect((await row("reload-1"))!.lease_deadline).not.toBeNull();
+  expect(await row("reloader")).toMatchObject({ name: "reloader", ownership_id: leased.ownership_id });
+  expect((await row("reloader"))!.lease_deadline).not.toBeNull();
 
   const after = instance();
   await after.ext.start({ id: "reload-1", reason: "reload" });
   await active(after, "reload-1", "reloader");
   // The same ownership: the lease was resumed, not replaced.
-  expect(await row("reload-1")).toMatchObject({ name: "reloader", ownership_id: leased.ownership_id });
+  expect(await row("reloader")).toMatchObject({ name: "reloader", ownership_id: leased.ownership_id });
   await sender.call("dm_send", { to: "reloader", body: "after reload" });
   await until(() => after.deliveries.length === 1);
   expect(after.deliveries[0]!.content).toContain("after reload");
   expect(before.deliveries).toEqual([]);
 
   await after.ext.shutdown("quit");
-  expect(await row("reload-1")).toBeNull();
+  expect(await row("reloader")).toBeNull();
   const resumed = instance();
   await resumed.ext.start({ id: "reload-1", reason: "resume" });
   await active(resumed, "reload-1", "reloader");
-  expect((await row("reload-1"))!.ownership_id).not.toBe(leased.ownership_id);
+  expect((await row("reloader"))!.ownership_id).not.toBe(leased.ownership_id);
 });
 
 // #438 item 26: the harness's abort reaches the hosted call, for a root and
@@ -386,26 +397,26 @@ test("a marked child registers under its root before its first call, writes as t
   const child = instance({ child: true, root: "parent-1" });
   await child.ext.start({ id: "child-1", reason: "startup" });
   expect(await child.ext.status()).toContain("session: child-1 (subagent of parent-1)");
-  expect(await row("child-1")).toBeNull();
+  expect(await childRow("parent", "child-1")).toBeNull();
 
   const sent = await child.call("dm_send", { to: "other", body: "from the child" });
   expect(sent.isError).toBeUndefined();
-  expect(await row("child-1")).toMatchObject({ name: null, root_session_id: hostedId("parent-1") });
+  expect(await childRow("parent", "child-1")).toMatchObject({ name: null });
   await until(() => other.deliveries.length === 1);
   expect(other.deliveries[0]!.content).toContain(` from="${EMAIL}/parent"`);
   expect(other.deliveries[0]!.content).toContain("from the child");
   expect(child.notices).toEqual([]);
 
   await child.ext.shutdown("quit");
-  expect(await row("child-1")).toBeNull();
+  expect(await childRow("parent", "child-1")).toBeNull();
   // The root keeps its name and delivery.
-  expect(await row("parent-1")).toMatchObject({ name: "parent" });
+  expect(await row("parent")).toMatchObject({ name: "parent" });
   await active(parent, "parent-1", "parent");
 });
 
 test("a child whose root's ownership lapsed and was rebound registers again on its next call instead of failing unbound; other refusals don't re-register", async () => {
   // Filtered in JS: json_extract is SQLite's.
-  const registrations = async () => (await accessAudits(srv, "hosted.child_registered")).filter((r) => r.detail.child === hostedId("lapse-child")).length;
+  const registrations = async () => (await accessAudits(srv, "hosted.child_registered")).filter((r) => r.detail.source_session_id === "lapse-child").length;
   const parent = await root("lapse-root", "lapser");
   const other = await root("lapse-other", "other");
   const child = instance({ child: true, root: "lapse-root" });
@@ -415,20 +426,21 @@ test("a child whose root's ownership lapsed and was rebound registers again on i
   const refused = await child.call("claim_release", { key: "never-taken" });
   expect(refused.isError).toBe(true);
   expect(await registrations()).toBe(1);
-  const before = (await row("lapse-root"))!.ownership_id;
+  const before = (await row("lapser"))!.ownership_id;
 
   // The root's lease lapses (a suspended laptop); the server ends its
   // ownership and every child registered under it.
-  await srv.app.mcp.sessions.release(hostedId("lapse-root"), "expired");
-  expect(await row("lapse-child")).toBeNull();
+  const lapsed = (await rootId("lapser"))!;
+  await srv.app.mcp.sessions.release(lapsed, "expired");
+  expect(await childOf(srv, lapsed, "lapse-child")).toBeNull();
   // The root's Controller rebinds its name under a new ownership.
-  await until(async () => { const r = await row("lapse-root"); return r?.name === "lapser" && r.ownership_id !== before; });
+  await until(async () => { const r = await row("lapser"); return r?.name === "lapser" && r.ownership_id !== before; });
   await active(parent, "lapse-root", "lapser");
 
   const sent = await child.call("dm_send", { to: "other", body: "after the lapse" });
   expect(sent.isError).toBeUndefined();
   expect(await registrations()).toBe(2);
-  expect(await row("lapse-child")).toMatchObject({ root_session_id: hostedId("lapse-root") });
+  expect(await childRow("lapser", "lapse-child")).not.toBeNull();
   await until(() => other.deliveries.some(d => d.content.includes("after the lapse")));
   expect(other.deliveries.at(-1)!.content).toContain(` from="${EMAIL}/lapser"`);
   // Sent once: the refused attempt ran nothing.
@@ -443,15 +455,15 @@ test("a session whose parent file is a live root's is that root's child, and so 
   await nested.ext.start({ id: "nested-1", reason: "startup", file: join(agentDir, "sessions", "nested.jsonl"), parentFile: file });
   expect(await nested.ext.status()).toContain("session: nested-1 (subagent of source-1)");
   expect((await nested.call("whoami")).isError).toBeUndefined();
-  expect(await row("nested-1")).toMatchObject({ root_session_id: hostedId("source-1") });
+  expect(await childRow("forker", "nested-1")).not.toBeNull();
   // A grandchild registers directly under the top root.
   const grandchild = instance();
   await grandchild.ext.start({ id: "grandchild-1", reason: "startup", parentFile: join(agentDir, "sessions", "nested.jsonl") });
   expect((await grandchild.call("whoami")).isError).toBeUndefined();
-  expect(await row("grandchild-1")).toMatchObject({ root_session_id: hostedId("source-1") });
+  expect(await childRow("forker", "grandchild-1")).not.toBeNull();
   await grandchild.ext.shutdown("quit");
   await nested.ext.shutdown("quit");
-  expect([await row("nested-1"), await row("grandchild-1")]).toEqual([null, null]);
+  expect([await childRow("forker", "nested-1"), await childRow("forker", "grandchild-1")]).toEqual([null, null]);
 
   // pi shuts the source down before the fork starts.
   await source.ext.shutdown("fork");
@@ -459,7 +471,7 @@ test("a session whose parent file is a live root's is that root's child, and so 
   await fork.ext.start({ id: "fork-1", reason: "fork", file: join(agentDir, "sessions", "fork.jsonl"), parentFile: file });
   expect(await fork.ext.status()).toContain("session: fork-1 (root)");
   await active(fork, "fork-1", "forker");
-  expect(await row("fork-1")).toMatchObject({ name: "forker", root_session_id: null });
+  expect(await row("forker")).toMatchObject({ name: "forker", root_session_id: null });
 });
 
 // pi's RPC mode emits session_start twice for a /new or /fork's session
@@ -474,7 +486,7 @@ test("a second session_start for the same session is ignored: one root takes the
   await active(second, "dup-2", "dupper");
   expect(await second.ext.status()).not.toContain("holds delivery");
   await second.ext.shutdown("new");
-  expect(await row("dup-2")).toBeNull();
+  expect(await row("dupper")).toBeNull();
   const third = instance();
   await third.ext.start({ id: "dup-3", reason: "new" });
   await active(third, "dup-3", "dupper");
@@ -488,10 +500,10 @@ test("130 sequential children under one root each register and end, so the root 
     await child.ext.start({ id: `cap-child-${n}`, reason: "startup" });
     const result = await child.call("whoami");
     expect(result.isError).toBeUndefined();
-    expect(await row(`cap-child-${n}`)).toMatchObject({ root_session_id: hostedId("cap-root") });
+    expect(await childRow("capped", `cap-child-${n}`)).not.toBeNull();
     await child.ext.shutdown("quit");
   }
-  expect(await sqlRow<{ n: number }>(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE root_session_id = ?", hostedId("cap-root"))).toEqual({ n: 0 });
+  expect(await sqlRow<{ n: number }>(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE root_session_id = ?", await rootId("capped"))).toEqual({ n: 0 });
 }, 120_000);
 
 test("the same session opened twice: the second runs tools-only, says so in its first tool result and in status, and takes delivery when the first quits", async () => {
@@ -568,12 +580,12 @@ test("a runner child with no parent session works as an unregistered session, wa
   const bound = await loose.call("bind", { name: "loner", create: true });
   expect(bound.isError).toBeUndefined();
   // Its own root on the server, without a lease: no Controller runs for it.
-  expect(await row("loose-1")).toEqual({ name: "loner", root_session_id: null, ownership_id: expect.any(Number), lease_deadline: null });
+  expect(await row("loner")).toEqual({ name: "loner", root_session_id: null, ownership_id: expect.any(Number), lease_deadline: null });
   expect(loose.notices).toHaveLength(1);
 
   await loose.ext.shutdown("quit");
   // The name is free at once, not after the server's idle timeout.
-  expect(await row("loose-1")).toBeNull();
+  expect(await row("loner")).toBeNull();
   await root("loner-next", "loner", {}, false);
 });
 
@@ -619,13 +631,13 @@ test("/new after a sign-in that dropped the root's name carries nothing: a remem
   await logoutElsewhere();
   await until(async () => (await a.ext.status()).includes(`  stale-a (${EMAIL}/stalename): paused, `), 10_000, "paused by the sign-out");
   // The lease lapsed meanwhile, so the name is free to take.
-  await srv.app.mcp.sessions.release(hostedId("stale-a"), "expired");
+  await srv.app.mcp.sessions.release((await rootId("stalename"))!, "expired");
   await loginElsewhere("stale-relogin");
   await until(async () => (await a.ext.status()).includes("  stale-a: unbound, "), 10_000, "restarted unbound");
   await a.ext.shutdown("new");
   const b = instance();
   await b.ext.start({ id: "stale-b", reason: "new" });
-  expect((await row("stale-b"))?.name ?? null).toBeNull();
+  expect(await rootId("stalename")).toBeNull();
   const result = await b.call("whoami");
   expect(texts(result)).toHaveLength(1);
   expect(payload(result)).toMatchObject({ unbound: true });
@@ -638,6 +650,7 @@ test("a resume whose rebind is refused says so at once and in the next tool resu
   const thief = await elsewhere();
   try { expect((await thief.call("bind", { name: "rebinder", create: false }, "rebind-thief")).isError).toBeUndefined(); }
   finally { await thief.close(); }
+  const thiefId = (await rootId("rebinder"))!;
 
   const again = instance();
   await again.ext.start({ id: "rebind-s", reason: "resume" });
@@ -649,7 +662,7 @@ test("a resume whose rebind is refused says so at once and in the next tool resu
   expect(await again.ext.instructions()).toStartWith("This session has no bus name yet.");
 
   // The Controller's own bind drops the cached unbound instructions.
-  await srv.app.mcp.sessions.release(hostedId("rebind-thief"), "expired");
+  await srv.app.mcp.sessions.release(thiefId, "expired");
   await again.ext.command("resume");
   await active(again, "rebind-s", "rebinder");
   expect(await again.ext.instructions()).toStartWith(`You are "${EMAIL}/rebinder" on grayboard.`);
@@ -746,8 +759,10 @@ test("a child's system-prompt instructions are its registered session's, even fe
   await root("prompt-root", "prompter");
   const child = instance({ child: true, root: "prompt-root" });
   await child.ext.start({ id: "prompt-child", reason: "startup" });
-  expect(await child.ext.instructions()).toStartWith(`You are a subagent acting as "${EMAIL}/prompter" on grayboard; what you write shows your ID ${hostedId("prompt-child")} as via.`);
-  expect(await row("prompt-child")).toMatchObject({ root_session_id: hostedId("prompt-root") });
+  const instructions = await child.ext.instructions();
+  const childId = await childOf(srv, (await rootId("prompter"))!, "prompt-child");
+  expect(childId).not.toBeNull();
+  expect(instructions).toStartWith(`You are a subagent acting as "${EMAIL}/prompter" on grayboard; what you write shows your ID ${childId} as via.`);
   expect((await child.call("whoami")).isError).toBeUndefined();
 });
 
@@ -836,7 +851,7 @@ test("a child shut down while its registration is in flight still ends it, so it
   const result = await call;
   expect(result.isError).toBe(true);
   expect(texts(result).join("\n")).toContain("the pi session closed");
-  expect(await row("midreg-child")).toBeNull();
+  expect(await childRow("midreg", "midreg-child")).toBeNull();
 });
 
 test("a child's instructions fetch held on its register doesn't go out once the child shuts down (#1160)", async () => {
@@ -853,7 +868,7 @@ test("a child's instructions fetch held on its register doesn't go out once the 
   await down;
   // Fetched beside the shutdown's end, its connect could start the ID again as an unregistered root.
   expect(await fetched).toBeUndefined();
-  expect(await row("midreg-fetch-child")).toBeNull();
+  expect(await childRow("midregf", "midreg-fetch-child")).toBeNull();
 });
 
 // Holds the first request after this whose body names `marker` until `release` (or rejects it with `fail`), and
@@ -883,6 +898,11 @@ for (const kind of ["child", "loose"] as const) {
     expect((await s.call("whoami")).isError).toBeUndefined();
     return s;
   };
+  // What `start(tag)`'s session left on the server: a child's row under its root; a loose session, which binds
+  // nothing, any session of the user's.
+  const left = async (tag: string) => kind === "child"
+    ? childRow(`w${tag}`, `wait-${tag}-${kind}`)
+    : sqlRow(srv, "SELECT session_id FROM hosted_sessions WHERE user_id = ?", user);
 
   test(`a ${kind} session's shutdown waits for a call already sent, which lands before the end`, async () => {
     const s = await start(`land${kind[0]}`);
@@ -899,7 +919,7 @@ for (const kind of ["child", "loose"] as const) {
       await down;
       expect(hold.endedAt()).toBeGreaterThan(0);
     } finally { hold.restore(); }
-    expect(await row(`wait-land${kind[0]}-${kind}`)).toBeNull();
+    expect(await left(`land${kind[0]}`)).toBeNull();
   });
 
   test(`a ${kind} session's shutdown waits at most SHUTDOWN_CALLS_WAIT_MS for a stalled call`, async () => {
@@ -913,7 +933,7 @@ for (const kind of ["child", "loose"] as const) {
       const ended = hold.endedAt() - t0;
       expect(ended).toBeGreaterThanOrEqual(SHUTDOWN_CALLS_WAIT_MS - 50);
       expect(Date.now() - t0).toBeLessThan(2_000);
-      expect(await row(`wait-stall${kind[0]}-${kind}`)).toBeNull();
+      expect(await left(`stall${kind[0]}`)).toBeNull();
       hold.fail();
       expect((await running).isError).toBe(true);
     } finally { hold.restore(); }
@@ -965,16 +985,16 @@ test("an idle child ends its registration, and its next call registers it under 
   const child = instance(() => marker);
   await child.ext.start({ id: "moving-child", reason: "startup" });
   expect((await child.call("whoami")).isError).toBeUndefined();
-  expect(await row("moving-child")).toMatchObject({ root_session_id: hostedId("first-root") });
+  expect(await childRow("first", "moving-child")).not.toBeNull();
 
   await child.ext.idle();
-  expect(await row("moving-child")).toBeNull();
+  expect(await childRow("first", "moving-child")).toBeNull();
 
   await root("second-root", "second");
   marker = { child: true, root: "second-root" };
   expect(await child.ext.status()).toContain("session: moving-child (subagent of second-root)");
   expect((await child.call("whoami")).isError).toBeUndefined();
-  expect(await row("moving-child")).toMatchObject({ root_session_id: hostedId("second-root") });
+  expect(await childRow("second", "moving-child")).not.toBeNull();
 });
 
 // omp may start a subagent's next run before the last one's agent_end
@@ -1016,7 +1036,7 @@ test("an idle end waits for a call already running, which completes under its re
     expect(sent.isError, texts(sent).join("\n")).toBeUndefined();
     await idling;
   } finally { spy.mockRestore(); }
-  expect(await row("busy-child")).toBeNull();
+  expect(await childRow("busy", "busy-child")).toBeNull();
   await until(() => other.deliveries.some(d => d.content.includes("sent across the idle")), 10_000, "the DM");
 });
 
@@ -1127,9 +1147,9 @@ test("a root whose delivery lock can't be opened ends the session its calls boun
   const a = instance();
   await a.ext.start({ id: "lockquit-1", reason: "startup" });
   expect((await a.call("bind", { name: "lockquit", create: true })).isError).toBeUndefined();
-  expect(await row("lockquit-1")).toMatchObject({ name: "lockquit" });
+  expect(await row("lockquit")).toMatchObject({ name: "lockquit" });
   await a.ext.shutdown("quit");
-  expect(await row("lockquit-1")).toBeNull();
+  expect(await row("lockquit")).toBeNull();
 });
 
 test("/grayboard resume on a root in lock error says so when another process now holds delivery", async () => {
@@ -1159,7 +1179,7 @@ test("a held root or a child shut down before its first connect finishes doesn't
 test("a quit while a reloaded root's start is in flight still releases the lease the reload kept", async () => {
   const before = await root("inflight-1", "inflight");
   await before.ext.shutdown("reload");
-  expect((await row("inflight-1"))!.lease_deadline).not.toBeNull();
+  expect((await row("inflight"))!.lease_deadline).not.toBeNull();
   const resume = Controller.prototype.resume;
   const { promise: reached, resolve: entered } = Promise.withResolvers<void>();
   const { promise: gate, resolve: open } = Promise.withResolvers<void>();
@@ -1179,7 +1199,7 @@ test("a quit while a reloaded root's start is in flight still releases the lease
     open();
     spy.mockRestore();
   }
-  expect(await row("inflight-1")).toBeNull();
+  expect(await row("inflight")).toBeNull();
 });
 
 test("a tools-only root (delivery held elsewhere) refuses bind and unbind: the holder owns the binding", async () => {
@@ -1191,7 +1211,7 @@ test("a tools-only root (delivery held elsewhere) refuses bind and unbind: the h
     expect(refused.isError).toBe(true);
     expect(texts(refused).at(-1)).toBe(`error: ${HELD}; bind and unbind work from the process that holds delivery`);
   }
-  expect(await row("held-bind")).toMatchObject({ name: "holder" });
+  expect(await row("holder")).toMatchObject({ name: "holder" });
 });
 
 test("an unreadable session state file before the first start is said, each failure once", async () => {

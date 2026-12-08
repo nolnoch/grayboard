@@ -79,9 +79,13 @@ test("1, 3, 14: an unbound session only reads, is listed for its user only, and 
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   await be.call("board_post", { board: "e2e", body: "hello" });
 
-  // An unbound hosted session reads, and receives nothing until it binds: it
-  // holds no lease.
+  // A hosted client with no session reads as its principal (#1690 §2); a session
+  // that binds a name and unbinds it is an unbound root, which reads and receives
+  // nothing until it binds again: it holds no lease.
   const s = await srv.hosted(A, null);
+  expect((await s.call<{ posts: { body: string }[] }>("board_read", { board: "e2e" })).posts.map((p) => p.body)).toEqual(["hello"]);
+  await s.bind("tmp");
+  await s.call("unbind", { name: "tmp" });
   expect((await s.call<{ posts: { body: string }[] }>("board_read", { board: "e2e" })).posts.map((p) => p.body)).toEqual(["hello"]);
 
   // An unbound application session is hosted's read-only kind: it no longer
@@ -94,6 +98,7 @@ test("1, 3, 14: an unbound session only reads, is listed for its user only, and 
   // durable store (#475); another user's don't. (u is an application session, no hosted
   // root, so nothing lists it.)
   const sId = (await s.call<{ unbound_sessions: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions.find((x) => x.self)!.session_id;
+  expect(sId).toBe(s.id!);
   const seen = (await be.call<{ unbound_sessions?: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions;
   expect(seen).toEqual([expect.objectContaining({ session_id: sId, unbound: true, online: true })]);
   expect(seen![0]!.self).toBeUndefined();
@@ -118,9 +123,11 @@ test("1, 3, 14: an unbound session only reads, is listed for its user only, and 
 test("#475 3: peer_list reads the user's unbound hosted roots from the durable store, not only those with a request in flight", async () => {
   const be = await srv.hosted(A, "be");
   const unbound = async () => ((await be.call<{ unbound_sessions?: { session_id: string }[] }>("peer_list", {})).unbound_sessions ?? []).map((u) => u.session_id);
-  // An unbound root that made its call and has nothing in flight: its client closed, its row lives on.
-  const quiet = await srv.hosted(A, null);
-  const id = ((await quiet.call<{ unbound_sessions: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions).find((u) => u.self)!.session_id;
+  // An unbound root (it bound a name and unbound it) with nothing in flight: its client closed, its row lives on.
+  const quiet = await srv.hosted(A, "tmp");
+  await quiet.call("unbind", { name: "tmp" });
+  const id = quiet.id!;
+  expect(((await quiet.call<{ unbound_sessions: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions).find((u) => u.self)!.session_id).toBe(id);
   await quiet.close();
   expect(await srv.app.repo.hosted.get(srv.app.repo.read, id)).toMatchObject({ root_session_id: null });
   expect(await unbound()).toEqual([id]);
@@ -130,8 +137,8 @@ test("#475 3: peer_list reads the user's unbound hosted roots from the durable s
   await seed(srv.app.repo, async tx => srv.app.repo.hosted.insert(tx, { ...row, session_id: tools, source_session_id: tools, ownership_id: await srv.app.repo.hosted.start(tx, tools, row.user_id, row.client_id, Date.now()), writes_as: `${A}/ci` }));
   expect(await unbound()).toEqual([id]);
   // Another user's unbound root is never listed.
-  const bob = await srv.hosted("bob@example.com", null);
-  await bob.call("board_list", {});
+  const bob = await srv.hosted("bob@example.com", "tmp");
+  await bob.call("unbind", { name: "tmp" });
   await bob.close();
   expect(await unbound()).toEqual([id]);
   // Ended, its row is gone and so is its entry.
@@ -167,10 +174,13 @@ test("4, 13: a never-seen name needs create; the refusal lists the closest names
   expect(await rows(`SELECT 1 FROM aliases WHERE name = 'fee'`)).toEqual([]);
   await s.bind("fee");
   expect((await s.call<{ held: string[] }>("whoami", {})).held).toEqual([`${A}/fee`]);
-  // The refusal is logged against the session that later bound the name.
+  // The refused bind minted nothing (#1690 §2): the bind that took the name minted the session, and the refusal's
+  // row names an ID no session ever had.
   const [refused, bound] = (await events("fee"));
-  expect(refused).toEqual({ session_id: bound!.session_id, event: "refused", detail: expect.stringContaining("closest: fe") });
-  expect(bound!.event).toBe("bound");
+  expect(refused).toEqual({ session_id: expect.any(String), event: "refused", detail: expect.stringContaining("closest: fe") });
+  expect(bound).toEqual({ session_id: s.id!, event: "bound", detail: null });
+  expect(refused!.session_id).not.toBe(s.id!);
+  expect(await rows(`SELECT 1 FROM ids WHERE id = ?`, refused!.session_id)).toEqual([]);
 }, 20_000);
 
 // hosted twin: #451 (unbind, multi-alias holds)

@@ -25,8 +25,9 @@ export type HostedHandle = {
 };
 // A handle's lookup (#1690 §2): its row and, while its session is live, that session's row, in one query.
 export type HandleLookup = { handle: HostedHandle; session: HostedSession | undefined };
-// Why a child row ended (#584): its own session_end, or the parked ceiling evicting it.
-export type ChildEnd = "closed" | "evicted";
+// Why a child row ended (#584): its own session_end, the parked ceiling evicting it, or its root registering the same
+// harness subagent again (#1690 §4).
+export type ChildEnd = "closed" | "evicted" | "replaced";
 // A child ID a release ended (#475 item 1), and the handles its end woke, for the application to run after commit.
 // `bounces`: the end's bounces, read in its transaction, so they're pushed at its commit (#807 P3 A7i).
 export type EndedChild = { id: string; at: number; wake: string[]; bounces: MessageRow[] };

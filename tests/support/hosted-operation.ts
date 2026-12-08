@@ -2,12 +2,12 @@ import { createApplication } from "../../src/server/application.ts";
 import { createDelivery } from "../../src/server/delivery.ts";
 import { openDatabase } from "../../src/server/db.ts";
 import { sessionEndPort } from "../../src/server/session_end.ts";
-import { createHostedSessions, sessionContext } from "../../src/server/hosted.ts";
-import { OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
+import { createHostedSessions } from "../../src/server/hosted.ts";
+import { UNBOUND } from "./hosted_mint.ts";
 import type { OAuthPrincipal } from "../../src/server/oauth.ts";
 
 const [path, blobs, raw] = process.argv.slice(2);
-const input = JSON.parse(raw!) as { principal: OAuthPrincipal; operation: "bind" | "register" | "end" | "revoke" | "sweep" | "receipt"; now: number; name?: string; rawSession?: string; child?: string; refreshHash?: string; sweepAt?: number };
+const input = JSON.parse(raw!) as { principal: OAuthPrincipal; operation: "bind" | "register" | "end" | "revoke" | "sweep" | "receipt"; now: number; name?: string; session?: string; child?: string; refreshHash?: string; sweepAt?: number };
 const { db, repo } = openDatabase(path!, { blobDir: blobs!, sessionEnd: sessionEndPort("team") });
 // A forced overlap parks one worker inside its transaction while the other waits on the lock. The server's 5 s busy
 // timeout would decide that wait when a loaded machine is slow to commit after the release, failing the waiter with
@@ -17,7 +17,8 @@ const application = createApplication(repo);
 let now = input.now;
 const isAuthorized = (p: OAuthPrincipal, r = repo.read) => repo.oauth.isGrantActive(r, p.grantId, now);
 const hosted = createHostedSessions(application, { now: () => now, isAuthorized }); await hosted.ready;
-const context = sessionContext(input.principal, { [OPENCODE_SESSION_META]: input.rawSession ?? "root" });
+// `session`: the handle the operation names (#1690 §2); none, a minting bind.
+const context = input.session === undefined ? UNBOUND : await hosted.resolve(input.principal, input.session);
 const delivery = createDelivery(hosted, { isAuthorized });
 const lease = input.operation === "receipt" ? await delivery.open(input.principal, context) : undefined;
 const pending = lease ? await delivery.pending(input.principal, context, lease.capability) : [];

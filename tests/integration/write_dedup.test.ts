@@ -143,8 +143,11 @@ describe("a lost answer over hosted MCP, then the same call (server process)", (
   const db = (): RepoLike => store.repo;
   const hits = (what: "hit" | "released") => srv.log().split(`test pause ${what}: ${PAUSE}`).length - 1;
   const sessions: HostedSession[] = [];
-  const session = async (token: string, identity: string, opts: { sessionId?: string; delivery?: boolean } = {}) => {
-    const s = new HostedSession(`${srv.base}/mcp`, token, identity, opts);
+  // `resume`: a session whose handle the new connections carry, with no bind (#1690 §2: the same session is its handle).
+  const session = async (token: string, identity: string, opts: { resume?: HostedSession; delivery?: boolean } = {}) => {
+    const { resume, ...rest } = opts;
+    const s = new HostedSession(`${srv.base}/mcp`, token, resume ? null : identity, rest);
+    if (resume) { s.handle = resume.handle; s.id = resume.id; }
     sessions.push(s);
     await s.connect();
     return s;
@@ -184,8 +187,8 @@ describe("a lost answer over hosted MCP, then the same call (server process)", (
 
   // The first call commits and pauses before its answer and its delivery;
   // its client drops (the request aborted, both wires closed); the pause
-  // releases, so delivery runs and the answer goes nowhere; the same raw
-  // session comes back and makes the same call. No lease on either side,
+  // releases, so delivery runs and the answer goes nowhere; the same
+  // session (its handle) comes back on new wires and makes the same call. No lease on either side,
   // so the caller holds nothing a re-attach must wait out.
   // `hints`: the recipient's wake-up count, none while the pause holds.
   async function lostThenRepeated<T>(identity: string, tool: string, args: Record<string, unknown>, hints: () => number): Promise<{ again: HostedSession; retry: T }> {
@@ -202,7 +205,7 @@ describe("a lost answer over hosted MCP, then the same call (server process)", (
     await until(() => hits("released") > released, 10_000, "the pause's release");
     // The paused call's delivery, run after its caller dropped.
     await until(() => hints() > 0, 5000, "the recipient's wake-up");
-    const again = await session(alice, identity, { sessionId: first.sessionId, delivery: false });
+    const again = await session(alice, identity, { resume: first, delivery: false });
     return { again, retry: await again.call<T>(tool, args) };
   }
 

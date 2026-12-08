@@ -4,18 +4,19 @@
 // reads (its backstop reconcile, every RECONCILE_EVERY ticks), never through the committing instance's notices.
 // hosted.test.ts's #1473 test pins the same refusal when the unbind runs on the lease's own instance. Without
 // GRAYBOARD_TEST_PG_URL it skips.
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppSession } from "../../tests/support/app_session.ts";
+import { child, mint, type Minted } from "../../tests/support/hosted_mint.ts";
 import { describePg, pgDatabase } from "../../tests/support/pg.ts";
 import { seed } from "../../tests/support/seed.ts";
 import { until } from "../../tests/support/until.ts";
 import { createApplication, KeyedSendMiss } from "./application.ts";
 import { writeAudit } from "./audit.ts";
 import { createDelivery } from "./delivery.ts";
-import { createHostedSessions, sessionContext, type SessionContext } from "./hosted.ts";
+import { createHostedSessions, requestFacts } from "./hosted.ts";
 import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { makePgRepo, type PgRepo } from "./pg_repo.ts";
@@ -25,7 +26,7 @@ import { DEFAULT_TRUSTED_PROXIES } from "./client_addr.ts";
 import { createOAuthServer } from "./oauth.ts";
 import { createResources } from "./resources.ts";
 import { hashToken } from "./auth.ts";
-import { gateCount, type GateMethod, refusalCount, statementTotals } from "./metrics.ts";
+import { gateCount, type GateMethod, statementTotals } from "./metrics.ts";
 import { GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META } from "../shared/session_meta.ts";
 import { issueOAuth } from "../../tests/helpers/oauth.ts";
 import { hostedPause } from "../../tests/support/hosted-pause.ts";
@@ -71,11 +72,9 @@ describePg("hosted delivery across two instances (Postgres)", () => {
     const user = await seed(a.repo, tx => a.repo.users.upsertByEmail(tx, ME, null));
     await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
     const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
-    const root = sessionContext(principal, { [OPENCODE_SESSION_META]: "root" });
-    const rootId = (root as { id: string }).id;
-
     // fe and be, so the root keeps a hold (and its holder session) after fe goes.
-    await a.hosted.bind(principal, root, { name: "fe", create: true });
+    const root = await mint(a.hosted, principal, "fe");
+    const rootId = root.id;
     await a.hosted.bind(principal, root, { name: "be", create: true });
     const lease = await a.delivery.open(principal, root);
     const sender = new AppSession(a.application, a.repo, principal.authed, "sender", { push: false });
@@ -190,19 +189,48 @@ async function principalOf(x: Instance, sql: Awaited<ReturnType<typeof pgDatabas
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
   return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
 }
-const ctx = (p: OAuthPrincipal, source: string) => sessionContext(p, { [OPENCODE_SESSION_META]: source });
-const idOf = (p: OAuthPrincipal, source: string) => (ctx(p, source) as { id: string }).id;
+// The sessions a test opened, by the source name it gave each: a bind mints a root and a registration a child, each
+// named by its handle after (#1690 §2, §4). `ctx` is the context a call naming that handle resolves to. Per test.
+const opened = new Map<string, Minted>();
+beforeEach(() => { opened.clear(); });
+type Opener = { hosted: Parameters<typeof mint>[0] };
+// A root `source` bound to `name` (its source name unless given).
+async function open(x: Opener, p: OAuthPrincipal, source: string, name = source): Promise<Minted> {
+  const m = await mint(x.hosted, p, name);
+  opened.set(source, m);
+  return m;
+}
+// A root `source` that holds no name: bound, then unbound, as a root whose last hold went.
+async function unboundRoot(x: Opener & { hosted: { unbind: ReturnType<typeof createHostedSessions>["unbind"] } }, p: OAuthPrincipal, source: string): Promise<Minted> {
+  const m = await open(x, p, source);
+  await x.hosted.unbind(p, m, { name: source });
+  return m;
+}
+// A child `source` registered under the root `root` opened.
+async function openChild(x: Opener, p: OAuthPrincipal, root: string, source: string): Promise<Minted> {
+  const m = await atSite("other", () => child(x.hosted, p, ctx(root), source));
+  opened.set(source, m);
+  return m;
+}
+function ctx(source: string): Minted {
+  const m = opened.get(source);
+  if (!m) throw new Error(`no session opened as ${source}`);
+  return m;
+}
+const idOf = (source: string) => ctx(source).id;
+// Session IDs and handles are random: a row compared across two databases names each opened session by its source.
+const labelled = (text: string) => [...opened].reduce((t, [source, m]) => t.split(m.id).join(`<${source}>`).split(m.handle!).join(`<${source} handle>`), text);
 
 // A whoami tool call (no name needed) on `source` whose clock moves past the touch window during the call, so its end
 // touches the row and its root (touchAfter).
-const call = (x: Instance, p: OAuthPrincipal, source: string) => x.hosted.run(p, ctx(p, source), "whoami", () => { x.advance(LATER); return null; });
+const call = (x: Instance, p: OAuthPrincipal, source: string) => x.hosted.run(p, ctx(source), "whoami", () => { x.advance(LATER); return null; });
 // Calls on `sources` whose ends are released together: each is a transfer, whose callback runs outside any write body,
 // waiting until every call is in its callback. Their gate bodies (exclusive) are then all done, so nothing exclusive
 // of theirs queues between the touches, and `defer` keeps the timer's out until the test opens it.
 function together(x: Instance, p: OAuthPrincipal, sources: string[]) {
   let arrived = 0;
   const all = gate();
-  return sources.map(s => x.hosted.transfer(p, ctx(p, s), async () => {
+  return sources.map(s => x.hosted.transfer(p, ctx(s), async () => {
     x.advance(LATER);
     if (++arrived === sources.length) { x.state.defer = gate(); all.open(); }
     await all.wait;
@@ -218,9 +246,9 @@ describePg("keyed write sites (Postgres)", () => {
     await using x = await keyedInstance(db.url);
     const p = await principalOf(x, db.sql, "G1");
     // transfer needs a named root.
-    await x.hosted.bind(p, ctx(p, "root-a"), { name: "fe", create: true });
-    await x.hosted.bind(p, ctx(p, "root-b"), { name: "be", create: true });
-    await x.hosted.register(p, ctx(p, "root-a"), "kid-a");
+    await open(x, p, "root-a", "fe");
+    await open(x, p, "root-b", "be");
+    await openChild(x, p, "root-a", "kid-a");
     const release = () => { x.state.hold!.open(); x.state.defer?.open(); x.state.defer = undefined; };
 
     // Two roots: both touches are inside their keyed bodies at once.
@@ -228,7 +256,7 @@ describePg("keyed write sites (Postgres)", () => {
     const both = together(x, p, ["root-a", "root-b"]);
     try { await until(() => x.state.held === 2, 10_000, "both roots' touches held at once"); }
     finally { release(); }
-    expect(new Set(x.state.entered)).toEqual(new Set([idOf(p, "root-a"), idOf(p, "root-b")]));
+    expect(new Set(x.state.entered)).toEqual(new Set([idOf("root-a"), idOf("root-b")]));
     await Promise.all(both);
 
     // A root and its child: the child's touch (root-a's key) waits in the queue behind the root's.
@@ -245,7 +273,7 @@ describePg("keyed write sites (Postgres)", () => {
     // The second touch ran once the first committed: the child's row is written (its root's, at the same instant, is
     // already current and skipped).
     expect(x.state.entered).toHaveLength(2);
-    expect(x.state.entered).toContain(idOf(p, "kid-a"));
+    expect(x.state.entered).toContain(idOf("kid-a"));
   });
 
   // Mutations: touchAfter's key without the root (`root:${row.session_id}`): the child's touch enters beside its root's
@@ -255,11 +283,13 @@ describePg("keyed write sites (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await keyedInstance(db.url);
     const p = await principalOf(x, db.sql, "G1");
-    await x.hosted.run(p, ctx(p, "root-a"), "whoami", () => null);
-    await x.hosted.run(p, ctx(p, "root-b"), "whoami", () => null);
+    await open(x, p, "root-a");
+    await open(x, p, "root-b");
+    // The bind's root, opened before the hold: its mint is an exclusive body.
+    const c = await open(x, p, "root-c");
     // The revoke's target: another user, so the bind below keeps its grant.
     const other = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, "other@example.com", null));
-    const ended = idOf(p, "root-b");
+    const ended = idOf("root-b");
 
     x.state.hold = gate();
     const touched = call(x, p, "root-a");
@@ -280,7 +310,7 @@ describePg("keyed write sites (Postgres)", () => {
     // A sweep called directly: the timer's skips when the pool finds nothing due (#1537 PR 6).
     const swept = x.hosted.sweep(true);
     expect(x.q.waiting).toBe(before + 3);
-    const bind = x.hosted.bind(p, ctx(p, "root-c"), { name: "fe", create: true });
+    const bind = x.hosted.bind(p, c, { name: "fe", create: true });
     await until(() => x.q.waitingAt("gate") === 1, 10_000, "the bind's gate body queued");
     expect(x.state.held).toBe(1);
     expect(x.bodies.filter(b => b.startedHeld)).toEqual([]);
@@ -300,8 +330,7 @@ describePg("keyed write sites (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await keyedInstance(db.url);
     const p = await principalOf(x, db.sql, "G1");
-    await x.hosted.run(p, ctx(p, "root-a"), "whoami", () => null);
-    const id = idOf(p, "root-a");
+    const id = (await open(x, p, "root-a")).id;
     const order: string[] = [];
     const touch = x.repo.hosted.touch;
     x.repo.hosted.touch = async (tx, sid, t) => { await touch(tx, sid, t); if (currentSite() === "touch") order.push(`touch ${sid}`); };
@@ -435,8 +464,9 @@ async function issued(x: GateInstance, email = ME) {
   // whose revoke leaves the grant live.
   return { p, token: i.refreshToken, access: i.token };
 }
+// A whoami tool call on the session opened as `source`, with the request facts `meta` declares.
 const whoami = (x: GateInstance, p: OAuthPrincipal, source: string, meta: Record<string, unknown> = {}) =>
-  x.hosted.run(p, sessionContext(p, { [OPENCODE_SESSION_META]: source, ...meta }), "whoami", async () => null);
+  x.hosted.run(p, { ...ctx(source), ...requestFacts(p, meta) }, "whoami", async () => null);
 const delta = () => {
   const at = { keyed: gateCount("gate", "keyed"), miss: gateCount("gate", "miss"), skipped: gateCount("gate", "skipped") };
   return () => ({ keyed: gateCount("gate", "keyed") - at.keyed, miss: gateCount("gate", "miss") - at.miss, skipped: gateCount("gate", "skipped") - at.skipped });
@@ -455,8 +485,8 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
-    await whoami(x, p, "root-b");
+    await open(x, p, "root-a");
+    await open(x, p, "root-b");
     const d = delta();
     x.state.hold = gate();
     const both = [whoami(x, p, "root-a"), whoami(x, p, "root-b")];
@@ -482,7 +512,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
+    await open(x, p, "root-a");
     await whoami(x, p, "root-a");
     const measured = async (fn: () => Promise<unknown>) => {
       const at = statementTotals("gate"), tool = gateCount("gate", "keyed", "tool");
@@ -504,8 +534,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p, token } = await issued(x);
-    await whoami(x, p, "root-a");
-    const id = idOf(p, "root-a");
+    const id = (await open(x, p, "root-a")).id;
     const d = delta();
     x.state.hold = gate();
     const held = whoami(x, p, "root-a");
@@ -532,12 +561,12 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
+    await open(x, p, "root-a");
     const d = delta(), before = x.state.exclusive.length;
     let release!: () => void;
     const holder = x.q.run(() => new Promise<void>(r => { release = r; }));
     const ac = new AbortController();
-    const call = x.hosted.run(p, sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" }), "whoami", async () => null, undefined, undefined, ac.signal);
+    const call = x.hosted.run(p, ctx("root-a"), "whoami", async () => null, undefined, undefined, ac.signal);
     const failed = call.catch(e => e);
     try {
       await until(() => x.state.keyedQueued === 1, 10_000, "root-a's keyed gate body queued behind the holder");
@@ -559,7 +588,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p, token, access } = await issued(x);
-    await whoami(x, p, "root-a");
+    await open(x, p, "root-a");
     // Warm: the cache serves the gate's check outside the body.
     await whoami(x, p, "root-a");
     const d = delta();
@@ -572,25 +601,23 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
   });
 
   // An end, a park and an idle sweep that would happen (or happened) first: the keyed attempt misses before its first
-  // write and the exclusive body does the work. Mutation: keyedBody running settle outside readsOnly (the end, the
-  // park: the keyed body writes them, so no miss is counted).
-  test("an ended root, an idle child and an idle root each miss, and the exclusive body creates, parks and unparks, or ends and creates", async () => {
+  // write and the exclusive body does the work. An ended session never comes back (#1690 §2): its next call is refused
+  // session_ended. Mutation: keyedBody running settle outside readsOnly (the end, the park: the keyed body writes them,
+  // so no miss is counted).
+  test("an ended root, an idle child and an idle root each miss, and the exclusive body refuses, parks and unparks, or ends and refuses", async () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true, idleSeconds: 60 });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
-    await atSite("other", () => x.hosted.register(p, sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" }), "kid-a"));
-    await whoami(x, p, "root-b");
+    await open(x, p, "root-a");
+    await openChild(x, p, "root-a", "kid-a");
+    await open(x, p, "root-b");
     x.state.defer = gate();
-    const own = async (source: string) => (await x.repo.hosted.get(x.repo.read, idOf(p, source)))?.ownership_id;
-    // An end committed first: the row is gone, the keyed attempt misses, and the exclusive body starts a new one.
+    const refusal = (q: Promise<unknown>) => q.then(() => null, (e: { code?: string }) => e.code);
+    // An end committed first: the row is gone, so the pool pre-read finds none (a skip), and the exclusive body refuses.
     const d = delta();
-    const was = await own("root-b");
-    await atSite("other", () => x.hosted.release(idOf(p, "root-b"), "closed"));
-    // The pool pre-read finds no row: a skip, and the exclusive body creates it.
-    await whoami(x, p, "root-b");
+    await atSite("other", () => x.hosted.release(idOf("root-b"), "closed"));
+    expect(await refusal(whoami(x, p, "root-b"))).toBe("session_ended");
     expect(d()).toEqual({ keyed: 0, miss: 0, skipped: 1 });
-    expect(await own("root-b")).not.toBe(was);
     // An idle child under a fresh root: settle would park it.
     await whoami(x, p, "kid-a");
     x.advance(36_000);
@@ -603,12 +630,12 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     expect(d2()).toEqual({ keyed: 0, miss: 1, skipped: 0 });
     expect([await parks("hosted.child_parked"), await parks("hosted.child_unparked")]).toEqual([1, 1]);
     // An idle root with no hold: settle would end it.
+    const c = await unboundRoot(x, p, "root-c");
     x.advance(61_000);
     const d3 = delta();
-    const old = await own("root-b");
-    await whoami(x, p, "root-b");
+    expect(await refusal(whoami(x, p, "root-c"))).toBe("session_ended");
     expect(d3()).toEqual({ keyed: 0, miss: 1, skipped: 0 });
-    expect(await own("root-b")).not.toBe(old);
+    expect(await x.repo.hosted.get(x.repo.read, c.id)).toBeUndefined();
   });
 
   // A launcher declaration writes once (store/pg/hosted.ts declareLauncher reads first): its first request misses, the
@@ -617,12 +644,12 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
+    await open(x, p, "root-a");
     const d = delta();
     await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true });
     await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true });
     expect(d()).toEqual({ keyed: 1, miss: 1, skipped: 0 });
-    expect((await db.sql`SELECT launcher FROM ids WHERE id = ${idOf(p, "root-a")}`)[0].launcher).toBe(true);
+    expect((await db.sql`SELECT launcher FROM ids WHERE id = ${idOf("root-a")}`)[0].launcher).toBe(true);
   });
 
   // Across instances a bind's exclusive body (another process's) waits on the keyed body's row locks; its commit
@@ -633,25 +660,25 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using a = await gateInstance(db.url, { oauth: true, side: "a" });
     await using b = await gateInstance(db.url, { oauth: true, side: "b" });
     const { p } = await issued(a);
-    await whoami(a, p, "root-a");
-    const id = idOf(p, "root-a");
+    const id = (await open(a, p, "root-a")).id;
+    const was = (await a.repo.hosted.get(a.repo.read, id))!.bind_gen;
     a.state.hold = gate();
     const held = whoami(a, p, "root-a");
     await until(() => a.state.held === 1, 10_000, "A's keyed gate body held");
-    const bind = b.hosted.bind(p, sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" }), { name: "fe", create: true });
+    const bind = b.hosted.bind(p, ctx("root-a"), { name: "fe", create: true });
     try { await until(async () => await lockWaiters(db.sql) >= 1, 10_000, "B's bind waiting on A's row lock"); } finally { a.state.hold.open(); }
     // A's call's tool body (fence) runs on A's queue, beside B's bind on another process: it commits before the bind
     // (the call stands) or meets it (the binding it selected changed). Either is the exclusive path's outcome too.
     const [result] = await Promise.all([held.catch((e: Error) => e.message), bind]);
     expect([null, "session binding changed; select the current binding again"]).toContain(result);
     const gen = (await a.repo.hosted.get(a.repo.read, id))!.bind_gen;
-    expect(gen).toBeGreaterThan(0);
+    expect(gen).toBe(was + 1);
     const d = delta();
     await whoami(a, p, "root-a");
     expect(d()).toEqual({ keyed: 1, miss: 0, skipped: 0 });
   });
 
-  // Miss-then-exclusive writes what the exclusive body alone writes: one script (creation, a child, a park, a facts
+  // Miss-then-exclusive writes what the exclusive body alone writes: one script (two binds, a child, a park, a facts
   // change, a launcher declaration, an idle end) on two fresh databases, one with the fast path
   // and one without (keyedGate: false), then every row of the tables the gate writes compared. Mutation: keyedBody
   // without its probe (readsOnly): the keyed attempt writes a park or an end itself and the exclusive body runs on
@@ -664,14 +691,14 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true, idleSeconds: 60 });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
-    await atSite("other", () => x.hosted.register(p, sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" }), "kid-a"));
+    await open(x, p, "root-a");
+    await openChild(x, p, "root-a", "kid-a");
     await whoami(x, p, "kid-a");
     x.state.defer = gate();
     x.advance(36_000);
     await whoami(x, p, "root-a");
     x.advance(30_000);
-    const kid = idOf(p, "kid-a");
+    const kid = idOf("kid-a");
     const d = delta();
     x.state.hold = gate();
     const held = whoami(x, p, "root-a");
@@ -696,13 +723,13 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
+    await open(x, p, "root-a");
     const d = delta();
     x.state.hold = gate();
     const held = whoami(x, p, "root-a");
     await until(() => x.state.held === 1, 10_000, "root-a's keyed gate body held");
     let bound = false;
-    const bind = x.hosted.bind(p, sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" }), { name: "fe", create: true }).then(r => { bound = true; return r; });
+    const bind = x.hosted.bind(p, ctx("root-a"), { name: "fe", create: true }).then(r => { bound = true; return r; });
     await new Promise(r => setTimeout(r, 200));
     expect(bound).toBe(false);
     expect(x.state.held).toBe(1);
@@ -723,10 +750,10 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
-    await atSite("other", () => x.hosted.register(p, sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" }), "kid-a"));
+    await open(x, p, "root-a");
+    await openChild(x, p, "root-a", "kid-a");
     await whoami(x, p, "kid-a");
-    const kid = idOf(p, "kid-a");
+    const kid = idOf("kid-a");
     const get = x.repo.hosted.get;
     let stale = true;
     x.repo.hosted.get = (async (r: Parameters<typeof get>[0], id: string) => {
@@ -748,8 +775,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p, access } = await issued(x);
-    await whoami(x, p, "root-a");
-    const c = sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" });
+    const c = await open(x, p, "root-a");
     const verdict = (await x.hosted.snapshot(p, c, false)).verdict!;
     // The path works: a prior call with nothing between runs keyed.
     const warm = priorDelta();
@@ -771,8 +797,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 3 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    await whoami(x, p, "root-a");
-    const c = sessionContext(p, { [OPENCODE_SESSION_META]: "root-a" });
+    const c = await open(x, p, "root-a");
     const verdict = (await x.hosted.snapshot(p, c, false)).verdict!;
     const d = priorDelta();
     x.state.priorHold = gate();
@@ -797,9 +822,9 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    const meta = { [OPENCODE_SESSION_META]: "root-a", [GRAYBOARD_MODEL_META]: "new-model", [GRAYBOARD_EFFORT_META]: "low", [GRAYBOARD_LAUNCHER_META]: true };
-    const c = sessionContext(p, meta);
-    const id = idOf(p, "root-a");
+    const meta = { [GRAYBOARD_MODEL_META]: "new-model", [GRAYBOARD_EFFORT_META]: "low", [GRAYBOARD_LAUNCHER_META]: true };
+    const id = (await open(x, p, "root-a")).id;
+    const c = { ...ctx("root-a"), ...requestFacts(p, meta) };
     const stored = async () => (await db.sql`SELECT model, effort, launcher FROM ids WHERE id = ${id}`)[0] as { model: string | null; effort: string | null; launcher: boolean | null };
     // The selection writes the request's facts and launcher; with nothing between, its prior runs keyed.
     await whoami(x, p, "root-a", meta);
@@ -856,28 +881,28 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
       await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
       const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
       x.state.defer = gate();
-      const reg = (root: string, kid: string) => atSite("other", () => x.hosted.register(p, sessionContext(p, { [OPENCODE_SESSION_META]: root }), kid));
       const d = delta();
-      await whoami(x, p, "root-a"); x.advance(10);
-      await whoami(x, p, "root-b"); x.advance(10);
-      await reg("root-a", "kid-a"); x.advance(10);
+      await open(x, p, "root-a"); x.advance(10);
+      await open(x, p, "root-b"); x.advance(10);
+      await openChild(x, p, "root-a", "kid-a"); x.advance(10);
       await whoami(x, p, "kid-a"); x.advance(36_000);
       await whoami(x, p, "root-a"); x.advance(30_000);
       await whoami(x, p, "kid-a"); x.advance(6_000);
       await whoami(x, p, "root-a", { [GRAYBOARD_MODEL_META]: "m-2" }); x.advance(6_000);
       await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true }); x.advance(6_000);
       await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true, [GRAYBOARD_MODEL_META]: "m-2" }); x.advance(6_000);
-      await whoami(x, p, "kid-a"); x.advance(61_000);
-      await whoami(x, p, "root-a"); x.advance(10);
-      await whoami(x, p, "root-a");
+      // root-a's last hold released, so settle ends it once it is idle; its handle then names an ended session.
+      await whoami(x, p, "kid-a"); await x.hosted.unbind(p, ctx("root-a"), { name: "root-a" }); x.advance(61_000);
+      await expect(whoami(x, p, "root-a")).rejects.toHaveProperty("code", "session_ended"); x.advance(10);
+      await expect(whoami(x, p, "root-a")).rejects.toHaveProperty("code", "session_ended");
       await x.drain();
       return d();
     };
     const dump = async (sql: Awaited<ReturnType<typeof pgDatabase>>["sql"]) => {
       const out: Record<string, string[]> = {};
-      for (const [table, drop] of [["hosted_sessions", []], ["hosted_ownerships", []], ["ids", []], ["access_log", ["id"]], ["binding_events", ["id"]]] as const) {
+      for (const [table, drop] of [["hosted_sessions", []], ["hosted_ownerships", []], ["hosted_handles", []], ["ids", []], ["access_log", ["id"]], ["binding_events", ["id"]]] as const) {
         const rows: Array<Record<string, unknown>> = await sql.unsafe(`SELECT * FROM ${table}`);
-        out[table] = rows.map(r => JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v)).sort();
+        out[table] = rows.map(r => labelled(JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v))).sort();
       }
       return out;
     };
@@ -892,160 +917,6 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     expect(counts.miss).toBeGreaterThanOrEqual(4);
     expect(fastRows).toEqual(refRows);
     expect(fastRows.access_log!.length).toBeGreaterThan(0);
-  });
-});
-
-// #1537a: a second request of an ID whose first request is creating it (an MCP client's two wires, opened at once)
-// waits for the creator's exclusive body and reads again (hosted.ts withGate, `creating`). The creator is held at the
-// gate's `hosted:gate:checked` pause, after its registration and before its body; the second request's pool read of
-// the row (`state.absent`, counted when it returns no row) shows it read before the creation. Every wait has a deadline.
-describePg("a first contact's second wire waits for the in-flight create (Postgres)", () => {
-  const rows = async (sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], id: string) => ({
-    sessions: (await sql`SELECT count(*)::int AS n FROM hosted_sessions WHERE session_id = ${id}`)[0].n as number,
-    ownerships: (await sql`SELECT count(*)::int AS n FROM access_log WHERE action = 'hosted.ownership_started' AND target = ${id}`)[0].n as number,
-  });
-  const absent = (x: GateInstance, id: string) => x.state.absent.get(id) ?? 0;
-  // Two first contacts of one ID: the first held at its gate until the second (and any request it starts) has read
-  // no row `reads` times. The pause's file outlives both, since the second passes the same pause point after the first.
-  // Returns both results.
-  async function pair(x: GateInstance, first: () => Promise<unknown>, second: () => Promise<unknown>, id: string, reads = 1) {
-    const at = absent(x, id);
-    const settled = (q: Promise<unknown>) => q.then(v => ({ ok: v }), (e: unknown) => ({ error: e }));
-    let other!: Promise<unknown>, started!: () => void;
-    const ready = new Promise<void>(resolve => { started = resolve; });
-    return await hostedPause("hosted:gate:checked", () => Promise.all([settled(first()), ready.then(() => other)]), async () => {
-      other = settled(second());
-      started();
-      await until(() => absent(x, id) >= at + 1 + reads, 10_000, "the second request read no row while the first was held");
-    });
-  }
-
-  // The second wire runs one keyed gate body, not a second exclusive one; one row, one ownership. Then the ID's end and
-  // a second pair on it: the first pair's entry left the map, so the second pair waits the same way.
-  // Mutations: no wait (both bodies exclusive: skipped 2); the entry never deleted (the second pair's first request
-  // waits on the stale entry and doesn't register, so its second runs exclusive too: skipped 2).
-  test("two first contacts of one new ID: one exclusive body, one keyed; one row and one ownership audit; again after its end", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    const id = idOf(p, "new-a");
-    for (const round of [1, 2]) {
-      const d = delta();
-      const [one, two] = await pair(x, () => whoami(x, p, "new-a"), () => whoami(x, p, "new-a"), id);
-      expect([one, two]).toEqual([{ ok: null }, { ok: null }]);
-      expect(d()).toEqual({ keyed: 1, miss: 0, skipped: 1 });
-      await x.drain();
-      expect(await rows(db.sql, id)).toEqual({ sessions: 1, ownerships: round });
-      if (round === 1) { await x.hosted.release(id, "closed"); expect(await rows(db.sql, id)).toEqual({ sessions: 0, ownerships: 1 }); }
-    }
-  });
-
-  // The first request refused at capacity: each waiter reads no row again and runs its own exclusive body, which
-  // refuses and counts its own refusal. Two waiters: whichever re-reads first registers, and the other doesn't wait
-  // for it, so each request reads the row at most twice (5 reads). Mutation: the loop waiting twice (the later
-  // waiter waits for the earlier one and reads a third time: 6).
-  test("a first contact refused at capacity: each waiter refuses too, counted per request, after one wait each", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true, caps: { perUser: 1, global: 16 } });
-    const { p } = await issued(x);
-    await whoami(x, p, "full");
-    const id = idOf(p, "new-b");
-    const d = delta(), refused = refusalCount("hosted_session"), at = absent(x, id);
-    const [one, rest] = await pair(x, () => whoami(x, p, "new-b"), () => Promise.all([whoami(x, p, "new-b").catch((e: unknown) => e), whoami(x, p, "new-b").catch((e: unknown) => e)]), id, 2);
-    const errors = [(one as { error: unknown }).error, ...(rest as { ok: unknown[] }).ok];
-    expect(errors.map(e => (e as { code?: string }).code)).toEqual(["bad_request", "bad_request", "bad_request"]);
-    expect(refusalCount("hosted_session") - refused).toBe(3);
-    expect(d()).toEqual({ keyed: 0, miss: 0, skipped: 3 });
-    expect(absent(x, id) - at).toBe(5);
-    expect(await rows(db.sql, id)).toEqual({ sessions: 0, ownerships: 0 });
-  });
-
-  // A waiter whose request aborts rejects RequestAbortedError at once, while the creator is still held, and writes
-  // nothing; it never registered, so the ID's next pair (after its end) waits as the first did.
-  // Mutation: the wait ignoring the signal (the waiter rejects only once the creator's body settles, after the hold).
-  test("a waiter whose request aborts rejects RequestAbortedError before the create settles and writes nothing", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    const id = idOf(p, "new-c");
-    const d = delta(), before = x.state.exclusive.length, at = absent(x, id);
-    const ac = new AbortController();
-    // The aborted waiter never reaches the pause point, so the pause need only outlive the first request.
-    let failed: unknown;
-    await hostedPause("hosted:gate:checked", () => whoami(x, p, "new-c"), async () => {
-      const second = x.hosted.run(p, ctx(p, "new-c"), "whoami", async () => null, undefined, undefined, ac.signal);
-      void second.catch(e => { failed = e; });
-      await until(() => absent(x, id) === at + 2, 10_000, "the second request read no row while the first was held");
-      ac.abort();
-      await until(() => failed !== undefined, 10_000, "the aborted waiter rejected while the creator was held");
-    });
-    expect(failed).toBeInstanceOf(RequestAbortedError);
-    await x.drain();
-    expect(d()).toEqual({ keyed: 0, miss: 0, skipped: 1 });
-    expect(x.state.exclusive.slice(before).filter(b => b.site === "gate")).toHaveLength(1);
-    expect(await rows(db.sql, id)).toEqual({ sessions: 1, ownerships: 1 });
-    await x.hosted.release(id, "closed");
-    const again = delta();
-    await pair(x, () => whoami(x, p, "new-c"), () => whoami(x, p, "new-c"), id);
-    expect(again()).toEqual({ keyed: 1, miss: 0, skipped: 1 });
-  });
-
-  // Another user's request naming the ID being created (a forged context: IDs derive from the user) waits, finds the
-  // creator's row, misses in the keyed probe (ownRow) and refuses in its exclusive body, which writes its
-  // `authz.decision` row: the wait changes nothing about the refusal.
-  test("another user's second wire on the ID being created refuses as not found and writes its authz.decision row", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    const { p: other } = await issued(x, "other@example.com");
-    const id = idOf(p, "new-d");
-    const d = delta();
-    const [one, two] = await pair(x, () => whoami(x, p, "new-d"), () => x.hosted.run(other, ctx(p, "new-d"), "whoami", async () => null), id);
-    expect(one).toEqual({ ok: null });
-    expect((two as { error?: { code?: string } }).error?.code).toBe("not_found");
-    expect(d()).toEqual({ keyed: 0, miss: 1, skipped: 1 });
-    await x.drain();
-    const decisions = await db.sql`SELECT actor, detail->>'rule' AS rule, detail->>'verb' AS verb FROM access_log WHERE action = 'authz.decision' AND target = ${id}`;
-    expect(decisions.map((r: Record<string, unknown>) => ({ ...r }))).toEqual([{ actor: "other@example.com", rule: "hosted.other_user", verb: "hosted.session" }]);
-    expect(await rows(db.sql, id)).toEqual({ sessions: 1, ownerships: 1 });
-  });
-});
-
-describePg("a first contact's creating entry is released on every exit (Postgres)", () => {
-  const absent = (x: GateInstance, id: string) => x.state.absent.get(id) ?? 0;
-  const deadline = <T>(q: Promise<T>, ms: number, what: string) => Promise.race([q, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`deadline: ${what}`)), ms))]);
-  test("a registrant that throws before its exclusive body (auth refused in the gate) leaves no entry", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    const id = idOf(p, "aud-a");
-    let armed = true;
-    x.state.onAbsent = k => { if (k === id && armed) { armed = false; x.state.denyNext = true; } };
-    const e = await whoami(x, p, "aud-a").catch((err: unknown) => err);
-    expect((e as { code?: string }).code).toBe("unauthenticated");
-    x.state.onAbsent = undefined;
-    const d = delta();
-    expect(await deadline(whoami(x, p, "aud-a"), 5000, "the next first contact hung on a stale entry")).toBeNull();
-    expect(d()).toEqual({ keyed: 0, miss: 0, skipped: 1 });
-  });
-  test("the waiter runs keyed while the creator's fn is still running (entry released before fn)", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    const id = idOf(p, "aud-b");
-    let release!: () => void; const held = new Promise<void>(r => { release = r; });
-    let creatorDone = false, waiterSawCreatorRunning: boolean | undefined;
-    const d = delta();
-    let waiter!: Promise<unknown>;
-    const out = await hostedPause("hosted:gate:checked", () => x.hosted.control(p, ctx(p, "aud-b"), false, async () => { await held; return 1; }).finally(() => { creatorDone = true; }), async () => {
-      waiter = deadline(whoami(x, p, "aud-b"), 4000, "waiter blocked behind creator fn").then(v => { waiterSawCreatorRunning = !creatorDone; release(); return v; }, e => { release(); throw e; });
-      void waiter.catch(() => {});
-      await until(() => absent(x, id) >= 2, 10_000, "waiter read");
-    });
-    expect(out).toBe(1);
-    expect(await waiter).toBeNull();
-    expect(waiterSawCreatorRunning).toBe(true);
-    expect(d()).toEqual({ keyed: 1, miss: 0, skipped: 1 });
   });
 });
 
@@ -1128,12 +999,11 @@ const leasePrincipal = async (x: LeaseInstance, sql: Awaited<ReturnType<typeof p
 };
 // A root `source` bound to `name` with an open lease; `changed` counts the lease's wakes.
 async function leased(x: LeaseInstance, p: OAuthPrincipal, source: string, name: string) {
-  const c = ctx(p, source);
-  await x.hosted.bind(p, c, { name, create: true });
+  const c = await open(x, p, source, name);
   const wakes = { n: 0 };
   const lease = await x.delivery.open(p, c, { changed: () => { wakes.n++; } });
   x.delivery.accept(lease);
-  return { c, id: idOf(p, source), lease, wakes };
+  return { c, id: c.id, lease, wakes };
 }
 const renewDelta = (site: "renew" | "receipt") => {
   const at = { keyed: gateCount(site, "keyed"), miss: gateCount(site, "miss"), skipped: gateCount(site, "skipped") };
@@ -1419,15 +1289,17 @@ describePg("keyed renew and receipt (Postgres)", () => {
     await using x = await leaseInstance(db.url);
     const p = await leasePrincipal(x, db.sql);
     const a = await leased(x, p, "root-a", "fe");
-    await x.hosted.run(p, ctx(p, "root-b"), "whoami", () => null);
+    await open(x, p, "root-b");
+    // The bind's root, opened before the hold: its mint is an exclusive body.
+    const c = await open(x, p, "root-c");
     const other = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, "other@example.com", null));
     x.state.exclusive = [];
     x.state.hold = gate();
     const renewed = x.delivery.renew(p, a.c, a.lease.capability);
     await until(() => x.state.held === 1, 10_000, "the renew held");
-    const end = x.hosted.release(idOf(p, "root-b"), "closed");
+    const end = x.hosted.release(idOf("root-b"), "closed");
     const revoke = x.repo.write(tx => x.repo.sessions.revokeAllForUser(tx, other.id));
-    const bind = x.hosted.bind(p, ctx(p, "root-c"), { name: "be", create: true });
+    const bind = x.hosted.bind(p, c, { name: "be", create: true });
     // The held root's own bind waits in memory, on the root's gate the renew's call holds.
     const sameRoot = x.hosted.bind(p, a.c, { name: "qa", create: true });
     // A sweep called directly (the timer's skips when the pool finds nothing due, #1537 PR 6).
@@ -1452,8 +1324,7 @@ describePg("keyed renew and receipt (Postgres)", () => {
     await using b = await leaseInstance(db.url, { side: "b" });
     const p = await leasePrincipal(a, db.sql);
     // fe and be, so the root keeps a hold after B's unbind of fe.
-    const c = ctx(p, "root-a"), id = idOf(p, "root-a");
-    await a.hosted.bind(p, c, { name: "fe", create: true });
+    const c = await open(a, p, "root-a", "fe"), id = c.id;
     await a.hosted.bind(p, c, { name: "be", create: true });
     const lease = await a.delivery.open(p, c);
     a.delivery.accept(lease);
@@ -1584,17 +1455,15 @@ describePg("keyed renew and receipt rows (Postgres)", () => {
   // or misdirected take credit is not caught here: the lane is bound when the take is logged, so the credit rewrites the
   // same session; `boards.pg.test.ts` kills that one by binding the holder after the take.
   test("miss-then-exclusive writes the same rows as the exclusive bodies alone", async () => {
-    let lastFe = "";
     const script = async (x: LeaseInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"]) => {
       const p = await leasePrincipal(x, sql);
       const tool = (source: string, name: string, args: Record<string, unknown>) =>
-        x.hosted.run(p, ctx(p, source), name, (session, tx) => x.application.call(tx, session, name, args));
+        x.hosted.run(p, ctx(source), name, (session, tx) => x.application.call(tx, session, name, args));
       const ops = await leased(x, p, "root-s", "ops");
       await tool("root-s", "board_create", { name: "b1", purpose: "broadcast" });
       await tool("root-s", "board_create", { name: "q1", purpose: "queue", kind: "queue" });
       await tool("root-s", "board_create", { name: "q2", purpose: "queue", kind: "queue" });
-      const { c, lease, id: fe } = await leased(x, p, "root-a", "fe");
-      lastFe = fe;
+      const { c, lease } = await leased(x, p, "root-a", "fe");
       for (const board of ["b1", "q1", "q2"]) await tool("root-a", "board_subscribe", { board, mode: "push" });
       // A fixed key, so the sender's ID is the same in both runs.
       const sender = new AppSession(x.application, x.repo, p.authed, "be", { push: false, key: "rows-sender-key" });
@@ -1639,7 +1508,7 @@ describePg("keyed renew and receipt rows (Postgres)", () => {
         // A message's delivered_at is the application's wall clock (application.ts now), not the injected one: only
         // whether it was set is compared.
         const norm = (r: Record<string, unknown>) => table === "messages" ? { ...r, delivered_at: r.delivered_at === null ? null : "set" } : r;
-        out[table] = rows.map(r => JSON.stringify(Object.fromEntries(Object.entries(norm(r)).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v)).sort();
+        out[table] = rows.map(r => labelled(JSON.stringify(Object.fromEntries(Object.entries(norm(r)).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v))).sort();
       }
       return out;
     };
@@ -1647,7 +1516,6 @@ describePg("keyed renew and receipt rows (Postgres)", () => {
     await using refDb = await pgDatabase({ max: 2 });
     let fastRows: Record<string, string[]>, refRows: Record<string, string[]>, fast: Awaited<ReturnType<typeof script>>, ref: Awaited<ReturnType<typeof script>>;
     { await using x = await leaseInstance(fastDb.url, { side: "fast" }); fast = await script(x, fastDb.sql); fastRows = await dump(fastDb.sql); }
-    const fastFe = lastFe;
     { await using x = await leaseInstance(refDb.url, { side: "ref", keyed: false }); ref = await script(x, refDb.sql); refRows = await dump(refDb.sql); }
     expect(fast).toEqual({ renew: { keyed: 2, miss: 1, skipped: 0 }, receipt: { keyed: 5, miss: 1, skipped: 0 } });
     expect(ref).toEqual({ renew: { keyed: 0, miss: 0, skipped: 3 }, receipt: { keyed: 0, miss: 0, skipped: 6 } });
@@ -1657,7 +1525,7 @@ describePg("keyed renew and receipt rows (Postgres)", () => {
     expect(fastRows.messages!.every(r => !r.includes('"delivered_at":null'))).toBe(true);
     const takes = fastRows.claim_events!.filter(r => r.includes('"event":"take"'));
     expect(takes).toHaveLength(3);
-    expect(takes.every(r => r.includes(`"session_id":"${fastFe}"`))).toBe(true);
+    expect(takes.every(r => r.includes('"session_id":"<root-a>"'))).toBe(true);
     expect(fastRows.outbox!.every(r => !r.includes('"delivered_at":null'))).toBe(true);
     expect(fastRows.access_log!.filter(r => r.includes("hosted.stale_capability"))).toHaveLength(2);
   });
@@ -1666,7 +1534,7 @@ describePg("keyed renew and receipt rows (Postgres)", () => {
 // #1537 C5, C7: the subscriber's renew, receipt and pending (hosted `control`) and its delivery open and bind (`owning`)
 // reuse the exchange's selection verdict (withPrior) in place of a second gate body. Each change between the selection
 // and the call ends as it does with no verdict (today's full gate): the same answer, the same leases tracked, and the
-// same rows, audits and refusal rows (every table but the OAuth ones, whose tokens are random, normalized). The change
+// same rows, audits and refusal rows (every table but the OAuth ones, whose tokens are random; secrets normalized, session IDs and handles named by source). The change
 // commits in one of three windows: before the call; inside the prior, after its checks outside the body and before the
 // body (`beforePrior`; the full arm's reference is the change before the call, the same state when its gate starts);
 // and after the gate or prior, before the call's own body (its testPause point; none for renew, whose fn goes straight
@@ -1688,9 +1556,8 @@ async function verdictRun(op: VerdictOp, stale: VerdictStale, window: VerdictWin
   await using db = await pgDatabase({ max: 3 });
   await using x = await gateInstance(db.url, { oauth: true });
   const { p, token, access } = await issued(x);
-  const c = ctx(p, "root-a"), id = idOf(p, "root-a"), s = ctx(p, "root-s");
-  await x.hosted.bind(p, s, { name: "sender", create: true });
-  await x.hosted.bind(p, c, { name: "fe", create: true });
+  const s = await open(x, p, "root-s", "sender");
+  const c = await open(x, p, "root-a", "fe"), id = c.id;
   await x.hosted.bind(p, c, { name: "be", create: true });
   const lease = await x.delivery.open(p, c);
   x.delivery.accept(lease);
@@ -1747,7 +1614,7 @@ async function verdictRun(op: VerdictOp, stale: VerdictStale, window: VerdictWin
       const wall = (v: unknown) => { const n = typeof v === "bigint" || typeof v === "string" && /^\d{13}$/.test(v) ? Number(v) : v; return typeof n === "number" && Math.abs(n - Date.now()) < 86_400_000 ? "wall" : v; };
       let text = JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => k !== "id" || table !== "access_log").map(([k, v]) => [k, wall(v)]).sort(([a], [b]) => String(a) < String(b) ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v);
       for (const secret of secrets) text = text.split(secret).join("<secret>");
-      return text;
+      return labelled(text);
     }).sort();
   }
   return { outcome, leases: x.delivery.activeLeaseCount, lost: x.hosted.refusalRowsLost, rows, counts };
@@ -1811,9 +1678,9 @@ function holdSends(x: LeaseInstance) {
   }) as typeof insert;
   return sends;
 }
-const bound = (x: LeaseInstance, p: OAuthPrincipal, source: string, name: string) => x.hosted.bind(p, ctx(p, source), { name, create: true });
+const bound = (x: LeaseInstance, p: OAuthPrincipal, source: string, name: string) => open(x, p, source, name);
 const dm = (x: LeaseInstance, p: OAuthPrincipal, source: string, to: string, body: string, options: Parameters<LeaseInstance["application"]["send"]>[4] = {}) =>
-  x.hosted.dmSend(p, ctx(p, source), to, body, options);
+  x.hosted.dmSend(p, ctx(source), to, body, options);
 
 describePg("keyed dm_send (Postgres)", () => {
   // Two sends to one recipient (from different roots, the recipient with no live holder) run one at a time on its
@@ -1966,7 +1833,7 @@ describePg("keyed dm_send (Postgres)", () => {
     const wakes = { n: 0 };
     let lease;
     try {
-      lease = await x.delivery.open(p, ctx(p, "root-a"), { changed: () => { wakes.n++; } });
+      lease = await x.delivery.open(p, ctx("root-a"), { changed: () => { wakes.n++; } });
       x.delivery.accept(lease);
     } finally { planned.open(); }
     expect(await sent).toMatchObject({ delivered_now: true });
@@ -2046,7 +1913,7 @@ describePg("keyed dm_send (Postgres)", () => {
     await using x = await leaseInstance(db.url);
     const p = await leasePrincipal(x, db.sql);
     await bound(x, p, "root-s1", "s1"); await bound(x, p, "root-r1", "r1");
-    const c = ctx(p, "root-s1");
+    const c = ctx("root-s1");
     await dm(x, p, "root-s1", `${ME}/r1`, "warm");
     const at = statementTotals("tool"), prior = gateCount("prior", "keyed", "tool"), d = toolDelta(), method = gateCount("tool", "keyed", "dm_send");
     const { verdict } = await x.hosted.snapshot(p, c, false);
@@ -2070,7 +1937,7 @@ describePg("keyed dm_send rows (Postgres)", () => {
     await bound(x, p, "root-s1", "s1"); await bound(x, p, "root-r1", "r1");
     const d = toolDelta();
     const out = await hostedPause("hosted:tool:in-gate", () => dm(x, p, "root-s1", `${ME}/r1`, "after rebind"), async () => {
-      const bumped = await db.sql`UPDATE hosted_sessions SET bind_gen = bind_gen + 1 WHERE source_session_id = 'root-s1' AND root_session_id IS NULL RETURNING session_id`;
+      const bumped = await db.sql`UPDATE hosted_sessions SET bind_gen = bind_gen + 1 WHERE session_id = ${idOf("root-s1")} AND root_session_id IS NULL RETURNING session_id`;
       expect(bumped).toHaveLength(1);
     }).then(r => `sent ${JSON.stringify(r)}`, (e: { code?: string; message?: string }) => `refused ${e.code}: ${e.message}`);
     expect(out).toBe("refused unbound: session binding changed; select the current binding again");
@@ -2096,7 +1963,7 @@ describePg("keyed dm_send rows (Postgres)", () => {
       const d = toolDelta();
       // The replay's note and first_at, and last_seen's age, carry the wall clock the two runs don't share.
       const outcome = (q: Promise<unknown>) => q.then(r => JSON.stringify(r), (e: { code?: string; message?: string }) => `refused ${e.code}: ${e.message}`)
-        .then(t => t.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>"));
+        .then(t => labelled(t.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>")));
       const out: string[] = [];
       const step = async (q: Promise<unknown>) => { out.push(await outcome(q)); x.advance(10); };
       await step(dm(x, p, "root-s1", `${ME}/r1`, "one"));
@@ -2122,8 +1989,8 @@ describePg("keyed dm_send rows (Postgres)", () => {
       // Receipts' `at`, holds' bound_at, a replay's first_at and last_seen's age are the wall clock, which the runs don't share.
       for (const [table, drop] of [["messages", []], ["write_receipts", ["at"]], ["mailbox_cursors", []], ["access_log", ["id"]], ["hosted_sessions", []], ["binding_events", ["id"]], ["ids", []], ["alias_holds", ["bound_at"]]] as const) {
         const rows: Array<Record<string, unknown>> = await sql.unsafe(`SELECT * FROM ${table}`);
-        out[table] = rows.map(r => JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v)
-          .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>")).sort();
+        out[table] = rows.map(r => labelled(JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v)
+          .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>"))).sort();
       }
       return out;
     };
@@ -2148,8 +2015,8 @@ describePg("keyed dm_send rows (Postgres)", () => {
 // meanwhile; every wait has a deadline. A held post counts in x.state.held, so an exclusive body that starts beside it
 // is marked startedHeld. Results and mutation killers: p1537/c6/result.md.
 const boardTool = (x: LeaseInstance, p: OAuthPrincipal, source: string, name: string, args: Record<string, unknown>) =>
-  x.hosted.run(p, ctx(p, source), name, (session, tx) => x.application.call(tx, session, name, args));
-const post = (x: LeaseInstance, p: OAuthPrincipal, source: string, args: Record<string, unknown>) => x.hosted.boardPost(p, ctx(p, source), args);
+  x.hosted.run(p, ctx(source), name, (session, tx) => x.application.call(tx, session, name, args));
+const post = (x: LeaseInstance, p: OAuthPrincipal, source: string, args: Record<string, unknown>) => x.hosted.boardPost(p, ctx(source), args);
 const postId = (r: unknown) => (r as { post_id: number }).post_id;
 function holdPosts(x: LeaseInstance, at: "insert" | "outbox" = "insert") {
   const posts = { hold: undefined as Gate | undefined, held: 0, entered: [] as string[] };
@@ -2287,7 +2154,7 @@ describePg("keyed board_post (Postgres)", () => {
     await using x = await leaseInstance(db.url);
     const p = await leasePrincipal(x, db.sql);
     for (const [s, n] of [["root-s1", "s1"], ["root-s2", "s2"], ["root-s3", "s3"]]) await bound(x, p, s!, n!);
-    await x.hosted.run(p, ctx(p, "root-r"), "whoami", () => null);
+    await open(x, p, "root-r");
     await boardTool(x, p, "root-s1", "board_create", { name: "b1", purpose: "one" });
     await boardTool(x, p, "root-s3", "board_subscribe", { board: "b1", mode: "push" });
     const posts = holdPosts(x);
@@ -2298,7 +2165,7 @@ describePg("keyed board_post (Postgres)", () => {
     let bind, sub, unsub;
     try {
       await until(() => posts.held === 1, 10_000, "the post held");
-      bind = x.hosted.bind(p, ctx(p, "root-r"), { name: "rx", create: true });
+      bind = x.hosted.bind(p, ctx("root-r"), { name: "rx", create: true });
       sub = boardTool(x, p, "root-s2", "board_subscribe", { board: "b1", mode: "push" });
       unsub = boardTool(x, p, "root-s3", "board_subscribe", { board: "b1", mode: "off" });
       // One body of each call, not counting the timer's: where each waits depends on where it met the first exclusive
@@ -2658,7 +2525,7 @@ describePg("keyed board_post (Postgres)", () => {
     await bound(x, p, "root-s1", "s1"); await bound(x, p, "root-r1", "r1");
     await boardTool(x, p, "root-s1", "board_create", { name: "b1", purpose: "one" });
     await boardTool(x, p, "root-r1", "board_subscribe", { board: "b1", mode: "push" });
-    const c = ctx(p, "root-s1");
+    const c = ctx("root-s1");
     await post(x, p, "root-s1", { board: "b1", body: "warm" });
     const at = statementTotals("tool"), prior = gateCount("prior", "keyed", "tool"), d = toolDelta(), method = gateCount("tool", "keyed", "board_post");
     const { verdict } = await x.hosted.snapshot(p, c, false);
@@ -2693,7 +2560,7 @@ describePg("keyed board_post rows (Postgres)", () => {
       await sql`UPDATE aliases SET human = true WHERE name = 'hum'`;
       const d = toolDelta();
       const outcome = (q: Promise<unknown>) => q.then(r => JSON.stringify(r), (e: { code?: string; message?: string }) => `refused ${e.code}: ${e.message}`)
-        .then(t => t.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>"));
+        .then(t => labelled(t.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>")));
       const out: string[] = [];
       const step = async (q: Promise<unknown>) => { out.push(await outcome(q)); x.advance(10); };
       await step(post(x, p, "root-s1", { board: "b1", body: "one" }));
@@ -2706,7 +2573,7 @@ describePg("keyed board_post rows (Postgres)", () => {
       const job = Number((await sql`SELECT id FROM posts WHERE board = 'q1'`)[0].id);
       await step(post(x, p, "root-r1", { board: "q1", body: "done", parent_id: job }));
       await step(post(x, p, "root-s1", { board: "svc-ok", body: "invoke allowed" }));
-      await step(post(x, p, "root-s1", { board: "b1", body: `hi @${idOf(p, "root-r1")}` }));
+      await step(post(x, p, "root-s1", { board: "b1", body: `hi @${idOf("root-r1")}` }));
       await step(post(x, p, "root-s1", { board: "b1", body: "with files", attachment_ids: [999] }));
       await step(post(x, p, "root-s1", { board: "nowhere", body: "missing" }));
       await step(post(x, p, "root-s1", { board: "svc-b", body: "invoke" }));
@@ -2722,8 +2589,8 @@ describePg("keyed board_post rows (Postgres)", () => {
       const out: Record<string, string[]> = {};
       for (const [table, drop] of [["posts", []], ["outbox", []], ["subscriptions", []], ["claims", []], ["claim_events", ["id"]], ["write_receipts", ["at"]], ["access_log", ["id"]], ["hosted_sessions", []], ["boards", []], ["alias_holds", ["bound_at"]]] as const) {
         const rows: Array<Record<string, unknown>> = await sql.unsafe(`SELECT * FROM ${table}`);
-        out[table] = rows.map(r => JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v)
-          .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>")).sort();
+        out[table] = rows.map(r => labelled(JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !(drop as readonly string[]).includes(k)).sort(([a], [b]) => a < b ? -1 : 1)), (_k, v) => typeof v === "bigint" ? String(v) : v)
+          .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replace(/-?\d+[smhd] ago/g, "<ago>"))).sort();
       }
       return out;
     };
@@ -3108,7 +2975,8 @@ describePg("timer bodies (Postgres)", () => {
     await until(() => poolChecks >= 1, 15_000, "a full pass's pool check (every IDLE_EVERY ticks)");
     expect(nested).toEqual([]);
     x.repo.hosted.counts = async () => ({ total: Number.MAX_SAFE_INTEGER, user: Number.MAX_SAFE_INTEGER });
-    const refused = (source: string) => x.hosted.run(p, ctx(p, source), "whoami", () => null).then(() => "ok", (e: { message?: string }) => e.message);
+    // A new session's minting bind, admitted under the caps (#1690 §2).
+    const refused = (name: string) => mint(x.hosted, p, name).then(() => "ok", (e: { message?: string }) => e.message);
     const CAPACITY = "hosted session capacity reached; end unused sessions first";
     expect(await refused("root-new-1")).toBe(CAPACITY);
     expect(nested).toEqual([]);
@@ -3153,15 +3021,13 @@ describePg("timer bodies (Postgres)", () => {
       id = (await leased(x, p, "root-a", "fe")).id;
       x.advance(x.hosted.leaseTtl + 1_000);
     } else if (due === "idle") {
-      await x.hosted.run(p, ctx(p, "root-b"), "whoami", () => null);
-      id = idOf(p, "root-b");
+      id = (await unboundRoot(x, p, "root-b")).id;
       x.advance(24 * 3600_000);
     } else {
       const other = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, "other@example.com", null));
       await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G2', ${other.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
       const q: OAuthPrincipal = { ...p, authed: { ...p.authed, user_id: other.id, user_email: other.email }, grantId: "G2" };
-      await x.hosted.run(q, ctx(q, "root-o"), "whoami", () => null);
-      id = idOf(q, "root-o");
+      id = (await open(x, q, "root-o")).id;
       await db.sql`UPDATE users SET disabled_at = ${x.clock} WHERE id = ${other.id}`;
     }
     x.state.exclusive = [];
@@ -3188,10 +3054,10 @@ describePg("the backstop reconcile (Postgres)", () => {
       return { bodies: now.bodies - at.bodies, statements: now.statements - at.statements, roundTrips: now.roundTrips - at.roundTrips };
     };
     try {
-      for (const s of ["r-1", "r-2"]) { await whoami(x, p, s); watched.add(idOf(p, s)); }
+      for (const s of ["r-1", "r-2"]) watched.add((await unboundRoot(x, p, s)).id);
       await x.hosted.reconcile();
       const two = await measured();
-      for (const s of ["r-3", "r-4", "r-5", "r-6"]) { await whoami(x, p, s); watched.add(idOf(p, s)); }
+      for (const s of ["r-3", "r-4", "r-5", "r-6"]) watched.add((await unboundRoot(x, p, s)).id);
       await x.hosted.reconcile();
       expect(await measured()).toEqual(two);
       expect(two).toEqual({ bodies: 1, statements: 6, roundTrips: 6 });
@@ -3206,8 +3072,8 @@ describePg("the backstop reconcile (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await gateInstance(db.url, { oauth: true });
     const { p } = await issued(x);
-    for (const s of ["w-a", "w-b", "w-c"]) await whoami(x, p, s);
-    const [a, b, c] = ["w-a", "w-b", "w-c"].map(s => idOf(p, s)) as [string, string, string];
+    for (const s of ["w-a", "w-b", "w-c"]) await unboundRoot(x, p, s);
+    const [a, b, c] = ["w-a", "w-b", "w-c"].map(s => idOf(s)) as [string, string, string];
     await x.hosted.release(b, "closed");
     const seen = new Map<string, Map<string, string | undefined>[]>();
     const watcher = (name: string, ids: string[]) => x.hosted.watchRows({
@@ -3234,7 +3100,7 @@ describePg("keyed read tools (Postgres)", () => {
     ["peer_list", {}], ["board_list", {}], ["claim_list", {}], ["dm_history", {}],
   ];
   const callOf = (x: LeaseInstance, p: OAuthPrincipal, source: string, name: string, args: Record<string, unknown>) =>
-    x.hosted.run(p, ctx(p, source), name, (session, tx) =>
+    x.hosted.run(p, ctx(source), name, (session, tx) =>
       name === "dm_history" ? x.application.history(tx, session, args)
         : name === "dm_inbox" ? x.application.inbox(tx, session, undefined)
           : x.application.call(tx, session, name, args));
@@ -3297,7 +3163,7 @@ describePg("keyed read tools (Postgres)", () => {
     await callOf(x, p, "root-rd", "board_create", { name: "b1", purpose: "catalog" });
     const resources = createResources(x.application, { isCurrent: () => true, isAuthorized: () => true });
     const at = { keyed: gateCount("tool", "keyed", "board_list"), miss: gateCount("tool", "miss", "board_list") };
-    const page = await x.hosted.run(p, ctx(p, "root-rd"), "board_list", (session, tx) => resources.list(tx, session, undefined));
+    const page = await x.hosted.run(p, ctx("root-rd"), "board_list", (session, tx) => resources.list(tx, session, undefined));
     expect(page.resources.map(r => r.board.name)).toContain("b1");
     expect({ keyed: gateCount("tool", "keyed", "board_list") - at.keyed, miss: gateCount("tool", "miss", "board_list") - at.miss }).toEqual({ keyed: 1, miss: 0 });
     resources.close();
@@ -3316,7 +3182,7 @@ describePg("keyed read tools (Postgres)", () => {
     await callOf(x, p, "root-s1", "board_post", { board: "b1", body: "one" });
     const resources = createResources(x.application, { isCurrent: () => true, isAuthorized: () => true });
     const at = { keyed: gateCount("tool", "keyed", "board_read"), miss: gateCount("tool", "miss", "board_read"), skipped: gateCount("tool", "skipped", "board_read") };
-    const snap = await x.hosted.readResource(p, ctx(p, "root-rd"), "board_read", (session, tx) => resources.read(tx, session, "grayboard://boards/b1"));
+    const snap = await x.hosted.readResource(p, ctx("root-rd"), "board_read", (session, tx) => resources.read(tx, session, "grayboard://boards/b1"));
     expect(snap.posts.map(q => q.body)).toEqual(["one"]);
     expect({ keyed: gateCount("tool", "keyed", "board_read") - at.keyed, miss: gateCount("tool", "miss", "board_read") - at.miss, skipped: gateCount("tool", "skipped", "board_read") - at.skipped })
       .toEqual({ keyed: 1, miss: 0, skipped: 0 });
@@ -3350,7 +3216,7 @@ describePg("keyed read tools (Postgres)", () => {
 // the other board too).
 describePg("keyed board_read (Postgres)", () => {
   const read = (x: LeaseInstance, p: OAuthPrincipal, source: string, board: string) =>
-    x.hosted.boardRead(p, ctx(p, source), { board }) as Promise<{ posts: Array<{ id: number; body: string }>; unread_remaining: number }>;
+    x.hosted.boardRead(p, ctx(source), { board }) as Promise<{ posts: Array<{ id: number; body: string }>; unread_remaining: number }>;
 
   test("a read runs keyed beside a held post on another board, and after one on its own board", async () => {
     await using db = await pgDatabase({ max: 2 });
@@ -3403,22 +3269,5 @@ describePg("keyed board_read (Postgres)", () => {
     expect(exclusive.gates).toEqual({ keyed: 0, skipped: 1 });
     expect(keyed.events.some((e: { handle: string }) => e.handle === `${ME}/rd`)).toBe(true);
     expect({ body: keyed.body, claims: keyed.claims, events: keyed.events }).toEqual({ body: exclusive.body, claims: exclusive.claims, events: exclusive.events });
-  });
-
-  // A tools-only session's writes_as is another root's hold: its read's outbox and read point rows are the ones that
-  // root's receipt marks under its root key alone, so the read runs exclusive (readPlan: no receiverOf). Mutation:
-  // readPlan's receiverOf check dropped (the read runs keyed).
-  test("a tools-only session's read runs exclusive", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await leaseInstance(db.url);
-    const p = await leasePrincipal(x, db.sql);
-    for (const [s, n] of [["root-s1", "s1"], ["root-rd", "rd"]]) await bound(x, p, s!, n!);
-    await boardTool(x, p, "root-s1", "board_create", { name: "b1", purpose: "reads" });
-    await boardTool(x, p, "root-rd", "board_subscribe", { board: "b1", mode: "push" });
-    await post(x, p, "root-s1", { board: "b1", body: "one" });
-    const at = { keyed: gateCount("tool", "keyed", "board_read"), skipped: gateCount("tool", "skipped", "board_read") };
-    const r = await x.hosted.boardRead(p, { ...ctx(p, "root-tools"), writesAs: "rd" } as SessionContext, { board: "b1" }) as { posts: Array<{ body: string }> };
-    expect(r.posts.map(q => q.body)).toEqual(["one"]);
-    expect({ keyed: gateCount("tool", "keyed", "board_read") - at.keyed, skipped: gateCount("tool", "skipped", "board_read") - at.skipped }).toEqual({ keyed: 0, skipped: 1 });
   });
 });

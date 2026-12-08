@@ -1,9 +1,11 @@
 // A hosted MCP session over HTTP, as a built-in hosted client runs one
 // (#282): hosted-core's own wire (adapters/hosted-core/src/wire.ts), a
 // NativeWire for the agent's tools and instructions and a subscriber Wire
-// for the delivery lease and inbox, both naming one raw session ID in
-// `_meta[GRAYBOARD_SESSION_META]` with a push delivery declaration.
-// Deliveries are the lease's inbox items, read by polling grayboard://inbox.
+// for the delivery lease and inbox. The session is the one its first bind
+// minted (#1690 §2): every tool call on either wire passes the handle bind
+// returned as `session`, and the attachment routes send it in
+// X-Grayboard-Session. Deliveries are the lease's inbox items, read by
+// polling grayboard://inbox.
 import { expect } from "bun:test";
 import { randomBytes } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/client";
@@ -84,7 +86,11 @@ function leaseOf(value: unknown): { capability: string; expiresAt: number } {
 }
 
 export class HostedSession {
+  // The raw ID the wires still send in `_meta` (#1690 §3: it means nothing to the server).
   readonly sessionId: string;
+  // The session's handle and public ID, from the bind that minted it; unset until then.
+  handle?: string;
+  id?: string;
   readonly native: NativeWire;
   readonly subscriber: Wire;
   // Both wires' options: instructionsNow()'s wire and the attachment routes use them.
@@ -130,7 +136,17 @@ export class HostedSession {
 
   // A native tool's result untouched: content, structuredContent, isError, _meta.
   callRaw(tool: string, args: Record<string, unknown> = {}): Promise<CallToolResult> {
-    return this.native.callTool(tool, args, this.sessionId);
+    return this.native.callTool(tool, this.withSession(args), this.sessionId);
+  }
+
+  // A subscriber tool's answer, the session's handle passed as `session`.
+  subscriberCall(tool: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    return this.subscriber.call(tool, this.withSession(args));
+  }
+
+  // `args` with this session's handle as `session`, unless the caller passed its own.
+  private withSession(args: Record<string, unknown>): Record<string, unknown> {
+    return this.handle === undefined ? args : { session: this.handle, ...args };
   }
 
   // A native tool's result: its structured content, else its text parsed as
@@ -195,7 +211,7 @@ export class HostedSession {
   // One request to the hosted attachment routes, its response unchecked. `path`
   // follows `<url>/attachments`: `?filename=…` or `/<id>`.
   attachmentRaw(method: "POST" | "GET" | "DELETE", path: string, body?: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>): Promise<Response> {
-    const headers = new Headers({ Authorization: `Bearer ${this.token}`, "X-Grayboard-Session": encodeURIComponent(this.sessionId) });
+    const headers = new Headers({ Authorization: `Bearer ${this.token}`, ...(this.handle === undefined ? {} : { "X-Grayboard-Session": this.handle }) });
     if (body) headers.set("Content-Type", "application/octet-stream");
     return fetch(`${this.wireOptions.url}/attachments${path}`, { method, headers, ...(body ? { body } : {}) });
   }
@@ -206,13 +222,22 @@ export class HostedSession {
     return r;
   }
 
-  // The agent's bind tool. A bind closes any open lease (its bind_gen
-  // changes); like a hosted client, the session then opens a new one.
+  // The agent's bind tool: the first mints the session and keeps its handle
+  // and ID. A bind closes any open lease (its bind_gen changes); like a
+  // hosted client, the session then opens a new one.
   async bind(name: string, { create = this.opts.create ?? true }: { create?: boolean } = {}): Promise<unknown> {
     this.dropLease();
-    const result = await this.call("bind", { name, create });
+    const result = await this.call<{ session?: string; id?: string }>("bind", { name, create });
+    this.minted(result);
     await this.reopen();
     return result;
+  }
+
+  // A bind's answer that minted a session: its handle and ID are this session's from now on.
+  minted(result: unknown): void {
+    if (!result || typeof result !== "object") return;
+    const { session, id } = result as { session?: unknown; id?: unknown };
+    if (typeof session === "string" && typeof id === "string") { this.handle = session; this.id = id; }
   }
 
   // After a bind or unbind made outside bind() (a raw tool call) that leaves
@@ -220,7 +245,7 @@ export class HostedSession {
   async reopen(): Promise<void> {
     this.dropLease();
     if (this.opts.delivery ?? true) {
-      const lease = leaseOf(await this.subscriber.call("delivery_open", this.opts.context === false ? { context: false } : {}));
+      const lease = leaseOf(await this.subscriberCall("delivery_open", this.opts.context === false ? { context: false } : {}));
       this.subscriber.capability = lease.capability;
       this.lease = { ...lease, ttl: lease.expiresAt - Date.now() };
     }
@@ -234,7 +259,7 @@ export class HostedSession {
 
   // session_end: ends this ownership, its lease and its name with it.
   async end(): Promise<void> {
-    await this.subscriber.call("session_end");
+    await this.subscriberCall("session_end");
     this.lease = undefined;
     this.subscriber.capability = undefined;
   }
@@ -259,7 +284,7 @@ export class HostedSession {
     if (!this.lease) throw new Error(`${this.label}: no delivery lease (unbound, or delivery: false)`);
     // Renewed past half its TTL, as a hosted client keeps it.
     if (this.lease.expiresAt - Date.now() < this.lease.ttl / 2) {
-      this.lease = { ...this.lease, expiresAt: leaseOf(await this.subscriber.call("delivery_renew")).expiresAt };
+      this.lease = { ...this.lease, expiresAt: leaseOf(await this.subscriberCall("delivery_renew")).expiresAt };
     }
     const read = await this.subscriber.read("grayboard://inbox");
     if (!read || typeof read !== "object" || !("items" in read) || !Array.isArray(read.items)) throw new Error(`${this.label}: the inbox read answered ${JSON.stringify(read)}`);
@@ -269,7 +294,7 @@ export class HostedSession {
   }
 
   async receipt(ids: string[]): Promise<void> {
-    await this.subscriber.call("delivery_receipt", { ids });
+    await this.subscriberCall("delivery_receipt", { ids });
   }
 
   // One inbox read: new items are buffered (and receipted, in auto mode).
@@ -315,7 +340,7 @@ export class HostedSession {
     this.closing ??= (async () => {
       try {
         // A lease the server already closed (a rebind, an end) has nothing to release.
-        if (this.lease) await this.subscriber.call("delivery_release").catch((e) => { if (!(e instanceof LeaseUnavailable)) throw e; });
+        if (this.lease) await this.subscriberCall("delivery_release").catch((e) => { if (!(e instanceof LeaseUnavailable)) throw e; });
       } finally {
         this.lease = undefined;
         await Promise.all([this.native.close(), this.subscriber.close()]);

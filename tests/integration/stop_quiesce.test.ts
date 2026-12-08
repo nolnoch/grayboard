@@ -12,9 +12,8 @@ import type { AppSession } from "../support/app_session.ts";
 import { exec, row } from "../support/repo_sql.ts";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { issueOAuth } from "../helpers/oauth.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
-import { bindFixture, withMeta } from "../helpers/hosted.ts";
-import { sessionContext } from "../../src/server/hosted.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
+import { mint } from "../support/hosted_mint.ts";
 
 const A = "alice@example.com";
 const POINT = "http:team-members:between";
@@ -351,21 +350,20 @@ async function heldWatchCheck(opts: { stopDrainMs?: number } = {}) {
   const headers = new Headers({ Authorization: `Bearer ${token}` });
   const principal = await srv.app.oauth.authenticate(new Request(base + "/mcp", { headers }));
   if (principal instanceof Response) throw new Error("fixture authentication failed");
-  await srv.app.mcp.sessions.bind(principal, sessionContext(principal, { "ai.opencode/sessionID": "be" }), { name: "be", create: true });
+  const { session } = await mint(srv.app.mcp.sessions, principal, "be");
   const version = "2026-07-28";
   const client = new Client({ name: "stop-quiesce", version: "1" }, { supportedProtocolVersions: [version], versionNegotiation: { mode: { pin: version } } });
   const transport = new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
     async fetch(input, init) {
       const request = new Request(input, init);
       headers.forEach((v, k) => request.headers.set(k, v));
-      return fetch(await withMeta(request, OPENCODE_SESSION_META, "be"));
+      return fetch(request);
     },
     reconnectionOptions: { initialReconnectionDelay: 30, maxReconnectionDelay: 30, reconnectionDelayGrowFactor: 1, maxRetries: 1 },
   });
   await client.connect(transport);
-  await bindFixture(client, "be");
-  const post = (body: string) => client.callTool({ name: "board_post", arguments: { board: "lobby", body } });
-  expect((await client.callTool({ name: "board_create", arguments: { name: "lobby", purpose: "general" } })).isError).toBeFalsy();
+  const post = (body: string) => client.callTool({ name: "board_post", arguments: { session, board: "lobby", body } });
+  expect((await client.callTool({ name: "board_create", arguments: { session, name: "lobby", purpose: "general" } })).isError).toBeFalsy();
   const subscription = await client.listen({ resourceSubscriptions: ["grayboard://boards/lobby"] });
   expect(srv.app.mcp.activeWatches).toBe(1);
   const closed = await closeSpy(srv);

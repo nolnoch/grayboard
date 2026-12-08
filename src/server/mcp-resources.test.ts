@@ -11,7 +11,7 @@ import { createHostedMcp, MCP_PROTOCOL_VERSIONS } from "./mcp.ts";
 import { openDatabase } from "./db.ts";
 import { createOAuthServer } from "./oauth.ts";
 import { issueOAuth, type IssuedOAuth } from "../../tests/helpers/oauth.ts";
-import { sessionContext } from "./hosted.ts";
+import { mint, type Minted } from "../../tests/support/hosted_mint.ts";
 import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { OAUTH_TTL } from "./oauth-types.ts";
 import { sessionEndPort } from "./session_end.ts";
@@ -21,11 +21,12 @@ import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
 import { until } from "../../tests/support/until.ts";
 import { gateCount } from "./metrics.ts";
-const meta = { "ai.opencode/sessionID": "resource-root" };
 
 let store: ReturnType<typeof openDatabase>, application: ReturnType<typeof createApplication>;
 let oauth: ReturnType<typeof createOAuthServer>, hosted: ReturnType<typeof createHostedMcp>;
 let dir: string, grant: IssuedOAuth;
+// The fixture root alice binds `be` in; `session` is the handle connect() passes as each tool call's `session` (#1690 §2).
+let root: Minted, session: string | undefined;
 const clients: Client[] = [];
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "gb-mcp-resource-unit-"));
@@ -37,7 +38,8 @@ beforeEach(async () => {
   grant = await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.bind(principal, sessionContext(principal, meta), { name: "be", create: true });
+  root = await mint(hosted.sessions, principal, "be");
+  session = root.session;
 });
 afterEach(async () => {
   await Promise.all(clients.splice(0).map(c => c.close()));
@@ -59,9 +61,9 @@ async function connect(version: string, role = "subscriber", signal?: AbortSigna
     requestInit: { headers: { Authorization: `Bearer ${grant.token}`, ...(role === "native" ? {} : { "X-Grayboard-Client": role }) } },
     fetch: async (input, init) => {
       let request = new Request(input, { ...init, ...(signal ? { signal } : {}) });
-      if (request.method === "POST" && request.body) {
-        const body = await request.json() as { params?: Record<string, unknown> };
-        body.params = { ...body.params, _meta: { ...((body.params?._meta ?? {}) as object), ...meta } };
+      if (request.method === "POST" && request.body && session !== undefined) {
+        const body = await request.json() as { method?: string; params?: { arguments?: Record<string, unknown> } };
+        if (body.method === "tools/call") body.params = { ...body.params, arguments: { session, ...body.params?.arguments } };
         request = new Request(request, { body: JSON.stringify(body) });
       }
       headers?.forEach((value, key) => request.headers.set(key, value));
@@ -102,7 +104,7 @@ test("receipt capacity is structured and release then bind false reopens under a
   });
   for (let i = 0; i < 1000; i++) {
     await seed(store.repo, () => post(store.db, "alice@example.com/sender", "capacity", `version ${i}`));
-    await hosted.delivery.pending(principal, sessionContext(principal, meta), first.capability);
+    await hosted.delivery.pending(principal, root, first.capability);
   }
   await seed(store.repo, () => post(store.db, "alice@example.com/sender", "capacity", "overflow"));
   await expect(client.readResource({ uri: "grayboard://inbox" })).rejects.toMatchObject({ data: { code: "receipt_capacity" } });
@@ -112,14 +114,18 @@ test("receipt capacity is structured and release then bind false reopens under a
   finally { hosted.delivery.renew = renew; }
   const alias = await store.repo.aliases.find(store.repo.read, `${grant.authed.user_email}/be`);
   await client.callTool({ name: "delivery_release", arguments: {} });
-  expect((await client.callTool({ name: "bind", arguments: { name: "be", create: false } })).isError).not.toBe(true);
+  // The release ended the session and its handle with it (#1690 §2): the rebind mints a new one.
+  session = undefined;
+  const rebound = await client.callTool({ name: "bind", arguments: { name: "be", create: false } });
+  expect(rebound.isError).not.toBe(true);
+  session = (rebound.structuredContent as { session: string }).session;
   const replacement = JSON.parse(((await client.callTool({ name: "delivery_open", arguments: {} })).content as { text: string }[])[0]!.text);
   expect(replacement.capability).not.toBe(first.capability);
   expect(replacement.ownership).not.toBe(first.ownership);
   headers.set("X-Grayboard-Lease", replacement.capability);
   expect((await client.readResource({ uri: "grayboard://inbox" })).contents).toHaveLength(1);
   expect(await store.repo.aliases.find(store.repo.read, `${grant.authed.user_email}/be`)).toEqual(alias);
-  await expect(hosted.delivery.pending(principal, sessionContext(principal, meta), first.capability)).rejects.toHaveProperty("code", "not_found");
+  await expect(hosted.delivery.pending(principal, root, first.capability)).rejects.toHaveProperty("code", "session_ended");
 });
 
 // #1537 C5, C7: a subscriber exchange's open, renew, inbox read (pending), receipt and bind reuse its selection's verdict
@@ -156,7 +162,7 @@ test("subscriber known suggestions stay account scoped and reject malformed extr
   const bob = await issueOAuth(store.repo, oauth.resource, "bob@example.com", ["grayboard:tools"], Date.now(), OPENCODE_CLIENT);
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${bob.token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.bind(principal, sessionContext(principal, meta), { name: "private-name", create: true });
+  await mint(hosted.sessions, principal, "private-name");
   const client = await connect("2026-07-28");
   expect((await client.callTool({ name: "bind", arguments: { name: "missing" } })).structuredContent).toEqual({ code: "identity_unknown", known: ["be"] });
   const bind = hosted.sessions.bind;
@@ -190,7 +196,7 @@ test("subscriber known suggestions stay account scoped and reject malformed extr
 test("subscriber in-use refusals name the holder as bounded plain text", async () => {
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.bind(principal, sessionContext(principal, { "ai.opencode/sessionID": "other-root" }), { name: "fe", create: true, where: "/work/app" });
+  await mint(hosted.sessions, principal, "fe", { where: "/work/app" });
   const client = await connect("2026-07-28");
   const refused = (await client.callTool({ name: "bind", arguments: { name: "fe", create: false } })).structuredContent as { code: string; holder: string };
   expect(refused.code).toBe("alias_held");
@@ -212,8 +218,8 @@ test("hosted audit actors and clients survive grant deletion and ownership clean
   expect(opened.isError).not.toBe(true);
   const p = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (p instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.register(p, sessionContext(p, meta), "audit-child");
-  await hosted.sessions.end(p, sessionContext(p, meta));
+  await hosted.sessions.register(p, root, "audit-child");
+  await hosted.sessions.end(p, root);
   await seed(store.repo, tx => store.repo.oauth.cleanup(tx, Date.now() + OAUTH_TTL.grant + 1));
   const rows = store.db.query<{ actor: string; detail: string }, []>("SELECT actor,detail FROM access_log WHERE action LIKE 'hosted.%'").all();
   expect(rows.length).toBeGreaterThanOrEqual(5);
@@ -244,8 +250,7 @@ test("a live subscriber hint failure closes its stream with one private-safe dia
 for (const version of MCP_PROTOCOL_VERSIONS) for (const creatorHeld of [false, true]) test(`${version}: canceled open cannot release a successful shared lease, creatorHeld=${creatorHeld}`, async () => {
   const p = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (p instanceof Response) throw new Error("fixture unauthorized");
-  const context = sessionContext(p, meta);
-  await hosted.sessions.register(p, context, "child");
+  await hosted.sessions.register(p, root, "child");
   const successful = await connect(version);
   if (!creatorHeld) expect((await successful.callTool({ name: "delivery_open", arguments: {} })).isError).not.toBe(true);
   const abort = new AbortController(), canceled = await connect(version, "subscriber", abort.signal);
@@ -341,10 +346,10 @@ for (const version of MCP_PROTOCOL_VERSIONS) for (const method of ["list", "read
     if (boundary === "grant" && accessChecks === 5) throw new Error("SELECT secret FROM private_database");
     return findAccess(...args);
   });
-  application.revalidateSession = session => {
+  application.revalidateSession = (...args) => {
     sessionChecks++;
     if (boundary === "session" && sessionChecks === 2) throw new Error("SELECT secret FROM private_database");
-    return validate(session);
+    return validate(...args);
   };
   try {
     const request = method === "list" ? client.listResources() : client.readResource({ uri: "grayboard://boards/general" });
@@ -385,15 +390,11 @@ for (const version of MCP_PROTOCOL_VERSIONS) for (const method of ["renew", "inb
 });
 
 test("the subscriber role's whoami carries the session's id and principal beside its holds, as the native one does (#489)", async () => {
-  const p = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
-  if (p instanceof Response) throw new Error("fixture unauthorized");
-  const context = sessionContext(p, meta);
-  if (!("id" in context)) throw new Error("fixture context");
   const client = await connect("2026-07-28");
   const result = await client.callTool({ name: "whoami", arguments: {} });
   expect(result.isError).not.toBe(true);
   const body = JSON.parse((result.content as { text: string }[])[0]!.text);
-  expect(body).toMatchObject({ id: context.id, principal: "alice@example.com", held: ["alice@example.com/be"], primary: "alice@example.com/be" });
+  expect(body).toMatchObject({ id: root.id, principal: "alice@example.com", held: ["alice@example.com/be"], primary: "alice@example.com/be" });
   // The subscriber names its holds `held`, as the native role does; local whoami calls them `aliases`.
   expect(body).not.toHaveProperty("aliases");
 });
@@ -405,9 +406,8 @@ test("configured hosted caps reach the session and lease limits the MCP surface 
   expect(hosted.sessions.limits).toMatchObject({ user: 300, global: 5000 });
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
-  const first = sessionContext(principal, meta), second = sessionContext(principal, { "ai.opencode/sessionID": "resource-second" });
-  await hosted.sessions.bind(principal, second, { name: "fe", create: true });
-  await hosted.delivery.open(principal, first);
+  const second = await mint(hosted.sessions, principal, "fe");
+  await hosted.delivery.open(principal, root);
   await expect(hosted.delivery.open(principal, second)).rejects.toThrow("delivery lease capacity reached");
 });
 
@@ -431,20 +431,6 @@ test("a configured per-session watch cap bounds an older-protocol session's reso
   for (const name of ["one", "two"]) expect((await client.callTool({ name: "board_create", arguments: { name, purpose: "legacy watch cap" } })).isError).not.toBe(true);
   expect(await client.subscribeResource({ uri: "grayboard://boards/one" })).toEqual({});
   await expect(client.subscribeResource({ uri: "grayboard://boards/two" })).rejects.toThrow();
-});
-
-// #807 P3 B1b: a root that holds no name is refused a watch on a board its user can list. Two checks refuse it:
-// bindingLive (its stamp says holding false) and the board capability (it has no address); the legacy wire masks both.
-test("an unbound native root's board subscribe is refused though its user lists the board", async () => {
-  const bound = await connect("2025-11-25", "native");
-  expect((await bound.callTool({ name: "board_create", arguments: { name: "seen", purpose: "unbound watch" } })).isError).not.toBe(true);
-  expect(await bound.subscribeResource({ uri: "grayboard://boards/seen" })).toEqual({});
-  meta["ai.opencode/sessionID"] = "resource-unbound-root";
-  try {
-    const unbound = await connect("2025-11-25", "native");
-    expect((await unbound.callTool({ name: "board_list", arguments: {} })).content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("seen") })]));
-    await expect(unbound.subscribeResource({ uri: "grayboard://boards/seen" })).rejects.toThrow("resource not found");
-  } finally { meta["ai.opencode/sessionID"] = "resource-root"; }
 });
 
 // #881 passes a lease call's first authorization to the lease capability check instead of authorizing again.
