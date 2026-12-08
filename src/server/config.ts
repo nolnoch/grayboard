@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isLoopback, parseOAuthClients, type OAuthClient } from "./oauth-config.ts";
+import { isLoopback, parseCimdWriteClients, parseOAuthClients, type OAuthClient } from "./oauth-config.ts";
 import { parseCimdClients } from "./oauth-cimd.ts";
 import { DEFAULT_SERVICE_TOKEN_LIMITS, SERVICE_TOKEN_MIN_SECONDS, type ServiceTokenLimits } from "./oauth-types.ts";
 
@@ -102,6 +102,8 @@ export type Config = {
   oauthClients?: OAuthClient[];
   // Metadata-document (CIMD) client IDs the server resolves; default OpenCode's only (F-16).
   oauthCimdClients?: string[];
+  // CIMD client IDs whose new grants are write-capable (#1683 B); each also in oauthCimdClients. Default none.
+  oauthCimdWriteClients?: string[];
   // Who can reach another user's human; default "team".
   humanReach?: HumanReach;
   // Attachment size caps per file and per message; default local mode's.
@@ -208,6 +210,8 @@ export function loadConfig(): Config {
   const orgDomain          = !google ? "" : devAuth ? (process.env.GRAYBOARD_ORG_DOMAIN ?? "example.com") : requireEnv("GRAYBOARD_ORG_DOMAIN");
   const identity = { idps, ...(okta ? { okta } : {}), ...(oidc ? { oidc } : {}), devAuth, googleClientSecret, ...mcpGoogle };
   checkIdpConfig(identity);
+  const oauthClients = parseOAuthClients(process.env.GRAYBOARD_OAUTH_CLIENTS);
+  const oauthCimdClients = parseCimdClients(process.env.GRAYBOARD_OAUTH_CIMD_CLIENTS);
 
   return {
     store,
@@ -234,8 +238,9 @@ export function loadConfig(): Config {
     idpRecheck: parseRecheck(process.env),
     admins: parseList(process.env.GRAYBOARD_ADMINS),
     teamCreate: parseTeamCreate(process.env.GRAYBOARD_TEAM_CREATE),
-    oauthClients: parseOAuthClients(process.env.GRAYBOARD_OAUTH_CLIENTS),
-    oauthCimdClients: parseCimdClients(process.env.GRAYBOARD_OAUTH_CIMD_CLIENTS),
+    oauthClients,
+    oauthCimdClients,
+    oauthCimdWriteClients: parseCimdWriteClients(process.env.GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS, oauthCimdClients, oauthClients),
     humanReach: parseReach(process.env.GRAYBOARD_SLACK_REACH),
     ...parseAttachmentLimits(process.env),
     helloLimit: parseRateLimit(process.env, "GRAYBOARD_HELLO", DEFAULT_HELLO_LIMIT, "hellos"),

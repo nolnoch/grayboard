@@ -71,6 +71,7 @@ export type AuditAction =
   | "oauth.consent_denied"
   | "oauth.domain_refused"
   | "oauth.grant_issued"
+  | "oauth.grant_capability_migrated"
   | "oauth.rate_limit_ended"
   | "oauth.rate_limit_full"
   | "oauth.rate_limited"

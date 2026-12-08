@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, harnessFor, matchesRedirect, oauthPublicUrl, OPENCODE_CLIENT, OPENCODE_SESSION_META, parseOAuthClients, sourceKeyFor, validateRedirect, type OAuthClient } from "./oauth-config.ts";
+import { BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, harnessFor, matchesRedirect, oauthPublicUrl, OPENCODE_CLIENT, OPENCODE_SESSION_META, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, sessionKeyFor, validateRedirect, writeTrusted, type OAuthClient } from "./oauth-config.ts";
 import { GRAYBOARD_SESSION_META } from "../shared/session_meta.ts";
 const client: OAuthClient = { clientId: "native", name: "Native", redirectUris: ["http://127.0.0.1/callback?fixed=1", "http://[::1]/callback", "https://client.example/callback"], scopes: ["grayboard:tools"], tokenEndpointAuthMethod: "none" };
 test("client registration is strict, bounded, hash-only, and opt-in for refresh", () => {
@@ -11,25 +11,41 @@ test("client registration is strict, bounded, hash-only, and opt-in for refresh"
   expect(() => parseOAuthClients(JSON.stringify([client, client]))).toThrow();
   expect(parseOAuthClients(JSON.stringify([{ ...client, tokenEndpointAuthMethod: "client_secret_basic", clientSecretHash: "a".repeat(64) }]))).toHaveLength(1);
 });
-test("sessionSource is an operator boolean opt-in, refused on any https: client ID", () => {
+test("sessionSource is an operator boolean opt-in, on any client ID (#1683 B: the grant records its bit)", () => {
   const parsed = (patch: Partial<OAuthClient> | Record<string, unknown>) => parseOAuthClients(JSON.stringify([{ ...client, ...patch }]))[0]!;
   expect(parsed({}).sessionSource).toBe(false);
   expect(parsed({ sessionSource: false }).sessionSource).toBe(false);
   expect(parsed({ sessionSource: true }).sessionSource).toBe(true);
   for (const value of ["yes", 1, null, {}, []]) expect(() => parsed({ sessionSource: value })).toThrow("invalid OAuth client configuration");
-  for (const clientId of [OPENCODE_CLIENT, "https://client.example/client.json", "HTTPS://client.example/client.json", "https://client.example"]) {
-    expect(() => parsed({ clientId, sessionSource: true })).toThrow("sessionSource is refused on an https: client ID");
-    expect(parsed({ clientId }).sessionSource).toBe(false);
-  }
-  expect(parsed({ clientId: "http://client.example/client.json", sessionSource: true }).sessionSource).toBe(true);
+  for (const clientId of ["https://client.example/client.json", "http://client.example/client.json"]) expect(parsed({ clientId, sessionSource: true }).sessionSource).toBe(true);
   // peer_list shows the ID as its sessions' harness, so it must fit the stored fact exactly.
   expect(parsed({ clientId: "c".repeat(64), sessionSource: true }).sessionSource).toBe(true);
   expect(() => parsed({ clientId: "c".repeat(65), sessionSource: true })).toThrow("sessionSource needs a client ID of at most 64 characters");
   expect(parsed({ clientId: "c".repeat(65) }).sessionSource).toBe(false);
   // Normalized output parses again (the OAuth server re-parses its configured clients).
-  const clients = parseOAuthClients(JSON.stringify(parseOAuthClients(JSON.stringify([{ ...client, sessionSource: true }, { ...client, clientId: "plain" }, { ...client, clientId: OPENCODE_CLIENT }]))));
+  const clients = parseOAuthClients(JSON.stringify(parseOAuthClients(JSON.stringify([{ ...client, sessionSource: true }, { ...client, clientId: "plain" }]))));
   const map = new Map(clients.map(c => [c.clientId, c]));
-  expect(["native", "plain", OPENCODE_CLIENT, "unregistered"].map(id => sourceKeyFor(id, map))).toEqual([GRAYBOARD_SESSION_META, null, OPENCODE_SESSION_META, null]);
+  const listed = "https://agent.example/client.json";
+  expect(["native", "plain", OPENCODE_CLIENT, listed, "https://other.example/client.json", "unregistered"].map(id => writeTrusted(id, map, new Set([listed]))))
+    .toEqual([true, false, true, true, false, false]);
+  expect(["native", OPENCODE_CLIENT, listed].map(id => sessionKeyFor(id))).toEqual([GRAYBOARD_SESSION_META, OPENCODE_SESSION_META, GRAYBOARD_SESSION_META]);
+  // The startup map decides for an ID it holds: a write-list entry never reaches it (the parser refuses one anyway).
+  const shadow = new Map([["https://agent.example/client.json", { ...client, clientId: listed }]]);
+  expect(writeTrusted(listed, shadow, new Set([listed]))).toBe(false);
+});
+test("the CIMD write list must sit inside the CIMD allowlist, outside the operator clients, and within SESSION_FACT_MAX (#1683 B)", () => {
+  const listed = "https://agent.example/client.json";
+  expect([undefined, "", "  "].map(raw => parseCimdWriteClients(raw, [OPENCODE_CLIENT], []))).toEqual([[], [], []]);
+  expect(parseCimdWriteClients(` ${listed} `, [OPENCODE_CLIENT, listed], [])).toEqual([listed]);
+  expect(() => parseCimdWriteClients(listed, [OPENCODE_CLIENT], [])).toThrow(`GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry "${listed}" is not in GRAYBOARD_OAUTH_CIMD_CLIENTS`);
+  expect(() => parseCimdWriteClients(listed, [listed], [{ ...client, clientId: listed }])).toThrow("is also a GRAYBOARD_OAUTH_CLIENTS entry");
+  expect(() => parseCimdWriteClients(`${listed},${listed}`, [listed], [])).toThrow("duplicate GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry");
+  const long = `https://agent.example/${"c".repeat(64)}.json`;
+  expect(() => parseCimdWriteClients(long, [long], [])).toThrow("longer than 64 characters");
+});
+test("the cutover's write IDs are the rule before grants carried the bit: never an https: operator entry (#1683 B)", () => {
+  const ops = parseOAuthClients(JSON.stringify([{ ...client, sessionSource: true }, { ...client, clientId: "plain" }, { ...client, clientId: "https://agent.example/client.json", sessionSource: true }]));
+  expect(preCapabilityWriteIds(ops)).toEqual([...BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, "native"]);
 });
 test("built-in clients are public loopback clients that map the generic key and label their harness", () => {
   expect(BUILTIN_CLIENT_IDS).toEqual(["grayboard-pi", "grayboard-omp", "grayboard-claude-code"]);
@@ -41,8 +57,10 @@ test("built-in clients are public loopback clients that map the generic key and 
     for (const uri of ["http://127.0.0.1:49152/callback", "http://[::1]:61000/callback", "http://127.0.0.1/callback"]) expect(matchesRedirect(c, uri)).toBe(true);
     for (const uri of ["http://localhost:49152/callback", "http://127.0.0.1:49152/other", "http://127.0.0.1:49152/callback?x=1", "https://127.0.0.1:49152/callback", "https://client.example/callback", "http://127.0.0.2:49152/callback"]) expect(matchesRedirect(c, uri)).toBe(false);
   }
-  // Mapped by code, not by the operator map: an empty map still maps them.
-  expect(BUILTIN_CLIENT_IDS.map(id => sourceKeyFor(id, new Map()))).toEqual([GRAYBOARD_SESSION_META, GRAYBOARD_SESSION_META, GRAYBOARD_SESSION_META]);
+  // Trusted by their entry in the startup map, which every server builds from BUILTIN_CLIENTS.
+  const map = new Map(BUILTIN_CLIENTS.map(c => [c.clientId, c]));
+  expect(BUILTIN_CLIENT_IDS.map(id => writeTrusted(id, map, new Set()))).toEqual([true, true, true]);
+  expect(BUILTIN_CLIENT_IDS.map(id => sessionKeyFor(id))).toEqual([GRAYBOARD_SESSION_META, GRAYBOARD_SESSION_META, GRAYBOARD_SESSION_META]);
   expect(BUILTIN_CLIENT_IDS.map(id => harnessFor(id))).toEqual(["pi", "omp", "claude-code"]);
   expect([harnessFor(OPENCODE_CLIENT), harnessFor("native")]).toEqual(["opencode", "native"]);
 });
@@ -65,9 +83,9 @@ test("an operator client under the svc_ prefix is refused: it would shadow a ser
 
 test("a service credential's source decides its session key and harness alone (#270 D3)", () => {
   const id = `svc_${"b".repeat(32)}`;
-  expect(sourceKeyFor(id, new Map(), "opencode")).toBe(OPENCODE_SESSION_META);
-  expect(sourceKeyFor(id, new Map(), "generic")).toBe(GRAYBOARD_SESSION_META);
-  expect(sourceKeyFor(id, new Map(), null)).toBeNull();
+  expect(sessionKeyFor(id, "opencode")).toBe(OPENCODE_SESSION_META);
+  expect(sessionKeyFor(id, "generic")).toBe(GRAYBOARD_SESSION_META);
+  expect([writeTrusted(id, new Map(), new Set(), "opencode"), writeTrusted(id, new Map(), new Set(), "generic"), writeTrusted(id, new Map(), new Set(), null)]).toEqual([true, true, false]);
   expect([harnessFor(id, "opencode"), harnessFor(id, "generic")]).toEqual(["opencode", id]);
 });
 test("only a generic source reads a declared built-in client, and a built-in never relabels (#1298)", () => {

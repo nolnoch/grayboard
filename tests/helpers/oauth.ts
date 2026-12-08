@@ -29,7 +29,7 @@ async function issueNow(repo: Repo, tx: Tx, resource: string, email: string, sco
   checked(await repo.oauth.createBrowserSession(tx, { sessionHash, userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.browser }, now));
   checked(await repo.oauth.createRequest(tx, request, now));
   checked(await repo.oauth.bindRequestSession(tx, request.requestHash, request.browserHash, sessionHash, now));
-  const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code };
+  const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code, writeCapable: true };
   checked(await repo.oauth.decideRequest(tx, { requestHash: request.requestHash, browserHash: request.browserHash, csrfHash: request.csrfHash, sessionHash, approve: true, code }, now));
   const token = random(), refreshToken = random();
   const tokens = { ...binding, accessHash: hashToken(token), refreshHash: hashToken(refreshToken), accessExpiresAt: now + OAUTH_TTL.access, refreshExpiresAt: now + OAUTH_TTL.refresh };

@@ -32,9 +32,9 @@ import { blobStore } from "./blobs.ts";
 import { requestOrigin } from "./request_context.ts";
 import { GOOGLE_ISSUER } from "./idp_google.ts";
 import { LOGIN_SCOPE, OAUTH_SCOPES } from "./oauth-config.ts";
-import type { CredentialSource, ServiceCredential, OAuthStore, OAuthAuthorization, OAuthRequest, OAuthBrowserSession, OAuthCode, OAuthGrant, OAuthTokenPair, OAuthAccess, OAuthFailure } from "./oauth-types.ts";
+import type { CredentialSource, GrantCapabilityMigration, ServiceCredential, OAuthStore, OAuthAuthorization, OAuthRequest, OAuthBrowserSession, OAuthCode, OAuthGrant, OAuthTokenPair, OAuthAccess, OAuthFailure } from "./oauth-types.ts";
 import { GRANT_LIST_MAX } from "./oauth-types.ts";
-import { accessFits, accessLookup, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
+import { accessFits, accessLookup, grantWritable, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
   loginInput, lookup, MINT_WINDOW_MS, mintInput, requestData, requestInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL, sameAuthorization, rotationBinding, secretLookup,
   grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup } from "./oauth-rules.ts";
 import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } from "./store/errors.ts";
@@ -2141,6 +2141,7 @@ function makeOAuthStore(hosted: HostedStoreOf): OAuthStore {
     findActiveAccess: async (r, ...a) => on(r).findActiveAccess(...a),
     isGrantActive: async (r, ...a) => on(r).isGrantActive(...a),
     revokePreBuiltinGrants: (tx, ...a) => settledOn(() => on(tx).revokePreBuiltinGrants(tx, ...a)),
+    migrateGrantCapability: async (tx, ...a) => on(tx).migrateGrantCapability(...a),
     cleanup: async (tx, ...a) => on(tx).cleanup(...a),
     addServiceCredential: async (tx, ...a) => on(tx).addServiceCredential(...a),
     rotateServiceCredential: async (tx, ...a) => on(tx).rotateServiceCredential(...a),
@@ -2344,7 +2345,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         if (unusable) return unusable;
         if (!grantInput(input, c, now)) return invalid;
         const g: OAuthGrant = { id: input.grantId, userId: c.userId, clientId: c.clientId, resource: c.resource,
-          scopes: c.scopes, createdAt: now, expiresAt: input.grantExpiresAt, revokedAt: null };
+          scopes: c.scopes, createdAt: now, expiresAt: input.grantExpiresAt, revokedAt: null, writeCapable: c.writeCapable };
         db.run("INSERT INTO oauth_grants(id, user_id, expires_at, data) VALUES (?, ?, ?, ?)", [g.id, g.userId, g.expiresAt, JSON.stringify(g)]);
         // The statement that sets grant_id spends the code (D3), so of two concurrent redeemers one wins at any isolation
         // level. The grant goes in first because grant_id references it; a loser withdraws it and answers as a replay, or
@@ -2355,7 +2356,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
           return winner ? grantCodeReplay(sp, winner, now) : missing;
         }
         insertPair(input.tokens, g.id, now);
-        audit("oauth.grant_issued", g, now);
+        audit("oauth.grant_issued", g, now, { write_capable: g.writeCapable });
         return ok({ grant: g, tokens: input.tokens });
       });
     },
@@ -2454,9 +2455,11 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       // Pre-downscope rows were issued with exactly the full grant scope.
       const accessScopes: string[] = row.access_scopes === null ? g.scopes : JSON.parse(row.access_scopes);
       if (!accessFits(g, accessScopes, resource, requiredScopes)) return undefined;
+      const writeCapable = grantWritable(g);
+      if (writeCapable === undefined) return undefined;
       const a: OAuthAccess = { tokenHash: h, grantId: g.id, userId: g.userId, clientId: g.clientId,
         resource: g.resource, scopes: accessScopes, createdAt: row.created_at, expiresAt: row.token_expiry, grantExpiresAt: row.grant_expiry,
-        source: row.source };
+        source: row.source, writeCapable };
       return a;
     },
     isGrantActive(id, now) {
@@ -2494,6 +2497,26 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         return grants.length;
       });
     },
+    migrateGrantCapability(writeIds, now) {
+      if (!time(now)) throw new RangeError("invalid OAuth cutover time");
+      return db.transaction(() => {
+        // Claimed first, as revokePreBuiltinGrants claims its key: a second run finds it taken and changes nothing.
+        if (!db.query("INSERT INTO server_state(key, value) VALUES ('grant_write_capable', ?) ON CONFLICT(key) DO NOTHING RETURNING key").get(now)) return null;
+        // Every grant, revoked and expired ones too, so no row is left without the bit. A service credential's grant by
+        // its join, never by the svc_ prefix.
+        db.run(`UPDATE oauth_grants SET data = json_set(data, '$.writeCapable', json(CASE
+          WHEN json_extract(data, '$.clientId') IN (SELECT value FROM json_each(?)) OR id IN (SELECT grant_id FROM service_credentials) THEN 'true' ELSE 'false' END))`,
+          [JSON.stringify(writeIds)]);
+        const n = db.query<{ w: number; r: number }, []>(`SELECT COALESCE(SUM(json_extract(data, '$.writeCapable') = 1), 0) AS w,
+          COALESCE(SUM(json_extract(data, '$.writeCapable') = 0), 0) AS r FROM oauth_grants`).get()!;
+        // Unspent codes predate the bit (five-minute life): their clients start the flow again. A spent one keeps its
+        // grant_id or session_id for replay and needs no bit.
+        const codesDropped = db.run("DELETE FROM oauth_codes WHERE grant_id IS NULL AND session_id IS NULL").changes;
+        const m: GrantCapabilityMigration = { writeCapable: n.w, readOnly: n.r, codesDropped };
+        insertAudit(db, now, null, "oauth.grant_capability_migrated", null, JSON.stringify({ write_capable: m.writeCapable, read_only: m.readOnly, codes_dropped: m.codesDropped }));
+        return m;
+      }).immediate();
+    },
     cleanup(now) {
       if (!time(now)) throw new RangeError("invalid OAuth cleanup time");
       db.transaction(() => {
@@ -2515,7 +2538,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       return db.transaction(() => {
         // Only an enabled service holds a credential (D1): a person's grant comes from consent, never from here.
         if (!activeUser(userId, true, "service")) return invalid;
-        const g: OAuthGrant = { id: grantId, userId, clientId, resource, scopes: [...OAUTH_SCOPES], createdAt: now, expiresAt, revokedAt: null };
+        const g: OAuthGrant = { id: grantId, userId, clientId, resource, scopes: [...OAUTH_SCOPES], createdAt: now, expiresAt, revokedAt: null, writeCapable: true };
         db.run("INSERT INTO oauth_grants(id, user_id, expires_at, data) VALUES (?, ?, ?, ?)", [g.id, g.userId, g.expiresAt, JSON.stringify(g)]);
         const { id } = db.query<{ id: number }, [string, number, string, string, number, number]>(`INSERT INTO service_credentials(client_id, user_id, grant_id, source, token_seconds, created_at)
           VALUES (?, ?, ?, ?, ?, ?) RETURNING id`).get(clientId, userId, grantId, source, tokenSeconds, now)!;
