@@ -1,4 +1,4 @@
-import { McpServer, createMcpHandler, fromJsonSchema, isLegacyRequest, PROTOCOL_VERSION_META_KEY, WebStandardStreamableHTTPServerTransport, ProtocolError, ProtocolErrorCode, type ServerContext, type McpHttpHandler, type ServerEventBus } from "@modelcontextprotocol/server";
+import { McpServer, createMcpHandler, fromJsonSchema, isLegacyRequest, PROTOCOL_VERSION_META_KEY, SUBSCRIPTION_ID_META_KEY, WebStandardStreamableHTTPServerTransport, ProtocolError, ProtocolErrorCode, type ServerContext, type McpHttpHandler, type ServerEventBus } from "@modelcontextprotocol/server";
 import { SubscriptionsListenRequestSchema, type CallToolResultSchema } from "@modelcontextprotocol/core";
 import { z } from "zod";
 import { boardTools, DEFAULT_CHANNEL_SOURCE, dmTools, type ToolDef } from "../core/tools.ts";
@@ -14,7 +14,7 @@ import { ApplicationError, type Application, type ApplicationSession, type Ident
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
 import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
-import { isSourceUri, parseBoardResourceUri } from "./events.ts";
+import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
 import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, hostedChildInstruction, hostedUnboundInstruction, sessionContext, withoutFacts, type DeclaredDelivery, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
@@ -29,7 +29,7 @@ import { RateLimiter } from "./rate_limit.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
-import { countRefusal, timeTool } from "./metrics.ts";
+import { countEventRefusal, countEventRequest, countEventsSent, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
 
@@ -91,9 +91,17 @@ type Bound = { row: HostedSession | undefined; root?: HostedSession };
 // `bound`: the binding's row and root as the last read or commit notice left them, which a notice judges (#807 P3
 // A7h2). `rechecking`: the context a re-read of them is in flight for. `noted`: per bound row, the seq of the last
 // notice that carried its facts into `bound`, so a raced re-read keeps those halves and takes its own for the rest (#1486).
-type Live = { context: Context; rows: Set<string>; bound: Bound; rechecking?: Context; noted?: Map<string, number>; uris: Map<string, string | null>; watches: string[]; stream?: OwnedStream; handler?: McpHttpHandler; legacy?: Legacy; stopped: boolean; hint(uri: string): void; stop(): void };
+type Live = { context: Context; rows: Set<string>; bound: Bound; rechecking?: Context; noted?: Map<string, number>; uris: Map<string, string | null>; watches: string[]; stream?: OwnedStream; handler?: McpHttpHandler; legacy?: Legacy; events?: EventsLive; stopped: boolean; hint(uri: string): void; stop(): void };
+// An events/stream live's own half (docs/server-events.md §5, §6): `kick` runs the poll read from its position and sends
+// what it finds; `end` writes the stream's last frame, as it owns its close; `attached` hands it the forwarded stream.
+type EventsLive = { closeAs?: "complete"; kick(): void; end(): void; attached(stream: OwnedStream): void };
+// The extension's request params: `name` is checked by the schema, the rest by events.ts, which owns their refusals.
+const EVENTS_PARAMS = z.looseObject({ name: z.string() });
+type EventsParams = z.infer<typeof EVENTS_PARAMS> & { arguments?: unknown; cursor?: unknown; maxEvents?: unknown; maxAgeMs?: unknown; heartbeatMs?: unknown };
+type StreamResult = { resultType: "complete"; _meta: Record<string, unknown> };
+const EVENT_REFUSAL_NAMES = new Map<number, (typeof EVENT_REFUSALS)[number]>(Object.entries(EVENT_ERRORS).map(([name, code]) => [code, name as (typeof EVENT_REFUSALS)[number]]));
 
-export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number }) {
+export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds }) {
   const now = opts.now ?? Date.now;
   const trustedOrigin = new URL(opts.trustedOrigin).origin;
   let closed = false, posts = 0, busListeners = 0;
@@ -180,7 +188,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   } });
   const hosted = createHostedSessions(application, { now, caps: caps.sessions, ...(opts.idleSeconds ? { idleSeconds: opts.idleSeconds } : {}), isAuthorized: (principal, r) => oauth.isAuthorized(principal, r) });
   const delivery = createDelivery(hosted, { isAuthorized: (principal, r) => oauth.isAuthorized(principal, r), now, caps: caps.leases });
-  type Exchange = { request: Request; address: string; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
+  type Exchange = { request: Request; address: string; live?: Live; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
   const exchanges = new AsyncLocalStorage<Exchange>();
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
   const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
@@ -631,6 +639,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       // live stopped, or a uri dropped, while the check awaited gets no notification (#807 P3 A7d).
       hint(uri) {
         if (live.stopped || !live.uris.has(uri)) return;
+        // An events stream's hint runs its read, which authorizes itself (§5): push is poll driven by the hint.
+        if (live.events) { live.events.kick(); return; }
         track(valid(live).then(() => {
           if (live.stopped || !live.uris.has(uri)) return;
           if (handler) handler.notify.resourceUpdated(uri);
@@ -658,8 +668,10 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
           track(pruning.finally(() => { if (legacy.pruning === pruning) legacy.pruning = undefined; }));
         }
         if (legacy?.stream === live) legacy.stream = undefined;
-        // The SDK closes the source first; application.close releases its observer set.
-        if (live.stream) track(live.stream.stop());
+        // The SDK closes the source first; application.close releases its observer set. An events stream writes its
+        // last frame first, then drains (§6).
+        if (live.events) live.events.end();
+        else if (live.stream) track(live.stream.stop());
         if (handler) track(handler.close());
         if (legacy) { try { legacy.transport.closeStandaloneSSEStream(); } catch (e) { hostedFailure("mcp.stream", e); } }
         try { context.finish(); } catch (e) { hostedFailure("mcp.stream", e); }
@@ -687,6 +699,162 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       },
     };
   }
+  // The Events view's requests (docs/server-events.md §4). The name is checked first: NotFound means only an unknown
+  // name, which has the client re-list.
+  const heartbeatBounds = opts.heartbeat ?? HEARTBEAT_BOUNDS;
+  function eventsRequest(params: EventsParams): { source: Source; paging: PageOptions } {
+    if (params.name !== EVENT_NAME) throw new EventsRefusal(EVENT_ERRORS.NotFound, "NotFound");
+    return { source: parseSource(isPlainObject(params.arguments) ? params.arguments.uri : undefined), paging: pageOptions(params) };
+  }
+  // A refusal in the extension's terms: an unreadable source, or a binding that no longer stands, is Forbidden, one
+  // answer whether it is hidden or doesn't exist. `unauthenticated` is noted for the response point's bearer check.
+  function eventsFailure(error: unknown): never {
+    if (error instanceof EventsRefusal) {
+      countEventRefusal(EVENT_REFUSAL_NAMES.get(error.code)!);
+      throw new ProtocolError(error.code as ProtocolErrorCode, error.message, error.data);
+    }
+    if (error instanceof ApplicationError && (error.code === "unbound" || error.code === "not_found")) {
+      countEventRefusal("Forbidden");
+      throw new ProtocolError(EVENT_ERRORS.Forbidden as ProtocolErrorCode, "Forbidden");
+    }
+    noteRefused(error);
+    throw error;
+  }
+  async function pollEvents(params: EventsParams, ctx: ServerContext) {
+    countEventRequest("poll");
+    try {
+      const context = current(ctx);
+      const { source, paging } = eventsRequest(params);
+      await authorize(context, ctx.mcpReq.signal, false);
+      const r = application.repo.read;
+      const reader = await application.eventReader(r, context.session);
+      const page = await readPage(application.eventDeps, r, reader, source, params.cursor, paging);
+      countEventsSent("poll", page.events.length);
+      return { resultType: "complete" as const, events: page.events.map(e => e.event), cursor: page.cursor, truncated: page.truncated, hasMore: page.hasMore, nextPollMs: opts.eventsPollMs ?? DEFAULT_NEXT_POLL_MS };
+    } catch (error) { return eventsFailure(error); }
+  }
+  // Streams being ended: each waits for its last frame to reach the client, bounded, then stops (§6).
+  const draining = new Set<Promise<unknown>>();
+  let ending = false;
+  // events/stream (§4–6): the live is made, and its watch installed, before the first read, so no append between them
+  // is missed. A refusal before `active` is a JSON-RPC error and no stream; after it, the stream owns its close.
+  async function streamEvents(params: EventsParams, ctx: ServerContext) {
+    countEventRequest("stream");
+    let live: Live | undefined, opened = false, finished: Promise<StreamResult> | undefined;
+    try {
+      const context = current(ctx);
+      const { source, paging } = eventsRequest(params);
+      const heartbeatMs = grantHeartbeat(params.heartbeatMs, heartbeatBounds);
+      const checked = await authorize(context, ctx.mcpReq.signal, true, [source.uri]);
+      watchable(context, source.uri, checked, false);
+      const created: Live = live = makeLive(context, checked, new Map([[source.uri, null]]));
+      const meta = { [SUBSCRIPTION_ID_META_KEY]: ctx.mcpReq.id };
+      const result: StreamResult = { resultType: "complete", _meta: meta };
+      let position: unknown = params.cursor ?? null, sends = 0, dirty = false, running: Promise<void> | undefined;
+      let heartbeat: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
+      let settle!: (value: StreamResult) => void;
+      finished = new Promise<StreamResult>(resolve => { settle = resolve; });
+      const send = async (method: string, body: Record<string, unknown>) => {
+        await ctx.mcpReq.notify({ method, params: { ...body, _meta: meta } });
+        sends++;
+        arm();
+      };
+      const arm = () => {
+        clearTimeout(heartbeat);
+        if (created.stopped) return;
+        heartbeat = setTimeout(() => {
+          const before = sends;
+          track(pump().then(() => {
+            if (!created.stopped && sends === before) return send("notifications/events/heartbeat", { cursor: position });
+          }).catch(failed));
+        }, heartbeatMs);
+        heartbeat.unref?.();
+      };
+      // A failure after `active`: the stream is closed and audited, ending with `terminated`.
+      const failed = (error: unknown) => {
+        if (!opened || created.stopped) return;
+        unexpected(error); streamClosed(created.context, error); created.stop();
+      };
+      const read = async () => {
+        do {
+          dirty = false;
+          for (let more = true; more;) {
+            await valid(created);
+            if (created.stopped) return;
+            const page = await readPage(application.eventDeps, application.repo.read, application.eventReaderNow(created.context.session), source, position, paging);
+            if (created.stopped) return;
+            // The first page's `active` carries the client's cursor (its events carry their own); a later page that
+            // finds a gap sends a fresh one with `truncated` (the extension's Cursor Lifecycle).
+            // `opened` is set before the send: a stop while it awaits then ends the stream after `active`.
+            if (!opened) { opened = true; await send("notifications/events/active", { cursor: position ?? page.cursor, truncated: page.truncated, heartbeatMs }); }
+            else if (page.truncated) await send("notifications/events/active", { cursor: position, truncated: true, heartbeatMs });
+            for (const e of page.events) await send("notifications/events/event", { ...e.event, cursor: e.cursor });
+            countEventsSent("push", page.events.length);
+            position = page.cursor;
+            more = page.hasMore && !created.stopped;
+          }
+        } while (dirty && !created.stopped);
+      };
+      const drain = () => {
+        const stream = created.stream;
+        if (!stream) return;
+        const drained = Promise.race([stream.done, new Promise(resolve => setTimeout(resolve, 1000).unref?.())]).then(() => stream.stop());
+        draining.add(drained);
+        track(drained.finally(() => draining.delete(drained)));
+      };
+      // Serialized: a hint while a read runs marks it dirty, and the read runs once more after.
+      const pump = () => {
+        if (running) { dirty = true; return running; }
+        if (created.stopped) return Promise.resolve();
+        const run = running = read().finally(() => { if (running === run) running = undefined; });
+        return run;
+      };
+      const events: EventsLive = {
+        // A hint's read: a failure before `active` is the open's to answer, so only one after it closes here.
+        kick() { track(pump().catch(failed)); },
+        end() {
+          clearTimeout(heartbeat); clearTimeout(expiry);
+          // Not yet open: the open's own throw answers.
+          if (!opened) return;
+          // The client's own abort: no frame can be sent.
+          if (ctx.mcpReq.signal.aborted || created.context.request.signal.aborted) { settle(result); return; }
+          // Token expiry and shutdown are not revocation: the empty result, and the client reconnects with its cursor.
+          const graceful = events.closeAs === "complete" || ending || closed || created.context.principal.accessExpiry <= now();
+          if (!graceful) countEventRefusal("Terminated");
+          const last = graceful ? Promise.resolve() : send("notifications/events/terminated", { error: { code: EVENT_ERRORS.Forbidden, message: "Forbidden" } });
+          const ended = last.catch(() => {}).then(() => { settle(result); drain(); });
+          draining.add(ended);
+          track(ended.finally(() => draining.delete(ended)));
+        },
+        attached() { if (created.stopped) drain(); },
+      };
+      created.events = events;
+      const exchange = exchanges.getStore();
+      if (exchange) exchange.live = created;
+      await pump();
+      // Stopped (a lost watch, a judge) before `active` was sent.
+      if (!opened) throw new EventsRefusal(EVENT_ERRORS.Forbidden, "Forbidden");
+      auditContext(created.context, "hosted.events_opened", { source: source.uri, client_id: created.context.principal.clientId, grant: created.context.principal.grantId });
+      arm();
+      if (created.stopped) return await finished;
+      // Just before the token expires, the stream ends with the empty result: the client reconnects under a fresh one.
+      expiry = setTimeout(() => {
+        if (created.stopped) return;
+        streamClosed(created.context, undefined, "access_expired");
+        events.closeAs = "complete"; created.stop();
+      }, Math.max(0, created.context.principal.accessExpiry - 1000 - now()));
+      expiry.unref?.();
+      return await finished;
+    } catch (error) {
+      if (opened && live) {
+        // A read after `active` failed during the open: the stream owns its close.
+        if (!live.stopped) { unexpected(error); streamClosed(live.context, error); live.stop(); }
+        return await finished!;
+      }
+      live?.stop();
+      return eventsFailure(error);
+    }
+  }
   // The bound text follows the ownership: its launcher flag, and (with no declaration) its lease (#531).
   function boundInstruction(context: Context): string {
     if (!("id" in context.sessionContext) || !context.instruction) return hostedBoundInstruction(context.info, context.declared);
@@ -709,6 +877,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       role, current, issuer: oauth.issuer, resource: oauth.resource, resources, delivery, hosted, leaseHooks,
       authorize() { return authorize(current()); }, refused: noteRefused,
     });
+    // The Events extension (docs/server-events.md §4): 2026-07-28 and the native role only, so a legacy session or the
+    // subscriber role gets the SDK's -32601.
+    if (!legacy && role === "native") {
+      server.server.registerCapabilities({ extensions: { [EVENTS_EXTENSION]: {} } });
+      server.server.setRequestHandler("events/list", { params: z.looseObject({}).optional() }, (_params, ctx) => {
+        countEventRequest("list");
+        current(ctx);
+        return { resultType: "complete", events: [EVENT_TYPE] };
+      });
+      server.server.setRequestHandler("events/poll", { params: EVENTS_PARAMS }, (params, ctx) => pollEvents(params, ctx));
+      server.server.setRequestHandler("events/stream", { params: EVENTS_PARAMS }, (params, ctx) => streamEvents(params, ctx));
+    }
     if (legacy) {
       const control = async (uri: string, ctx: ServerContext, subscribe: boolean) => {
         const context = current(ctx);
@@ -845,13 +1025,19 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // access token's expiry (the hourly rollover), else the refusal's code. A
   // stream whose client already closed it isn't the server's stop: it goes unaudited.
   const auditedStreams = new WeakSet<Context>();
-  function streamClosed(context: Context, error: unknown) {
-    if (!("id" in context.sessionContext) || context.request.signal.aborted || auditedStreams.has(context)) return;
+  // `reason` names a close the server chose (an events stream's expiry or shutdown). With no session id the row names
+  // the principal and grant, so a stateless client is on the record too (docs/server-events.md §6).
+  function streamClosed(context: Context, error: unknown, reason?: string) {
+    if (context.request.signal.aborted || auditedStreams.has(context)) return;
     auditedStreams.add(context);
     try {
-      const reason = context.principal.accessExpiry <= now() ? "access_expired" : error instanceof ApplicationError ? error.code : "failed";
-      hosted.auditAs(application.repo.read, context.sessionContext.id, "hosted.stream_closed", { reason, role: context.role, ...(context.stamp ? { ownership: context.stamp.ownership } : {}) }, context.principal);
+      const why = reason ?? (context.principal.accessExpiry <= now() ? "access_expired" : error instanceof ApplicationError ? error.code : error instanceof EventsRefusal ? "forbidden" : "failed");
+      auditContext(context, "hosted.stream_closed", { reason: why, role: context.role, ...(context.stamp ? { ownership: context.stamp.ownership } : {}) });
     } catch (e) { hostedFailure("mcp.stream", e); }
+  }
+  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened", detail: Record<string, unknown>) {
+    if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
+    else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId });
   }
   // Legacy lifecycle transitions are audited with a per-session random ref, never the sid (#476).
   function legacyAudit(legacy: Legacy, action: "hosted.legacy_dormant" | "hosted.legacy_rehydrated" | "hosted.legacy_dropped", detail: Record<string, unknown>) {
@@ -1062,7 +1248,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     }, live?.legacy ? new TextEncoder().encode(LEGACY_GET_PRIME) : undefined);
     forwarding.add(wrapped.stream);
     streamContexts.set(wrapped.stream, context);
-    if (live) { live.stream = wrapped.stream; if (live.stopped) track(wrapped.stream.stop()); }
+    if (live) {
+      live.stream = wrapped.stream;
+      if (live.events) live.events.attached(wrapped.stream);
+      else if (live.stopped) track(wrapped.stream.stop());
+    }
     return wrapped.response;
   }
   return {
@@ -1142,9 +1332,34 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
             if (!legacyRequest) {
               // Only a body naming the method can parse, so the schema's zod parse runs on listens alone (#940).
               const listen = isPlainObject(body.parsedBody) && body.parsedBody.method === "subscriptions/listen" ? SubscriptionsListenRequestSchema.safeParse(body.parsedBody) : undefined;
-              if (listen?.success) {
+              const eventsMethod = parsed?.method === "events/poll" || parsed?.method === "events/stream" ? parsed.method : undefined;
+              // The extension's routing header (SEP-2243), which the SDK checks only for its own methods: missing is a
+              // mismatch too.
+              if (eventsMethod) {
+                const header = req.headers.get("Mcp-Name");
+                const name = header === null ? undefined : decodeNameHeader(header);
+                if (name === undefined || !isPlainObject(parsed?.params) || name !== parsed.params.name) {
+                  countEventRefusal("HeaderMismatch"); releasePost();
+                  return Response.json({ jsonrpc: "2.0", id: parsed?.id ?? null, error: { code: EVENT_ERRORS.HeaderMismatch, message: "HeaderMismatch" } }, { status: 400 });
+                }
+              }
+              if (eventsMethod === "events/stream") {
+                if (ending) { releasePost(); return new Response("MCP endpoint is closing", { status: 503 }); }
+                // A stream takes a listen slot, not a POST slot: the extension exempts it from the request cap (§6).
+                releaseListen = reserve("listen", principal);
+                if (!releaseListen) {
+                  countEventRefusal("ResourceExhausted"); releasePost(); // mcp_listen counted in reserve()
+                  return Response.json({ jsonrpc: "2.0", id: parsed?.id ?? null, error: { code: EVENT_ERRORS.ResourceExhausted, message: "ResourceExhausted", data: { limit: "streams" } } }, { status: 429 });
+                }
+                releasePost();
+                exchange.context = await select(req);
+                response = await modern.fetch(req, { parsedBody: body.parsedBody });
+                live ??= exchange.live;
+              } else if (listen?.success) {
                 releaseListen = reserve("listen", principal);
                 if (!releaseListen) { releasePost(); return new Response("MCP listen capacity reached", { status: 429 }); } // counted in reserve()
+                // A listen holds the listen cap, not a POST slot (§6).
+                releasePost();
                 const context = exchange.context = await select(req);
                 const uris = listen.data.params.notifications.resourceSubscriptions ?? [];
                 if (uris.length > caps.watches.perSession) { countRefusal("resource_watch"); throw new ApplicationError("bad_request", "resource watch capacity reached"); }
@@ -1276,6 +1491,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       } catch (error) { report(error, "hosted-fetch", boundary); releasePost(); return Response.json({ code: "internal", message: "internal error" }, { status: 500 }); }
       finally { clearTimeout(timer); pendingRequests.delete(pendingRequest); finishRequest(); }
     },
+    // Server shutdown's first step (app.ts stop), before connections are cut: each events stream ends with the empty
+    // result, audited `shutdown`, and its last frame is drained, so its client reconnects with its cursor (§6).
+    async endEventStreams() {
+      ending = true;
+      for (const live of [...lives]) {
+        if (!live.events || live.stopped) continue;
+        streamClosed(live.context, undefined, "shutdown");
+        live.events.closeAs = "complete";
+        live.stop();
+      }
+      while (draining.size) await Promise.allSettled([...draining]);
+    },
     async close() {
       closed = true;
       clearInterval(timer);
@@ -1283,6 +1510,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       for (const live of [...lives]) live.stop();
       for (const legacy of [...legacyDormant]) drop(legacy, "shutdown");
       for (const legacy of [...legacyAll]) retire(legacy);
+      // An events stream's last frame before its forwarding stops.
+      while (draining.size) await Promise.allSettled([...draining]);
       // A failed drain or lease detach mustn't skip the final heartbeat or leave
       // the hosted timer running against a closed database (#423).
       try { await Promise.all([...forwarding].map(stream => stream.stop())); }

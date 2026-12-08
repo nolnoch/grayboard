@@ -117,7 +117,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
@@ -329,7 +329,8 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       void metrics?.stop(true);
       pass("claim expiry pass", stopExpiry());
       touches.cancelAll();
-      void server.stop(true);
+      // Events streams end with their last frame before the connections are cut (docs/server-events.md §6).
+      void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server.stop(true));
       // After the startup writes settle: closing the database under a queued one would fail it mid-flight. Then the
       // requests still in flight, once hosted MCP and the attachment routes have refused theirs (#218), and the
       // background passes already running (#1489).

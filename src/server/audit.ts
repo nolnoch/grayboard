@@ -53,6 +53,7 @@ export type AuditAction =
   | "hosted.lease_detached"
   | "hosted.lease_opened"
   | "hosted.lease_restart_credit"
+  | "hosted.events_opened"
   | "hosted.legacy_dormant"
   | "hosted.legacy_dropped"
   | "hosted.legacy_rehydrated"
