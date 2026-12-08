@@ -33,7 +33,15 @@ export type SessionFacts = { model?: string; effort?: string };
 // The rows an exchange's selection read for its request (#907): the row and its root.
 export type Verdict = { row: HostedSession; root: HostedSession };
 // `client`: the name the request's MCP client info declares (#1298), read only for a generic service credential's harness label.
-export type SessionContext = { id: string; raw: string; writesAs?: string; facts?: SessionFacts; suggested?: string; launcher?: true; client?: string } | { missing: string };
+// `handle`: the SHA-256 of the `session` handle the call named (#1690 §2), which its first valid call presents.
+export type SessionContext = { id: string; raw: string; handle?: string; writesAs?: string; facts?: SessionFacts; suggested?: string; launcher?: true; client?: string } | { missing: string };
+// A session handle (#1690 §2): `gbs_` and 32 random bytes, base64url. Only its SHA-256 (hex) is stored.
+export const SESSION_HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
+export const handleHash = (handle: string): string => createHash("sha256").update(handle).digest("hex");
+// Whether a tool needs a session handle (#1690 §2): all but the reads a principal may make without one, and bind and
+// whoami, which mint a session or read the principal without one.
+export const sessionRequired = (tool: string): boolean => !UNBOUND_READS.has(tool) && tool !== "bind" && tool !== "whoami";
+export const UNBOUND_HINT = "call bind with a name; it returns your session handle";
 export function hostedSessionId(user: number, client: string, raw: string): string {
   const hash = createHash("sha256");
   for (const value of [String(user), client, raw]) {
@@ -1118,6 +1126,34 @@ export function createHostedSessions(application: Application, options: { now?: 
     gate,
     // A row and its root on the pool, for the MCP layer's row checks (#807 P3 A7h2): two reads, so a commit can land
     // between them; the caller judges the pair (mcp.ts `bindingLive`) and rechecks one a notice raced.
+    // The session a call's `session` argument names (#1690 §2), validated against the caller's authContext: one
+    // indexed read. Absent: `missing`, which a tool that needs a session refuses unbound. A grant that isn't writable
+    // never presents one (read_only). An unknown or malformed handle, or another authContext's, is session_unknown;
+    // another's live session also writes an authz.decision row (ownRow). An ended one is session_ended, naming the
+    // session and why, so the agent binds again.
+    async resolve(p: OAuthPrincipal, raw: unknown): Promise<SessionContext> {
+      if (raw === undefined) return { missing: UNBOUND_HINT };
+      if (!p.writable) throw new ApplicationError("read_only", "this grant is read-only: its calls are reads, which take no session");
+      const hash = typeof raw === "string" && SESSION_HANDLE.test(raw) ? handleHash(raw) : undefined;
+      const found = hash === undefined ? undefined : await store.handle(repo.read, hash);
+      const unknown = () => new ApplicationError("session_unknown", `unknown session handle; ${UNBOUND_HINT}`);
+      if (!found) throw unknown();
+      const { handle, session } = found;
+      if (handle.user_id !== p.authed.user_id || handle.client_id !== p.clientId) {
+        if (session) {
+          const rows = refusalRows();
+          try { ownRow(p, session, rows.defer); } catch (e) { if (!(e instanceof ApplicationError)) throw e; } // the caller sees session_unknown
+          await rows.flushQueued();
+        }
+        throw unknown();
+      }
+      if (handle.ended_at !== null) {
+        throw new ApplicationError("session_ended", `session ${handle.session_id} ended (${handle.end_reason}); ${UNBOUND_HINT}`,
+          { session: { id: handle.session_id, reason: handle.end_reason, ended_at: handle.ended_at } });
+      }
+      if (!session) throw unknown();
+      return { id: handle.session_id, raw: handle.session_id, handle: hash };
+    },
     readRow: (id: string) => store.get(repo.read, id),
     readRoot: (row: HostedSession) => rootOf(repo.read, row),
     rootOnly,

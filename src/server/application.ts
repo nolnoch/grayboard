@@ -60,7 +60,7 @@ import { EventsRefusal, authorizeSource, parseSource, type EventDeps, type Event
 export type ApplicationCode = ErrorCode;
 
 export class ApplicationError extends Error {
-  constructor(readonly code: ApplicationCode, message: string, readonly extra: { known?: string[]; holder?: string; retry_after_ms?: number } = {}) {
+  constructor(readonly code: ApplicationCode, message: string, readonly extra: { known?: string[]; holder?: string; retry_after_ms?: number; session?: { id: string; reason: string | null; ended_at: number } } = {}) {
     super(message);
   }
 }

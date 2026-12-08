@@ -16,7 +16,7 @@ import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
-import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, hostedChildInstruction, hostedUnboundInstruction, sessionContext, withoutFacts, type DeclaredDelivery, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
+import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, hostedChildInstruction, hostedUnboundInstruction, sessionContext, sessionRequired, withoutFacts, type DeclaredDelivery, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
 import { domainData, HOSTED_BIND_INPUT, HOSTED_UNBIND_INPUT, hostedRole, roleScopes, registerHostedResources, type HostedRole } from "./mcp-resources.ts";
 import { forwardMcpStream, readMcpBody, type OwnedStream } from "./mcp-streams.ts";
@@ -44,6 +44,15 @@ export function claimsModern(body: unknown): boolean {
   return isPlainObject(meta) && PROTOCOL_VERSION_META_KEY in meta;
 }
 
+// The `session` argument of a tool call's arguments, removed from them (#1690 §2); undefined when absent.
+function takeSession(args: unknown): unknown {
+  if (!isPlainObject(args) || !("session" in args)) return undefined;
+  const handle = args.session;
+  delete args.session;
+  return handle;
+}
+// The `session` argument's schema in a writable grant's tools/list (#1690 §2).
+const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call." };
 // Subscriber calls that end a session: their selection admits no unknown ID (#1097).
 const ENDING_CALLS = new Set<unknown>(["session_end", "delivery_release"]);
 export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"];
@@ -188,7 +197,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   } });
   const hosted = createHostedSessions(application, { now, caps: caps.sessions, ...(opts.idleSeconds ? { idleSeconds: opts.idleSeconds } : {}), isAuthorized: (principal, r) => oauth.isAuthorized(principal, r) });
   const delivery = createDelivery(hosted, { isAuthorized: (principal, r) => oauth.isAuthorized(principal, r), now, caps: caps.leases });
-  type Exchange = { request: Request; address: string; live?: Live; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
+  type Exchange = { request: Request; address: string; live?: Live; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; handle?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
   const exchanges = new AsyncLocalStorage<Exchange>();
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
   const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
@@ -1009,6 +1018,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     }
     if (role !== "subscriber") registerNativeTools(server, application, hosted, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
     if (!context.principal.writable) server.gateTools(READ_ONLY_TOOLS[role], tool => writeRefused(context, tool));
+    else server.listSession(sessionRequired);
     return server;
   }
   const modernFactory = async () => {
@@ -1356,8 +1366,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         if (body instanceof Response) { releasePost(); return body; }
         timer = setTimeout(() => deadline.abort(new RequestDeadlineError()), Math.max(0, deadlineMs - (reading - arrived)));
         const req = body.request;
-        const parsed = body.parsedBody as { id?: string | number | null; method?: unknown; params?: { _meta?: unknown; name?: unknown } } | undefined;
-        return await exchanges.run({ ...boundary, request: req, meta: parsed?.params?._meta, id: parsed?.id, method: parsed?.method, call: parsed?.method === "tools/call" ? parsed.params?.name : undefined }, async () => {
+        const parsed = body.parsedBody as { id?: string | number | null; method?: unknown; params?: { _meta?: unknown; name?: unknown; arguments?: unknown } } | undefined;
+        // A tool call's `session` handle (#1690 §2), taken out of its arguments here, before any SDK handler, write
+        // dedup fingerprint, audit or argument log can see it; `select` validates it.
+        const handle = parsed?.method === "tools/call" ? takeSession(parsed.params?.arguments) : undefined;
+        return await exchanges.run({ ...boundary, request: req, meta: parsed?.params?._meta, handle, id: parsed?.id, method: parsed?.method, call: parsed?.method === "tools/call" ? parsed.params?.name : undefined }, async () => {
           const exchange = exchanges.getStore()!;
           let live: Live | undefined;
           let ownHandler: McpHttpHandler | undefined;
@@ -1614,6 +1627,25 @@ export class HostedMcpServer extends McpServer {
       const name = request.params?.name;
       if (typeof name === "string" && !listed.has(name) && Object.hasOwn(registered, name)) return Promise.resolve(refuse(name));
       return call(request, ctx);
+    });
+  }
+  // A writable grant's tools/list gives each tool its `session` handle argument (#1690 §2), required where the tool
+  // needs a session (`required`). The registered validation schemas stay session-free: the exchange took the
+  // argument out of the call before the SDK validates it (takeSession).
+  listSession(required: (name: string) => boolean) {
+    const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
+    const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
+    if (!(handlers instanceof Map) || typeof list !== "function") throw new Error(`@modelcontextprotocol/server ${pkg.dependencies["@modelcontextprotocol/server"]} stores no tools/list handler in Server._requestHandlers: the #1690 session argument in src/server/mcp.ts needs updating for this SDK`);
+    handlers.set("tools/list", async (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
+      const result = await list(request, ctx);
+      return { ...result, tools: (result.tools as { name: string; inputSchema: { properties?: Record<string, unknown>; required?: string[] } }[]).map(tool => ({
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: { session: SESSION_ARGUMENT, ...tool.inputSchema.properties },
+          ...(required(tool.name) ? { required: ["session", ...(tool.inputSchema.required ?? [])] } : {}),
+        },
+      })) };
     });
   }
   override toolInputSchemaJson(name: string): Record<string, unknown> | undefined {
