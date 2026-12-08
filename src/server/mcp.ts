@@ -16,7 +16,7 @@ import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
-import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, hostedChildInstruction, hostedUnboundInstruction, requestFacts, sessionRequired, UNBOUND_HINT, withoutFacts, type DeclaredDelivery, type RequestFacts, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
+import { createHostedSessions, hostedConnectInstruction, requestFacts, sessionRequired, UNBOUND_HINT, type RequestFacts, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
 import { domainData, HOSTED_BIND_INPUT, HOSTED_UNBIND_INPUT, hostedRole, roleScopes, registerHostedResources, type HostedRole } from "./mcp-resources.ts";
 import { forwardMcpStream, readMcpBody, type OwnedStream } from "./mcp-streams.ts";
@@ -81,16 +81,13 @@ function capacityRefused(message: string): Response {
 }
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
 const LEGACY_GET_PRIME = ": keepalive\n\n";
-// `declared`: the native request's declared delivery (#429), for text only.
-// `instruction`: what the bound text reads from the ownership (its launcher flag and lease), read by `select` for a
-// context makeServer may give the bound text (#807 P3 A7h2).
-type Context = { request: Request; principal: OAuthPrincipal; sessionContext: SessionContext; declared?: DeclaredDelivery; stamp?: { ownership: number; generation: number; holding: boolean }; verdict?: Verdict; role: HostedRole; session: ApplicationSession; info: IdentityInfo; instruction?: { launcher: boolean; leased: boolean }; finish(): void };
+type Context = { request: Request; principal: OAuthPrincipal; sessionContext: SessionContext; stamp?: { ownership: number; generation: number; holding: boolean }; verdict?: Verdict; role: HostedRole; session: ApplicationSession; info: IdentityInfo; finish(): void };
 type Binding = { user: number; email: string; grant: string; role: HostedRole; identity: string };
 // A legacy session whose access token expired with its grant still active sleeps
 // (#476): its admission is released, its sid stays, and the binding's next
 // authenticated request re-admits it. `dormant` holds the separate dormant bound.
 // `controls`: the tail of this protocol session's subscribe/unsubscribe chain; each runs after the previous settles (#431).
-type Legacy = { ref: string; meta?: unknown; server: McpServer; transport: WebStandardStreamableHTTPServerTransport; binding: Binding; principal: OAuthPrincipal; release(): void; subscriptions: Map<string, string | null>; stream?: Live; posts: number; lastUsed: number; stopped: boolean; controls: Promise<unknown>; pruning?: Promise<void>; dormant?: { since: number; release(): void } };
+type Legacy = { ref: string; server: McpServer; transport: WebStandardStreamableHTTPServerTransport; binding: Binding; principal: OAuthPrincipal; release(): void; subscriptions: Map<string, string | null>; stream?: Live; posts: number; lastUsed: number; stopped: boolean; controls: Promise<unknown>; pruning?: Promise<void>; dormant?: { since: number; release(): void } };
 // `seq`: the hosted notice number when the read began; a notice since naming one of its rows makes it stale (#807 P3
 // A7h2, `moved`). `sources`: of the §1 sources (docs/server-events.md) authorize was asked about, keyed by uri, which
 // the session may see, read with it (#807 P3 B5a2); a sync judge reads them with no await since, and a source it wasn't
@@ -361,8 +358,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     return { missing: UNBOUND_HINT };
   }
   // `admit: false` skips hosted admission, for a re-selection the prompting request already paid for (#431).
-  // `instruct: false` skips the bound text's facts, for a selection no makeServer is built for (#1196).
-  async function select(request: Request, admit = true, instruct = true): Promise<Context> {
+  async function select(request: Request, admit = true): Promise<Context> {
     const role = hostedRole(request);
     const principal = await oauth.authenticate(request, roleScopes(role));
     if (principal instanceof Response) {
@@ -372,25 +368,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       return refuse(principal);
     }
     setRequestClient(principal.clientId);
-    const meta = exchanges.getStore()?.meta;
-    // A malformed `_meta` field is the client's bug: refused with its own message and logged, so it's diagnosable.
-    const metaRefusal = (reason: string, error: unknown): never => {
-      if (!(error instanceof ApplicationError)) throw error;
-      const exchange = exchanges.getStore();
-      if (exchange) {
-        exchange.principal = principal.authed.user_id;
-        logRefusal(reason, exchange, { client_id: principal.clientId });
-      }
-      return refuse(Response.json({ code: error.code, message: error.message }, { status: 400 }));
-    };
-    let facts: RequestFacts;
-    try { facts = requestFacts(principal, meta); }
-    catch (error) { return metaRefusal("session_meta", error); }
-    const routing = await route(request, principal, role, facts);
-    let declared: DeclaredDelivery | undefined;
-    // Native requests only, before admission: the subscriber role ignores the declaration.
-    try { declared = role === "native" ? deliveryDeclaration(principal, meta) : undefined; }
-    catch (error) { return metaRefusal("delivery_declaration", error); }
+    const routing = await route(request, principal, role, requestFacts(principal, exchanges.getStore()?.meta));
     let selected: Awaited<ReturnType<typeof hosted.snapshot>>;
     try {
       if (admit) application.admitHosted(principal.authed, "id" in routing ? routing.id : null, role);
@@ -416,7 +394,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       report(error, "hosted-admission");
       throw error;
     }
-    const context: Context = { request, principal, sessionContext: routing, declared, role, ...selected, finish() {
+    const context: Context = { request, principal, sessionContext: routing, role, ...selected, finish() {
       if (!contexts.delete(context)) return;
       principals.delete(context.session);
       application.close(context.session);
@@ -427,13 +405,6 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     if (exchange) { exchange.principal = principal.authed.user_id; exchange.identity = context.session.identityName; exchange.session = context.session.sessionId; }
     try {
       if (closed || request.signal.aborted) throw closedError(request);
-      // The bound text's facts, for a context makeServer would give it (boundInstruction): read here, since the
-      // server's instructions are built synchronously. The selection read the root moments ago (#907).
-      if (instruct && role !== "subscriber" && !context.session.via && !context.session.readOnly && "id" in routing) {
-        const row = context.verdict ? undefined : await hosted.readRow(routing.id);
-        const root = context.verdict?.root ?? (row && await hosted.readRoot(row));
-        context.instruction = { launcher: await application.hostedLauncher(routing.id), leased: root?.lease_deadline != null };
-      }
       if (!await oauth.isAuthorized(principal)) {
         const refusal = await oauth.authenticate(request, roleScopes(role));
         if (refusal instanceof Response) refuse(refusal);
@@ -462,8 +433,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     if (!("id" in context.sessionContext)) return false;
     const { row, root } = bound;
     if (!row || !root || root.session_id !== (row.root_session_id ?? row.session_id) || root.ownership_id !== row.ownership_id) return false;
-    const named = context.stamp?.holding || root.writes_as !== null;
-    return named && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
+    return context.stamp?.holding === true && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
   }
   // The rows a live's binding reads: its own and its root's (from `row`, its own as its creator read it), fixed at
   // creation (#399). A commit names the one row it changed, so only the lives reading it are checked.
@@ -663,7 +633,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const request = new Request(via.url, { method: "GET", headers: via.headers, signal: live.context.request.signal });
     const exchange: Exchange = { ...exchanges.getStore()!, request, refusal: undefined, context: undefined, failure: undefined, logged: false };
     let next: Context;
-    try { next = await exchanges.run(exchange, () => select(request, false, false)); }
+    try { next = await exchanges.run(exchange, () => select(request, false)); }
     catch (error) {
       if (error instanceof ApplicationError) throw error;
       if (exchange.refusal || closed || request.signal.aborted) throw new ApplicationError("unauthenticated", "unauthenticated");
@@ -911,21 +881,15 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       return eventsFailure(error);
     }
   }
-  // The bound text follows the ownership: its launcher flag, and (with no declaration) its lease (#531).
-  function boundInstruction(context: Context): string {
-    if (!("id" in context.sessionContext) || !context.instruction) return hostedBoundInstruction(context.info, context.declared);
-    return hostedBoundInstruction(context.info, context.declared, context.instruction.launcher, context.instruction.leased, context.principal.authed.kind === "service");
-  }
   function makeServer(context: Context, legacy?: Legacy) {
     const { role, info } = context;
     const server = new HostedMcpServer({ name: DEFAULT_CHANNEL_SOURCE, version: pkg.version }, {
       supportedProtocolVersions: legacy ? MCP_PROTOCOL_VERSIONS.slice(1) : MCP_PROTOCOL_VERSIONS,
       capabilities: { tools: { listChanged: false }, experimental: { [ATTACHMENT_LIMITS_CAPABILITY]: { ...application.repo.attachmentLimits } } },
       cacheHints: { "resources/list": { ttlMs: 0, cacheScope: "private" }, "resources/read": { ttlMs: 0, cacheScope: "private" } },
-      instructions: role === "subscriber" ? undefined
-        : context.session.via ? hostedChildInstruction(info, context.session.via, context.session.readOnly)
-        : context.session.readOnly ? hostedUnboundInstruction(info.candidates ?? [])
-        : boundInstruction(context),
+      // Principal-only (#1690 §3): no connect names a session; bind, unbind, session_register and whoami {session}
+      // return a session's own text.
+      instructions: role === "subscriber" ? undefined : hostedConnectInstruction(info.candidates ?? []),
     });
     server.server.onerror = error => report(error);
     server.server.registerCapabilities({ resources: { subscribe: true } });
@@ -1008,7 +972,6 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
               // with fresh credentials rather than inherit this request's snapshot.
               stream.stop();
             }
-            legacy.meta = exchanges.getStore()?.meta;
             legacy.subscriptions.set(uri, cap);
           } else {
             watchable(context, uri, checked, true);
@@ -1446,10 +1409,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
               const sid = req.headers.get("Mcp-Session-Id");
               let legacy = sid ? legacySessions.get(sid) : undefined;
               if (sid && !legacy) { releasePost(); return new Response("unknown MCP session", { status: 404 }); }
-              // A GET or DELETE replays the creating POST's `_meta` for routing; its model and effort are stale by then (#364).
-              if (req.method !== "POST" && legacy) exchange.meta = withoutFacts(legacy.meta);
               // Only a session's creating POST builds a server (makeServer): the rest skip the bound text's facts.
-              const context = exchange.context = await select(req, true, !legacy);
+              const context = exchange.context = await select(req);
               // The timer may have dropped this sid while identity selection awaited.
               if (legacy?.stopped) { context.finish(); releasePost(); return new Response("unknown MCP session", { status: 404 }); }
               if (legacy?.dormant) {
@@ -1478,7 +1439,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
                 if (req.method !== "POST") { context.finish(); releasePost(); return new Response("missing MCP session", { status: 400 }); }
                 const release = reserve("legacy", principal);
                 if (!release) { context.finish(); releasePost(); return new Response("MCP session capacity reached", { status: 429 }); } // counted in reserve()
-                legacy = { ref: crypto.randomUUID(), meta: exchange.meta, binding: binding(context), principal, release, subscriptions: new Map(), posts: 0, lastUsed: now(), stopped: false, controls: Promise.resolve() } as Legacy;
+                legacy = { ref: crypto.randomUUID(), binding: binding(context), principal, release, subscriptions: new Map(), posts: 0, lastUsed: now(), stopped: false, controls: Promise.resolve() } as Legacy;
                 const created = legacy;
                 newLegacy = legacy;
                 legacy.transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), keepAliveMs: 5000,
@@ -1745,11 +1706,11 @@ function registerNativeTools(server: McpServer, application: Application, hosted
   // The shared bind/unbind definitions (BIND_TOOL, UNBIND_TOOL), with the hosted input both roles take.
   server.registerTool(BIND_TOOL.name, { description: `${BIND_TOOL.description} Until you hold a name, you can read boards, peers and claims, but not send or receive.`, _meta: BIND_TOOL._meta,
     inputSchema: HOSTED_BIND_INPUT }, async (args, ctx) => {
-    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.declared, context.request.signal, context.verdict); }); }
+    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.request.signal, context.verdict); }); }
     catch (e) { return bindRefusal(e, "bind"); }
   });
   server.registerTool(UNBIND_TOOL.name, { description: UNBIND_TOOL.description, inputSchema: HOSTED_UNBIND_INPUT }, async (args, ctx) => {
-    try { return await timeTool("unbind", async () => { const context = await current(ctx); return hosted.unbind(context.principal, context.sessionContext, args, context.declared, context.request.signal); }); }
+    try { return await timeTool("unbind", async () => { const context = await current(ctx); return hosted.unbind(context.principal, context.sessionContext, args, context.request.signal); }); }
     catch (e) { return bindRefusal(e, "unbind"); }
   });
   // The definitions local serves too (src/core/tools.ts), with files named by uploaded IDs (#385).

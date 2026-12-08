@@ -53,7 +53,7 @@ test("a read-only grant lists five native tools and whoami on the subscriber; a 
   const all = await names(await connect(srv, writable.token));
   expect(all).toEqual(expect.arrayContaining(["bind", "board_post", "dm_send", "claim_take", "delegate", "dm_inbox"]));
   expect(all.length).toBeGreaterThan(READ_ONLY_TOOLS.native.size);
-  expect(await names(await connect(srv, writable.token, "subscriber"))).toEqual(["bind", "delivery_open", "delivery_receipt", "delivery_release", "delivery_renew", "session_end", "session_register", "unbind", "whoami"]);
+  expect(await names(await connect(srv, writable.token, "subscriber"))).toEqual(["bind", "delivery_open", "delivery_receipt", "delivery_release", "delivery_renew", "session_end", "session_register", "session_update", "unbind", "whoami"]);
 });
 
 test("a write tool under a read-only grant is refused read_only with one audit row per budget; every refusal counts", async () => {

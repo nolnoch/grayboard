@@ -131,11 +131,7 @@ test("#475 3: peer_list reads the user's unbound hosted roots from the durable s
   await quiet.close();
   expect(await srv.app.repo.hosted.get(srv.app.repo.read, id)).toMatchObject({ root_session_id: null });
   expect(await unbound()).toEqual([id]);
-  // A tools-only root writes as its writes_as: it isn't an unbound session. (The bound root, be, isn't either.)
-  const row = (await srv.app.repo.hosted.get(srv.app.repo.read, id))!;
-  const tools = "id:toolsonly0001";
-  await seed(srv.app.repo, async tx => srv.app.repo.hosted.insert(tx, { ...row, session_id: tools, source_session_id: tools, ownership_id: await srv.app.repo.hosted.start(tx, tools, row.user_id, row.client_id, Date.now()), writes_as: `${A}/ci` }));
-  expect(await unbound()).toEqual([id]);
+  // The bound root, be, isn't an unbound session.
   // Another user's unbound root is never listed.
   const bob = await srv.hosted("bob@example.com", "tmp");
   await bob.call("unbind", { name: "tmp" });
@@ -249,17 +245,6 @@ test("#284 S1: the primary is the oldest hold; a ninth hold is refused", async (
   expect(await rows(`SELECT 1 FROM alias_holds WHERE address = ?`, `${A}/i`)).toEqual([]);
 }, 40_000);
 
-// hosted twin: #451 (writes_as/tools-only, unbind)
-test("#284 S2, S6: unbind is refused for a tools-only process, whose whoami names what it writes as", async () => {
-  const s = await connect("fe");
-  const tools = await connect("fe", { push: false });
-  await expect(tools.unbind("fe")).rejects.toMatchObject({ code: "bad_request", message: expect.stringContaining("tools-only") });
-  expect(tools.session.holds).toEqual([]);
-  expect(tools.session.writerId).toBeDefined();
-  expect(await rows<{ writes_as: string }>(`SELECT writes_as FROM ids WHERE id = ?`, tools.id)).toEqual([{ writes_as: `${A}/fe` }]);
-  expect(s.session.holds).toEqual([`${A}/fe`]);
-}, 30_000);
-
 // hosted twin: #451 (unbind, push-ack semantics)
 test("#284 S2: a DM pushed for an alias and unacked at its unbind reaches its next holder; a board item pushed before is pushed again on a re-bind", async () => {
   const s = await connect("fe");
@@ -288,10 +273,10 @@ test("#284 S2: a DM pushed for an alias and unacked at its unbind reaches its ne
 // hosted twin: #451 (hold-only session, unbind).
 // a hold-only connection (no push) is what a channels-off process is.
 test("audit 2 (server): a hold-only session holds its names: never online, and an unbind leaves its claims", async () => {
-  const s = await connect("fe", { push: false, hold: true });
+  const s = await connect("fe", { push: false });
   const be = await connect("be");
   await s.call("claim_take", { key: "ticket:ENG-142", ttl_minutes: 60 });
-  for (const opts of [{ push: false, hold: true } as AppSessionOptions, {}]) {
+  for (const opts of [{ push: false } as AppSessionOptions, {}]) {
     const t = await connect(null, opts);
     expect((await refusal(t.bind("fe"))).code).toBe("alias_held");
   }
@@ -361,22 +346,6 @@ test("a restart ends the application sessions it finds, and their names are free
   expect(s.id).toBe(holder);
 }, 30_000);
 
-// hosted twin: #451 (writes_as/tools-only rekey).
-// the new session's hello writes as its name, with no bind and no
-// binding events.
-test("a tools-only session that ended comes back on a new ID still writing as its name (server)", async () => {
-  const s = await connect("be", { push: false });
-  await s.send(`${A}/be`, "before");
-  const old = (await rows<{ id: string }>(`SELECT id FROM ids WHERE writes_as = ?`, `${A}/be`))[0]!.id;
-  await endIt(s);
-  const back = await connect("be", { push: false });
-  const now = back.id;
-  expect(now).not.toBe(old);
-  await back.send(`${A}/be`, "after");
-  expect(await rows(`SELECT sender, sender_id FROM messages WHERE body = 'after'`)).toEqual([{ sender: `${A}/be`, sender_id: now }]);
-  expect(await rows(`SELECT COUNT(*) AS n FROM binding_events`)).toEqual([{ n: 0 }]);
-  expect(back.session.holds).toEqual([]);
-}, 30_000);
 
 // The hello's needs-a-session_key refusal is deleted with the hello (#282): a
 // hosted session's ID is the raw session ID its request names.
@@ -479,28 +448,6 @@ test("#367: after an unbind, the next member who binds a team alias can't send i
   expect(await rows(`SELECT message_id, post_id FROM attachments WHERE id = ?`, up.body.id)).toEqual([{ message_id: null, post_id: null }]);
 });
 
-// #284: a session's ID is one principal's. Another user presenting the same
-// key is refused, never attached to the session's row; the owner's own
-// further binds are the same session.
-// hosted twin: #451 (keyed hello)
-test("#284: a key whose ID is another principal's session is refused with id_collision, and audited", async () => {
-  const key = "c4".repeat(32);
-  const mine = await connect("api", { key });
-  expect(await rows(`SELECT id, principal FROM ids`)).toEqual([{ id: idAddress(key), principal: A }]);
-  expect(await rows(`SELECT address, id FROM alias_holds`)).toEqual([{ address: `${A}/api`, id: idAddress(key) }]);
-  expect(await refusal(app("api", { key, token: bob }).connect())).toMatchObject({ code: "id_collision", message: expect.stringContaining(idAddress(key)) });
-  expect(await rows(`SELECT address FROM alias_holds`)).toEqual([{ address: `${A}/api` }]);
-  expect(await rows(`SELECT action, target FROM access_log WHERE action IN ('id.registered', 'id.collision') ORDER BY id`)).toEqual([
-    { action: "id.registered", target: idAddress(key) }, { action: "id.collision", target: idAddress(key) },
-  ]);
-  // The owner's next bind is the same session: one ids row, a second hold.
-  expect(await mine.bind("web")).toMatchObject({ alias: `${A}/web` });
-  expect(await rows(`SELECT id FROM ids`)).toEqual([{ id: idAddress(key) }]);
-  expect(await rows(`SELECT address, id FROM alias_holds ORDER BY address`)).toEqual([{ address: `${A}/api`, id: idAddress(key) }, { address: `${A}/web`, id: idAddress(key) }]);
-  await endIt(mine);
-  expect(await rows(`SELECT 1 FROM alias_holds`)).toEqual([]);
-});
-
 // #284 decision 5: teams and service principals share one namespace.
 test("#284: creating a team refuses a name another principal holds", async () => {
   await exec(srv, `INSERT INTO principals (kind, name, created_at) VALUES ('service', 'ingest', 0)`);
@@ -516,38 +463,14 @@ test("13 (server): a hosted bind's result carries its name and instructions", as
   expect(bound.instructions[0]).toStartWith(`You are identity "api"`);
 }, 20_000);
 
-test("audit 19: a bind or writes_as refused for an invalid or reserved name is refused, and a reserved one logged", async () => {
+test("audit 19: a bind refused for an invalid or reserved name is refused, and a reserved one logged", async () => {
   const long = `x${"y".repeat(40)}!`;
   expect(await refusal(app(long).connect())).toMatchObject({ code: "bad_request" });
   expect(await refusal(app("human").connect())).toMatchObject({ code: "forbidden" });
-  // A tools-only connection can't write as it either.
-  expect(await refusal(app("human", { push: false }).connect())).toMatchObject({ code: "forbidden" });
-  // Each refusal is logged under its session's ID: the bind's and the writes_as's.
+  // The refusal is logged under its session's ID.
   const refused = { session_id: expect.stringMatching(/^id:[0-9a-z]{13}$/), event: "refused", detail: expect.stringContaining("human") };
-  expect(await events("human")).toEqual([refused, refused]);
+  expect(await events("human")).toEqual([refused]);
 });
-
-// #284 S7: every agent connection is a session, so a write carries the
-// writing session's ID: a tools-only connection's is its own, not the owner's.
-// hosted twin: #451 (writes_as/tools-only)
-test("#284: messages and posts carry the writing session's ID, a tools-only connection's included", async () => {
-  const owner = await connect("be");
-  await owner.call("board_create", { name: "e2e", purpose: "test" });
-  const tools = await connect("be", { push: false });
-  for (const [s, tag] of [[owner, "owner"], [tools, "tools"]] as const) {
-    await s.send(`${A}/be`, `dm ${tag}`);
-    await s.call("board_post", { board: "e2e", body: `post ${tag}` });
-  }
-  const id = (await rows<{ id: string }>(`SELECT id FROM alias_holds WHERE address = ?`, `${A}/be`))[0]!.id;
-  const toolsId = (await rows<{ id: string }>(`SELECT id FROM ids WHERE writes_as = ?`, `${A}/be`))[0]!.id;
-  expect(id).toMatch(/^id:[0-9a-z]{13}$/);
-  expect(toolsId).toMatch(/^id:[0-9a-z]{13}$/);
-  expect(toolsId).not.toBe(id);
-  expect(await rows(`SELECT body, sender, sender_id FROM messages ORDER BY id`)).toEqual([{ body: "dm owner", sender: `${A}/be`, sender_id: id }, { body: "dm tools", sender: `${A}/be`, sender_id: toolsId }]);
-  expect(await rows(`SELECT body, author, author_id FROM posts ORDER BY id`)).toEqual([{ body: "post owner", author: `${A}/be`, author_id: id }, { body: "post tools", author: `${A}/be`, author_id: toolsId }]);
-  // Mail it could never read is refused with its code.
-  await expect(owner.send(toolsId, "hi")).rejects.toMatchObject({ code: "no_delivery", message: `${toolsId} is a tools-only session and receives nothing; send to ${A}/be` });
-}, 20_000);
 
 // #284 audit B12: the lazy alias.created row names the session that created
 // it. (The hello's launcher flag and its handle.launcher_set row are gone

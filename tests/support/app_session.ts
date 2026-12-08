@@ -40,15 +40,12 @@ export type AppEvent =
   // DeliverySink.closed: the server closed the session; the driver then closes.
   | { kind: "closed"; code: ErrorCode; message: string };
 
-// push/hold/key: a session with push: false and no hold is tools-only, whose
-// identity is the alias it writes as; key: the session key its ID derives
-// from, minted when absent. harness: what hostedRegister records. bind:
-// further fields for the identity's bind. launcher: the declaration a hosted
-// request's `_meta` carries (#473), declared as `rowFor` does.
+// push: false is a session nothing is pushed to; key: the session key its ID derives from, minted when absent.
+// harness: what hostedRegister records. bind: further fields for the identity's bind. launcher: the declaration a
+// root's session_update carries (#473, #1690 §3), declared as hosted's update does.
 export type AppSessionOptions = {
   push?: boolean;
   launcher?: boolean;
-  hold?: boolean;
   key?: string;
   harness?: string;
   bind?: Record<string, unknown>;
@@ -87,7 +84,7 @@ export class AppSession {
   constructor(
     private readonly application: Application,
     // A handler that writes runs in a queued body, as hosted `run` holds the write queue around it (#807 P1b-4f).
-    private readonly repo: Pick<Repo, "write" | "read">,
+    private readonly repo: Pick<Repo, "write" | "read" | "bindings">,
     // A token's sign-in may still be resolving (signedIn): connect() awaits it.
     private readonly authed: AuthedUser | Promise<AuthedUser | null>,
     // The alias to bind after connecting; null stays an unbound session.
@@ -171,35 +168,30 @@ export class AppSession {
     return this.session;
   }
 
-  // Registers the session, then binds the identity unless it's null or
-  // tools-only (a tools-only session writes as it and binds nothing). Rejects
-  // with the ApplicationError that refused either.
+  // Registers the session (a key whose ID its user already registered rebuilds that session, as hosted builds a live
+  // root's on each call), then binds the identity unless it's null. Rejects with the ApplicationError that refused
+  // either.
   async connect(): Promise<AppConnected> {
     if (this.session || this.closed) throw new Error(`${this.label}: connect() runs once, before close()`);
     const authed = await this.authed;
     if (!authed) throw new Error("appSession: the token doesn't authenticate");
-    const toolsOnly = this.opts.push === false && this.opts.hold !== true;
     const id = idAddress(this.key);
     let info: IdentityInfo;
-    // A refusal's rows, written after its rollback, as hosted registration hands them to `later` (#807 P1b-4f).
-    const rows: RefusalRow[] = [], later = (w: RefusalRow) => { rows.push(w); };
     try {
       ({ session: this.session, info } = await seed(this.repo, async tx => {
-        const writesAs = toolsOnly && this.identity !== null
-          ? await this.application.hostedWritesAs(tx, authed, id, this.identity, true, (address, detail) => later(w => this.application.hostedRefused(w, id, address, detail)), later)
-          : null;
-        await this.application.hostedRegister(tx, authed, id, this.opts.harness ?? "test", writesAs, why => later(w => this.application.hostedCollided(w, authed, id, why)));
-        if (this.opts.launcher && writesAs === null) await this.application.hostedDeclareLauncher(tx, authed, id, { ownership: 0, client_id: "test" });
-        return await this.application.hostedSession(tx, authed, id, [], writesAs, null, this.sink(), this.opts.push !== false);
+        const prior = await this.repo.bindings.idRow(tx, id);
+        if (prior && prior.principal !== authed.user_email) throw new Error(`appSession: ${id} is another user's session`);
+        if (!prior) await this.application.hostedRegister(tx, authed, id, this.opts.harness ?? "test");
+        if (this.opts.launcher) await this.application.hostedDeclareLauncher(tx, authed, id, { ownership: 0, client_id: "test" });
+        return await this.application.hostedSession(tx, authed, id, [], null, this.sink(), this.opts.push !== false);
       }));
     } catch (e) {
-      await this.flushRefusal(rows);
       this.drop(`connect refused: ${(e as Error).message}`);
       throw e;
     }
     this.id = id;
     const ok: AppConnected = { id, ...info };
-    if (this.identity === null || toolsOnly) return ok;
+    if (this.identity === null) return ok;
     return { ...ok, bind: await this.bind(this.identity, this.opts.bind) };
   }
 

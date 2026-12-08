@@ -72,8 +72,8 @@ describePg("hosted contract (Postgres)", () => hostedContract(pgHostedBackend));
 const T0 = 1_800_000_000_000;
 const ME = "you@example.com";
 const rowOf = (over: Partial<HostedSession> & Pick<HostedSession, "session_id" | "ownership_id" | "user_id">): HostedSession => ({
-  client_id: "client", grant_id: "g1", source_session_id: over.session_id, writes_as: null, bind_gen: 0, root_session_id: null, place: null,
-  lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, grant_expires_at: null, ...over,
+  client_id: "client", grant_id: "g1", source_session_id: over.session_id, bind_gen: 0, root_session_id: null, place: null,
+  lease_deadline: null, created_at: T0, last_seen_at: T0, delivery_mode: null, delivery_source: null, parked_at: null, grant_expires_at: null, ...over,
 });
 async function root(h: PgHosted, id: string, user: number, over: Partial<HostedSession> = {}): Promise<HostedSession> {
   return h.write(async tx => {

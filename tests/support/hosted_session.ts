@@ -18,16 +18,19 @@ import { until } from "./until.ts";
 export const HOSTED_CLIENT = "grayboard-pi";
 export const HOSTED_SCOPES = ["grayboard:tools", "grayboard:delivery"];
 
-// The token is HOSTED_CLIENT's (a built-in client: the server reads the
-// generic session key and the delivery declaration only for one, src/server/
-// oauth-config.ts sourceKeyFor), with HOSTED_SCOPES, and HOSTED_CLIENT is the
-// delivery declaration's source. sessionId: the raw session ID both wires send
-// (random by default). create: bind's create (default true). receipt: "auto"
+// The token is HOSTED_CLIENT's (a built-in client, so it may declare a
+// launcher), with HOSTED_SCOPES. After the bind that mints the session, the
+// driver reports its delivery and, with `launcher`, its launcher flag through
+// the subscriber's session_update (#1690 §3), as a hosted client does.
+// sessionId: the raw session ID both wires still send (random by default; the
+// server ignores it). create: bind's create (default true). receipt: "auto"
 // receipts every item next()/none() read, as a harness does once it has
-// delivered them; "manual" leaves that to receipt(). delivery: whether a lease
-// opens whenever the session binds (default true; an unbound session can't
-// hold one). context: false opens the lease as Claude Code's plugin does
-// (a host without context-only admission: non-waking items wait, #854).
+// delivered them; "manual" leaves that to receipt(). delivery: whether the
+// session receives (default true): it declares push delivery, its client name
+// the source, and opens a lease whenever it binds (an unbound session can't
+// hold one); false declares none and opens none. context: false opens the
+// lease as Claude Code's plugin does (a host without context-only admission:
+// non-waking items wait, #854).
 export type HostedOptions = {
   sessionId?: string;
   create?: boolean;
@@ -36,11 +39,9 @@ export type HostedOptions = {
   context?: false;
   // Each request's bearer token, read per request (a launcher that mints run tokens, #270); default the constructor's.
   token?: () => Promise<string>;
-  // The _meta key its session ID travels under; default grayboard's (a credential of source opencode reads opencode's).
-  sessionKey?: string;
-  // The MCP client info name its wires declare; default HOSTED_CLIENT (a service session's harness label reads it, #1298).
+  // The MCP client info name its wires declare, and its delivery's source; default HOSTED_CLIENT (a service session's harness label reads it, #1298).
   clientName?: string;
-  // Whether its wires declare a launcher (BUS_LAUNCHER=1, #473); default false.
+  // Whether the minted session declares a launcher (BUS_LAUNCHER=1, #473); default false.
   launcher?: true;
 };
 
@@ -93,7 +94,7 @@ export class HostedSession {
   id?: string;
   readonly native: NativeWire;
   readonly subscriber: Wire;
-  // Both wires' options: instructionsNow()'s wire and the attachment routes use them.
+  // Both wires' options: the attachment routes and the delivery declaration read them.
   private readonly wireOptions: WireOptions;
   private readonly abort = new AbortController();
   private lease?: { capability: string; expiresAt: number; ttl: number };
@@ -115,7 +116,7 @@ export class HostedSession {
   ) {
     const client = opts.clientName ?? HOSTED_CLIENT;
     this.sessionId = opts.sessionId ?? `test-${randomBytes(8).toString("hex")}`;
-    const options: WireOptions = { url, sessionKey: opts.sessionKey ?? GRAYBOARD_SESSION_META, client: { name: client, version: "1.0.0" }, delivery: { mode: "push", source: client }, ...(opts.launcher ? { launcher: true as const } : {}) };
+    const options: WireOptions = { url, sessionKey: GRAYBOARD_SESSION_META, client: { name: client, version: "1.0.0" } };
     const auth = { token: opts.token ?? (async () => token) };
     this.wireOptions = options;
     this.native = new NativeWire(options, auth, this.abort.signal, this.sessionId);
@@ -165,22 +166,19 @@ export class HostedSession {
     }
   }
 
-  // The server's instructions for this session, from the native initialize.
+  // The server's connect instructions, from the native initialize: the principal's, before any session.
   instructions(): string | undefined {
     return this.native.instructions();
   }
 
-  // The instructions a native connection opened now gets: initialize
-  // composes them from the session's binding at that moment, as a harness
-  // sees on reconnecting (instructions() is connect()'s, before its bind).
+  // The session's own instructions as they stand now (#1690 §3): native
+  // whoami {session}'s `instructions`, worded from its binding, delivery and
+  // lease at this moment, as a harness reads them on a resume. Unminted, the
+  // connect text.
   async instructionsNow(): Promise<string | undefined> {
-    const wire = new NativeWire(this.wireOptions, { token: async () => this.token }, this.abort.signal, this.sessionId);
-    await wire.connect();
-    try {
-      return wire.instructions();
-    } finally {
-      await wire.close();
-    }
+    if (this.handle === undefined) return this.instructions();
+    const { instructions } = await this.call<{ instructions?: string }>("whoami");
+    return instructions;
   }
 
   // The hosted attachment routes (src/server/mcp-attachments.ts), as
@@ -228,16 +226,21 @@ export class HostedSession {
   async bind(name: string, { create = this.opts.create ?? true }: { create?: boolean } = {}): Promise<unknown> {
     this.dropLease();
     const result = await this.call<{ session?: string; id?: string }>("bind", { name, create });
-    this.minted(result);
+    await this.minted(result);
     await this.reopen();
     return result;
   }
 
-  // A bind's answer that minted a session: its handle and ID are this session's from now on.
-  minted(result: unknown): void {
+  // A bind's answer that minted a session: its handle and ID are this
+  // session's from now on, and it declares its delivery and launcher flag.
+  async minted(result: unknown): Promise<void> {
     if (!result || typeof result !== "object") return;
     const { session, id } = result as { session?: unknown; id?: unknown };
-    if (typeof session === "string" && typeof id === "string") { this.handle = session; this.id = id; }
+    if (typeof session !== "string" || typeof id !== "string") return;
+    this.handle = session;
+    this.id = id;
+    const declared = { ...(this.opts.delivery ?? true ? { delivery: { mode: "push", source: this.wireOptions.client.name } } : {}), ...(this.opts.launcher ? { launcher: true } : {}) };
+    if (Object.keys(declared).length) await this.subscriberCall("session_update", declared);
   }
 
   // After a bind or unbind made outside bind() (a raw tool call) that leaves

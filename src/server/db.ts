@@ -448,13 +448,16 @@ function authGenerationTriggers(db: Database): void {
 // column an old index covered without a rebuild, and schema changes here are additive, so
 // the column stays, unread and unwritten. A row an older release bound has its name copied
 // into alias_holds once (a v2.x server already wrote the matching hold, so this is normally
-// a no-op), then cleared, so a later open finds nothing to do. writes_as: the alias a
-// tools-only hosted root writes as. Runs after initCoreSchema, which creates alias_holds.
+// a no-op), then cleared, so a later open finds nothing to do. writes_as (a removed tools-only root's alias, #1690 §3)
+// and suggested (#443, now an argument of the subscriber whoami) stay for the same reason, unread and unwritten. Runs
+// after initCoreSchema, which creates alias_holds.
 function migrateHostedHolds(db: Database, now: number): void {
   const cols = new Set((db.prepare(`PRAGMA table_info(hosted_sessions)`).all() as { name: string }[]).map((c) => c.name));
   if (!cols.has("writes_as")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN writes_as TEXT`);
-  // The name a root's first request suggested (#443): written at insert, never updated.
   if (!cols.has("suggested")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN suggested TEXT`);
+  // A root's declared delivery (#1690 §3, session_update): "push" or "poll" and its channel source; null with none.
+  if (!cols.has("delivery_mode")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN delivery_mode TEXT`);
+  if (!cols.has("delivery_source")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN delivery_source TEXT`);
   // When the sweep parked an idle child (#566); null while active.
   if (!cols.has("parked_at")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN parked_at INTEGER`);
   // When the row's grant expires (#1683 B), written wherever grant_id is: the sweep ends a root past it (grant_expired).
@@ -2751,8 +2754,6 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     aliveAt: async (r) => sqliteOf(r).query<{ value: number }, []>("SELECT value FROM server_state WHERE key = 'alive_at'").get()?.value,
     heartbeat: async (tx, ...a) => on(tx).heartbeat(...a),
     setRoot: async (tx, id, root) => { sqliteOf(tx).query("UPDATE ids SET root_id = ? WHERE id = ? AND root_id IS NOT ?").run(root, id, root); },
-    reopenId: async (tx, id) => { sqliteOf(tx).query("UPDATE ids SET ended_at = NULL, held_aliases_json = NULL WHERE id = ?").run(id); },
-    restateWritesAs: async (tx, id, writesAs) => { sqliteOf(tx).query("UPDATE ids SET writes_as = ? WHERE id = ? AND writes_as IS NULL").run(writesAs, id); },
     declareLauncher: async (tx, id) => sqliteOf(tx).query("UPDATE ids SET launcher = 1 WHERE id = ? AND launcher IS NOT 1").run(id).changes > 0,
     launcher: async (r, id) => launcherOf(sqliteOf(r), id),
     holds: async (r) => sqliteOf(r).query<{ id: string; address: string }, []>(`SELECT id, address FROM alias_holds ${HOLD_ORDER}`).all(),
@@ -2781,7 +2782,7 @@ const endHandles = (db: Database, sessions: readonly string[], reason: string, n
 const launcherOf = (db: Database, id: string) => db.query<{ launcher: number | null }, [string]>("SELECT launcher FROM ids WHERE id = ?").get(id)?.launcher === 1;
 const hostedRow = (db: Database, id: string) => db.query<HostedSession, [string]>("SELECT * FROM hosted_sessions WHERE session_id = ?").get(id) ?? undefined;
 // The columns a hosted row's update may write (HostedPatch), in a fixed order.
-const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lease_deadline", "last_seen_at"] as const satisfies readonly (keyof HostedPatch)[];
+const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lease_deadline", "last_seen_at", "delivery_mode", "delivery_source"] as const satisfies readonly (keyof HostedPatch)[];
 // The hosted_alias_lost column each reader's take marks (#453).
 const LOST_READ: Record<LostReader, string> = { agent: "told_at", controller: "seen_at" };
 const hostedLostOf = (db: Database) => (session: string, where: string): HostedLost[] => db.query<{ alias: string; reason: string; was_primary: number }, [string]>(
@@ -2886,15 +2887,15 @@ function hostedWrites(db: Database, ended: { list: EndedChild[] }): HostedWrites
     unpark(session, grant, grantExpiresAt, now) {
       db.run("UPDATE hosted_sessions SET parked_at = NULL, grant_id = ?, grant_expires_at = ?, last_seen_at = ? WHERE session_id = ?", [grant, grantExpiresAt, now, session]);
     },
-    start(session, user, client, now, suggested) {
+    start(session, user, client, now) {
       const r = db.run("INSERT INTO hosted_ownerships(session_id, user_id, client_id, started_at) VALUES (?, ?, ?, ?)", [session, user, client, now]);
       const id = Number(r.lastInsertRowid);
-      audit(session, "hosted.ownership_started", { ownership: id, ...(suggested ? { suggested } : {}) }, now);
+      audit(session, "hosted.ownership_started", { ownership: id }, now);
       return id;
     },
     insert(row) {
-      db.run("INSERT INTO hosted_sessions(session_id, ownership_id, user_id, client_id, grant_id, grant_expires_at, source_session_id, writes_as, bind_gen, root_session_id, place, lease_deadline, created_at, last_seen_at, suggested) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [row.session_id, row.ownership_id, row.user_id, row.client_id, row.grant_id, row.grant_expires_at, row.source_session_id, row.writes_as, row.bind_gen, row.root_session_id, row.place, row.lease_deadline, row.created_at, row.last_seen_at, row.suggested]);
+      db.run("INSERT INTO hosted_sessions(session_id, ownership_id, user_id, client_id, grant_id, grant_expires_at, source_session_id, bind_gen, root_session_id, place, lease_deadline, created_at, last_seen_at, delivery_mode, delivery_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [row.session_id, row.ownership_id, row.user_id, row.client_id, row.grant_id, row.grant_expires_at, row.source_session_id, row.bind_gen, row.root_session_id, row.place, row.lease_deadline, row.created_at, row.last_seen_at, row.delivery_mode, row.delivery_source]);
     },
     update(id, patch) {
       // The column names come from this fixed list, never from the patch's keys.

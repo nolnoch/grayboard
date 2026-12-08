@@ -357,8 +357,8 @@ describe("dedup and state answers (in process)", () => {
     // Files are refused as bindAttachments would refuse them.
     await expect(dm(be, "files", { attachment_ids: [withFile.attachments![0]!.id] })).rejects.toMatchObject({ code: "bad_request", message: expect.stringContaining("isn't an unsent upload of yours") });
 
-    // A sibling session writing under the same name is its own session.
-    const sibling = await session("be", { push: false });
+    // Another session of the same user is its own session.
+    const sibling = await session("be2");
     expect(((await sibling.send("fe", "hello")) as Sent).replayed).toBeUndefined();
     // The same session on a new connection (a reconnect) still collides.
     be.close();

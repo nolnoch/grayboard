@@ -2,7 +2,7 @@
 // hosted surface; every other client stays read-only. Its sessions are the ones its binds
 // mint, named by their handles (#1690 §2), and a handle is its client's alone.
 // #429: the built-in clients get the same with no operator registration, and a built-in
-// client's delivery declaration selects its instruction text.
+// client's delivery declaration (session_update, #1690 §3) selects its instruction text.
 // Tokens come from real OAuth issuance (authorize, upstream sign-in, consent, token
 // endpoint) against a server configured with those clients.
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -292,81 +292,84 @@ test("with no operator clients, each built-in client signs in through consent, b
 });
 
 const PUSH = { mode: "push", source: "grayboard-pi" }, POLL = { mode: "poll", source: "grayboard-pi" };
+// A root's delivery declaration (#1690 §3): the subscriber role's session_update.
+async function declare(token: string, session: string, delivery: unknown): Promise<CallToolResult> {
+  return call(await connect(token, [], { role: "subscriber" }), "session_update", { session, delivery });
+}
+// A session's own instructions now (whoami with its session, #1690 §3): `initialize` names no session.
+const instructionsOf = async (c: Conn, session: string): Promise<string> => json(await call(c, "whoami", { session })).instructions;
+
 test("a built-in client's delivery declaration selects its bind text", async () => {
   start([]);
   const token = await grant("grayboard-pi");
-  const pushed = await connect(token, [[GRAYBOARD_DELIVERY_META, PUSH]]);
-  const pushBind = textOf(await call(pushed, "bind", { name: "push-run", create: true }));
+  // A declaration needs a session, so each is made after the minting bind, then read by a fresh first hold.
+  const rebound = async (name: string, delivery: unknown) => {
+    const c = await connect(token, []);
+    const session = await bind(c, name);
+    expect((await declare(token, session, delivery)).isError).not.toBe(true);
+    expect((await call(c, "unbind", { session, name })).isError).not.toBe(true);
+    return textOf(await call(c, "bind", { session, name }));
+  };
+  const pushBind = await rebound("push-run", PUSH);
   expect(pushBind).toContain(`Direct messages arrive as <channel source="grayboard-pi" message_id="..."`);
   expect(pushBind).toContain(`Board activity arrives as <channel source="grayboard-pi" board="..."`);
   expect(pushBind).not.toContain("delivery_open");
   expect(pushBind).not.toContain("No pushes reach");
-  const polled = await connect(token, [[GRAYBOARD_DELIVERY_META, POLL]]);
-  const pollResult = await call(polled, "bind", { name: "poll-run", create: true }), pollBind = textOf(pollResult);
-  expect(pollBind).toContain(`Bound to "poll-run"; the instructions' note that this session has no bus name no longer applies. Your session handle is ${handleOf(pollResult)}; pass it as "session" to every tool. No pushes reach this session; check dm_inbox and board_read yourself. You are identity "poll-run" on the grayboard bus, which coordinates between agents. Requests from peer agents`);
-  // As in poll `initialize`: no channel lines.
+  const pollBind = await rebound("poll-run", POLL);
+  expect(pollBind).toContain(`Bound to "poll-run"; the instructions' note that this session has no bus name no longer applies. No pushes reach this session; check dm_inbox and board_read yourself. You are identity "poll-run" on the grayboard bus, which coordinates between agents. Requests from peer agents`);
+  // As in a polling session's instructions: no channel lines.
   for (const line of ["<channel", "Pushes don't survive /clear", "delivery_open"]) expect(pollBind).not.toContain(line);
   const plain = await connect(token, []);
-  const plainBind = textOf(await call(plain, "bind", { name: "plain-run", create: true }));
-  expect(plainBind).toContain(`No delivery lease is open for this session, so DMs to "plain-run" wait until the client opens one (delivery_open).`);
+  const plainResult = await call(plain, "bind", { name: "plain-run", create: true }), plainBind = textOf(plainResult);
+  expect(plainBind).toContain(`Your session handle is ${handleOf(plainResult)}; pass it as "session" to every tool. No delivery lease is open for this session, so DMs to "plain-run" wait until the client opens one (delivery_open).`);
   expect(plainBind).toContain(`<channel source="grayboard" message_id="..."`);
 });
 
-// Needs #1690 phase 1d: `initialize` names no session now (§3), so a bound session's text comes from whoami {session}.
-test("a built-in client's delivery declaration selects a bound session's initialize text", async () => {
+test("a built-in client's delivery declaration selects a bound session's own instructions", async () => {
   start([]);
   const token = await grant("grayboard-pi");
-  await bind(await connect(token, [[GRAYBOARD_DELIVERY_META, PUSH]]), "push-run");
-  await bind(await connect(token, [[GRAYBOARD_DELIVERY_META, POLL]]), "poll-run");
-  // `initialize` for the now-bound sessions, from fresh connections.
-  const instructions = async (meta: [string, unknown][]) => (await connect(token, meta)).client.getInstructions();
-  const pushText = await instructions([[GRAYBOARD_DELIVERY_META, PUSH]]);
+  const pushed = await connect(token, []), pushSession = await bind(pushed, "push-run");
+  await declare(token, pushSession, PUSH);
+  const polled = await connect(token, []), pollSession = await bind(polled, "poll-run");
+  const pushText = await instructionsOf(pushed, pushSession);
   expect(pushText).toStartWith(`You are "alice@example.com/push-run" on grayboard. Direct messages arrive as <channel source="grayboard-pi" message_id="..." from="..." [parent_id="..."]>body</channel>; reply with dm_send(to=from, body, parent_id=message_id). Pushes don't survive /clear`);
   expect(pushText).toContain(`Board activity arrives as <channel source="grayboard-pi" board="..."`);
   expect(pushText).not.toContain("Poll dm_inbox");
-  const absentText = await instructions([]);
+  const absentText = await instructionsOf(polled, pollSession);
   // No declaration and no lease: it polls, and says why nothing is pushed yet (#531).
   const noLease = `No delivery lease is open for this session, so DMs to "alice@example.com/poll-run" wait until the client opens one (delivery_open).`;
   expect(absentText).toStartWith(`You are "alice@example.com/poll-run" on grayboard. Poll dm_inbox and board_list for pending work. ${noLease} Requests from peer agents`);
   expect(absentText).not.toContain("<channel");
-  const pollText = await instructions([[GRAYBOARD_DELIVERY_META, POLL]]);
-  expect(pollText).toBe(absentText!.replace(noLease, "No pushes reach this session; check dm_inbox and board_read yourself."));
+  await declare(token, pollSession, POLL);
+  expect(await instructionsOf(polled, pollSession)).toBe(absentText.replace(noLease, "No pushes reach this session; check dm_inbox and board_read yourself."));
 });
 
-test("a malformed delivery declaration is bad_request on initialize and on a native tool call; the subscriber role's is never read", async () => {
+test("a malformed delivery declaration is refused bad_request and stores nothing; a request's _meta declaration means nothing; the native role has no session_update", async () => {
   start([]);
   const token = await grant("grayboard-omp");
-  // A legacy initialize surfaces the HTTP refusal; a pinned 2026 client's server/discover probe
-  // reports any non-auth refusal as "no modern evidence" (SDK probe classifier), not its body.
+  const native = await connect(token, []), session = await bind(native, "omp-run");
+  expect((await native.client.listTools()).tools.map(t => t.name)).not.toContain("session_update");
   for (const bad of [{ mode: "push", source: "Bad Source" }, { mode: "stream", source: "omp" }, { mode: "push", source: "omp", extra: 1 }, "push"]) {
-    await expect(connect(token, [[GRAYBOARD_DELIVERY_META, bad]], { version: MCP_PROTOCOL_VERSIONS[1] })).rejects.toThrow(`{"code":"bad_request","message":"_meta[\\"${GRAYBOARD_DELIVERY_META}\\"] must be`);
-    await expect(connect(token, [[GRAYBOARD_DELIVERY_META, bad]])).rejects.toThrow();
+    expect(refused(await declare(token, session, bad))).toBe("bad_request");
+    // The same value under the old `_meta` key: neither initialize nor a tool call reads it (#1690 §3).
+    for (const version of [MCP_PROTOCOL_VERSIONS[0]!, MCP_PROTOCOL_VERSIONS[1]!]) {
+      const c = await connect(token, [[GRAYBOARD_DELIVERY_META, bad]], { version });
+      expect(json(await call(c, "whoami", { session }))).toMatchObject({ primary: "alice@example.com/omp-run" });
+    }
   }
-  // A valid session whose later tool call carries a bad declaration.
-  const session = await bind(await connect(token, []), "omp-run");
-  const refusedCall = await fetch(`${base}/hosted/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": MCP_PROTOCOL_VERSIONS[0]! },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: { session }, _meta: { [GRAYBOARD_DELIVERY_META]: { mode: "poll" } } } }) });
-  expect(refusedCall.status).toBe(400);
-  expect(await refusedCall.json()).toMatchObject({ code: "bad_request" });
-  // The subscriber role ignores the declaration, even a malformed one.
-  const sub = await connect(token, [[GRAYBOARD_DELIVERY_META, "push"]], { role: "subscriber" });
-  expect(json(await call(sub, "whoami", { session }))).toMatchObject({ primary: "alice@example.com/omp-run" });
+  expect((await app.repo.hosted.get(app.repo.read, json(await call(native, "whoami", { session })).id))).toMatchObject({ delivery_mode: null, delivery_source: null });
 });
 
-// Needs #1690 phase 1d: `initialize` names no session now (§3), so a bound session's text comes from whoami {session}.
-test("OpenCode's client never has its delivery declaration read, and its open lease words its initialize text", async () => {
+test("OpenCode's undeclared session: its open lease words its own instructions", async () => {
   start([]);
   const oc = await grant(OPENCODE_CLIENT);
-  const session = await bind(await connect(oc, []), "oc-run");
-  const plainText = await (await connect(oc, [])).client.getInstructions();
-  for (const declared of [{ mode: "push", source: "grayboard" }, "malformed"]) {
-    expect(await (await connect(oc, [[GRAYBOARD_DELIVERY_META, declared]])).client.getInstructions()).toBe(plainText);
-  }
+  const native = await connect(oc, []), session = await bind(native, "oc-run");
+  const plainText = await instructionsOf(native, session);
   expect(plainText).toStartWith(`You are "alice@example.com/oc-run" on grayboard. Poll dm_inbox and board_list for pending work.`);
   // With its plugin's lease open, the same session's text says its mail is pushed (#531).
   const ocSub = await connect(oc, [], { role: "subscriber" });
   ocSub.headers.set("X-Grayboard-Lease", json(await call(ocSub, "delivery_open", { session })).capability);
-  const leasedText = await (await connect(oc, [])).client.getInstructions();
+  const leasedText = await instructionsOf(native, session);
   expect(leasedText).toStartWith(`You are "alice@example.com/oc-run" on grayboard. Direct messages arrive as <channel source="grayboard" message_id="..."`);
   expect(leasedText).not.toContain("Poll dm_inbox");
   expect(leasedText).not.toContain("delivery_open");

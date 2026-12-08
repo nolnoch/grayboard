@@ -5,13 +5,13 @@ import { SESSION_ID } from "../core/session_id.ts";
 import { ApplicationError, type ApplicationSession } from "./application.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import type { Delivery } from "./delivery.ts";
-import type { HostedSessions, SessionContext, Verdict } from "./hosted.ts";
+import { DELIVERY, type HostedSessions, type SessionContext, type Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
 import type { Resources } from "./resources.ts";
 import { EventsRefusal, parseBoardResourceUri, parseSource, type Source } from "./events.ts";
 import { CLAIMS_URI, INBOX_ADDRESS_PREFIX, PEERS_URI } from "../shared/source_uri.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
-import { isValidIdentityName } from "../shared/addressing.ts";
+import { HUMAN_NAME, isValidIdentityName, normalizeIdentityName } from "../shared/addressing.ts";
 import { BIND_NAME_RULE, BIND_PARAM_TEXT } from "../core/bindings.ts";
 
 // bind and unbind inputs for both hosted roles, the native agent's and the subscriber's (#454): BIND_TOOL's and
@@ -28,6 +28,10 @@ export const HOSTED_UNBIND_INPUT = z.strictObject({ name: z.string().max(160).de
 const EMPTY_INPUT = z.strictObject({});
 const REGISTER_INPUT = z.strictObject({ child: z.string().min(1).max(1024), via: z.array(z.string().min(1).max(1024)).max(16).optional() });
 const END_INPUT = z.strictObject({ child: z.string().regex(SESSION_ID).optional() });
+// `suggested`: a name the session's checkout suggests (#443), offered first among the candidates while free.
+const WHOAMI_INPUT = z.strictObject({ suggested: z.string().max(160).optional() });
+// session_update (#1690 §3): the facts a harness reports. An omitted field keeps the stored value.
+const UPDATE_INPUT = z.strictObject({ model: z.string().max(200).optional(), effort: z.string().max(200).optional(), launcher: z.boolean().optional(), delivery: DELIVERY.optional() });
 const OPEN_INPUT = z.strictObject({ context: z.boolean().optional() });
 const RECEIPT_INPUT = z.strictObject({ ids: z.array(z.string().min(1).max(128)).max(100).refine(ids => new Set(ids).size === ids.length, "IDs must be distinct") });
 
@@ -201,12 +205,19 @@ export function registerHostedResources(server: McpServer, context: {
       return refused(error);
     }
   };
-  server.registerTool("whoami", { description: "Current session binding and ownership.", inputSchema: EMPTY_INPUT }, (_, ctx) => run(ctx, () => hosted.whoami(context.current().principal, context.current().sessionContext)));
+  server.registerTool("whoami", { description: "Current session binding and ownership.", inputSchema: WHOAMI_INPUT }, (args, ctx) => run(ctx, () => {
+    const suggested = args.suggested === undefined ? undefined : normalizeIdentityName(args.suggested);
+    return hosted.whoami(context.current().principal, context.current().sessionContext, undefined, suggested?.ok && suggested.name !== HUMAN_NAME ? suggested.name : undefined);
+  }));
+  server.registerTool("session_update", {
+    description: "Report this session's model and effort, and its root's launcher flag and delivery. Latest wins; an omitted field is kept.",
+    inputSchema: UPDATE_INPUT,
+  }, (args, ctx) => run(ctx, () => hosted.update(context.current().principal, context.current().sessionContext, args)));
   server.registerTool("bind", {
     description: "Add a name to this root's holds; never enrolls it for host admission.",
     inputSchema: HOSTED_BIND_INPUT,
   }, async (args, ctx) => {
-    try { context.current(ctx); await authorize(ctx.mcpReq.signal); const c = context.current(); return await hosted.bind(c.principal, c.sessionContext, args, undefined, undefined, c.verdict); }
+    try { context.current(ctx); await authorize(ctx.mcpReq.signal); const c = context.current(); return await hosted.bind(c.principal, c.sessionContext, args, undefined, c.verdict); }
     catch (error) { return refused(error); }
   });
   server.registerTool("unbind", {

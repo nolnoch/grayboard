@@ -1,7 +1,6 @@
 // #284 S9: team membership is checked for the life of a hold, not only at
 // bind. A user who leaves a team, or is removed, stops acting as its aliases:
-// a holder keeps its ID, a tools-only connection writing as one ends, and
-// revalidate() is the backstop for a membership changed behind the server.
+// a holder keeps its ID, and revalidate() is the backstop for a membership changed behind the server.
 // A team alias is held by application sessions: a hosted session holds one
 // person-scope name (#451). There is no WSS transport to tell a holder (#282):
 // a revocation is the database's (hold released, binding event, audit) and
@@ -45,12 +44,10 @@ const REASON = `${B} isn't a member of team eng`;
 let claimKey = 0;
 const actAs = (token: string, identity: string) => srv.api(token, "POST", "/api/claims/call", { as: identity, tool: "claim_take", args: { key: `ticket:ENG-${++claimKey}` } });
 
-// hosted twin: #451 (team aliases on a session, alias_lost, a tools-only writer)
-test("a removed member's sessions lose the team's aliases: a holder keeps its ID, a tools-only writer ends, a closed session's hold is dropped", async () => {
+// hosted twin: #451 (team aliases on a session, alias_lost)
+test("a removed member's sessions lose the team's aliases: a holder keeps its ID, a closed session's hold is dropped", async () => {
   const build = srv.appSession(bob, "eng/build");
   expect((await build.connect()).bind?.alias).toBe("eng/build");
-  const writer = srv.appSession(bob, "eng/build", { push: false });
-  await writer.connect();
   const deploy = srv.appSession(bob, "eng/deploy");
   await deploy.connect();
   // A closed session no longer enters a grace and ends (#282): its hold stays until revoked.
@@ -72,17 +69,11 @@ test("a removed member's sessions lose the team's aliases: a holder keeps its ID
   expect(await rows(`SELECT ended_at FROM ids WHERE id = ?`, build.id)).toEqual([{ ended_at: null }]);
   await expect(build.bind("eng/build")).rejects.toMatchObject({ code: "not_found" });
 
-  // The tools-only writer had nothing else to be: its ID ends. No transport
-  // closes it with a `forbidden` frame any more.
-  expect(await rows(`SELECT ended_at IS NOT NULL AS ended FROM ids WHERE id = ?`, writer.id)).toEqual([{ ended: 1 }]);
-  await expect(srv.appSession(bob, "eng/build", { push: false }).connect()).rejects.toMatchObject({ code: "not_found" });
-
   const audited = await revoked();
-  expect(audited).toHaveLength(3);
+  expect(audited).toHaveLength(2);
   expect(audited).toEqual(expect.arrayContaining([
     // The actor is the admin who removed B; the principal is B.
     { actor: "alice@example.com", target: "eng/build", detail: { session: build.id, principal: B, reason: REASON } },
-    { actor: "alice@example.com", target: "eng/build", detail: { session: writer.id, principal: B, writes_as: true, reason: REASON } },
     { actor: "alice@example.com", target: "eng/deploy", detail: { session: deploy.id, principal: B, reason: REASON } },
   ]));
   // A member can take the freed alias.
@@ -209,34 +200,27 @@ test("an alias_held refusal shows the holder's place to its own principal, not t
 });
 
 // #284 S8 (decided): an alias in use is exclusive across principals. While
-// bob's session holds eng/build, alice can't write as it (tools-only
-// writes_as, HTTP's identity) or bind it; while alice's tools-only session writes as
-// eng/deploy, bob can't bind it. A principal's own sessions share freely.
-// hosted twin: #451 (team aliases on a session, tools-only writes_as, end)
-test("a team alias in use by one member's session refuses another member's writes_as, HTTP identity and bind", async () => {
+// bob's session holds eng/build, alice can't act as it (HTTP's identity) or
+// bind it; while alice's session holds eng/deploy, bob can't bind it. A
+// principal's own HTTP identity stays allowed (#182).
+// hosted twin: #451 (team aliases on a session, end)
+test("a team alias in use by one member's session refuses another member's HTTP identity and bind", async () => {
   const build = srv.appSession(bob, "eng/build");
   expect((await build.connect()).bind?.alias).toBe("eng/build");
-  // bob's own tools-only sidecar and HTTP identity stay allowed (#182).
-  const own = srv.appSession(bob, "eng/build", { push: false });
-  await own.connect();
   expect((await actAs(bob, "eng/build")).status).toBe(200);
 
-  const writer = srv.appSession(alice, "eng/build", { push: false });
-  await expect(writer.connect()).rejects.toMatchObject({ code: "alias_held", message: expect.stringContaining(`another user's session ${build.id}`) });
+  await expect(srv.appSession(alice, "eng/build").connect()).rejects.toMatchObject({ code: "alias_held", message: `"eng/build" is in use by the session ${build.id}; bind another name` });
   expect(await actAs(alice, "eng/build")).toEqual({ status: 409, body: { code: "alias_held", message: expect.stringContaining(build.id) } });
 
-  const sidecar = srv.appSession(alice, "eng/deploy", { push: false });
-  await sidecar.connect();
-  await expect(srv.appSession(bob, "eng/deploy").connect()).rejects.toMatchObject({ code: "alias_held", message: expect.stringContaining(`another user's session ${sidecar.id}`) });
-  expect(await holder("eng/deploy")).toEqual([]);
-  expect(await lastEvent("eng/deploy")).toMatchObject({ event: "refused", detail: `another user's session ${sidecar.id}` });
+  const deploy = srv.appSession(alice, "eng/deploy");
+  await deploy.connect();
+  await expect(srv.appSession(bob, "eng/deploy").connect()).rejects.toMatchObject({ code: "alias_held", message: `"eng/deploy" is in use by the session ${deploy.id}; bind another name` });
+  expect(await holder("eng/deploy")).toEqual([deploy.id]);
+  expect(await lastEvent("eng/deploy")).toMatchObject({ event: "refused", detail: `the session ${deploy.id}` });
 
-  // Once bob's sessions using it stop, the alias is free to alice. A close
-  // leaves a hold alone (#282), so the holder unbinds; the tools-only writer's
-  // ID ends, as the hosted store's end does it.
+  // Once bob's session stops holding it, the alias is free to alice. A close
+  // leaves a hold alone (#282), so the holder unbinds.
   await build.unbind("eng/build");
-  expect((await actAs(alice, "eng/build")).status).toBe(409);
-  await exec(srv, `UPDATE ids SET ended_at = ? WHERE id = ?`, Date.now(), own.id);
   expect((await actAs(alice, "eng/build")).status).toBe(200);
 });
 

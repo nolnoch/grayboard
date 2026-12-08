@@ -3,10 +3,11 @@ import type { MessageRow } from "./store/messages.ts";
 export type { HostedPatch, HostedStore } from "./store/hosted.ts";
 export type HostedSession = {
   session_id: string; ownership_id: number; user_id: number; client_id: string; grant_id: string;
-  source_session_id: string; writes_as: string | null; bind_gen: number; root_session_id: string | null;
+  source_session_id: string; bind_gen: number; root_session_id: string | null;
   place: string | null; lease_deadline: number | null; created_at: number; last_seen_at: number;
-  // The name the root's first request suggested (#443), fixed for its life; a child's is null.
-  suggested: string | null;
+  // A root's declared delivery (#1690 §3, session_update): push or poll, and the channel source its text names. Text
+  // only: it words the bind, unbind and bound instructions and grants nothing. Null until declared; a child's is null.
+  delivery_mode: "push" | "poll" | null; delivery_source: string | null;
   // When the sweep parked this child for idleness (#566); null while active, and always null for a root.
   parked_at: number | null;
   // When its grant_id's grant expires (#1683 B), written with grant_id: the sweep ends a root past it (grant_expired).

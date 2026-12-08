@@ -13,7 +13,7 @@ export const grantExpiredDue = (row: HostedSession, now: number, cutoff: number)
 
 // The columns a row's `update` may change, each written only when the patch names it (#807 P3 C8 decision 2): a caller
 // writes what it means to change, so a write from a row read earlier can't undo another writer's column.
-export type HostedPatch = Partial<Pick<HostedSession, "grant_id" | "grant_expires_at" | "bind_gen" | "place" | "lease_deadline" | "last_seen_at">>;
+export type HostedPatch = Partial<Pick<HostedSession, "grant_id" | "grant_expires_at" | "bind_gen" | "place" | "lease_deadline" | "last_seen_at" | "delivery_mode" | "delivery_source">>;
 
 export interface HostedStore {
   // The store's reads all return promises, on the caller's handle (#807 P3 A7h1).
@@ -75,8 +75,7 @@ export interface HostedStore {
   // root's row keeps the old grant until its next attach while its calls run under the caller's live grant, so only an
   // idle one is gone.
   grantExpired(r: Read, now: number, cutoff: number): Promise<HostedSession[]>;
-  // `suggested`: the ownership's suggested name (#443), recorded in its `hosted.ownership_started` audit (#522).
-  start(tx: Tx, session: string, user: number, client: string, now: number, suggested?: string | null): Promise<number>;
+  start(tx: Tx, session: string, user: number, client: string, now: number): Promise<number>;
   // Session handles (#1690 §2), keyed by the SHA-256 of the secret (`hash`, hex). `mintHandle` records a new one, never
   // ended or presented; `handle` reads one with its session's row (absent once the session ended) in one indexed
   // query; `presentHandle` sets presented_at on a live one's first presentation, whether it did; `pruneHandles` deletes
@@ -112,12 +111,9 @@ export interface HostedStore {
   // heartbeat on this schema. A restart credits leases with the downtime (#423).
   aliveAt(r: Read): Promise<number | undefined>;
   heartbeat(tx: Tx, now: number): Promise<void>;
-  // The hosted facts on a session's `ids` row (#807 P1c-15a): a child's root (#523), an ended ID live again (#475 item 7a),
-  // a tools-only root's writes_as (A4) and its ownership's launcher flag (#473, #520). `declareLauncher`: whether it turned
-  // the flag on.
+  // The hosted facts on a session's `ids` row (#807 P1c-15a): a child's root (#523) and its ownership's launcher flag
+  // (#473, #520). `declareLauncher`: whether it turned the flag on.
   setRoot(tx: Tx, id: string, root: string | null): Promise<void>;
-  reopenId(tx: Tx, id: string): Promise<void>;
-  restateWritesAs(tx: Tx, id: string, writesAs: string): Promise<void>;
   declareLauncher(tx: Tx, id: string): Promise<boolean>;
   launcher(r: Read, id: string): Promise<boolean>;
   // Every session's holds, oldest first: the hosted sweep's and reconcile's.

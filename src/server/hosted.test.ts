@@ -10,12 +10,11 @@ import { join } from "node:path";
 import { ApplicationError, createApplication } from "./application.ts";
 import { openDatabase, USER_BY_ID_SQL } from "./db.ts";
 import { CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
-import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, OTHER_USER_NOTE, requestFacts, SESSION_HANDLE, withoutFacts } from "./hosted.ts";
+import { createHostedSessions, DELIVERY, hostedBoundInstruction, OTHER_USER_NOTE, requestFacts, SESSION_HANDLE } from "./hosted.ts";
 import { child, mint, resolved, UNBOUND, type Minted } from "../../tests/support/hosted_mint.ts";
 import { cleanFact } from "../core/boards.ts";
 import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
-import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
-import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META } from "../shared/session_meta.ts";
+import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT } from "./oauth-config.ts";
 import { aliasUser, boundInstructions, childCapacity, dropHold } from "../core/bindings.ts";
 import { COORDINATION_INSTRUCTIONS, DEFAULT_CHANNEL_SOURCE } from "../core/tools.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "./rate_limit.ts";
@@ -40,14 +39,12 @@ let authorized: boolean;
 let blobDir: string;
 // A resolved context with the facts a request's `_meta` reports, as the exchange routes them (mcp.ts route).
 const withFacts = (p: OAuthPrincipal, context: Minted, meta: Record<string, unknown>) => ({ ...context, ...requestFacts(p, meta) });
-// A minting bind's context carrying those facts, which the session it opens records.
-const declaring = (p: OAuthPrincipal, meta: Record<string, unknown>) => ({ ...UNBOUND, ...requestFacts(p, meta) });
 beforeEach(async () => {
   blobDir = mkdtempSync(join(tmpdir(), "gb-hosted-"));
   database = openDatabase(scratchDbPath(), { blobDir , sessionEnd: sessionEndPort("team") });
   application = createApplication(database.repo);
   const user = await seed(database.repo, tx => database.repo.users.upsertByEmail(tx, "you@example.com", null));
-  principal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  principal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
   await liveGrants(database.repo, user.id, ["G1", "G2"]);
   now = Date.now(); authorized = true;
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
@@ -465,7 +462,7 @@ test("#807 P3 B1a: binding reads inside hosted bodies run on that body's Tx, out
 // #807 P1c-15b-2: the rest of application.ts leaves `db`. A refusal's deferred row is written on the `Tx` of the body
 // that flushes it; bind's place, unbind, a request's facts and a receipt's board check run on their body's `Tx`.
 test("#807 P1c-15b-2: refusal rows, place, unbind, facts and board checks run on a body's Tx", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
   const checks: { inTxn: boolean; handle: "pool" | "tx" }[] = [];
   const original = database.repo.coreOn.bind(database.repo);
   const spy = spyOn(database.repo, "coreOn").mockImplementation(((h: Parameters<typeof original>[0]) => {
@@ -499,7 +496,7 @@ test("#807 P1c-15b-2: refusal rows, place, unbind, facts and board checks run on
     expect(refused()).toEqual([{ name: "you@example.com/p15b2" }]);
     // The refused bind's row is written by flushQueued's own body, on its Tx.
     expect(logs.slice(before)).toEqual([{ inTxn: true, handle: "tx" }]);
-    await hosted.whoami(generic, withFacts(generic, other, { [GRAYBOARD_MODEL_META]: "claude-opus-5-5" }));
+    await hosted.update(generic, other, { model: "claude-opus-5-5" });
     expect(database.db.prepare("SELECT model FROM ids WHERE id = ?").get(other.id)).toEqual({ model: "claude-opus-5-5" });
     await hosted.run(generic, holder, "board_create", (session, tx) => application.call(tx, session, "board_create", { name: "p15b2", purpose: "tests" }));
     await hosted.run(generic, holder, "board_subscribe", (session, tx) => application.call(tx, session, "board_subscribe", { board: "p15b2", mode: "push" }));
@@ -677,7 +674,7 @@ test("queued readers and writers retain one gate through retirement", async () =
   expect(hosted.gateCount).toBe(0);
 });
 
-test("the authenticated client selects the source key and harness", async () => {
+test("the authenticated client selects the harness", async () => {
   const oauth = createOAuthServer(database.repo, { store: { kind: "sqlite" as const, path: scratchDbPath() }, blobDir, httpPort: 0, googleClientId: "dev", googleClientSecret: "", orgDomain: "example.com", publicUrl: "https://grayboard.example.com", messageRetentionDays: 90, auditRetentionDays: 90, devAuth: false, admins: [], helloLimit: DEFAULT_HELLO_LIMIT, authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES, oauthClients: [
     { clientId: "broker", name: "Broker", redirectUris: ["http://127.0.0.1/callback"], scopes: ["grayboard:tools", "grayboard:delivery"], tokenEndpointAuthMethod: "none", sessionSource: true },
     { clientId: "plain", name: "Plain", redirectUris: ["http://127.0.0.1/callback"], scopes: ["grayboard:tools", "grayboard:delivery"], tokenEndpointAuthMethod: "none" },
@@ -690,8 +687,7 @@ test("the authenticated client selects the source key and harness", async () => 
       return p;
     };
     const [broker, opencode, plain, cimd, ...builtins] = await Promise.all(["broker", OPENCODE_CLIENT, "plain", "https://client.example/client.json", ...BUILTIN_CLIENT_IDS].map(authenticate));
-    expect([broker!.sourceKey, opencode!.sourceKey, plain!.sourceKey, cimd!.sourceKey]).toEqual([GRAYBOARD_SESSION_META, OPENCODE_SESSION_META, null, null]);
-    expect(builtins.map(p => [p.clientId, p.sourceKey])).toEqual(BUILTIN_CLIENT_IDS.map(id => [id, GRAYBOARD_SESSION_META]));
+    expect([broker, opencode, plain, cimd].map(p => p!.clientId)).toEqual(["broker", OPENCODE_CLIENT, "plain", "https://client.example/client.json"]);
     // Each session carries its client's harness label (#429), its children too; a built-in's is its label, not its client ID.
     const brokerRoot = await mint(hosted, broker!, "broker-run");
     const brokerChild = await child(hosted, broker!, brokerRoot, "broker-child");
@@ -705,30 +701,21 @@ test("the authenticated client selects the source key and harness", async () => 
   } finally { oauth.close(); }
 });
 
-test("only a generic-key client's delivery declaration is read, and strictly", () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const declare = (value: unknown) => deliveryDeclaration(generic, { [GRAYBOARD_SESSION_META]: "root", [GRAYBOARD_DELIVERY_META]: value });
-  expect(declare({ mode: "push", source: "grayboard" })).toEqual({ mode: "push", source: "grayboard" });
-  expect(declare({ mode: "poll", source: "0" + "a:._-".repeat(12) + "abc" })).toEqual({ mode: "poll", source: "0" + "a:._-".repeat(12) + "abc" });
-  expect(deliveryDeclaration(generic, { [GRAYBOARD_SESSION_META]: "root" })).toBeUndefined();
-  expect(deliveryDeclaration(generic, undefined)).toBeUndefined();
+test("a declared delivery is parsed strictly (#429, #1690 §3)", () => {
+  for (const value of [{ mode: "push", source: "grayboard" }, { mode: "poll", source: "0" + "a:._-".repeat(12) + "abc" }] as const) expect(DELIVERY.parse(value)).toEqual(value);
   for (const value of [null, "push", [], {}, { mode: "push" }, { source: "grayboard" }, { mode: "stream", source: "grayboard" }, { mode: "PUSH", source: "grayboard" },
     { mode: "push", source: "" }, { mode: "push", source: "Grayboard" }, { mode: "push", source: "-grayboard" }, { mode: "push", source: "a".repeat(65) }, { mode: "push", source: "gray board" },
     { mode: "push", source: 'x"y' }, { mode: "push", source: 7 }, { mode: "push", source: "grayboard", extra: true }]) {
-    let refusal: unknown;
-    try { declare(value); } catch (error) { refusal = error; }
-    expect(refusal, JSON.stringify(value)).toMatchObject({ code: "bad_request" });
+    expect(DELIVERY.safeParse(value).success, JSON.stringify(value)).toBe(false);
   }
-  // OpenCode's and an unmapped client's declarations are never read, even malformed ones.
-  for (const p of [principal, { ...principal, clientId: "plain", sourceKey: null }]) expect(deliveryDeclaration(p, { [GRAYBOARD_DELIVERY_META]: "malformed" })).toBeUndefined();
 });
 
 test("a bind result follows the declared delivery: push has no lease note, poll has no channel lines and says to check, absent points at delivery_open", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
   // Every session is told what other_user and ungranted mean (security audit F-10): a poll session's reads carry them too (#825).
   const general = (_source: string | null) => () => [OTHER_USER_NOTE];
-  // A minting bind's text names its handle first (#1690 §2).
-  const expected = (name: string, handle: string, source: string | null, notes: string[]) => [`Bound to "${name}"; the instructions' note that this session has no bus name no longer applies.`, `Your session handle is ${handle}; pass it as "session" to every tool.`, ...notes, ...boundInstructions(name, source, true, general(source), [])].join(" ");
+  // A minting bind's text names its handle first (#1690 §2); a rebind's has none.
+  const expected = (name: string, handle: string | undefined, source: string | null, notes: string[]) => [`Bound to "${name}"; the instructions' note that this session has no bus name no longer applies.`, ...(handle ? [`Your session handle is ${handle}; pass it as "session" to every tool.`] : []), ...notes, ...boundInstructions(name, source, true, general(source), [])].join(" ");
   const cases = [
     ["push-run", { mode: "push", source: "grayboard-pi" }, "grayboard-pi", []],
     ["poll-run", { mode: "poll", source: "grayboard-pi" }, null, ["No pushes reach this session; check dm_inbox and board_read yourself."]],
@@ -736,11 +723,18 @@ test("a bind result follows the declared delivery: push has no lease note, poll 
   ] as const;
   const texts: Record<string, string> = {}, sessions: Record<string, Minted> = {};
   for (const [name, declared, source, notes] of cases) {
-    const result = await hosted.bind(generic, UNBOUND, { name, create: true }, declared);
-    const handle = result.structuredContent.session!;
-    sessions[name] = await resolved(hosted, generic, handle);
+    const minted = await hosted.bind(generic, UNBOUND, { name, create: true });
+    const handle = minted.structuredContent.session!;
+    const ctx = sessions[name] = await resolved(hosted, generic, handle);
+    // A delivery is declared after the minting bind (session_update), so a declared root's first hold is bound again.
+    let result = minted;
+    if (declared) {
+      await hosted.update(generic, ctx, { delivery: declared });
+      await hosted.unbind(generic, ctx, { name });
+      result = await hosted.bind(generic, ctx, { name });
+    }
     texts[name] = result.content[0]!.text;
-    expect(texts[name]).toBe(expected(name, handle, source, [...notes]));
+    expect(texts[name]).toBe(expected(name, declared ? undefined : handle, source, [...notes]));
     expect(result.structuredContent.instructions).toEqual(boundInstructions(name, source, true, general(source), []));
   }
   expect(texts["push-run"]).toContain(`<channel source="grayboard-pi" message_id="..."`);
@@ -750,10 +744,10 @@ test("a bind result follows the declared delivery: push has no lease note, poll 
   for (const name of ["push-run", "absent-run", "poll-run"]) expect(texts[name]).toContain(OTHER_USER_NOTE);
   for (const line of COORDINATION_INSTRUCTIONS) expect(texts["poll-run"]).toContain(line);
   // Unbind's result under a remaining name carries the same general lines, the other_user line included.
-  for (const [name, declared, source] of cases) {
+  for (const [name] of cases) {
     const ctx = sessions[name]!;
-    await hosted.bind(generic, ctx, { name: `${name}-2`, create: true }, declared);
-    const released = await hosted.unbind(generic, ctx, { name }, declared);
+    await hosted.bind(generic, ctx, { name: `${name}-2`, create: true });
+    const released = await hosted.unbind(generic, ctx, { name });
     const text = (released.structuredContent as { instructions: string[] }).instructions.join(" ");
     expect(text).toContain(OTHER_USER_NOTE);
   }
@@ -871,7 +865,7 @@ test("a child's delegate request and refusal are audited naming the child; the r
     ["you@example.com", "you@example.com/fe", "be", undefined],
   ]);
   // be declares itself a launcher and goes live: the child's request lands, audited naming it.
-  await hosted.whoami(principal, withFacts(principal, peer, { [GRAYBOARD_LAUNCHER_META]: true }));
+  await hosted.update(principal, peer, { launcher: true });
   await delivery.open(principal, peer);
   const sent = await hosted.run(principal, sub, "delegate", (s, tx) => application.delegate(tx, s, { ...ask, task: "now a launcher" }));
   const requested = database.db.query("SELECT actor, target, detail FROM access_log WHERE action = 'delegation.requested'").all() as { actor: string; target: string; detail: string }[];
@@ -898,7 +892,7 @@ test("registration rejects invalid ownership graphs without moving an existing c
   await expect(hosted.resolve(outsider, root.session)).rejects.toHaveProperty("code", "session_unknown");
   await mint(hosted, outsider, "fe");
   expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/fe");
-  const wrongClient = { ...principal, clientId: "https://other.example/client.json", sourceKey: null };
+  const wrongClient = { ...principal, clientId: "https://other.example/client.json" };
   await expect(hosted.resolve(wrongClient, root.session)).rejects.toHaveProperty("code", "session_unknown");
 });
 
@@ -959,7 +953,8 @@ test("pending holds the reader gate while rebind waits; stale receipt cannot mov
     binding = hosted.bind(principal, root, { name: "be", create: true }).then(value => { finished = true; return value; });
     await Promise.resolve(); await Promise.resolve();
     expect(finished).toBe(false);
-    expect([...(await application.holdsByOwner(database.repo.read)).values()].flat().map(a => a.slice(a.lastIndexOf("/") + 1))).toEqual(["fe"]);
+    // The sender holds its own name now that no session is tools-only (#1690 §3); the root's are fe's alone.
+    expect((await application.holdsByOwner(database.repo.read)).get(root.id)).toEqual(["you@example.com/fe"]);
   });
   await binding;
   expect(issued).toHaveLength(1);
@@ -1034,7 +1029,7 @@ test("an aborted minting bind's queued body is skipped and creates no row (#1535
   const holder = q.run(() => new Promise<void>(r => { release = r; }));
   const rows = hostedRowCount(database.db);
   const ac = new AbortController();
-  const call = hosted.bind(principal, UNBOUND, { name: "fresh", create: true }, undefined, ac.signal);
+  const call = hosted.bind(principal, UNBOUND, { name: "fresh", create: true }, ac.signal);
   const failed = call.catch(e => e);
   await until(() => q.waitingAt("owning") === 1, 5000, "the minting body to queue behind the holder");
   ac.abort();
@@ -1057,8 +1052,8 @@ for (const op of ["bind", "unbind"] as const) test(`an aborted ${op}'s queued bo
   const ac = new AbortController();
   let release!: () => void, holder!: Promise<void>;
   const start = () => op === "bind"
-    ? hosted.bind(principal, root, { name: "skipme", create: true }, undefined, ac.signal)
-    : hosted.unbind(principal, root, { name: "fe" }, undefined, ac.signal);
+    ? hosted.bind(principal, root, { name: "skipme", create: true }, ac.signal)
+    : hosted.unbind(principal, root, { name: "fe" }, ac.signal);
   const call = paused("hosted:owning:before-txn", start, async () => {
     holder = q.run(() => new Promise<void>(r => { release = r; }));
     void until(() => q.waitingAt("owning") === 1, 5000, `the ${op} body to queue behind the holder`).then(() => ac.abort());
@@ -1351,120 +1346,105 @@ test("a root whose last hold is revoked or unbound has no lease, so the sweep le
   for (const c of [revoked, unbound]) expect(await rowOf(c)).toBeDefined();
 });
 
-test("a request's model and effort are the session's latest: registered at its bind, updated on a change, never cleared by absence, audited (#364)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const root = await mint(hosted, generic, "facts", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: "claude-opus-5-5", [GRAYBOARD_EFFORT_META]: "high" }));
+test("session_update's model and effort are the session's latest: updated on a change, never cleared by absence, audited (#364, #1690 §3)", async () => {
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  const root = await mint(hosted, generic, "facts");
   const facts = (id = root.id) => database.db.prepare("SELECT model, effort FROM ids WHERE id = ?").get(id);
   const changes = () => database.db.query<{ detail: string }, []>("SELECT detail FROM access_log WHERE action = 'id.facts_changed'").all().map(r => JSON.parse(r.detail));
+  expect(facts()).toEqual({ model: null, effort: null });
+  expect(await hosted.update(generic, root, { model: "claude-opus-5-5", effort: "high" })).toEqual({ ok: true });
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: "high" });
   // No facts, or one of them: the other keeps its value.
-  await hosted.whoami(generic, root);
-  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_MODEL_META]: "claude-sonnet-5-5" }));
+  await hosted.update(generic, root, {});
+  await hosted.update(generic, root, { model: "claude-sonnet-5-5" });
   expect(facts()).toEqual({ model: "claude-sonnet-5-5", effort: "high" });
   // An unchanged value writes nothing to audit; a change records before and after.
-  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_MODEL_META]: "claude-sonnet-5-5" }));
+  await hosted.update(generic, root, { model: "claude-sonnet-5-5" });
   expect(changes()).toMatchObject([
-    { before: { model: "claude-opus-5-5", effort: "high" }, after: { model: "claude-sonnet-5-5", effort: "high" }, why: "request" },
+    { before: { model: null, effort: null }, after: { model: "claude-opus-5-5", effort: "high" }, why: "update" },
+    { before: { model: "claude-opus-5-5", effort: "high" }, after: { model: "claude-sonnet-5-5", effort: "high" }, why: "update" },
   ]);
+  // A child reports its own (#1690 §3: model and effort aren't root-only).
+  const sub = await child(hosted, generic, root, "facts-child");
+  await hosted.update(generic, sub, { model: "claude-haiku-5" });
+  expect(facts(sub.id)).toEqual({ model: "claude-haiku-5", effort: null });
+  expect(facts()).toEqual({ model: "claude-sonnet-5-5", effort: "high" });
   // A new session reports its own: an ID never recurs (#1690 §2), so the last one's facts are never its.
   await hosted.end(generic, root);
   const next = await mint(hosted, generic, "facts");
   expect(facts(next.id)).toEqual({ model: null, effort: null });
-  expect(changes()).toHaveLength(1);
+  expect(changes()).toHaveLength(3);
+  // session_update names its session: without one it is refused unbound.
+  await expect(hosted.update(generic, UNBOUND, { model: "m" })).rejects.toHaveProperty("code", "unbound");
 });
 
-test("an empty model or effort clears the stored one, audited once; an absent key keeps it; a bind with one stores none (#558)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  // A minting bind's empty effort registers none, with no change row.
-  const root = await mint(hosted, generic, "facts-clear", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: "claude-opus-5-5", [GRAYBOARD_EFFORT_META]: "" }));
+test("an empty model or effort clears the stored one, audited once; an absent key keeps it (#558)", async () => {
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  const root = await mint(hosted, generic, "facts-clear");
   const facts = (id = root.id) => database.db.prepare("SELECT model, effort FROM ids WHERE id = ?").get(id);
   const audit = (action: string) => database.db.query<{ detail: string }, [string, string]>("SELECT detail FROM access_log WHERE action = ? AND target = ?").all(action, root.id).map(r => JSON.parse(r.detail));
+  // The minting bind registers no facts.
+  expect(audit("id.registered")).toEqual([{ harness: expect.any(String) }]);
+  // An empty effort beside a model stores none for it.
+  await hosted.update(generic, root, { model: "claude-opus-5-5", effort: "" });
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: null });
-  expect(audit("id.registered")).toEqual([{ harness: expect.any(String), model: "claude-opus-5-5" }]);
-  expect(audit("id.facts_changed")).toEqual([]);
-  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_EFFORT_META]: "high" }));
+  await hosted.update(generic, root, { effort: "high" });
   // Absent keeps it; empty clears it, once.
-  await hosted.whoami(generic, root);
+  await hosted.update(generic, root, {});
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: "high" });
-  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_EFFORT_META]: "" }));
+  await hosted.update(generic, root, { effort: "" });
   expect(facts()).toEqual({ model: "claude-opus-5-5", effort: null });
-  await hosted.whoami(generic, withFacts(generic, root, { [GRAYBOARD_EFFORT_META]: "" }));
+  await hosted.update(generic, root, { effort: "" });
   expect(audit("id.facts_changed")).toEqual([
-    { before: { model: "claude-opus-5-5", effort: null }, after: { model: "claude-opus-5-5", effort: "high" }, why: "request" },
-    { before: { model: "claude-opus-5-5", effort: "high" }, after: { model: "claude-opus-5-5", effort: null }, why: "request" },
+    { before: { model: null, effort: null }, after: { model: "claude-opus-5-5", effort: null }, why: "update" },
+    { before: { model: "claude-opus-5-5", effort: null }, after: { model: "claude-opus-5-5", effort: "high" }, why: "update" },
+    { before: { model: "claude-opus-5-5", effort: "high" }, after: { model: "claude-opus-5-5", effort: null }, why: "update" },
   ]);
-  // A new session's bind with an empty model stores none.
-  await hosted.end(generic, root);
-  const next = await mint(hosted, generic, "facts-clear", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: "", [GRAYBOARD_EFFORT_META]: "low" }));
-  expect(facts(next.id)).toEqual({ model: null, effort: "low" });
-  // A legacy replay never carries a clear.
-  expect(withoutFacts({ [GRAYBOARD_SESSION_META]: "r", [GRAYBOARD_EFFORT_META]: "" })).toEqual({ [GRAYBOARD_SESSION_META]: "r" });
 });
 
-test("a model or effort that isn't a string is refused, an empty one is a clear, and format characters and length are cut when stored (#364)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  expect(() => requestFacts(generic, { [GRAYBOARD_MODEL_META]: 5 })).toThrow(`_meta["${GRAYBOARD_MODEL_META}"] must be a string`);
-  // An empty one is a clear (#558), kept so the server can tell it from an absent key.
-  expect(requestFacts(generic, { [GRAYBOARD_MODEL_META]: "" })).toMatchObject({ facts: { model: "" } });
-  // Any client's facts are read, not only a generic key's.
-  expect(requestFacts(principal, { [GRAYBOARD_EFFORT_META]: "low" })).toMatchObject({ facts: { effort: "low" } });
-  const root = await mint(hosted, generic, "facts-bad", {}, declaring(generic, { [GRAYBOARD_MODEL_META]: `a\u202eb\u2066c\u200e\u200b\n${"x".repeat(200)}` }));
+test("a model's format characters and length are cut when stored (#364)", async () => {
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  const root = await mint(hosted, generic, "facts-bad");
+  await hosted.update(generic, root, { model: `a‮b⁦c‎​\n${"x".repeat(190)}` });
   const stored = (database.db.prepare("SELECT model FROM ids WHERE id = ?").get(root.id) as { model: string }).model;
   expect(stored).toMatch(/^abc x+$/);
   expect(stored.length).toBe(64);
 });
 
 test("cleanFact drops format characters before folding the line, and stores NFC, so match compares what a reader sees (#364)", () => {
-  expect(cleanFact("a \u202e b")).toBe("a b");
-  expect(cleanFact("x\u200fy\u061c\ufeff")).toBe("xy");
-  expect(cleanFact("e\u0301")).toBe("\u00e9");
-  expect(cleanFact("\u200b")).toBeNull();
+  expect(cleanFact("a ‮ b")).toBe("a b");
+  expect(cleanFact("x‏y؜﻿")).toBe("xy");
+  expect(cleanFact("é")).toBe("é");
+  expect(cleanFact("​")).toBeNull();
 });
 
-test("a root's suggested name is its bind's, offered first among its unbound candidates while free, refused when not a string, and no suggestion when not an identity name (#443)", async () => {
-  const suggesting = (suggested: unknown) => withFacts(principal, root, { [GRAYBOARD_SUGGESTED_META]: suggested });
+test("a subscriber whoami's suggested name is offered first among an unbound root's candidates while free, and only on that call (#443, #1690 §3)", async () => {
   const other = await mint(hosted, principal, "older");
   await hosted.unbind(principal, other, { name: "older" });
-  const root = await mint(hosted, principal, "fe", {}, declaring(principal, { [GRAYBOARD_SUGGESTED_META]: "Grayboard-GB-Aux" }));
-  expect(await database.repo.hosted.get(database.repo.read, root.id)).toMatchObject({ suggested: "grayboard-gb-aux" });
-  // After an unbind the instructions offer it; while another session holds it, it isn't offered.
-  const released = await hosted.unbind(principal, root, { name: "fe" });
-  expect(released.content[0]!.text).toContain("grayboard-gb-aux (this checkout's default: ");
-  const first = await hosted.whoami(principal, root);
+  const root = await mint(hosted, principal, "fe");
+  await hosted.unbind(principal, root, { name: "fe" });
+  const first = await hosted.whoami(principal, root, undefined, "grayboard-gb-aux");
   expect(first.candidates![0]).toEqual({ name: "grayboard-gb-aux", queued: 0, claims: 0, where: null, fresh: true, create: true, suggested: true });
   expect(first.candidates!.find(c => c.name === "older")).not.toHaveProperty("create");
-  // Fixed for the root's life: a later request's suggestion, or none, changes nothing.
-  expect((await hosted.whoami(principal, suggesting("elsewhere"))).candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true });
-  expect((await hosted.whoami(principal, root)).candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true });
-  await mint(hosted, principal, "grayboard-gb-aux");
+  // Nothing is stored: a call without the suggestion offers none.
   expect((await hosted.whoami(principal, root)).candidates?.map(c => c.name)).not.toContain("grayboard-gb-aux");
-  expect(() => suggesting(5)).toThrow(`_meta["${GRAYBOARD_SUGGESTED_META}"] must be a string`);
-  for (const bad of ["", "a/b", "human", "x".repeat(33)]) expect(suggesting(bad)).not.toHaveProperty("suggested");
-  // The ownership's start audit records its suggestion (#522), so the trail says why a session was offered a name.
-  const started = (id: string) => database.db.query<{ detail: string }, [string]>("SELECT detail FROM access_log WHERE action = 'hosted.ownership_started' AND target = ? ORDER BY rowid").all(id).map(r => JSON.parse(r.detail) as { suggested?: string });
-  expect(started(root.id).map(d => d.suggested)).toEqual(["grayboard-gb-aux"]);
-  // A session whose bind suggests nothing records none.
-  const plain = await mint(hosted, principal, "plain");
-  expect(await database.repo.hosted.get(database.repo.read, plain.id)).toMatchObject({ suggested: null });
-  expect(started(plain.id).map(d => d.suggested)).toEqual([undefined]);
-  // A child row's is null, whatever its requests suggest: a child never binds.
-  const sub = await child(hosted, principal, plain, "suggest-child");
-  await hosted.whoami(principal, withFacts(principal, sub, { [GRAYBOARD_SUGGESTED_META]: "kid" }));
-  expect(await database.repo.hosted.get(database.repo.read, sub.id)).toMatchObject({ suggested: null, root_session_id: plain.id });
+  // While another session holds it, it isn't offered.
+  await mint(hosted, principal, "grayboard-gb-aux");
+  expect((await hosted.whoami(principal, root, undefined, "grayboard-gb-aux")).candidates?.map(c => c.name)).not.toContain("grayboard-gb-aux");
+  // A child is offered no names, whatever it suggests: a child never binds.
+  const bound = await mint(hosted, principal, "plain");
+  const sub = await child(hosted, principal, bound, "suggest-child");
+  expect(await hosted.whoami(principal, sub, undefined, "kid")).not.toHaveProperty("candidates");
 });
 
-test("a request's launcher declaration is the ownership's: set by its bind or any later root request and audited once, cleared and audited at its end, ignored on session_end and for a child, refused unless a boolean (#473, #520, #532)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const launching = { [GRAYBOARD_LAUNCHER_META]: true };
+test("session_update's launcher declaration is the ownership's: set by any root call and audited once, cleared and audited at its end, refused on a child and for a client that can't launch (#473, #520, #532, #1690 §3)", async () => {
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
   const flag = (id: string) => (database.db.prepare("SELECT launcher FROM ids WHERE id = ?").get(id) as { launcher: number }).launcher;
   const audited = () => database.db.query<{ target: string; detail: string }, []>("SELECT target, detail FROM access_log WHERE action = 'handle.launcher_set' ORDER BY id").all();
   const trail = () => audited().map(a => (JSON.parse(a.detail) as { on: boolean }).on);
-  expect(() => requestFacts(generic, { [GRAYBOARD_LAUNCHER_META]: "yes" })).toThrow(`_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
-  expect(requestFacts(generic, { [GRAYBOARD_LAUNCHER_META]: false })).not.toHaveProperty("launcher");
-  // A built-in client's declaration is read, whatever its source key; a third-party client's never is.
-  expect(requestFacts(principal, launching)).toMatchObject({ launcher: true });
-  expect(requestFacts({ ...generic, clientId: "third-party" }, launching)).not.toHaveProperty("launcher");
-  const root = await mint(hosted, generic, "lead", {}, declaring(generic, launching));
+  const root = await mint(hosted, generic, "lead");
+  expect(flag(root.id)).toBe(0);
+  await hosted.update(generic, root, { launcher: true });
   expect(flag(root.id)).toBe(1);
   expect(audited().map(a => ({ target: a.target, ...JSON.parse(a.detail) }))).toEqual([{ target: root.id, on: true, ownership: expect.any(Number), client_id: "grayboard-pi" }]);
   // The ownership's end clears it, audited `on: false` under the session with the user as actor (#532).
@@ -1472,44 +1452,72 @@ test("a request's launcher declaration is the ownership's: set by its bind or an
   expect(flag(root.id)).toBe(0);
   const cleared = database.db.query<{ actor: string; target: string; detail: string }, []>("SELECT actor, target, detail FROM access_log WHERE action = 'handle.launcher_set' ORDER BY rowid DESC LIMIT 1").get()!;
   expect({ actor: cleared.actor, target: cleared.target, ...JSON.parse(cleared.detail) }).toEqual({ actor: principal.authed.user_email, target: root.id, on: false, ownership: expect.any(Number), reason: "closed", client_id: "grayboard-pi" });
-  // A session whose bind declares nothing isn't one, and ends with no row.
+  // A session that declares nothing isn't one, and ends with no row.
   const plain = await mint(hosted, generic, "plain");
   expect(flag(plain.id)).toBe(0);
   await hosted.end(generic, plain);
   expect(trail()).toEqual([true, false]);
-  // session_end's declaration doesn't count (#532): it would set the flag only for the end to clear it, leaving a
-  // `true, false` pair for a launcher that never was one.
-  const ending = await mint(hosted, generic, "ending");
-  await hosted.end(generic, withFacts(generic, ending, launching));
-  expect(flag(ending.id)).toBe(0);
-  expect(trail()).toEqual([true, false]);
-  // A later request of the ownership turns it on (#520: OpenCode's native client starts the ownership without the
-  // plugin's `_meta`), audited once; a repeat, or a request that declares nothing, changes nothing.
+  // A later call turns it on, audited once; a repeat, `launcher: false` or a call that declares nothing changes nothing.
   const later = await mint(hosted, generic, "later");
-  await hosted.whoami(generic, later);
-  await hosted.whoami(generic, withFacts(generic, later, launching));
-  await hosted.whoami(generic, withFacts(generic, later, launching));
-  await hosted.whoami(generic, later);
+  await hosted.update(generic, later, { launcher: false });
+  expect(flag(later.id)).toBe(0);
+  await hosted.update(generic, later, { launcher: true });
+  await hosted.update(generic, later, { launcher: true });
+  await hosted.update(generic, later, { model: "m" });
   expect(flag(later.id)).toBe(1);
   expect(trail()).toEqual([true, false, true]);
-  // A child's declaration is ignored: the root launches, not its subagent.
+  // A child's declaration is refused: the root launches, not its subagent.
   const sub = await child(hosted, generic, later, "launcher-child");
-  await hosted.whoami(generic, withFacts(generic, sub, launching));
+  await expect(hosted.update(generic, sub, { launcher: true })).rejects.toHaveProperty("code", "child_session");
   expect(flag(sub.id)).toBe(0);
+  // A third-party client's session can't declare one: a launcher attracts its principal's delegation requests.
+  const thirdParty: OAuthPrincipal = { ...principal, clientId: "third-party" };
+  const foreign = await mint(hosted, thirdParty, "tp");
+  await expect(hosted.update(thirdParty, foreign, { launcher: true })).rejects.toHaveProperty("code", "forbidden");
+  expect(flag(foreign.id)).toBe(0);
   expect(audited()).toHaveLength(3);
 });
 
-test("a declared launcher is a delegation target, and only its own session's initialize and bind text carry the launcher instruction (#473)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const bound = await hosted.bind(generic, declaring(generic, { [GRAYBOARD_LAUNCHER_META]: true }), { name: "lead", create: true });
-  const plain = await hosted.bind(generic, UNBOUND, { name: "plain", create: true });
-  const lead = await resolved(hosted, generic, bound.structuredContent.session!), plainRoot = await resolved(hosted, generic, plain.structuredContent.session!);
+test("session_update's delivery is the root's: stored, audited only on a change, refused on a child, and it words the root's text (#429, #1690 §3)", async () => {
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  const root = await mint(hosted, generic, "deliv");
+  const stored = async () => { const r = (await rowOf(root))!; return { mode: r.delivery_mode, source: r.delivery_source }; };
+  const declared = () => database.db.query<{ target: string; detail: string }, []>("SELECT target, detail FROM access_log WHERE action = 'hosted.delivery_declared' ORDER BY id").all().map(r => ({ target: r.target, ...JSON.parse(r.detail) }));
+  expect(await stored()).toEqual({ mode: null, source: null });
+  await hosted.update(generic, root, { delivery: { mode: "push", source: "grayboard-pi" } });
+  expect(await stored()).toEqual({ mode: "push", source: "grayboard-pi" });
+  // The same declaration again writes nothing; a change records before and after.
+  await hosted.update(generic, root, { delivery: { mode: "push", source: "grayboard-pi" } });
+  await hosted.update(generic, root, { delivery: { mode: "poll", source: "grayboard-pi" } });
+  expect(declared()).toEqual([
+    { target: root.id, ownership: expect.any(Number), client_id: "grayboard-pi", before: null, after: { mode: "push", source: "grayboard-pi" } },
+    { target: root.id, ownership: expect.any(Number), client_id: "grayboard-pi", before: { mode: "push", source: "grayboard-pi" }, after: { mode: "poll", source: "grayboard-pi" } },
+  ]);
+  // The root's own text (whoami with a session) follows the stored delivery: a poll root gets no channel lines.
+  const text = async () => (await hosted.whoami(generic, root, () => {})).instructions!;
+  expect(await text()).toContain("No pushes reach this session");
+  expect(await text()).not.toContain("<channel");
+  await hosted.update(generic, root, { delivery: { mode: "push", source: "grayboard-pi" } });
+  expect(await text()).toContain(`<channel source="grayboard-pi"`);
+  // A child's declaration is refused, and its facts call with one writes nothing.
+  const sub = await child(hosted, generic, root, "deliv-child");
+  await expect(hosted.update(generic, sub, { model: "m", delivery: { mode: "poll", source: "x" } })).rejects.toHaveProperty("code", "child_session");
+  expect(database.db.prepare("SELECT model FROM ids WHERE id = ?").get(sub.id)).toEqual({ model: null });
+  expect(await stored()).toEqual({ mode: "push", source: "grayboard-pi" });
+  expect(declared()).toHaveLength(3);
+});
+
+test("a declared launcher is a delegation target, and only its own session's text carries the launcher instruction (#473)", async () => {
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  const lead = await mint(hosted, generic, "lead"), plainRoot = await mint(hosted, generic, "plain");
+  await hosted.update(generic, lead, { launcher: true });
   // A launcher is a target while its delivery is live.
   await delivery.open(generic, lead);
   await delivery.open(generic, plainRoot);
   const instructions = (r: { structuredContent?: unknown }) => ((r.structuredContent as { instructions: string[] }).instructions).join(" ");
-  expect(instructions(bound)).toContain("You're a launcher session");
-  expect(instructions(plain)).not.toContain("You're a launcher session");
+  // The session's own text (whoami with a session) follows the stored flag.
+  expect((await hosted.whoami(generic, lead, () => {})).instructions).toContain("You're a launcher session");
+  expect((await hosted.whoami(generic, plainRoot, () => {})).instructions).not.toContain("You're a launcher session");
   const info = { identity_full: "you@example.com/lead", teams: [], human: { linked: false } } as never;
   expect(hostedBoundInstruction(info, undefined, true, true)).toContain("You're a launcher session");
   expect(hostedBoundInstruction(info)).not.toContain("You're a launcher session");
@@ -1522,12 +1530,13 @@ test("a declared launcher is a delegation target, and only its own session's ini
   const result = await hosted.run(generic, req, "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: "inspect it" }));
   expect(result).toMatchObject({ to: "you@example.com/lead" });
   await expect(hosted.run(generic, req, "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: "inspect it", to: "plain" }))).rejects.toThrow("isn't a launcher session");
-  // The text follows the stored flag, not the later request: a restart without the declaration still gets the rule.
+  // A later bind's text follows the stored flag.
   const later = await hosted.bind(generic, lead, { name: "lead2", create: true });
   expect(instructions(later)).toContain("You're a launcher session");
   // Unbind's text follows the same flag (#521 item 7): the launcher keeps the sentence under its remaining name, the plain session never gets it.
   expect(instructions(await hosted.unbind(generic, lead, { name: "lead" }))).toContain("You're a launcher session");
-  await hosted.bind(generic, plainRoot, { name: "plain2", create: true });
+  const plain2 = await hosted.bind(generic, plainRoot, { name: "plain2", create: true });
+  expect(instructions(plain2)).not.toContain("You're a launcher session");
   const plainUnbound = await hosted.unbind(generic, plainRoot, { name: "plain" });
   expect(instructions(plainUnbound)).toContain('"plain2"');
   expect(instructions(plainUnbound)).not.toContain("You're a launcher session");
@@ -1536,8 +1545,9 @@ test("a declared launcher is a delegation target, and only its own session's ini
 // #521 4 / #532 4: a declared launcher counts only while its delivery is live. Declared but with no lease (an
 // unenrolled or polling root), it's neither auto-picked nor accepted by name; once its delivery opens, it is.
 test("a declared launcher with no live delivery is no delegation target until its delivery opens (#521 4)", async () => {
-  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META };
-  const lead = await mint(hosted, generic, "idle-lead", {}, declaring(generic, { [GRAYBOARD_LAUNCHER_META]: true }));
+  const generic: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  const lead = await mint(hosted, generic, "idle-lead");
+  await hosted.update(generic, lead, { launcher: true });
   const req = await mint(hosted, generic, "idle-req");
   const delegate = (to?: string) => hosted.run(generic, req, "delegate", (session, tx) => application.delegate(tx, session, { persona: "researcher", task: `t ${to ?? "auto"}`, ...(to ? { to } : {}) }));
   await expect(delegate("idle-lead")).rejects.toThrow('"you@example.com/idle-lead" is a launcher but offline');
@@ -1545,9 +1555,12 @@ test("a declared launcher with no live delivery is no delegation target until it
   await delivery.open(generic, lead);
   expect(await delegate("idle-lead")).toMatchObject({ to: "you@example.com/idle-lead" });
   expect(await delegate()).toMatchObject({ to: "you@example.com/idle-lead" });
-  // A launcher declared poll is told nothing about launching: its bind text carries no launcher lines.
-  const polled = await hosted.bind(generic, declaring(generic, { [GRAYBOARD_LAUNCHER_META]: true }), { name: "poll-lead", create: true }, { mode: "poll", source: "x" });
-  expect((polled.structuredContent as { instructions: string[] }).instructions.join(" ")).not.toContain("You're a launcher session");
+  // A launcher declared poll is told nothing about launching: its text carries no launcher lines.
+  const polled = await mint(hosted, generic, "poll-lead");
+  await hosted.update(generic, polled, { launcher: true, delivery: { mode: "poll", source: "x" } });
+  expect((await hosted.whoami(generic, polled, () => {})).instructions).not.toContain("You're a launcher session");
+  const bound = await hosted.bind(generic, polled, { name: "poll-lead2", create: true });
+  expect((bound.structuredContent as { instructions: string[] }).instructions.join(" ")).not.toContain("You're a launcher session");
 });
 
 test("a bound session with no delivery declaration (OpenCode) gets initialize text that follows its lease, as bind's does; a declaration still decides (#531)", () => {
@@ -1617,7 +1630,7 @@ test("a parked child's next call runs as its root's child under the same ownersh
 test("a repeat register of a child source ends the earlier child, replaced and audited, and mints a new ID and handle; a parked one's too", async () => {
   const root = await mint(hosted, principal, "be");
   const first = await hosted.register(principal, root, "child");
-  expect(first).toEqual({ message: "registered", child: expect.any(String), root: root.id, session: expect.stringMatching(SESSION_HANDLE) });
+  expect(first).toEqual({ message: "registered", child: expect.any(String), root: root.id, session: expect.stringMatching(SESSION_HANDLE), instructions: expect.any(String) });
   expect(await rowOf({ id: first.child })).toMatchObject({ root_session_id: root.id, source_session_id: "child" });
   now += 600_000;
   const second = await hosted.register(principal, root, "child");
@@ -2069,7 +2082,7 @@ for (const [change, apply] of windows) for (const caller of ["root", "child"] as
         : op === "receipt" ? delivery.receipt(principal, c, lease.capability, items.map(i => i.id), prior)
         : op === "pending" ? delivery.pending(principal, c, lease.capability, 100, prior)
         : op === "open" ? delivery.open(principal, c, {}, {}, prior)
-        : hosted.bind(principal, c, { name: `qa-${mode}`, create: true }, undefined, undefined, prior);
+        : hosted.bind(principal, c, { name: `qa-${mode}`, create: true }, undefined, prior);
       const result = await call.then(() => "ok", (e: { code?: string }) => e.code ?? "error");
       const counts = { gate: gateCount("gate", "skipped", op) - at.gate, prior: gateCount("prior", "skipped", op) - at.prior };
       const names = new Map([[m.root.id, "root"], [m.child.id, "child"], [m.other.id, "other"]]);
@@ -2712,26 +2725,24 @@ test("#807 P3 C8a: a bind's end of an idle or lapsed contender passes the cutoff
 // #1298: only a generic-source principal's request has its declared MCP client read; any other principal's is ignored.
 test("#1298: requestFacts reads the declared client for a generic source only", () => {
   const meta = { [CLIENT_INFO_META_KEY]: { name: "grayboard-omp" } };
-  const svc: OAuthPrincipal = { ...principal, clientId: `svc_${"c".repeat(32)}`, sourceKey: GRAYBOARD_SESSION_META };
+  const svc: OAuthPrincipal = { ...principal, clientId: `svc_${"c".repeat(32)}` };
   expect(requestFacts({ ...svc, source: "generic" }, meta)).toHaveProperty("client", "grayboard-omp");
   for (const source of [null, undefined, "opencode"] as const) expect(requestFacts({ ...svc, source }, meta)).not.toHaveProperty("client");
-  expect(requestFacts({ ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META }, meta)).not.toHaveProperty("client");
+  expect(requestFacts({ ...principal, clientId: "grayboard-pi" }, meta)).not.toHaveProperty("client");
   expect(requestFacts({ ...svc, source: "generic" }, { ...meta, [CLIENT_INFO_META_KEY]: { name: 7 } })).not.toHaveProperty("client");
 });
 
-// #1299: a launcher declaration is read for a built-in client, OpenCode's, and a service credential of either source;
-// an operator-configured third-party client's (no credential source) is ignored.
-test("#1299: requestFacts reads a launcher declaration for a service credential of either source, never a third-party client's", () => {
-  const meta = { [GRAYBOARD_LAUNCHER_META]: true };
-  const svc: OAuthPrincipal = { ...principal, clientId: `svc_${"c".repeat(32)}`, sourceKey: GRAYBOARD_SESSION_META };
-  expect(requestFacts({ ...svc, source: "generic" }, meta)).toHaveProperty("launcher", true);
-  expect(requestFacts({ ...svc, source: "opencode", sourceKey: OPENCODE_SESSION_META }, meta)).toHaveProperty("launcher", true);
-  for (const source of [null, undefined] as const) expect(requestFacts({ ...svc, source }, meta)).not.toHaveProperty("launcher");
-  expect(requestFacts({ ...principal, clientId: "brokered-agents", sourceKey: GRAYBOARD_SESSION_META }, meta)).not.toHaveProperty("launcher");
-  expect(requestFacts({ ...principal, clientId: "grayboard-pi", sourceKey: GRAYBOARD_SESSION_META }, meta)).toHaveProperty("launcher", true);
-  // The same checks as a built-in client's: a non-boolean is refused, false is no declaration.
-  expect(() => requestFacts({ ...svc, source: "generic" }, { ...meta, [GRAYBOARD_LAUNCHER_META]: "yes" })).toThrow(`_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
-  expect(requestFacts({ ...svc, source: "generic" }, { ...meta, [GRAYBOARD_LAUNCHER_META]: false })).not.toHaveProperty("launcher");
+// #1299: a launcher declaration is accepted for a built-in client, OpenCode's, and a service credential of either source;
+// an operator-configured third-party client's (no credential source) is refused.
+test("#1299: session_update accepts a launcher declaration for a service credential of either source, never a third-party client's", async () => {
+  const svc: OAuthPrincipal = { ...principal, clientId: `svc_${"c".repeat(32)}` };
+  const declare = async (p: OAuthPrincipal, name: string) => hosted.update(p, await mint(hosted, p, name), { launcher: true }).then(() => "ok", (e: { code?: string }) => e.code ?? "error");
+  expect(await declare({ ...svc, source: "generic" }, "svc-generic")).toBe("ok");
+  expect(await declare({ ...svc, clientId: `svc_${"d".repeat(32)}`, source: "opencode" }, "svc-opencode")).toBe("ok");
+  expect(await declare({ ...svc, clientId: `svc_${"e".repeat(32)}`, source: null }, "svc-none")).toBe("forbidden");
+  expect(await declare({ ...principal, clientId: "brokered-agents" }, "brokered")).toBe("forbidden");
+  expect(await declare({ ...principal, clientId: "grayboard-pi" }, "pi")).toBe("ok");
+  expect(await declare(principal, "opencode")).toBe("ok");
 });
 
 // #1355: the server records a post's human mark on its row when written: a post and a claim's system posts written
@@ -2785,7 +2796,7 @@ for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" 
     const held = hosted.gate(root.id).call(() => new Promise<void>(resolve => { release = resolve; }));
     const at = gateCount("prior", "skipped", op);
     let done = false;
-    const call = (op === "open" ? delivery.open(principal, root, {}, {}, verdict) : hosted.bind(principal, root, { name: "qa", create: true }, undefined, undefined, verdict))
+    const call = (op === "open" ? delivery.open(principal, root, {}, {}, verdict) : hosted.bind(principal, root, { name: "qa", create: true }, undefined, verdict))
       .finally(() => { done = true; });
     await until(() => lines.some(l => l.includes("test pause hit: bindgate:bind:drain")), 5000, `the ${op} to wait for the held call as a writer`);
     expect(done).toBe(false);
@@ -2823,7 +2834,7 @@ for (const op of ["renew", "receipt", "pending", "open", "bind"] as const) test(
       : op === "receipt" ? delivery.receipt(principal, c, lease.capability, items.map(i => i.id), prior)
       : op === "pending" ? delivery.pending(principal, c, lease.capability, 100, prior)
       : op === "open" ? delivery.open(principal, c, {}, {}, prior)
-      : hosted.bind(principal, c, { name: `qa-${mode}`, create: true }, undefined, undefined, prior);
+      : hosted.bind(principal, c, { name: `qa-${mode}`, create: true }, undefined, prior);
     const site = mode === "prior" ? "prior" : "gate";
     await until(() => q.waitingAt(site) === 1, 5000, `the ${site} body to queue`);
     authorized = false;
@@ -2857,7 +2868,7 @@ for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" 
     const held = hosted.gate(root.id).call(() => new Promise<void>(resolve => { release = resolve; }));
     const at = { gate: gateCount("gate", "skipped", op), prior: gateCount("prior", "skipped", op) };
     let done = false;
-    const call = (op === "open" ? delivery.open(principal, root, {}, {}, verdict) : hosted.bind(principal, root, { name: "qa", create: true }, undefined, undefined, verdict))
+    const call = (op === "open" ? delivery.open(principal, root, {}, {}, verdict) : hosted.bind(principal, root, { name: "qa", create: true }, undefined, verdict))
       .finally(() => { done = true; });
     await until(() => lines.some(l => l.includes("test pause hit: bindgate:bind:drain")), 5000, `the ${op}'s full gate to wait for the held call as a writer`);
     expect(done).toBe(false);
@@ -2870,4 +2881,45 @@ for (const op of ["open", "bind"] as const) test(`#1537: a${op === "open" ? "n" 
     if (env.pause === undefined) delete process.env.BUS_TEST_PAUSE; else process.env.BUS_TEST_PAUSE = env.pause;
     if (env.file === undefined) delete process.env.BUS_TEST_PAUSE_FILE; else process.env.BUS_TEST_PAUSE_FILE = env.file;
   }
+});
+
+// #1690 §7: a call's W3C traceparent rides its write audit beside the primary it sends as; one that isn't well formed
+// (an all-zero ID, uppercase hex, the wrong shape, not a string) is no declaration and records nothing.
+test("a valid traceparent is recorded on the hosted.write audit with `as`; an invalid one is not (#1690 §7)", async () => {
+  const root = await mint(hosted, principal, "traced");
+  const valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const invalid = ["00-" + "0".repeat(32) + "-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-" + "0".repeat(16) + "-01", valid.toUpperCase(), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7", 7];
+  expect(requestFacts(principal, { traceparent: valid })).toEqual({ traceparent: valid });
+  for (const traceparent of invalid) expect(requestFacts(principal, { traceparent })).toEqual({});
+  for (const traceparent of [valid, ...invalid]) await hosted.run(principal, withFacts(principal, root, { traceparent }), "peer_status", () => true);
+  await hosted.run(principal, root, "peer_status", () => true);
+  const writes = database.db.query<{ detail: string }, [string]>("SELECT detail FROM access_log WHERE action = 'hosted.write' AND target = ? ORDER BY id").all(root.id).map(r => JSON.parse(r.detail) as Record<string, unknown>);
+  expect(writes).toHaveLength(invalid.length + 2);
+  expect(writes[0]).toMatchObject({ tool: "peer_status", session: root.id, root: root.id, as: "you@example.com/traced", traceparent: valid });
+  for (const w of writes.slice(1)) {
+    expect(w).toMatchObject({ tool: "peer_status", as: "you@example.com/traced" });
+    expect(w).not.toHaveProperty("traceparent");
+  }
+});
+
+// #1690 §3: a session's own instructions ride the calls that name it: a native whoami with a session (a resume), and
+// a registration, which hands the child its text with its handle. A subscriber whoami (no `told`) carries none.
+test("a native whoami naming its session returns the session's instructions; register returns the child's (#1690 §3)", async () => {
+  const root = await mint(hosted, principal, "fe");
+  const native = await hosted.whoami(principal, root, () => {});
+  expect(native.instructions).toContain(OTHER_USER_NOTE);
+  expect(native.instructions).toContain("you@example.com/fe");
+  expect(native.instructions).not.toContain("You are a subagent");
+  expect(await hosted.whoami(principal, root)).not.toHaveProperty("instructions");
+  // No session: no instructions, only the principal's candidates.
+  expect(await hosted.whoami(principal, UNBOUND, () => {})).not.toHaveProperty("instructions");
+  const registered = await hosted.register(principal, root, "instructed-child");
+  expect([registered.message, registered.root, SESSION_HANDLE.test(registered.session)]).toEqual(["registered", root.id, true]);
+  expect(registered.instructions).toContain('You are a subagent acting as "you@example.com/fe" on grayboard');
+  expect(registered.instructions).toContain(OTHER_USER_NOTE);
+  const sub = await resolved(hosted, principal, registered.session);
+  expect((await hosted.whoami(principal, sub, () => {})).instructions).toBe(registered.instructions);
+  // An unbound root's text says it has no name yet.
+  await hosted.unbind(principal, root, { name: "fe" });
+  expect((await hosted.whoami(principal, root, () => {})).instructions).toContain("This session has no bus name yet.");
 });

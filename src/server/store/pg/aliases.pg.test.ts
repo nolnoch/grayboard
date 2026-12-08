@@ -2,15 +2,14 @@
 // each in T-P12's shape (tests/support/pg_race.ts): A's body holds its transaction open at a gate, B's starts, and the
 // race waits until B is blocked on a lock or done. The end state is asserted before `waited`, so a race whose lock is
 // gone fails on what it broke (a scope past its cap, a hold on a deleted alias, two users on one alias), not on a
-// timeout. T-C5-4…6 race the real bindings.take (C10a-b) and a tools-only root's writes_as (lockedUserOf, then
-// registerId) against a delete's stand-in and each other. Without GRAYBOARD_TEST_PG_URL they skip.
+// timeout. T-C5-4 and T-C5-5 race the real bindings.take (C10a-b) against a delete's stand-in. Without
+// GRAYBOARD_TEST_PG_URL they skip.
 import { expect, test } from "bun:test";
 import { describePg } from "../../../../tests/support/pg.ts";
 import { committed, outcome, pgPair, race, type PgPair } from "../../../../tests/support/pg_race.ts";
 import { aliasCapRefusal } from "../../alias_cap.ts";
 import type { AliasTarget } from "../aliases.ts";
 import type { Tx } from "../tx_base.ts";
-import { lockedUserOf } from "../../alias_use.ts";
 import { makePgAliases } from "./aliases.ts";
 import { makePgBindings } from "./bindings.ts";
 import { pgFailure } from "./errors.ts";
@@ -25,7 +24,7 @@ const b = makePgBindings({ clock: () => 1_800_000_000_000, aliases: al });
 const count = async (p: PgPair, table: "aliases" | "alias_holds") => Number((await p.db.sql`SELECT count(*) AS n FROM ${p.db.sql(table)}`)[0].n);
 
 describePg("aliases store races (Postgres)", () => {
-  // A create at the cap's check, as identityCreate, bindNow and hostedWritesAs run it: the refusal, then the create.
+  // A create at the cap's check, as identityCreate and bindNow run it: the refusal, then the create.
   const createCapped = (name: string, cap: number) => async (tx: Tx) =>
     await aliasCapRefusal(al, tx, person(name), cap) ? "capped" : await al.create(tx, person(name), ME) ? "created" : "exists";
   const atCapLessOne = (p: PgPair) => p.a.write(async tx => { await al.create(tx, person("a"), ME); await al.create(tx, person("b"), ME); });
@@ -65,18 +64,10 @@ describePg("aliases store races (Postgres)", () => {
     expect(r.waited).toBe(true);
   });
 
-  // The real bindings.take (C10a-b), and a tools-only root's writes_as as the hosted create path runs it: hostedWritesAs'
-  // check under the alias's "use" lock (lockedUserOf), then hostedRegister's registerId with the writes_as.
+  // The real bindings.take (C10a-b).
   const take = (session: string, user: string) => async (tx: Tx) => {
     if (await b.take(tx, X, session, user, 1)) return "took";
     return await al.find(tx, X) ? "held" : "gone";
-  };
-  const writesAs = (session: string, user: string) => async (tx: Tx) => {
-    const other = await lockedUserOf({ aliases: al, bindings: b }, tx, X, user);
-    if (other === undefined) return "gone";
-    if (other) return "held";
-    await b.registerId(tx, { id: session, principal: user, launcher: false, writesAs: X });
-    return "wrote";
   };
   // identityDelete, teamDeleteAlias, adminServiceDeleteAlias and the Slack unlink: lock "delete", the holds check, remove.
   const del = async (tx: Tx) => {
@@ -88,10 +79,8 @@ describePg("aliases store races (Postgres)", () => {
   async function world(p: PgPair) {
     await p.a.write(tx => al.create(tx, person("x"), ME));
     await p.db.sql`INSERT INTO ids (id, principal, started_at, last_seen) VALUES ('id:s1', 'u1@example.com', 0, 0), ('id:s2', 'u2@example.com', 0, 0)`;
-    // id:w1 is the tools-only root, registered by its writes_as.
   }
   const holds = async (p: PgPair) => [...await p.db.sql`SELECT address, id FROM alias_holds`];
-  const writers = async (p: PgPair) => (await p.db.sql`SELECT id FROM ids WHERE writes_as IS NOT NULL ORDER BY id`).map((x: { id: string }) => x.id);
 
   // Mutation: the delete reads with find instead of lock (it misses the uncommitted hold and deletes the alias under it).
   test("T-C5-4: a delete racing a bind's take, take first: the delete sees the hold and refuses", async () => {
@@ -114,29 +103,6 @@ describePg("aliases store races (Postgres)", () => {
     expect(await count(p, "aliases")).toBe(0);
     expect(await holds(p)).toEqual([]);
     expect(r.waited).toBe(true);
-  });
-
-  // Mutation: "use" as FOR KEY SHARE, which doesn't conflict with itself, or the lock call removed from take (writes_as
-  // first) or from lockedUserOf, hostedWritesAs' check (take first): both pass their check, two users on X.
-  test("T-C5-6: a tools-only root's writes_as and another user's take: the second is refused, in either order", async () => {
-    {
-      await using p = await pgPair();
-      await world(p);
-      const r = await race(p, writesAs("id:w1", "u1@example.com"), take("id:s2", "u2@example.com"));
-      expect([outcome(r.a), outcome(r.b)]).toEqual(["wrote", "held"]);
-      expect(await writers(p)).toEqual(["id:w1"]);
-      expect(await holds(p)).toEqual([]);
-      expect(r.waited).toBe(true);
-    }
-    {
-      await using p = await pgPair();
-      await world(p);
-      const r = await race(p, take("id:s2", "u2@example.com"), writesAs("id:w1", "u1@example.com"));
-      expect([outcome(r.a), outcome(r.b)]).toEqual(["took", "held"]);
-      expect(await writers(p)).toEqual([]);
-      expect(await holds(p)).toEqual([{ address: X, id: "id:s2" }]);
-      expect(r.waited).toBe(true);
-    }
   });
 
   // c5a audit F5: lock reads on the body's own connection and holds its row lock in the body's transaction, in the mode

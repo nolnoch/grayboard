@@ -2,8 +2,7 @@
 // BindingsStore, each method on its caller's handle through pgOf. The SQLite store (db.ts makeRepo's bindings, over
 // core/bindings.ts and core/boards.ts) is the reference; what differs, and why:
 // - take locks before it checks. The alias row first, through the aliases store's lock "use" (FOR NO KEY UPDATE): two
-//   takes, or a take and a tools-only root's writes_as (application.ts hostedWritesAs takes the same lock), serialize,
-//   so the second's userOf sees the first's committed hold or writes_as; a gone alias is no take (a delete won). Then
+//   takes serialize, so the second's userOf sees the first's committed hold; a gone alias is no take (a delete won). Then
 //   the taking ID's ids row FOR KEY SHARE, unended (E4, lockLive, which the server's claim take shares): an end locks that row FOR UPDATE first, so a take waits for it
 //   and then reads it ended (null), or the end waits for the take and releases its hold. KEY SHARE, not SHARE: it
 //   doesn't conflict with a presence touch's UPDATE (FOR NO KEY UPDATE). Then core's upsert, its 2-argument MAX as

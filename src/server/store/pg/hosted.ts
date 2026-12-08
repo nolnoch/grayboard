@@ -50,13 +50,13 @@ export const HOSTED_CAP_LOCK = 0x67626873; // "gbhs"
 type Row = Record<string, unknown>;
 const toSession = (r: Row): HostedSession => ({
   session_id: r.session_id as string, ownership_id: int8(r.ownership_id), user_id: int8(r.user_id), client_id: r.client_id as string,
-  grant_id: r.grant_id as string, source_session_id: r.source_session_id as string, writes_as: r.writes_as as string | null,
+  grant_id: r.grant_id as string, source_session_id: r.source_session_id as string,
   bind_gen: int8(r.bind_gen), root_session_id: r.root_session_id as string | null, place: r.place as string | null,
   lease_deadline: int8OrNull(r.lease_deadline), created_at: int8(r.created_at), last_seen_at: int8(r.last_seen_at),
-  suggested: r.suggested as string | null, parked_at: int8OrNull(r.parked_at), grant_expires_at: int8OrNull(r.grant_expires_at),
+  delivery_mode: r.delivery_mode as HostedSession["delivery_mode"], delivery_source: r.delivery_source as string | null, parked_at: int8OrNull(r.parked_at), grant_expires_at: int8OrNull(r.grant_expires_at),
 });
-const cols = (sql: PgSql) => sql.fragment`session_id, ownership_id, user_id, client_id, grant_id, source_session_id, writes_as, bind_gen,
-  root_session_id, place, lease_deadline, created_at, last_seen_at, suggested, parked_at, grant_expires_at`;
+const cols = (sql: PgSql) => sql.fragment`session_id, ownership_id, user_id, client_id, grant_id, source_session_id, bind_gen,
+  root_session_id, place, lease_deadline, created_at, last_seen_at, delivery_mode, delivery_source, parked_at, grant_expires_at`;
 const sessions = async (q: Promise<Row[]>) => (await q).map(toSession);
 const one = async (q: Promise<Row[]>) => { const [r] = await q; return r ? toSession(r) : undefined; };
 // pg/messages.ts's row, restated (the bounces an ended child's end wrote).
@@ -67,7 +67,7 @@ const toMessage = (r: Row): MessageRow => ({
 });
 const byStart = (a: HostedSession, b: HostedSession) => a.created_at - b.created_at || (a.session_id < b.session_id ? -1 : a.session_id > b.session_id ? 1 : 0);
 // The columns a patch may write (HostedPatch), in a fixed order: the names come from here, never from the patch's keys.
-const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lease_deadline", "last_seen_at"] as const satisfies readonly (keyof HostedPatch)[];
+const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lease_deadline", "last_seen_at", "delivery_mode", "delivery_source"] as const satisfies readonly (keyof HostedPatch)[];
 // The hosted_alias_lost column each reader's take marks (#453).
 const LOST_READ: Record<LostReader, "told_at" | "seen_at"> = { agent: "told_at", controller: "seen_at" };
 type LostRow = { alias: string; reason: string; was_primary: boolean; at: unknown; seq: unknown };
@@ -192,18 +192,18 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
     async unpark(tx, session, grant, grantExpiresAt, now) {
       await pgOf(tx)`UPDATE hosted_sessions SET parked_at = NULL, grant_id = ${grant}, grant_expires_at = ${grantExpiresAt}::int8, last_seen_at = ${now} WHERE session_id = ${session}`;
     },
-    async start(tx, session, user, client, now, suggested) {
+    async start(tx, session, user, client, now) {
       const sql = pgOf(tx);
       const [row] = await sql`INSERT INTO hosted_ownerships (session_id, user_id, client_id, started_at) VALUES (${session}, ${user}, ${client}, ${now}) RETURNING id`;
       const id = int8(row.id);
-      await audit(sql, session, "hosted.ownership_started", { ownership: id, ...(suggested ? { suggested } : {}) }, now);
+      await audit(sql, session, "hosted.ownership_started", { ownership: id }, now);
       return id;
     },
     async insert(tx, row) {
-      await pgOf(tx)`INSERT INTO hosted_sessions (session_id, ownership_id, user_id, client_id, grant_id, grant_expires_at, source_session_id, writes_as, bind_gen,
-          root_session_id, place, lease_deadline, created_at, last_seen_at, suggested)
-        VALUES (${row.session_id}, ${row.ownership_id}, ${row.user_id}, ${row.client_id}, ${row.grant_id}, ${row.grant_expires_at}::int8, ${row.source_session_id}, ${row.writes_as},
-          ${row.bind_gen}, ${row.root_session_id}, ${row.place}, ${row.lease_deadline}, ${row.created_at}, ${row.last_seen_at}, ${row.suggested})`;
+      await pgOf(tx)`INSERT INTO hosted_sessions (session_id, ownership_id, user_id, client_id, grant_id, grant_expires_at, source_session_id, bind_gen,
+          root_session_id, place, lease_deadline, created_at, last_seen_at, delivery_mode, delivery_source)
+        VALUES (${row.session_id}, ${row.ownership_id}, ${row.user_id}, ${row.client_id}, ${row.grant_id}, ${row.grant_expires_at}::int8, ${row.source_session_id},
+          ${row.bind_gen}, ${row.root_session_id}, ${row.place}, ${row.lease_deadline}, ${row.created_at}, ${row.last_seen_at}, ${row.delivery_mode}, ${row.delivery_source})`;
     },
     async update(tx, id, patch) {
       const sql = pgOf(tx);
@@ -346,12 +346,6 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
     },
     async setRoot(tx, id, root) {
       await pgOf(tx)`UPDATE ids SET root_id = ${root}::text WHERE id = ${id} AND root_id IS DISTINCT FROM ${root}::text`;
-    },
-    async reopenId(tx, id) {
-      await pgOf(tx)`UPDATE ids SET ended_at = NULL, held_aliases_json = NULL WHERE id = ${id}`;
-    },
-    async restateWritesAs(tx, id, writesAs) {
-      await pgOf(tx)`UPDATE ids SET writes_as = ${writesAs} WHERE id = ${id} AND writes_as IS NULL`;
     },
     // Read first (#1510): every request of an ownership may declare and only its first writes, so the common call is a
     // read, which the hosted gate's keyed fast path can make in its read-only probe (D4). The UPDATE alone decides: two

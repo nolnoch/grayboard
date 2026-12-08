@@ -232,7 +232,7 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
         // lease map is read again after the await: a session's close (D4's exception, outside the queue) can finish
         // `previous` meanwhile. No lease can appear: only an open's `committed` adds one, and it runs inside the queue this
         // body holds, so the re-read never reuses; it stays as a guard should that ever change (#1188).
-        const facts = await application.hostedBuildFacts(tx, p.authed, row.session_id, { holds, writesAs: null, suggested: row.suggested, root: null });
+        const facts = await application.hostedBuildFacts(tx, p.authed, row.session_id, { holds, root: null });
         const again = reuse();
         if (again) return again;
         // A lease this open replaces (another grant's) frees its slot here, not after the check; a
@@ -259,7 +259,7 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
         if (previous) finish(previous);
         const { row, expiresAt, holds, facts } = result;
         let lease!: Lease;
-        const selected = application.hostedBuild(p.authed, row.session_id, holds, null, row, {
+        const selected = application.hostedBuild(p.authed, row.session_id, holds, row, {
           deliver() { if (lease && matches(lease, lease.row)) { lease.session.inflight.clear(); notify("delivery.changed", lease.hooks.changed); } },
           closed() { if (lease) finish(lease); },
         }, facts, true);

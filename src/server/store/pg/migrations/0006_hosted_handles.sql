@@ -14,3 +14,5 @@ CREATE TABLE hosted_handles (
   end_reason      text COLLATE "C"
 );
 CREATE INDEX idx_hosted_handles_ended ON hosted_handles (ended_at);
+-- #1690 §3: a root's declared delivery (session_update), as db.ts migrateHostedHolds' delivery_mode/delivery_source.
+ALTER TABLE hosted_sessions ADD COLUMN delivery_mode text COLLATE "C", ADD COLUMN delivery_source text COLLATE "C";

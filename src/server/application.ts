@@ -10,7 +10,6 @@ import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSC
 import { dedupWrite, type DedupOutcome, type DedupTool, type Written } from "./write_dedup.ts";
 import { testPause, testPauseAsync, testPaused } from "../shared/testpause.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
-import { lockedUserOf } from "./alias_use.ts";
 import { DELEGATE_LIMIT, DELEGATE_OPEN_CAP, crossUserRefusal, delegateOkFields, delegateThrottled, neverConnected, resolveDelegationWith, type DelegateReach } from "../core/delegation.ts";
 import {
   MAX_CANDIDATES, MAX_HOLDS, TOUCH_EVERY_MS, actingAs, aliasHeldText, childStateRefusal, closestNames,
@@ -31,7 +30,7 @@ import { endSessionServer } from "./session_end.ts";
 import { principalOfAuthed, type AuthedUser } from "./auth.ts";
 import {
   DEFAULT_RETENTION_DAYS, age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
-  cleanFact, idCollisionText, normalizeBoard, getBoard, mentionTokens, postBranch,
+  normalizeBoard, getBoard, mentionTokens, postBranch,
   type AliasMetaSet, type Board, type CoreDb, type PendingRef, type ReadResult, type SnapshotOptions, type UnboundPeer,
 } from "../core/boards.ts";
 import { addressParts, aliasScope, type AliasScope, type ParsedAddress } from "../core/addresses.ts";
@@ -176,16 +175,13 @@ export class ApplicationSession {
   via?: string;
   transport: "bridge" | "hosted" = "bridge";
   // The address the session writes as by default (#284 S1, S8): its oldest
-  // hold, else its ID; a tools-only session's writes_as.
+  // hold, else its ID.
   primary = "";
   // Every address it reads as: its holds, oldest first, then its ID (a
-  // hosted child's: its root's ID, never its own); a tools-only session's
-  // [writes_as]. Primary first.
+  // hosted child's: its root's ID, never its own). Primary first.
   addresses: string[] = [];
   // The aliases the session holds, oldest first (PR 4 S1); set by setHolds.
   holds: string[] = [];
-  // A tools-only session (S7): writes as writes_as, binds nothing.
-  toolsOnly = false;
   // Why it closed, when the server closed it: what a later call is told.
   closedBy?: ApplicationError;
   // Set by a caller that runs the call inside an outer transaction (hosted's
@@ -294,9 +290,9 @@ const lostAck = (hub: Hub, h: Read, handle: string, receiver: string | undefined
 // The session a receipt or read by `s` credits, and must still hold the address it marks (#1466): the one whose ID
 // ends its addresses and whose holds the rest are (a hosted child's root). Its in-memory addresses can trail a hold
 // that moved in a transaction committed first; the store judges the hold with the mark. None for a session whose
-// addresses aren't holds (a tools-only session's writes_as, the Slack bridge's humans): the address's holder is credited.
+// addresses aren't holds (the Slack bridge's humans): the address's holder is credited.
 const receiverOf = (s: ApplicationSession): string | undefined =>
-  s.human || s.toolsOnly || !s.sessionId ? undefined : s.addresses[s.addresses.length - 1];
+  s.human || !s.sessionId ? undefined : s.addresses[s.addresses.length - 1];
 
 // A pending item's identity down to the post a digest names: a receipt for it means the drain that read it must not
 // send it again; a newer digest of the same board is another item.
@@ -539,7 +535,7 @@ async function noticesFor(hub: Hub, r: Read, addresses: string[], first: string[
   ];
 }
 
-// What a bind or a tools-only declaration's writes_as names (#284 S9): a bare name
+// What a bind names (#284 S9): a bare name
 // in the caller's own person scope, or scope/name in a scope the caller may
 // act in (policy.ts, alias.bind). Never `human`: msg.send treats any */human as a human.
 // A refusal carries the address when the input parsed as one, so the
@@ -587,7 +583,7 @@ async function bindTarget(hub: Hub, r: Read, authed: AuthedUser, input: string):
   return { address, scope: t };
 }
 
-// An alias a bind or a writes_as names is created on first use (S9), by
+// An alias a bind names is created on first use (S9), by
 // the user who named it. Callers are inside a transaction, whose Tx is `tx`.
 async function createLazily(hub: Hub, tx: Tx, authed: AuthedUser, { address, scope }: Exclude<Target, { error: string }>, session: string): Promise<void> {
   const { repo } = hub;
@@ -1136,7 +1132,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     await valid(session, true, tx);
     const { authed } = session;
     if (session.human) fail("bad_request", `the Slack bridge's connection is its user's "${HUMAN_NAME}"; it binds nothing`);
-    if (session.toolsOnly) fail("bad_request", "a tools-only connection writes as its writes_as; it binds nothing");
     const id = session.sessionId;
     // Lazy creation is here, after the bind limit: an unlimited create loop
     // would mint aliases without bound. Taken before the held check, so a
@@ -1250,7 +1245,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   async function unbind(tx: Tx, session: ApplicationSession, alias: string): Promise<UnbindResult> {
     await valid(session, true, tx);
     if (session.human) fail("bad_request", `the Slack bridge's connection is its user's "${HUMAN_NAME}"; it unbinds nothing`);
-    if (session.toolsOnly) fail("bad_request", "a tools-only connection writes as its writes_as; it unbinds nothing");
     const id = session.sessionId;
     const p = addressParts(alias);
     if (!p || p.kind === "id" || p.kind === "team") fail("bad_request", `"${alias}" isn't an alias: a name, or scope/name`);
@@ -1278,38 +1272,31 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     hostedCandidates(r: Read, authed: AuthedUser, suggested: string | null): Promise<Candidate[]> { return candidates(hub, r, authed, suggested); },
     // The aliases a hosted root holds, oldest first: alias_holds is their only truth (#451).
     hostedHolds(r: Read, id: string): Promise<string[]> { return repo.bindings.holdsOf(r, id); },
-    // `writesAs`: a tools-only root's alias; it holds nothing and binds nothing.
-    // Otherwise the session holds `holds`, reads as them and its
+    // The session holds `holds`, reads as them and its
     // ID, and writes as the oldest; none held reads and nothing else (readOnly). `row`: the hosted root's
-    // place and suggested name (#443), null with no row. `root`: set for a child session (#523),
+    // place, null with no row. `root`: set for a child session (#523),
     // which acts under its root's addresses, never its own ID (not an address), and whose writes
     // carry its ID as `via`.
     // A hosted session is read, then built (#807 P3 A7g): `hostedBuildFacts` reads on `r` (the body's Tx inside one, else the
     // pool), and `hostedBuild` builds and registers synchronously from what it read, reading nothing, so a holder's
     // facts can be read on the committing Tx before COMMIT and its build run in the after-commit notice. `shape` is the
     // build's: the facts carry candidates only for the read-only session that shows them.
-    async hostedBuildFacts(r: Read, authed: AuthedUser, id: string, shape: { holds: string[]; writesAs: string | null; suggested: string | null; root: string | null }): Promise<BuildFacts> {
+    async hostedBuildFacts(r: Read, authed: AuthedUser, id: string, shape: { holds: string[]; root: string | null }): Promise<BuildFacts> {
       const own = (await repo.bindings.idRow(r, id))?.principal === authed.user_email;
       const hello = await helloFacts(hub, authed, r);
-      const readOnly = shape.holds.length === 0 && shape.writesAs === null;
-      return { own, hello, ...(readOnly && !(shape.root !== null && own) ? { candidates: await candidates(hub, r, authed, shape.suggested) } : {}) };
+      const readOnly = shape.holds.length === 0;
+      return { own, hello, ...(readOnly && !(shape.root !== null && own) ? { candidates: await candidates(hub, r, authed, null) } : {}) };
     },
-    hostedBuild(authed: AuthedUser, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
+    hostedBuild(authed: AuthedUser, id: string, holds: string[], row: { place: string | null } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
       const session = new ApplicationSession(authed, sink, false, push);
       session.transport = "hosted";
       session.sessionId = id;
       session.hostedRoot = root ?? id;
       session.place = row?.place ?? null;
-      session.readOnly = holds.length === 0 && writesAs === null;
-      session.toolsOnly = writesAs !== null;
-      if (writesAs !== null) {
-        session.primary = writesAs;
-        session.addresses = [writesAs];
-      } else {
-        session.holds = holds;
-        session.primary = primaryOf(holds, root ?? id);
-        session.addresses = [...holds, root ?? id];
-      }
+      session.readOnly = holds.length === 0;
+      session.holds = holds;
+      session.primary = primaryOf(holds, root ?? id);
+      session.addresses = [...holds, root ?? id];
       // A child is one whether or not its root holds a name yet: its text and refusals are a child's.
       if (!session.readOnly && facts.own) session.writerId = id;
       if (root !== null && facts.own) session.via = id;
@@ -1326,48 +1313,20 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return { session, info };
     },
     // Both, on `r`: a build that may await between its reads and its registration.
-    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, push = false, root: string | null = null) {
-      const facts = await application.hostedBuildFacts(r, authed, id, { holds, writesAs, suggested: row?.suggested ?? null, root });
-      return application.hostedBuild(authed, id, holds, writesAs, row, sink, facts, push, root);
+    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], row: { place: string | null } | null, sink: DeliverySink, push = false, root: string | null = null) {
+      const facts = await application.hostedBuildFacts(r, authed, id, { holds, root });
+      return application.hostedBuild(authed, id, holds, row, sink, facts, push, root);
     },
     // The root a hosted child acts under (#523), recorded on the child's ids row, where it outlives the
     // child's source row (deleted at the child's end) so a send or mention to the child's ID keeps
     // being refused child_session; null when the ID starts as a root, which makes it an address again.
     async hostedRoot(tx: Tx, id: string, root: string | null) { await repo.hosted.setRoot(tx, id, root); },
     // `harness` comes from the principal's source mapping (#414): peer_list shows it and match:{harness} filters on it.
-    // `collided` takes the id.collision audit row: the refusal rolls back `tx`, so a row written on it would be lost
-    // (#1077). Production callers defer it (`hostedCollided`, written after the rollback).
-    async hostedRegister(tx: Tx, authed: AuthedUser, id: string, harness: string, writesAs: string | null, collided: (why: string) => void, facts?: { model?: string; effort?: string }) {
-      const prior = await repo.bindings.idRow(tx, id);
-      if (prior && prior.principal !== authed.user_email) {
-        const why = "is another principal's session";
-        collided(why);
-        fail("id_collision", idCollisionText(id, why));
-      }
-      // A tools-only root's writes_as is registered here (A4): aliasUser, aliasUses and
-      // undeliverableId read ids.writes_as, so a send to its ID is pointed at the alias.
-      if (!prior) {
-        // No savepoint (#807 P3 A1), here or at a reopen: a throw fails the registration, and its caller's
-        // transaction (or rowFor's savepoint) rolls back with it.
-        const model = cleanFact(facts?.model), effort = cleanFact(facts?.effort);
-        await repo.bindings.registerId(tx, { id, principal: authed.user_email, harness, launcher: false, ...(writesAs === null ? {} : { writesAs }), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
-        writeAudit(repo, tx, "id.registered", authed.user_email, id, { harness, ...(writesAs === null ? {} : { writes_as: writesAs }), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
-      }
-      else {
-        // An ID whose row ended (a released child, or a row a restart ended) is live again (#475 item 7a): revocation
-        // (aliasUses), identity deletion (aliasUser) and retention only see unended rows, so a holder must have one.
-        if (prior.ended_at !== null) {
-          const endedAt = prior.ended_at;
-          await repo.hosted.reopenId(tx, id);
-          writeAudit(repo, tx, "id.reopened", authed.user_email, id, { ended_at: endedAt, harness });
-        }
-        await repo.bindings.touchId(tx, id);
-        // A new ownership of the same ID reports its own model and effort: what the last one reported is stale.
-        const changed = await repo.bindings.setIdFacts(tx, id, { model: facts?.model ?? null, effort: facts?.effort ?? null });
-        if (changed) writeAudit(repo, tx, "id.facts_changed", authed.user_email, id, { before: changed.before, after: changed.after, why: "ownership" });
-        // An ownership's end clears the row's writes_as (the store's end), so a new ownership of the same ID restates it.
-        if (writesAs !== null) await repo.hosted.restateWritesAs(tx, id, writesAs);
-      }
+    // A minted ID is random and new (#1690 §2), so registration is its first row: no prior, collision or reopen.
+    // No savepoint (#807 P3 A1): a throw fails the registration, and its caller's transaction rolls back with it.
+    async hostedRegister(tx: Tx, authed: AuthedUser, id: string, harness: string) {
+      await repo.bindings.registerId(tx, { id, principal: authed.user_email, harness, launcher: false });
+      writeAudit(repo, tx, "id.registered", authed.user_email, id, { harness });
     },
     // A root's request declared a launcher (#473, #520): the flag is the ownership's (`ids.launcher`; its end clears
     // it), turned on by whichever of its requests declares first and audited as a local session's is, once.
@@ -1375,49 +1334,11 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     async hostedDeclareLauncher(tx: Tx, authed: AuthedUser, id: string, detail: { ownership: number; client_id: string }) {
       if (await repo.hosted.declareLauncher(tx, id)) writeAudit(repo, tx, "handle.launcher_set", authed.user_email, id, { on: true, ...detail });
     },
-    // The latest model and effort a hosted session's request reports (#364): written, and audited with the
+    // The latest model and effort a hosted session reports through session_update (#364, #1690 §3): written, and audited with the
     // before and after, only when one changed. Absent fields keep the stored value; an empty one clears it (#558).
     async hostedFacts(tx: Tx, authed: AuthedUser, id: string, facts: { model?: string; effort?: string }) {
       const changed = await repo.bindings.setIdFacts(tx, id, facts);
-      if (changed) writeAudit(repo, tx, "id.facts_changed", authed.user_email, id, { before: changed.before, after: changed.after, why: "request" });
-    },
-    // A tools-only declaration's alias, resolved and checked: a name the
-    // principal may act in, never one another user's session uses (S7, S8); it may share the
-    // alias with a holder. create: the first request makes the alias lazily.
-    // `refused`: as `collided` above, for the refused binding row (`hostedRefused`).
-    // `later`: where a policy refusal's decision row goes, for the same reason (hosted's `later`).
-    // `tx`: the body the request's row is written in.
-    async hostedWritesAs(tx: Tx, authed: AuthedUser, id: string, raw: string, create = false, refused?: (address: string, detail: string) => void, later?: (write: RefusalRow) => void): Promise<string> {
-      const note = async (address: string, detail: string) => { if (refused) refused(address, detail); else await repo.bindings.log(tx, id, address, "refused", detail); };
-      const target = await bindTarget(hub, tx, authed, raw);
-      if ("error" in target) {
-        if (target.address) await note(target.address, target.error);
-        if (target.authz) {
-          const { req, d } = target.authz;
-          const row: SyncRow = w => recordDecision(repo, w, { user: authed.user_email, address: target.address, session: id }, req, d);
-          if (later) later(row); else row(tx);
-        }
-        return fail(target.code, target.error);
-      }
-      if (create) {
-        const capped = (await repo.aliases.find(tx, target.address)) ? null : await aliasCapRefusal(repo.aliases, tx, target.scope, hub.aliasScopeCap);
-        if (capped) {
-          await note(target.address, capped);
-          return fail("bad_request", capped);
-        }
-        await createLazily(hub, tx, authed, target, id);
-      }
-      // A registration judges the alias under its "use" lock, as a bind's take does (#807 P3 C10a Q4), so the two
-      // serialize on Postgres; the create=false call re-checks a row this ID already registered.
-      const other = create ? await lockedUserOf(repo, tx, target.address, authed.user_email) : await repo.bindings.userOf(tx, target.address, authed.user_email);
-      // A delete committed between the create and the lock (Postgres only: SQLite's single writer runs the body whole).
-      if (other === undefined) return fail("not_found", `"${target.address}" was deleted while this session declared it; retry`);
-      if (other) {
-        const why = `another user's session ${other}`;
-        await note(target.address, why);
-        return fail("alias_held", aliasHeldText(target.address, why, "write as another name"));
-      }
-      return target.address;
+      if (changed) writeAudit(repo, tx, "id.facts_changed", authed.user_email, id, { before: changed.before, after: changed.after, why: "update" });
     },
     // The address a bind of `alias` would take, or undefined when bind will refuse it
     // (bindNow says why): the hosted service clears a stale contender for it first.
@@ -1443,7 +1364,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     attachHuman,
     bindNow,
     hostedRefused(tx: Tx, id: string, address: string, detail: string): Promise<void> { return repo.bindings.log(tx, id, address, "refused", detail); },
-    hostedCollided(h: Read, authed: AuthedUser, id: string, why: string) { writeAudit(repo, h, "id.collision", authed.user_email, id, { why }); },
     unbind,
     close,
     revalidateSession: valid,
@@ -1560,8 +1480,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     },
     // A board_read's plan for a keyed body (#1604 step 2b, D4), read on the pool, or undefined when it runs exclusive:
     // the sessions postPlan leaves exclusive (a principal's read writes nothing, so it gains nothing here), a session
-    // whose addresses aren't its own holds (no `receiverOf`: a tools-only session's writes_as is another root's hold,
-    // whose receipt marks the same outbox and subscription rows under that root's key alone), and a read the pool
+    // whose addresses aren't its own holds (no `receiverOf`), and a read the pool
     // refuses (the exclusive body gives the refusal and writes its row). The board is the one the body's read point
     // and outbox writes are on; pg/boards.ts read refuses them without `board:<name>`.
     async readPlan(session: ApplicationSession, args: Record<string, unknown>): Promise<PostPlan | undefined> {
@@ -1835,9 +1754,8 @@ async function candidates(hub: Hub, r: Read, authed: AuthedUser, suggestedInput:
 
 // The user's unbound hosted roots, for peer_list: never another user's
 // (`where` describes their machine). Read from the durable store (#475), so a
-// root with no request in flight is listed too. A root that holds an alias, a
-// tools-only root (it writes as its writes_as) and a child (it acts as its
-// root) aren't listed; nor is a root whose only live connections are idle
+// root with no request in flight is listed too. A root that holds an alias and a
+// child (it acts as its root) aren't listed; nor is a root whose only live connections are idle
 // legacy GETs, which receive nothing (#431). A hosted session with no name is
 // listed as master listed it (#402). One row per session ID.
 async function unboundPeers(hub: Hub, r: Read, session: ApplicationSession): Promise<UnboundPeer[]> {
@@ -1855,7 +1773,7 @@ async function unboundPeers(hub: Hub, r: Read, session: ApplicationSession): Pro
     live.set(c.sessionId, (live.get(c.sessionId) ?? false) || c.listed);
   }
   const roots = own.filter((row) =>
-    row.writes_as === null && live.get(row.session_id) !== false && holds.get(row.session_id)!.length === 0);
+    live.get(row.session_id) !== false && holds.get(row.session_id)!.length === 0);
   const now = hub.now();
   return roots.map((r) => {
     const s = statuses.get(r.session_id);

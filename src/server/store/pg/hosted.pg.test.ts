@@ -34,8 +34,8 @@ async function world(p: PgPair): Promise<World> {
   return { p, ends, user, ha: makePgHosted({ sessionEnd: ends.port }), hb: makePgHosted({ sessionEnd: ends.port }) };
 }
 const rowOf = (over: Partial<HostedSession> & Pick<HostedSession, "session_id" | "ownership_id" | "user_id">): HostedSession => ({
-  client_id: "client", grant_id: "g", source_session_id: over.session_id, writes_as: null, bind_gen: 0, root_session_id: null, place: null,
-  lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, grant_expires_at: null, ...over,
+  client_id: "client", grant_id: "g", source_session_id: over.session_id, bind_gen: 0, root_session_id: null, place: null,
+  lease_deadline: null, created_at: T0, last_seen_at: T0, delivery_mode: null, delivery_source: null, parked_at: null, grant_expires_at: null, ...over,
 });
 // rowFor's create: an ownership, then the row.
 const createRoot = async (h: HostedStore, tx: Tx, id: string, user: number, over: Partial<HostedSession> = {}) => {

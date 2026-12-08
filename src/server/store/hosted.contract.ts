@@ -75,8 +75,8 @@ export function hostedContract(backend: HostedBackend): void {
 type It = (name: string, fn: (h: HostedHarness) => Promise<void>) => void;
 
 const rowOf = (over: Partial<HostedSession> & Pick<HostedSession, "session_id" | "ownership_id" | "user_id">): HostedSession => ({
-  client_id: "client", grant_id: "g1", source_session_id: over.session_id, writes_as: null, bind_gen: 0, root_session_id: null, place: null,
-  lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, grant_expires_at: null, ...over,
+  client_id: "client", grant_id: "g1", source_session_id: over.session_id, bind_gen: 0, root_session_id: null, place: null,
+  lease_deadline: null, created_at: T0, last_seen_at: T0, delivery_mode: null, delivery_source: null, parked_at: null, grant_expires_at: null, ...over,
 });
 // A root: its ownership and its row.
 async function root(h: HostedHarness, id: string, user: number, over: Partial<HostedSession> = {}): Promise<HostedSession> {
@@ -104,11 +104,11 @@ function basics(it: It): void {
   // H1.
   it("start returns increasing numeric ownership ids; insert round-trips every column; owned; all and ofOwnership skip parked rows, children doesn't", async h => {
     const u = await h.seedUser(ME);
-    const [a, b] = await h.write(async tx => [await h.hosted.start(tx, "r1", u, "client", T0), await h.hosted.start(tx, "r2", u, "client", T0 + 1, "fe")]);
+    const [a, b] = await h.write(async tx => [await h.hosted.start(tx, "r1", u, "client", T0), await h.hosted.start(tx, "r2", u, "client", T0 + 1)]);
     expect(typeof a).toBe("number");
     expect(b).toBeGreaterThan(a!);
-    const full = rowOf({ session_id: "r1", ownership_id: a!, user_id: u, client_id: "c9", grant_id: "g7", source_session_id: "src-1", writes_as: `${ME}/fe`,
-      bind_gen: 3, place: "here", lease_deadline: T0 + 30_000, created_at: T0 + 2, last_seen_at: T0 + 3, suggested: "fe" });
+    const full = rowOf({ session_id: "r1", ownership_id: a!, user_id: u, client_id: "c9", grant_id: "g7", source_session_id: "src-1",
+      bind_gen: 3, place: "here", lease_deadline: T0 + 30_000, created_at: T0 + 2, last_seen_at: T0 + 3, delivery_mode: "poll", delivery_source: "grayboard-pi" });
     await h.write(tx => h.hosted.insert(tx, full));
     const got = await get(h, "r1");
     expect(got).toEqual(full);
@@ -342,14 +342,14 @@ function ends(it: It): void {
 }
 
 function audits(it: It): void {
-  it("the store's audits name the session's latest ownership's user and client; ownership_started details a suggested name only when given", async h => {
+  it("the store's audits name the session's latest ownership's user and client", async h => {
     const u = await h.seedUser(ME), v = await h.seedUser("them@example.com");
     const before = (await h.auditRows()).length;
     const first = await root(h, "r", u, { client_id: "old" });
     expect(await h.write(tx => h.hosted.end(tx, "r", "closed", T0 + 5))).toBe(true);
     // The same session ID again, under another user and client: its rows name the new ownership's, not the first's.
     const second = await h.write(async tx => {
-      const ownership = await h.hosted.start(tx, "r", v, "new", T0 + 6, "fe");
+      const ownership = await h.hosted.start(tx, "r", v, "new", T0 + 6);
       await h.hosted.insert(tx, rowOf({ session_id: "r", ownership_id: ownership, user_id: v, client_id: "new", lease_deadline: T0 + 100 }));
       return ownership;
     });
@@ -357,7 +357,7 @@ function audits(it: It): void {
     expect((await h.auditRows()).slice(before).filter(a => a.action.startsWith("hosted.")).map(a => [a.action, a.actor, a.target, a.detail])).toEqual([
       ["hosted.ownership_started", ME, "r", { ownership: first.ownership_id, client_id: "old" }],
       ["hosted.session_ended", ME, "r", { reason: "closed", ownership: first.ownership_id, grant: "g1", client_id: "old" }],
-      ["hosted.ownership_started", "them@example.com", "r", { ownership: second, suggested: "fe", client_id: "new" }],
+      ["hosted.ownership_started", "them@example.com", "r", { ownership: second, client_id: "new" }],
       ["hosted.lease_closed", "them@example.com", "r", { reason: "closed", ownership: second, client_id: "new" }],
       ["hosted.session_ended", "them@example.com", "r", { reason: "closed", ownership: second, grant: "g1", client_id: "new" }],
     ]);
@@ -576,13 +576,13 @@ function lostHolds(it: It): void {
 
 function facts(it: It): void {
   // H7.
-  it("server liveness and the ids facts: aliveAt, setRoot, restateWritesAs, declareLauncher, launcher, reopenId, holds in (bound_at, address) order, heldSight", async h => {
+  it("server liveness and the ids facts: aliveAt, setRoot, declareLauncher, launcher, holds in (bound_at, address) order, heldSight", async h => {
     expect(await h.hosted.aliveAt(h.read)).toBeUndefined();
     await h.write(tx => h.hosted.heartbeat(tx, T0));
     expect(await h.hosted.aliveAt(h.read)).toBe(T0);
     await h.write(tx => h.hosted.heartbeat(tx, T0 + 5));
     expect(await h.hosted.aliveAt(h.read)).toBe(T0 + 5);
-    await h.seedIds("s", { writesAs: "a/fe", endedAt: T0, heldAliasesJson: '["a/fe"]' });
+    await h.seedIds("s");
     await h.seedIds("t");
     // A row from before the launcher flag: NULL, not false.
     await h.seedIds("n", { launcher: null });
@@ -590,11 +590,6 @@ function facts(it: It): void {
     expect((await h.ids("s"))?.root_id).toBe("root-1");
     await h.write(tx => h.hosted.setRoot(tx, "s", null));
     expect((await h.ids("s"))?.root_id).toBeNull();
-    // restateWritesAs fills only an empty writes_as.
-    await h.write(tx => h.hosted.restateWritesAs(tx, "s", "a/be"));
-    expect((await h.ids("s"))?.writes_as).toBe("a/fe");
-    await h.write(tx => h.hosted.restateWritesAs(tx, "t", "a/be"));
-    expect((await h.ids("t"))?.writes_as).toBe("a/be");
     expect(await h.hosted.launcher(h.read, "s")).toBe(false);
     expect(await h.write(tx => h.hosted.declareLauncher(tx, "s"))).toBe(true);
     expect(await h.write(tx => h.hosted.declareLauncher(tx, "s"))).toBe(false);
@@ -603,8 +598,6 @@ function facts(it: It): void {
     expect(await h.hosted.launcher(h.read, "n")).toBe(false);
     expect(await h.write(tx => h.hosted.declareLauncher(tx, "n"))).toBe(true);
     expect(await h.hosted.launcher(h.read, "n")).toBe(true);
-    await h.write(tx => h.hosted.reopenId(tx, "s"));
-    expect(await h.ids("s")).toMatchObject({ ended_at: null, held_aliases_json: null, writes_as: "a/fe", launcher: true });
     await h.seedHold("a/b", "s", T0 + 2);
     await h.seedHold("a/a", "t", T0 + 2);
     await h.seedHold("a/z", "t", T0 + 1);
@@ -668,8 +661,7 @@ function seams(it: It): void {
       ["lose", () => h.hosted.lose(kept, "r", lost, T0 + 9)], ["tellLost", () => h.hosted.tellLost(kept, "r", T0 + 9)],
       ["reportLost", () => h.hosted.reportLost(kept, "r", T0 + 9)], ["seeLost", () => h.hosted.seeLost(kept, "r", T0 + 9)],
       ["forgetLost", () => h.hosted.forgetLost(kept, "r", lost.alias)], ["heartbeat", () => h.hosted.heartbeat(kept, T0 + 9)],
-      ["setRoot", () => h.hosted.setRoot(kept, "c", "r")], ["reopenId", () => h.hosted.reopenId(kept, "c")],
-      ["restateWritesAs", () => h.hosted.restateWritesAs(kept, "r", lost.alias)], ["declareLauncher", () => h.hosted.declareLauncher(kept, "r")],
+      ["setRoot", () => h.hosted.setRoot(kept, "c", "r")], ["declareLauncher", () => h.hosted.declareLauncher(kept, "r")],
       ["get", () => h.hosted.get(kept, "r")], ["getMany", () => h.hosted.getMany(kept, ["r", "c"])], ["owned", () => h.hosted.owned(kept, "r")], ["all", () => h.hosted.all(kept)],
       ["counts", () => h.hosted.counts(kept, u)], ["ofOwnership", () => h.hosted.ofOwnership(kept, r.ownership_id)],
       ["children", () => h.hosted.children(kept, "r")], ["roots", () => h.hosted.roots(kept, u)], ["expired", () => h.hosted.expired(kept, T0 + 9)],

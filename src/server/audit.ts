@@ -49,6 +49,7 @@ export type AuditAction =
   | "hosted.child_replaced"
   | "hosted.child_released"
   | "hosted.child_unparked"
+  | "hosted.delivery_declared"
   | "hosted.grant_attached"
   | "hosted.lease_closed"
   | "hosted.lease_detached"

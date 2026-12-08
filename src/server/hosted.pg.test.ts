@@ -16,8 +16,8 @@ import { until } from "../../tests/support/until.ts";
 import { createApplication, KeyedSendMiss } from "./application.ts";
 import { writeAudit } from "./audit.ts";
 import { createDelivery } from "./delivery.ts";
-import { createHostedSessions, requestFacts } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { createHostedSessions } from "./hosted.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { makePgRepo, type PgRepo } from "./pg_repo.ts";
 import { atSite, currentSite, RequestAbortedError } from "./store/queue.ts";
@@ -27,7 +27,6 @@ import { createOAuthServer } from "./oauth.ts";
 import { createResources } from "./resources.ts";
 import { hashToken } from "./auth.ts";
 import { gateCount, type GateMethod, statementTotals } from "./metrics.ts";
-import { GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META } from "../shared/session_meta.ts";
 import { issueOAuth } from "../../tests/helpers/oauth.ts";
 import { hostedPause } from "../../tests/support/hosted-pause.ts";
 import { isTx, type Tx } from "./store/tx_base.ts";
@@ -71,7 +70,7 @@ describePg("hosted delivery across two instances (Postgres)", () => {
     await using b = await instance(db.url, "b");
     const user = await seed(a.repo, tx => a.repo.users.upsertByEmail(tx, ME, null));
     await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
     // fe and be, so the root keeps a hold (and its holder session) after fe goes.
     const root = await mint(a.hosted, principal, "fe");
     const rootId = root.id;
@@ -187,7 +186,7 @@ type Instance = Awaited<ReturnType<typeof keyedInstance>>;
 
 async function principalOf(x: Instance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], grant: string): Promise<OAuthPrincipal> {
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
 }
 // The sessions a test opened, by the source name it gave each: a bind mints a root and a registration a child, each
 // named by its handle after (#1690 §2, §4). `ctx` is the context a call naming that handle resolves to. Per test.
@@ -464,9 +463,8 @@ async function issued(x: GateInstance, email = ME) {
   // whose revoke leaves the grant live.
   return { p, token: i.refreshToken, access: i.token };
 }
-// A whoami tool call on the session opened as `source`, with the request facts `meta` declares.
-const whoami = (x: GateInstance, p: OAuthPrincipal, source: string, meta: Record<string, unknown> = {}) =>
-  x.hosted.run(p, { ...ctx(source), ...requestFacts(p, meta) }, "whoami", async () => null);
+// A whoami tool call on the session opened as `source`.
+const whoami = (x: GateInstance, p: OAuthPrincipal, source: string) => x.hosted.run(p, ctx(source), "whoami", async () => null);
 const delta = () => {
   const at = { keyed: gateCount("gate", "keyed"), miss: gateCount("gate", "miss"), skipped: gateCount("gate", "skipped") };
   return () => ({ keyed: gateCount("gate", "keyed") - at.keyed, miss: gateCount("gate", "miss") - at.miss, skipped: gateCount("gate", "skipped") - at.skipped });
@@ -638,20 +636,6 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     expect(await x.repo.hosted.get(x.repo.read, c.id)).toBeUndefined();
   });
 
-  // A launcher declaration writes once (store/pg/hosted.ts declareLauncher reads first): its first request misses, the
-  // next one is keyed. Mutation: declareLauncher's read dropped (every declaring request misses on its UPDATE).
-  test("a repeated launcher declaration is keyed after the first, which misses", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    await open(x, p, "root-a");
-    const d = delta();
-    await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true });
-    await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true });
-    expect(d()).toEqual({ keyed: 1, miss: 1, skipped: 0 });
-    expect((await db.sql`SELECT launcher FROM ids WHERE id = ${idOf("root-a")}`)[0].launcher).toBe(true);
-  });
-
   // Across instances a bind's exclusive body (another process's) waits on the keyed body's row locks; its commit
   // first leaves nothing for the keyed body to miss on (bind changes neither settle's nor rowFor's verdict).
   // Mutation: store.lock without FOR UPDATE (the other instance's bind doesn't wait on a lock).
@@ -813,39 +797,6 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     expect(d()).toEqual({ keyed: 1, miss: 0 });
   });
 
-  // withPrior stands in for rowFor only while the selection's change-only writes still read as made (#364): a request
-  // built before a facts switch and committed after it (a lease op with the old model and effort) reverts them, and a
-  // launcher flag can read off. A prior whose request's model, effort or launcher declaration differs from what's stored
-  // misses, and the full gate writes the request's. Mutation: the prior body without priorWouldWrite (it runs keyed and
-  // the stale facts stick).
-  test("a prior whose request's facts or launcher differ from the stored ones misses, and the full gate writes them", async () => {
-    await using db = await pgDatabase({ max: 2 });
-    await using x = await gateInstance(db.url, { oauth: true });
-    const { p } = await issued(x);
-    const meta = { [GRAYBOARD_MODEL_META]: "new-model", [GRAYBOARD_EFFORT_META]: "low", [GRAYBOARD_LAUNCHER_META]: true };
-    const id = (await open(x, p, "root-a")).id;
-    const c = { ...ctx("root-a"), ...requestFacts(p, meta) };
-    const stored = async () => (await db.sql`SELECT model, effort, launcher FROM ids WHERE id = ${id}`)[0] as { model: string | null; effort: string | null; launcher: boolean | null };
-    // The selection writes the request's facts and launcher; with nothing between, its prior runs keyed.
-    await whoami(x, p, "root-a", meta);
-    const verdict = (await x.hosted.snapshot(p, c, false)).verdict!;
-    const warm = priorDelta();
-    await x.hosted.run(p, c, "whoami", async () => null, undefined, verdict);
-    expect(warm()).toEqual({ keyed: 1, miss: 0 });
-    for (const [what, revert] of [
-      ["model", sql => sql`UPDATE ids SET model = 'old-model' WHERE id = ${id}`],
-      ["effort", sql => sql`UPDATE ids SET effort = 'high' WHERE id = ${id}`],
-      ["launcher", sql => sql`UPDATE ids SET launcher = false WHERE id = ${id}`],
-    ] as Array<[string, (sql: typeof db.sql) => Promise<unknown>]>) {
-      // A stale write committed between the selection and the tool call's prior.
-      await revert(db.sql);
-      const d = priorDelta();
-      await x.hosted.run(p, c, "whoami", async () => null, undefined, verdict);
-      expect([what, d()]).toEqual([what, { keyed: 0, miss: 1 }]);
-      expect(await stored()).toEqual({ model: "new-model", effort: "low", launcher: true });
-    }
-  });
-
   // pg_repo wires the notices' refusal (makeNotices' refuseKeyed): a notice-queuing write in a keyed body refuses by its
   // op name before its statement runs. Mutation: makeNotices without the refusal (the write runs, and only the
   // afterCommit refusal, naming no op, rolls it back).
@@ -879,7 +830,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     const script = async (x: GateInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"]) => {
       const user = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, ME, null));
       await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-      const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+      const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
       x.state.defer = gate();
       const d = delta();
       await open(x, p, "root-a"); x.advance(10);
@@ -888,9 +839,9 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
       await whoami(x, p, "kid-a"); x.advance(36_000);
       await whoami(x, p, "root-a"); x.advance(30_000);
       await whoami(x, p, "kid-a"); x.advance(6_000);
-      await whoami(x, p, "root-a", { [GRAYBOARD_MODEL_META]: "m-2" }); x.advance(6_000);
-      await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true }); x.advance(6_000);
-      await whoami(x, p, "root-a", { [GRAYBOARD_LAUNCHER_META]: true, [GRAYBOARD_MODEL_META]: "m-2" }); x.advance(6_000);
+      await x.hosted.update(p, ctx("root-a"), { model: "m-2" }); x.advance(6_000);
+      await x.hosted.update(p, ctx("root-a"), { launcher: true }); x.advance(6_000);
+      await x.hosted.update(p, ctx("root-a"), { launcher: true, model: "m-2" }); x.advance(6_000);
       // root-a's last hold released, so settle ends it once it is idle; its handle then names an ended session.
       await whoami(x, p, "kid-a"); await x.hosted.unbind(p, ctx("root-a"), { name: "root-a" }); x.advance(61_000);
       await expect(whoami(x, p, "root-a")).rejects.toHaveProperty("code", "session_ended"); x.advance(10);
@@ -911,10 +862,10 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     let fastRows: Record<string, string[]>, refRows: Record<string, string[]>, counts: { keyed: number; miss: number; skipped: number };
     { await using fast = await gateInstance(fastDb.url, { idleSeconds: 60, side: "fast" }); counts = await script(fast, fastDb.sql); fastRows = await dump(fastDb.sql); }
     { await using ref = await gateInstance(refDb.url, { idleSeconds: 60, side: "ref", keyedGate: false }); await script(ref, refDb.sql); refRows = await dump(refDb.sql); }
-    // The fast instance ran both kinds: keyed hits and misses (the park, the facts change, the first launcher
-    // declaration, the idle end).
+    // The fast instance ran both kinds: keyed hits and misses (the park, the idle end). Facts and the launcher flag are
+    // session_update's, written in its own body after the gate (#1690 §3), so they no longer miss a keyed selection.
     expect(counts.keyed).toBeGreaterThan(0);
-    expect(counts.miss).toBeGreaterThanOrEqual(4);
+    expect(counts.miss).toBeGreaterThanOrEqual(2);
     expect(fastRows).toEqual(refRows);
     expect(fastRows.access_log!.length).toBeGreaterThan(0);
   });
@@ -995,7 +946,7 @@ async function leaseInstance(url: string, opts: { keyed?: false; keyedTools?: fa
 type LeaseInstance = Awaited<ReturnType<typeof leaseInstance>>;
 const leasePrincipal = async (x: LeaseInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], grant = "G1"): Promise<OAuthPrincipal> => {
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb) ON CONFLICT DO NOTHING`;
-  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
 };
 // A root `source` bound to `name` with an open lease; `changed` counts the lease's wakes.
 async function leased(x: LeaseInstance, p: OAuthPrincipal, source: string, name: string) {
@@ -1585,7 +1536,7 @@ async function verdictRun(op: VerdictOp, stale: VerdictStale, window: VerdictWin
       case "receipt": return x.delivery.receipt(p, c, lease.capability, items.map(i => i.id), prior);
       case "pending": return x.delivery.pending(p, c, lease.capability, 100, prior);
       case "open": return x.delivery.open(p, c, {}, {}, prior);
-      case "bind": return x.hosted.bind(p, c, { name: "qa", create: true }, undefined, undefined, prior);
+      case "bind": return x.hosted.bind(p, c, { name: "qa", create: true }, undefined, prior);
     }
   };
   const answer = (pr: Promise<unknown>) => pr.then(() => "ok", (e: { code?: string; message?: string }) => `${e.code ?? "error"}: ${e.message}`);

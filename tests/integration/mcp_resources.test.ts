@@ -111,8 +111,11 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: native and subscr
   expect(app.mcp.activeLeases).toBe(0);
   const sub = await connect(grant.token, version, "subscriber", "be", native.session);
   expect((await sub.client.listResources()).resources.map(r => r.uri)).toEqual(["grayboard://inbox"]);
-  expect(value(await call(sub.client, "whoami"))).toEqual(who);
-  expect((await sub.client.listTools()).tools.map(t => t.name)).toEqual(["whoami", "bind", "unbind", "session_register", "session_end", "delivery_open", "delivery_renew", "delivery_receipt", "delivery_release"]);
+  // The subscriber's whoami is the native one's less the session's own instructions, which are the agent's (#1690 §3).
+  const { instructions, ...shared } = who;
+  expect(instructions).toEqual(expect.any(String));
+  expect(value(await call(sub.client, "whoami"))).toEqual(shared);
+  expect((await sub.client.listTools()).tools.map(t => t.name)).toEqual(["whoami", "session_update", "bind", "unbind", "session_register", "session_end", "delivery_open", "delivery_renew", "delivery_receipt", "delivery_release"]);
   await expect(call(sub.client, "dm_send", { to: "be", body: "not exposed" })).rejects.toThrow("not found");
   await expect(read(sub.client, "grayboard://boards/e2e")).rejects.toThrow();
   await expect(read(sub.client, "grayboard://inbox")).rejects.toThrow();

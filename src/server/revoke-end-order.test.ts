@@ -13,7 +13,7 @@ import { hashToken } from "./auth.ts";
 import { createApplication } from "./application.ts";
 import { openDatabase } from "./db.ts";
 import { createHostedSessions } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { OAUTH_TTL } from "./oauth-types.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { sessionEndPort } from "./session_end.ts";
@@ -61,7 +61,7 @@ async function issue(email: string, clientId = OPENCODE_CLIENT) {
     const tokens = { ...binding, accessHash: hashToken(token), refreshHash: hashToken(refreshToken), accessExpiresAt: now + OAUTH_TTL.access, refreshExpiresAt: now + OAUTH_TTL.refresh };
     const r = await repo.oauth.redeemCode(tx, { ...binding, codeHash: code.codeHash, grantId, grantExpiresAt: now + OAUTH_TTL.grant, tokens }, now);
     if (r.status !== "ok") throw new Error(`issue: ${r.status}`);
-    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, writable: true, sourceKey: OPENCODE_SESSION_META,
+    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, writable: true,
       grantId, accessHash: tokens.accessHash, accessExpiry: tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
     return { principal, binding, tokens, codeHash: code.codeHash, refreshToken, userId: user.id, grantId };
   });

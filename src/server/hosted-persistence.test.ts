@@ -9,7 +9,7 @@ import { createApplication } from "./application.ts";
 import { openDatabase } from "./db.ts";
 import { createDelivery } from "./delivery.ts";
 import { createHostedSessions } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { sessionEndPort } from "./session_end.ts";
 import { hostedPause } from "../../tests/support/hosted-pause.ts";
@@ -34,7 +34,7 @@ async function open() {
 async function close() { delivery.close(); await hosted.close(); await application.stopExpiry(); database.db.close(); }
 async function issue(email = "you@example.com") {
   const issued = await issueOAuth(database.repo, resource, email, ["grayboard:tools", "grayboard:delivery"], now, OPENCODE_CLIENT);
-  const principal: OAuthPrincipal = { authed: issued.authed, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: issued.grantId, accessHash: hashToken(issued.token), accessExpiry: issued.tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
+  const principal: OAuthPrincipal = { authed: issued.authed, clientId: OPENCODE_CLIENT, writable: true, grantId: issued.grantId, accessHash: hashToken(issued.token), accessExpiry: issued.tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
   return { ...issued, principal };
 }
 beforeEach(async () => { dir = mkdtempSync(join(tmpdir(), "gb-hosted-durable-")); now = Date.now(); await open(); });

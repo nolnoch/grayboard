@@ -1,5 +1,4 @@
 import { SESSION_FACT_MAX } from "../shared/protocol.ts";
-import { GRAYBOARD_SESSION_META } from "../shared/session_meta.ts";
 import type { CredentialSource, ServiceCredential } from "./oauth-types.ts";
 
 export const OAUTH_SCOPES = ["grayboard:delivery", "grayboard:tools"] as const;
@@ -34,12 +33,9 @@ export const isServiceClientId = (id: string) => id.startsWith(SERVICE_CLIENT_PR
 // for the AS and for the admin route that writes a credential's grant.
 export const mcpResource = (publicUrl: string, devAuth: boolean) => new URL(oauthPublicUrl(publicUrl, devAuth) + "/mcp").href;
 
-// Hosted session source mapping (#414, #1683 B): a writable grant's requests carry their session source under a `_meta`
-// key, and its sessions show a harness in peer_list. Whether a grant is writable is its consent-time bit AND
-// writeTrusted below, on every request; a non-writable grant maps no key (reads only). OpenCode's CIMD client keeps its
-// own key; every other writable client maps the generic key (GRAYBOARD_SESSION_META, src/shared/session_meta.ts).
+// Hosted writes (#414, #1683 B): a writable grant's sessions write and show a harness in peer_list. Whether a grant is
+// writable is its consent-time bit AND writeTrusted below, on every request; a non-writable grant reads only.
 export const OPENCODE_CLIENT = "https://opencode.ai/oauth/opencode/client.json";
-export const OPENCODE_SESSION_META = "ai.opencode/sessionID";
 // Built-in native clients (#429): the hosted adapters ship these IDs as constants, so every
 // server accepts them with no operator registration and no outbound fetch, and none can be
 // disabled per server. Loopback-only redirects keep a consent-phished code on the victim's
@@ -87,10 +83,6 @@ export function writeTrusted(clientId: string, clients: ReadonlyMap<string, OAut
   if (manual) return builtinHarness.has(clientId) || manual.sessionSource === true;
   return cimdWrite.has(clientId);
 }
-// A writable grant's session key: a service credential's by its source, OpenCode's own, else the generic key.
-export const sessionKeyFor = (clientId: string, source: CredentialSource | null = null): string =>
-  source !== null ? (source === "opencode" ? OPENCODE_SESSION_META : GRAYBOARD_SESSION_META)
-    : clientId === OPENCODE_CLIENT ? OPENCODE_SESSION_META : GRAYBOARD_SESSION_META;
 // The client IDs whose grants were write-capable before grants carried the bit (#1683 B's one-time cutover, frozen): a
 // built-in, OpenCode's client, or an operator `sessionSource` client whose ID isn't https: (the parser refused those
 // then). Service credentials' grants the store finds by join. Never writeTrusted: a first start that also lists a CIMD

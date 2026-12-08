@@ -15,7 +15,7 @@ import type { AuthedUser } from "./auth.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, harnessFor } from "./oauth-config.ts";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
-import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META, validSourceId } from "../shared/session_meta.ts";
+import { validSourceId } from "../shared/session_meta.ts";
 import { sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
@@ -24,20 +24,19 @@ import { countGate, countRefusal, type GateMethod, TOOL_METHODS } from "./metric
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
 
-// `facts`: the model and effort the request reports (#364); a key the request leaves out keeps the stored value, and
-// an empty string clears it (#558).
+// The model and effort a session reports (#364, session_update): display facts that grant nothing. An absent field keeps
+// the stored value; an empty string clears it (#558).
 export type SessionFacts = { model?: string; effort?: string };
-// `suggested`: the name the request's checkout suggests (#443), normalized.
-// `launcher`: the request declares its harness can spawn subagents (#473); any request of a root's ownership turns it on (#520), and it only
-// words the bind and initialize text afterwards.
 // The rows an exchange's selection read for its request (#907): the row and its root.
 export type Verdict = { row: HostedSession; root: HostedSession };
-// `client`: the name the request's MCP client info declares (#1298), read only for a generic service credential's harness label.
+// `client`: the name the request's MCP client info declares (#1298), read only for a generic service credential's harness
+// label, which a minting bind or a registration records. `traceparent`: the request's W3C trace context (#1690 §7),
+// recorded on its write audit; one that isn't well formed is no declaration.
 // `handle`: the SHA-256 of the `session` handle the call named (#1690 §2), which its first valid call presents.
 // A missing context (no `session`): `refusal`, the exchange's (an invalid handle, a tool that needs one), which the
-// tool's gate throws; the request's facts, which a minting bind records on the session it opens.
-export type RequestFacts = { facts?: SessionFacts; suggested?: string; launcher?: true; client?: string };
-export type SessionContext = ({ id: string; raw: string; handle?: string; writesAs?: string } & RequestFacts) | ({ missing: string; refusal?: ApplicationError } & RequestFacts);
+// tool's gate throws.
+export type RequestFacts = { client?: string; traceparent?: string };
+export type SessionContext = ({ id: string; raw: string; handle?: string } & RequestFacts) | ({ missing: string; refusal?: ApplicationError } & RequestFacts);
 // A session handle (#1690 §2): `gbs_` and 32 random bytes, base64url. Only its SHA-256 (hex) is stored.
 export const SESSION_HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
 export const handleHash = (handle: string): string => createHash("sha256").update(handle).digest("hex");
@@ -53,35 +52,14 @@ export const UNBOUND_HINT = "call bind with a name; it returns your session hand
 export const sessionEnded = (h: Pick<HostedHandle, "session_id" | "end_reason" | "ended_at">, at: number): ApplicationError =>
   new ApplicationError("session_ended", `session ${h.session_id} ended${h.end_reason ? ` (${h.end_reason})` : ""}; ${UNBOUND_HINT}`,
     { session: { id: h.session_id, reason: h.end_reason, ended_at: h.ended_at ?? at } });
-// The facts a request's `_meta` reports (#364, #443, #473, #1298), until session_update carries them (#1690 §3).
+// The facts a request's MCP-reserved `_meta` reports (#1298, #1690 §3): every grayboard key there is gone.
 export function requestFacts(principal: OAuthPrincipal, meta: unknown): RequestFacts {
-  return { ...sessionFacts(meta), ...suggestedName(meta), ...(launcherClient(principal) ? launcherDeclaration(meta) : {}),
-    ...(principal.source === "generic" ? declaredClient(meta) : {}) };
+  const raw = meta && typeof meta === "object" ? (meta as Record<string, unknown>).traceparent : undefined;
+  const traceparent = typeof raw === "string" && TRACEPARENT.test(raw) ? raw : undefined;
+  return { ...(principal.source === "generic" ? declaredClient(meta) : {}), ...(traceparent ? { traceparent } : {}) };
 }
-// The model and effort a request reports (#364), any client's: display facts that grant nothing. A value that isn't
-// a string is a client bug, refused like a malformed delivery declaration; one too long is cut when stored (`cleanFact`).
-// An empty one is the host saying it has none, and clears the stored fact (#558); an absent key leaves it.
-function sessionFacts(meta: unknown): { facts?: SessionFacts } {
-  if (!meta || typeof meta !== "object") return {};
-  const facts: SessionFacts = {};
-  for (const [key, field] of [[GRAYBOARD_MODEL_META, "model"], [GRAYBOARD_EFFORT_META, "effort"]] as const) {
-    if (!(key in meta)) continue;
-    const raw = (meta as Record<string, unknown>)[key];
-    if (typeof raw !== "string") throw new ApplicationError("bad_request", `_meta["${key}"] must be a string`);
-    facts[field] = raw;
-  }
-  return Object.keys(facts).length ? { facts } : {};
-}
-// The name a request's checkout suggests (#443), any client's: a hint that orders the unbound candidates and grants
-// nothing. A value that isn't a string is a client bug, refused as a malformed fact is; a string that isn't an identity
-// name (a checkout directory called `human`, a scoped `BUS_IDENTITY`) is no suggestion, as local mode treats it.
-function suggestedName(meta: unknown): { suggested?: string } {
-  if (!meta || typeof meta !== "object" || !(GRAYBOARD_SUGGESTED_META in meta)) return {};
-  const raw = (meta as Record<string, unknown>)[GRAYBOARD_SUGGESTED_META];
-  if (typeof raw !== "string") throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_SUGGESTED_META}"] must be a string`);
-  const normalized = normalizeIdentityName(raw);
-  return normalized.ok && normalized.name !== HUMAN_NAME ? { suggested: normalized.name } : {};
-}
+// W3C Trace Context's traceparent: version, trace ID, parent ID and flags, lowercase hex; all-zero IDs are invalid.
+const TRACEPARENT = /^[0-9a-f]{2}-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$/;
 // The client name a modern request's envelope declares (`clientInfo.name`, #1298), a generic service credential's only:
 // harnessFor bounds it to the built-in IDs, so anything else (absent, not a string, unknown) is no declaration.
 function declaredClient(meta: unknown): { client?: string } {
@@ -90,46 +68,32 @@ function declaredClient(meta: unknown): { client?: string } {
   const name = info && typeof info === "object" ? (info as Record<string, unknown>).name : undefined;
   return typeof name === "string" ? { client: name } : {};
 }
-// Whose requests' launcher declaration is read (#473): a built-in client's, OpenCode's, and a service credential's of
+// Whose sessions may declare a launcher (#473, session_update): a built-in client's, OpenCode's, and a service credential's of
 // either source (#1299). A launcher attracts its principal's delegation requests, task text included, so a third-party
 // client a person consented to can't claim it; a service's credential is the org's, and its launcher only receives
 // that service's own requests (routing scopes by the requester's principal; no team grant reaches a service).
 const launcherClient = (principal: OAuthPrincipal) => [...BUILTIN_CLIENT_IDS, OPENCODE_CLIENT].includes(principal.clientId) || (principal.source ?? null) !== null;
-// A launcher declaration (#473), a launcherClient's only: `true` marks the session a delegation launcher, `false` and
-// absence are the same (a session that never declared one). It grants nothing beyond receiving the session's own
-// principal's requests.
-function launcherDeclaration(meta: unknown): { launcher?: true } {
-  if (!meta || typeof meta !== "object" || !(GRAYBOARD_LAUNCHER_META in meta)) return {};
-  const raw = (meta as Record<string, unknown>)[GRAYBOARD_LAUNCHER_META];
-  if (typeof raw !== "boolean") throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
-  return raw ? { launcher: true } : {};
-}
-// A request `_meta` with the model and effort removed: for a replayed meta (a legacy GET routes by its POST's), whose
-// facts are stale and would revert the latest (#364).
-export function withoutFacts(meta: unknown): unknown {
-  if (!meta || typeof meta !== "object" || !(GRAYBOARD_MODEL_META in meta || GRAYBOARD_EFFORT_META in meta)) return meta;
-  const { [GRAYBOARD_MODEL_META]: _model, [GRAYBOARD_EFFORT_META]: _effort, ...rest } = meta as Record<string, unknown>;
-  return rest;
-}
-// A generic-key client's declared delivery (#429): how its sessions receive messages, so
-// `initialize` and bind results describe that delivery with the client's own channel
-// source. Text only: it grants and authorizes nothing, so nothing audits it. Other
-// clients' declarations are never read, so OpenCode's text can't change.
+// A declared delivery (#429, #1690 §3 session_update): how a root receives messages, so its bind, unbind and bound text
+// describe that delivery with the client's own channel source. Text only: it grants and authorizes nothing.
 export type DeclaredDelivery = { mode: "push" | "poll"; source: string };
-const DELIVERY_SOURCE = /^[a-z0-9][a-z0-9:._-]{0,63}$/;
-const DELIVERY = z.strictObject({ mode: z.enum(["push", "poll"]), source: z.string().regex(DELIVERY_SOURCE) });
-export function deliveryDeclaration(principal: OAuthPrincipal, meta: unknown): DeclaredDelivery | undefined {
-  if (principal.sourceKey !== GRAYBOARD_SESSION_META || !meta || typeof meta !== "object" || !(GRAYBOARD_DELIVERY_META in meta)) return undefined;
-  const raw = meta[GRAYBOARD_DELIVERY_META];
-  const parsed = DELIVERY.safeParse(raw);
-  // No fallback: a malformed declaration would otherwise get text for the wrong delivery.
-  if (!parsed.success) throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_DELIVERY_META}"] must be {"mode": "push" | "poll", "source": matching ${DELIVERY_SOURCE.source}}`);
-  return parsed.data;
-}
+export const DELIVERY_SOURCE = /^[a-z0-9][a-z0-9:._-]{0,63}$/;
+export const DELIVERY = z.strictObject({ mode: z.enum(["push", "poll"]), source: z.string().regex(DELIVERY_SOURCE) });
+// A row's declared delivery, or none.
+const declaredOf = (row: Pick<HostedSession, "delivery_mode" | "delivery_source"> | undefined): DeclaredDelivery | undefined =>
+  row?.delivery_mode && row.delivery_source !== null ? { mode: row.delivery_mode, source: row.delivery_source } : undefined;
 const POLL_NOTE = "No pushes reach this session; check dm_inbox and board_read yourself.";
 // A hosted session with no name reads and nothing else (master's model; see
 // UNBOUND_READS): its instructions say so, unlike the removed WSS session's, which
 // acted as its ID (#284 S13).
+// The connect sentence every native client is told (#1690 §3). First-party adapters inject `session` themselves and
+// replace exactly this sentence in the text they hand their model.
+export const PASS_SESSION = "Call bind with a task name; pass the returned session to every tool.";
+// A native connect's instructions (#1690 §3): principal-only, since no connect names a session. `candidates`: the
+// principal's free names.
+export function hostedConnectInstruction(candidates: Candidate[]): string {
+  const list = candidates.length ? ` Candidates (free now): ${candidates.map(describeCandidate).join("; ")}.` : "";
+  return `${PASS_SESSION} Don't bind if the task doesn't need the bus.${list} Without a session you can read boards, peers and claims; you send and receive nothing. ${OTHER_USER_NOTE}`;
+}
 export function hostedUnboundInstruction(candidates: Candidate[], notes: string[] = []): string {
   const why = notes.map((n) => ` ${n}`).join("");
   const list = candidates.length ? ` Candidates (free now): ${candidates.map(describeCandidate).join("; ")}.` : "";
@@ -325,8 +289,6 @@ export function createHostedSessions(application: Application, options: { now?: 
   // `later`: a refusal's row, handed to the caller's `refusalRows` (the throw rolls back a row written inside, #452).
   // `wake`: a parked child's request makes it active again; an exchange's selection (`snapshot`) and session_end
   // don't, so ending one is never refused for capacity.
-  // `declare`: whether the request's launcher declaration counts; session_end's doesn't (#532), since its end clears
-  // the flag in the same request and would leave an `on: true` audit row for a launcher that never was one.
   // Security audit F-01 (#851): a hosted row of another user or client reads as missing, and its refusal is an
   // `authz.decision` row, handed to `later` (the throw rolls back a row written inside). `from`: the requesting
   // session, when it isn't the row itself.
@@ -339,23 +301,11 @@ export function createHostedSessions(application: Application, options: { now?: 
   }
   // `settled`: the row settle read in the transaction before this one and left unwritten (#881), so it isn't read
   // twice; with none, it's read here.
-  async function rowFor(tx: Tx, p: OAuthPrincipal, context: SessionContext, later: (write: RefusalRow) => void, wake = true, declare = true, settled?: { row: HostedSession | undefined }): Promise<HostedSession | undefined> {
+  async function rowFor(tx: Tx, p: OAuthPrincipal, context: SessionContext, later: (write: RefusalRow) => void, wake = true, settled?: { row: HostedSession | undefined }): Promise<HostedSession | undefined> {
     if (!("id" in context)) return undefined;
     let row = settled ? settled.row : await store.get(tx, context.id);
     if (row) ownRow(p, row, later);
     if (row && row.parked_at !== null && wake) row = await unpark(tx, p, row);
-    if (row && !row.root_session_id) {
-      // A tools-only root writes as one alias for its life, and a request that disagrees with
-      // its shape is refused on every request (#451 A4).
-      const declared = context.writesAs === undefined ? null : await application.hostedWritesAs(tx, p.authed, context.id, context.writesAs, false, (address, detail) => later(w => application.hostedRefused(w, context.id, address, detail)), later);
-      if (declared !== row.writes_as) throw new ApplicationError("id_collision", `session ${row.session_id} ${row.writes_as ? `writes as "${row.writes_as}"` : "holds its own aliases"}, and this request ${declared ? `writes as "${declared}"` : "declares no writes_as"}; a session's shape is fixed.`);
-    }
-    // The latest model and effort a request reports (#364); a write only on a change.
-    if (row && context.facts) await application.hostedFacts(tx, p.authed, row.session_id, context.facts);
-    // Any request of a root's ownership may turn its launcher flag on (#520): OpenCode's native client starts the
-    // ownership without the plugin's `_meta`, so the declaration arrives on a later subscriber request. A child's
-    // and a tools-only root's are ignored; only the ownership's end clears it.
-    if (row && declare && context.launcher && !row.root_session_id && row.writes_as === null) await application.hostedDeclareLauncher(tx, p.authed, row.session_id, { ownership: row.ownership_id, client_id: p.clientId });
     return row;
   }
   // A minting bind's new root (#1690 §2): admitted under the caps, a random public ID (retried while taken; it is also
@@ -366,13 +316,12 @@ export function createHostedSessions(application: Application, options: { now?: 
     let id = asSessionId(randomBytes(8).toString("hex"));
     while (await store.get(tx, id)) id = asSessionId(randomBytes(8).toString("hex"));
     const t = now();
-    const row: HostedSession = { session_id: id, ownership_id: await store.start(tx, id, p.authed.user_id, p.clientId, t, context.suggested), user_id: p.authed.user_id,
-      client_id: p.clientId, grant_id: p.grantId, source_session_id: id, writes_as: null, bind_gen: 0,
-      root_session_id: null, place: null, lease_deadline: null, created_at: t, last_seen_at: t, suggested: context.suggested ?? null, parked_at: null,
+    const row: HostedSession = { session_id: id, ownership_id: await store.start(tx, id, p.authed.user_id, p.clientId, t), user_id: p.authed.user_id,
+      client_id: p.clientId, grant_id: p.grantId, source_session_id: id, bind_gen: 0,
+      root_session_id: null, place: null, lease_deadline: null, created_at: t, last_seen_at: t, delivery_mode: null, delivery_source: null, parked_at: null,
       grant_expires_at: await grantLive(tx, p) };
-    await application.hostedRegister(tx, p.authed, id, harnessFor(p.clientId, p.source ?? null, context.client), null, why => later(w => application.hostedCollided(w, p.authed, id, why)), context.facts);
+    await application.hostedRegister(tx, p.authed, id, harnessFor(p.clientId, p.source ?? null, context.client));
     await store.insert(tx, row);
-    if (context.launcher) await application.hostedDeclareLauncher(tx, p.authed, id, { ownership: row.ownership_id, client_id: p.clientId });
     const handle = newHandle();
     await store.mintHandle(tx, handleHash(handle), { session_id: id, root_session_id: null, user_id: p.authed.user_id, client_id: p.clientId, created_at: t });
     auditAs(tx, id, "hosted.session_opened", { id, grant: p.grantId, name, ownership: row.ownership_id }, p);
@@ -424,9 +373,6 @@ export function createHostedSessions(application: Application, options: { now?: 
     await audit(tx, root.session_id, "hosted.child_unparked", { child: row.session_id, ownership: row.ownership_id, parked_ms: t - row.parked_at! }, p);
     return { ...row, parked_at: null, grant_id: root.grant_id, grant_expires_at: root.grant_expires_at, last_seen_at: t };
   }
-  // Whether the root holds a name or writes as one; a root with neither reads and nothing else. `held`: its holds, read
-  // by the caller (#807 P3 B1b).
-  const named = (root: HostedSession, held: string[]) => held.length > 0 || root.writes_as !== null;
   // A root that holds a name has a holder session, rebuilt when its ownership or generation changes. `changed`:
   // the one row a commit changed (#399), with `facts` read on its committing transaction just before COMMIT
   // (#807 P3 A7g1, readHolder); null (startup, the backstop timer, a grant or user change) checks every root, in a
@@ -463,7 +409,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     const user = await repo.users.findById(tx, row.user_id);
     if (!user) return { row, held, build: null };
     const authed = authedOf(user);
-    return { row, held, build: { authed, facts: await application.hostedBuildFacts(tx, authed, id, { holds: held, writesAs: null, suggested: row.suggested, root: null }) } };
+    return { row, held, build: { authed, facts: await application.hostedBuildFacts(tx, authed, id, { holds: held, root: null }) } };
   }
   function applyNamed(id: string, { row, held, build }: HolderFacts) {
     const holder = holders.get(id);
@@ -474,7 +420,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (!row || !held.length || holders.has(id) || build === null) return;
     // Only close() can change `holders` between the read and here, and it stops the apply first: defensive.
     if (!build) { console.error(`hosted ${id}: holder facts read without a build; reconciling every root`); void requestFull().catch(e => hostedFailure("hosted.reconcile", e)); return; }
-    holders.set(id, { row, session: application.hostedBuild(build.authed, id, held, null, row, quietSink, build.facts).session });
+    holders.set(id, { row, session: application.hostedBuild(build.authed, id, held, row, quietSink, build.facts).session });
   }
   // The full pass: one queued transaction reads every root and the builds it needs, and `committed` applies them
   // before the queue's next body, so no commit lands between the read and the apply. Coalesced: a request while one
@@ -514,7 +460,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           const user = await repo.users.findById(sp, row.user_id);
           if (!user) return;
           const authed = authedOf(user);
-          builds.set(row.session_id, { authed, facts: await application.hostedBuildFacts(sp, authed, row.session_id, { holds: held.get(row.session_id)!, writesAs: null, suggested: row.suggested, root: null }) });
+          builds.set(row.session_id, { authed, facts: await application.hostedBuildFacts(sp, authed, row.session_id, { holds: held.get(row.session_id)!, root: null }) });
         });
       } catch (e) {
         // Left unbuilt: its holder is closed, if it no longer matches, and rebuilt by a later pass.
@@ -541,7 +487,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     for (const row of rows) if (!holders.has(row.session_id)) {
       const build = builds.get(row.session_id);
       if (!build) continue; // its user is gone
-      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.session_id, held.get(row.session_id)!, null, row, quietSink, build.facts).session });
+      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.session_id, held.get(row.session_id)!, row, quietSink, build.facts).session });
     }
   }
   // The sweep finds its rows by query (#399); a request settles only its own (`settle`). `full`: the idle and
@@ -734,7 +680,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // scheduler never runs them beside a keyed body, and the body's authorized and grantLive read what committed before
   // it began; across processes a revoke waits on the grant's share lock, and the others on the rows' locks.
   // `signal`: the request's, for a body skipped if it aborts before the body starts (withGate).
-  async function keyedBody(p: OAuthPrincipal, context: SessionContext & { id: string }, id: string, wake: boolean, declare: boolean, signal: AbortSignal | undefined): Promise<{ r: HostedSession; seen: number } | typeof MISS> {
+  async function keyedBody(p: OAuthPrincipal, context: SessionContext & { id: string }, id: string, wake: boolean, signal: AbortSignal | undefined): Promise<{ r: HostedSession; seen: number } | typeof MISS> {
     const readsOnly = repo.readsOnly!;
     return abandonable(signal, () => atSite("gate", () => store.writeKeyed([`root:${id}`], async tx => {
       await authorized(p, tx);
@@ -744,7 +690,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         found = await readsOnly(tx, async () => {
           const settled = await settle(tx, context.id, p.authed.user_id);
           if (!settled?.row || settled.row.parked_at !== null) return MISS;
-          const row = await rowFor(tx, p, context, () => {}, wake, declare, settled);
+          const row = await rowFor(tx, p, context, () => {}, wake, settled);
           if (!row || (row.root_session_id ?? row.session_id) !== id) return MISS;
           return { row, root: await rootOf(tx, row) };
         });
@@ -768,7 +714,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // owed to anyone but this request: settle's ends and parks are the sweep's, which the timer and the next request
   // apply anyway, and its refusal rows exist only once it runs. `method`: the call this gate serves, for the gate
   // counter's label (metrics.ts countGate, #1537 PR 0).
-  async function withGate<T>(p: OAuthPrincipal, context: SessionContext, writer: boolean, fn: (row: HostedSession | undefined) => Promise<T>, wake = true, declare = true, endTouch = true, absent = false, signal?: AbortSignal, method: GateMethod = "tool"): Promise<T> {
+  async function withGate<T>(p: OAuthPrincipal, context: SessionContext, writer: boolean, fn: (row: HostedSession | undefined) => Promise<T>, wake = true, endTouch = true, absent = false, signal?: AbortSignal, method: GateMethod = "tool"): Promise<T> {
     await authorized(p);
     if (!("id" in context)) {
       if (context.refusal) throw context.refusal;
@@ -797,7 +743,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         try { stale = g === undefined || repo.commitGeneration() !== g; } catch { stale = true; }
         // The keyed fast path first, where it can run (keyedBody); a miss wrote nothing and runs the exclusive body
         // below, which checks authorization in its transaction again.
-        const keyed = keyedFast && before !== undefined && before.parked_at === null ? await keyedBody(p, context, id, wake, declare, signal) : undefined;
+        const keyed = keyedFast && before !== undefined && before.parked_at === null ? await keyedBody(p, context, id, wake, signal) : undefined;
         countGate("gate", keyed === undefined ? "skipped" : keyed === MISS ? "miss" : "keyed", method);
         if (keyed === MISS) waited = true;
         // One queued body: settle commits whether or not rowFor refuses (rowFor's savepoint rolls back alone, and its
@@ -811,7 +757,7 @@ export function createHostedSessions(application: Application, options: { now?: 
             await grantLive(tx, p);
             // authorized(p) passed with no commit to the auth tables since: settle skips p's own disabled read (#881).
             const settled = await settle(tx, context.id, p.authed.user_id);
-            try { return { row: await tx.savepoint(async sp => { const r = await rowFor(sp, p, context, later.defer, wake, declare, settled); return r && { r, seen: await touch(sp, r) }; }) }; }
+            try { return { row: await tx.savepoint(async sp => { const r = await rowFor(sp, p, context, later.defer, wake, settled); return r && { r, seen: await touch(sp, r) }; }) }; }
             catch (error) { await later.flush(tx); return { error }; }
           })));
           waited = true;
@@ -841,23 +787,8 @@ export function createHostedSessions(application: Application, options: { now?: 
   // rows under its own gate moments before (`prior`); while they still read as it left them, they stand in for this
   // gate's settle and rowFor: one read of the row (and a child's root) in place of four. Any difference (an end, a
   // park, a lapsed lease, a new ownership, root or generation, an idle window passed) runs the full gate instead, so
-  // every refusal and recovery stays on its one path. `rowFor`'s writes are a selection's, already made: a request's
-  // facts and launcher declaration are written only on a change, and its writes_as is fixed for the ownership.
-  // Whether rowFor would write this request's change-only facts on `row` (#364): its model and effort (setIdFacts,
-  // compared as stored, cleanFact) and its launcher declaration (declareLauncher, under rowFor's conditions). The prior
-  // stands in for rowFor only while the selection's writes still read as made: a request built before a switch and
-  // committed after it (a lease op carrying the old facts) reverts them, and this request must then write its own.
-  async function priorWouldWrite(tx: Tx, context: SessionContext, row: HostedSession): Promise<boolean> {
-    if (!("id" in context)) return false;
-    const launcher = context.launcher === true && !row.root_session_id && row.writes_as === null;
-    if (!context.facts && !launcher) return false;
-    const stored = (await repo.bindings.idFacts(tx, [row.session_id])).get(row.session_id);
-    if (!stored) return false;
-    const f = context.facts;
-    if (f?.model !== undefined && cleanFact(f.model) !== stored.model) return true;
-    if (f?.effort !== undefined && cleanFact(f.effort) !== stored.effort) return true;
-    return launcher && stored.launcher !== 1;
-  }
+  // every refusal and recovery stays on its one path. `rowFor` writes nothing but a parked child's unpark, which a prior
+  // never stands in for (a parked prior runs the full gate).
   // `signal`: the request's, as withGate's: the touch is skipped if it fires while the body waits, rejecting the call.
   // `writer`: the call runs alone under the root's BindGate (gate(id).bind), as withGate's writer: `owning`'s bind and
   // delivery open (#1537 C7). `method`: the call, for the counter (countGate). Every fallback (a prior that differs
@@ -865,7 +796,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // and `method`, which admits (create) and wakes as `run`, `control` and `owning` ask. Called outside the BindGate's
   // callback, so a writer's fallback never waits on its own gate.
   async function withPrior<T>(p: OAuthPrincipal, context: SessionContext, prior: Verdict, fn: (row: HostedSession | undefined) => Promise<T>, signal?: AbortSignal, writer = false, method: GateMethod = "tool"): Promise<T> {
-    const full = () => withGate(p, context, writer, fn, true, true, true, false, signal, method);
+    const full = () => withGate(p, context, writer, fn, true, true, false, signal, method);
     await authorized(p);
     if (!("id" in context) || context.id !== prior.row.session_id || prior.row.parked_at !== null) { countGate("prior", "skipped", method); return full(); }
     const id = prior.root.session_id;
@@ -897,7 +828,6 @@ export function createHostedSessions(application: Application, options: { now?: 
         if (!fresh || !root || fresh.ownership_id !== prior.row.ownership_id || fresh.root_session_id !== prior.row.root_session_id || fresh.parked_at !== null
           || root.session_id !== id || root.ownership_id !== prior.root.ownership_id || root.bind_gen !== prior.root.bind_gen || root.root_session_id
           || (root.lease_deadline !== null && root.lease_deadline <= t) || idleAt(fresh) || idleAt(root)) return undefined;
-        if (await priorWouldWrite(tx, context, fresh)) return undefined;
         const seen = await touchRow(tx, root, t);
         return { row: fresh, seen: fresh === root ? seen : Math.min(seen, await touchRow(tx, fresh, t)) };
       };
@@ -946,7 +876,18 @@ export function createHostedSessions(application: Application, options: { now?: 
     const holds = root ? held ?? await application.hostedHolds(repo.read, root.session_id) : [];
     // A child acts under its root's addresses, and its writes carry its own ID as `via` (#523).
     const childOf = row && root && row.session_id !== root.session_id ? root.session_id : null;
-    return { ...await application.hostedSession(repo.read, p.authed, row?.session_id ?? "no-context", holds, root?.writes_as ?? null, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
+    return { ...await application.hostedSession(repo.read, p.authed, row?.session_id ?? "no-context", holds, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
+  }
+  // A session's own instructions (#1690 §3), which bind, unbind, session_register and whoami {session} return: a
+  // child's, an unbound root's, or the bound text its root's stored delivery, launcher flag and lease word. `held`:
+  // the root's holds, when the caller read them.
+  async function sessionInstructions(p: OAuthPrincipal, row: HostedSession, root: HostedSession, held?: string[]): Promise<string> {
+    const { session, info } = await snapshot(p, row, held, root);
+    try {
+      if (session.via) return hostedChildInstruction(info, session.via, session.readOnly);
+      if (session.readOnly) return hostedUnboundInstruction(info.candidates ?? []);
+      return hostedBoundInstruction(info, declaredOf(root), await application.hostedLauncher(root.session_id), root.lease_deadline !== null, p.authed.kind === "service");
+    } finally { application.close(session); }
   }
   // The rows are read after the token check's await. On the pool a commit can land between the two reads (#807 P3
   // A7h1); each is compared to what the caller selected, so a mixed read can only refuse.
@@ -1000,14 +941,14 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (taken.length) told!(await lostNotice(p, row!, taken));
       const root = row ? await rootOf(repo.read, row) : undefined;
       const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
-      if (!(root && named(root, held)) && !UNBOUND_READS.has(tool) && !pure && tool !== "whoami") {
+      if (!(root && held.length > 0) && !UNBOUND_READS.has(tool) && !pure && tool !== "whoami") {
         throw new ApplicationError("unbound", row?.root_session_id ? childUnbound(row.root_session_id) : "unbound; bind a name first, or have this session's root register it as a child (session_register)");
       }
       const selected = await snapshot(p, row, held, root);
       const late = refusalRows();
       selected.session.afterRollback = late.defer;
       const audited = async (tx: Tx) => {
-        if (!writeReads.has(tool)) await audit(tx, row!.session_id, "hosted.write", { tool, session: row!.session_id, root: root!.session_id, grant: p.grantId, held: selected.session.holds, writes_as: root!.writes_as }, p);
+        if (!writeReads.has(tool)) await audit(tx, row!.session_id, "hosted.write", { tool, session: row!.session_id, root: root!.session_id, grant: p.grantId, held: selected.session.holds, as: selected.session.primary, ...(context.traceparent ? { traceparent: context.traceparent } : {}) }, p);
       };
       try {
         await testPauseAsync("hosted:tool:in-gate");
@@ -1069,7 +1010,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         throw error;
       } finally { application.close(selected.session); }
     };
-    return prior ? withPrior(p, context, prior, body, signal) : withGate(p, context, false, body, true, true, true, false, signal);
+    return prior ? withPrior(p, context, prior, body, signal) : withGate(p, context, false, body, true, true, false, signal);
   }
   // A minting bind's body (#1690 §2): the root minted and `fn` run in one transaction, so a refused bind mints nothing.
   // No gate: no other request can name the session before this one's answer carries its handle.
@@ -1157,7 +1098,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       return withGate(p, selected, false, async row => {
         const root = row ? await rootOf(repo.read, row) : undefined;
         return { ...await snapshot(p, row, undefined, root), verdict: row && root ? { row, root } as Verdict : undefined };
-      }, false, true, endTouch, true, signal, "selection");
+      }, false, endTouch, true, signal, "selection");
     },
     // `told` (a native tool call): gets the alias_lost notice, if any, for the result. `prior`: its exchange's
     // verdict (#907). `signal`: the request's (withGate): the gate, the prior and the tool body are each skipped if it
@@ -1207,7 +1148,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       return withGate(p, context, false, async row => {
         const root = row ? await rootOf(repo.read, row) : undefined;
         const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
-        if (!(root && named(root, held))) throw new ApplicationError("unbound", "attachments require a bound source session");
+        if (!(root && held.length > 0)) throw new ApplicationError("unbound", "attachments require a bound source session");
         const selected = await snapshot(p, row, held, root);
         const late = refusalRows();
         selected.session.afterRollback = late.defer;
@@ -1224,7 +1165,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           await late.flushQueued();
           throw error;
         } finally { application.close(selected.session); }
-      }, true, true, true, false, undefined, "transfer");
+      }, true, true, false, undefined, "transfer");
     },
     // `defer`: for a session `fn` opens, its `afterRollback`. `tx`: the body's. `signal`: the request's (withGate), for
     // bind and unbind: the gate and the body are each skipped, with `committed`, if it fires while they wait. `method`:
@@ -1244,7 +1185,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           return await abandonable(signal, () => atSite("owning", () => store.write(async tx => { await grantLive(tx, p); return fn(await attach(tx, p, row), late.defer, tx); }, (result: T) => { done = true; return committed ? committed(result) : result as unknown as R; })));
         } catch (error) { if (!done) await late.flushQueued(); throw error; }
       };
-      return prior ? withPrior(p, context, prior, body, signal, true, method) : withGate(p, context, true, body, true, true, true, false, signal, method);
+      return prior ? withPrior(p, context, prior, body, signal, true, method) : withGate(p, context, true, body, true, true, false, signal, method);
     },
     // `absent`: an ending call's answer for an ID the server doesn't hold, which it then doesn't admit (#1097).
     // `method`: the call, for the gate counter (withGate). `prior`: the request's exchange's verdict (#1537 C5), for a
@@ -1256,14 +1197,16 @@ export function createHostedSessions(application: Application, options: { now?: 
         rootOnly(row);
         return fn(row);
       };
-      return prior && !absent ? withPrior(p, context, prior, body, undefined, writer, method) : withGate(p, context, writer, body, true, true, true, !!absent, undefined, method);
+      return prior && !absent ? withPrior(p, context, prior, body, undefined, writer, method) : withGate(p, context, writer, body, true, true, !!absent, undefined, method);
     },
     // `held`: every hold, oldest first, and `primary` the one it sends as (#451): the client's
     // hold list, which the Controller restarts on when it changes (a bind, an unbind, a revocation).
     // `alias_lost` (#453): the holds the server took that this reader hasn't taken: `told` (the native whoami)
     // takes the agent's with the notice; the subscriber's (the Controller's) reports its own until its next
     // delivery_open, so either order works and a lost response loses nothing.
-    async whoami(p: OAuthPrincipal, context: SessionContext, told?: (notice: string) => void) {
+    // `suggested` (the subscriber's, #443, #1690 §3): a name the session's checkout suggests, offered first while free.
+    // A native call naming its session also returns the session's own instructions (`instructions`, for a resume).
+    async whoami(p: OAuthPrincipal, context: SessionContext, told?: (notice: string) => void, suggested?: string) {
       return withGate(p, context, false, async row => {
         const root = row ? await rootOf(repo.read, row) : undefined;
         const taken = await takeLost(p, row, told ? "agent" : "controller"), lost = taken.map(({ alias, reason }) => ({ alias, reason }));
@@ -1271,18 +1214,18 @@ export function createHostedSessions(application: Application, options: { now?: 
         const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
         // An await after `held` (#807 P3 A7g2; `root` was read before takeLost's): candidates are hints, so a bind
         // landing meanwhile only makes them a moment newer than `held`.
-        const offered = !(root && named(root, held)) && !row?.root_session_id ? await application.hostedCandidates(repo.read, p.authed, root?.suggested ?? null) : undefined;
+        const offered = !(root && held.length > 0) && !row?.root_session_id ? await application.hostedCandidates(repo.read, p.authed, suggested ?? null) : undefined;
+        const instructions = told && row && root ? await sessionInstructions(p, row, root, held) : undefined;
         // `principal_kind` (#270 D3): OpenCode V2's static mode enrolls a root without a human only for a service.
-        return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, held, primary: root?.writes_as ?? held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
-          ...(root?.writes_as ? { writes_as: root.writes_as } : {}),
+        return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, held, primary: held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
+          ...(instructions !== undefined ? { instructions } : {}),
           ...(row?.root_session_id ? { root: root?.session_id, child: true } : {}),
           // A child binds nothing, so it isn't offered names to bind (#523).
-          ...(!(root && named(root, held)) ? { unbound: true, ...(offered ? { candidates: offered } : {}) } : {}) };
-      }, true, true, true, false, undefined, "whoami");
+          ...(!(root && held.length > 0) ? { unbound: true, ...(offered ? { candidates: offered } : {}) } : {}) };
+      }, true, true, false, undefined, "whoami");
     },
-    // `declared`: the native request's declaration (deliveryDeclaration); text only. `prior`: the request's exchange's
-    // verdict (owning).
-    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, declared?: DeclaredDelivery, signal?: AbortSignal, prior?: Verdict) {
+    // The root's stored delivery (session_update) words the text. `prior`: the request's exchange's verdict (owning).
+    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, signal?: AbortSignal, prior?: Verdict) {
       const normalized = normalizeAliasName(args.name);
       if (!normalized.ok) throw new ApplicationError("bad_request", normalized.error);
       const bindIn = async (row: HostedSession, defer: (write: RefusalRow) => void, tx: Tx) => {
@@ -1297,7 +1240,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw.
           await (other.lease_deadline === null ? store.end(tx, other.session_id, "idle", now(), undefined, now() - idle) : store.end(tx, other.session_id, "expired", now(), other.lease_deadline));
         }
-        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) });
@@ -1309,7 +1252,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           if (added && row.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "rebound" });
           // A lost hold bound again is no longer lost: neither reader is told it, and the Controller keeps it (#453).
           if (added) await store.forgetLost(tx, row.session_id, ok.alias);
-          return { ok, added: ok.held.length !== before.length, first: before.length === 0, ownership: row.ownership_id };
+          return { ok, added: ok.held.length !== before.length, first: before.length === 0, ownership: row.ownership_id, declared: declaredOf(row) };
         } finally { application.close(selected.session, tx); }
       };
       const committed = async <T,>(result: T) => {
@@ -1329,7 +1272,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       // A notice the bind consumed (the bridge's death, once) rides the answer, even one for a hold already held.
       const notices = result.ok.notices ?? [];
       if (!result.added) return { content: [{ type: "text" as const, text: [`already bound to "${name}"`, ...notices].join(" ") }], structuredContent: { name, instructions: notices, ownership: result.ownership } };
-      const launcherId = result.minted?.id ?? ("id" in context ? context.id : undefined);
+      const launcherId = result.minted?.id ?? ("id" in context ? context.id : undefined), declared = result.declared;
       const note = !declared ? [noLeaseNote(name)] : declared.mode === "poll" ? [POLL_NOTE] : [];
       const source = declared?.mode === "poll" ? null : declared?.source ?? DEFAULT_CHANNEL_SOURCE;
       // Read before the reply's thunks, which are synchronous (#807 P3 A7h1).
@@ -1340,10 +1283,10 @@ export function createHostedSessions(application: Application, options: { now?: 
     },
     // unbind (#451): release one hold. Its mail and claims stay with the alias; the primary becomes the
     // oldest remaining hold, and the last one leaves the root unbound but owning, its lease closed.
-    async unbind(p: OAuthPrincipal, context: SessionContext, args: { name: string }, declared?: DeclaredDelivery, signal?: AbortSignal) {
+    async unbind(p: OAuthPrincipal, context: SessionContext, args: { name: string }, signal?: AbortSignal) {
       const result = await service.owning(p, context, async (row, defer, tx) => {
         const before = await application.hostedHolds(tx, row.session_id);
-        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.unbind(tx, selected.session, args.name);
@@ -1352,7 +1295,7 @@ export function createHostedSessions(application: Application, options: { now?: 
             await store.update(tx, row.session_id, { bind_gen: row.bind_gen + 1, ...(ok.held.length ? {} : { lease_deadline: null }) });
             if (row.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "unbound" });
           }
-          return { ok, before, ownership: row.ownership_id, suggested: row.suggested };
+          return { ok, before, ownership: row.ownership_id, declared: declaredOf(row) };
         } finally { application.close(selected.session, tx); }
       }, async result => {
         await testPauseAsync("hosted:unbind:after-commit");
@@ -1361,9 +1304,9 @@ export function createHostedSessions(application: Application, options: { now?: 
       }, signal, "unbind");
       const short = shortOf(p.authed.user_email), held = result.ok.held.map(short), alias = short(result.ok.alias);
       if (!result.ok.released) return { content: [{ type: "text" as const, text: notHolding(alias) }], structuredContent: { name: held[0] ?? null, instructions: [], ownership: result.ownership } };
-      const source = declared?.mode === "poll" ? null : declared?.source ?? DEFAULT_CHANNEL_SOURCE;
+      const source = result.declared?.mode === "poll" ? null : result.declared?.source ?? DEFAULT_CHANNEL_SOURCE;
       // Read before the reply's thunk, which is synchronous (#807 P3 A7g2, A7h1).
-      const offered = held.length ? [] : await application.hostedCandidates(repo.read, p.authed, result.suggested);
+      const offered = held.length ? [] : await application.hostedCandidates(repo.read, p.authed, null);
       const launcher = held.length > 0 && source !== null && "id" in context && await application.hostedLauncher(context.id);
       const instructions = held.length
         ? (general: boolean) => boundInstructions(held[0]!, source, general, () => hostedGeneral(launcher, p.authed.kind === "service"), [], held.slice(1))
@@ -1387,7 +1330,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           testPause("hosted:register:in-txn");
           // The root locked (attach) before the capacity lock (admit): #807 P3 C8 lock order.
           const root = await attach(tx, p, row!);
-          if (!named(root, await application.hostedHolds(tx, root.session_id))) throw new ApplicationError("unbound", "the root holds no name yet; bind one before registering a child");
+          if (!(await application.hostedHolds(tx, root.session_id)).length) throw new ApplicationError("unbound", "the root holds no name yet; bind one before registering a child");
           for (const prior of await store.children(tx, root.session_id)) {
             if (prior.source_session_id !== child) continue;
             await store.childEnd(tx, prior.session_id, now(), "replaced");
@@ -1397,17 +1340,43 @@ export function createHostedSessions(application: Application, options: { now?: 
           let childId = asSessionId(randomBytes(8).toString("hex"));
           while (await store.get(tx, childId)) childId = asSessionId(randomBytes(8).toString("hex"));
           const t = now();
-          // The refusal rolls this body back: its id.collision row is written after, as rowFor's (#1077).
-          await application.hostedRegister(tx, p.authed, childId, harnessFor(p.clientId, p.source ?? null, context.client), null, why => later.defer(w => application.hostedCollided(w, p.authed, childId, why)));
+          await application.hostedRegister(tx, p.authed, childId, harnessFor(p.clientId, p.source ?? null, context.client));
           await application.hostedRoot(tx, childId, root.session_id);
           await store.insert(tx, { session_id: childId, ownership_id: root.ownership_id, user_id: p.authed.user_id, client_id: p.clientId, grant_id: p.grantId,
-            grant_expires_at: grantExpires, source_session_id: child, writes_as: null, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: t, last_seen_at: t, suggested: null, parked_at: null });
+            grant_expires_at: grantExpires, source_session_id: child, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: t, last_seen_at: t, parked_at: null, delivery_mode: null, delivery_source: null });
           const handle = newHandle();
           await store.mintHandle(tx, handleHash(handle), { session_id: childId, root_session_id: root.session_id, user_id: p.authed.user_id, client_id: p.clientId, created_at: t });
           await audit(tx, root.session_id, "hosted.child_registered", { child: childId, ownership: root.ownership_id, source_session_id: child, via }, p);
           return { message: "registered", child: childId, root: root.session_id, session: handle };
         })); } catch (e) { await later.flushQueued(); throw e; }
-      }, true, true, true, false, undefined, "register");
+      }, true, true, false, undefined, "register").then(async result => {
+        // The child's own text (#1690 §4), read after the commit: the agent gets it with the handle.
+        const row = await store.get(repo.read, result.child);
+        return { ...result, ...(row ? { instructions: await sessionInstructions(p, row, await rootOf(repo.read, row)) } : {}) };
+      });
+    },
+    // session_update (#1690 §3): the latest model and effort a session reports, and its root's launcher flag and
+    // delivery. Latest wins; an omitted field never clears; `launcher: false` is no declaration (the flag is the
+    // ownership's, cleared by its end). launcher and delivery are the root's, and launcher is a launcherClient's only.
+    async update(p: OAuthPrincipal, context: SessionContext, args: SessionFacts & { launcher?: boolean; delivery?: DeclaredDelivery }) {
+      if (!("id" in context)) throw context.refusal ?? new ApplicationError("unbound", `session_update needs a session; ${UNBOUND_HINT}`);
+      return withGate(p, context, true, async row => {
+        if (args.launcher || args.delivery) rootOnly(row!);
+        if (args.launcher && !launcherClient(p)) throw new ApplicationError("forbidden", "this client can't declare a launcher: only a built-in client's or a service credential's session can");
+        return atSite("update", () => store.write(async tx => {
+          await authorized(p, tx);
+          const facts = { ...(args.model !== undefined ? { model: args.model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}) };
+          if (facts.model !== undefined || facts.effort !== undefined) await application.hostedFacts(tx, p.authed, row!.session_id, facts);
+          if (!args.launcher && !args.delivery) return { ok: true };
+          const root = await attach(tx, p, row!);
+          if (args.launcher) await application.hostedDeclareLauncher(tx, p.authed, root.session_id, { ownership: root.ownership_id, client_id: p.clientId });
+          if (args.delivery && (root.delivery_mode !== args.delivery.mode || root.delivery_source !== args.delivery.source)) {
+            await store.update(tx, root.session_id, { delivery_mode: args.delivery.mode, delivery_source: args.delivery.source });
+            await audit(tx, root.session_id, "hosted.delivery_declared", { ownership: root.ownership_id, before: declaredOf(root) ?? null, after: args.delivery }, p);
+          }
+          return { ok: true };
+        }));
+      }, true, true, false, undefined, "update");
     },
     async end(p: OAuthPrincipal, context: SessionContext, session?: string) {
       if (!("id" in context)) throw context.refusal ?? new ApplicationError("unbound", "session_end requires session context");
@@ -1426,7 +1395,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           await (candidate.root_session_id ? store.childEnd(tx, target, now(), "closed") : store.end(tx, target, "closed", now()));
         })); } catch (e) { await later.flushQueued(); throw e; }
         return { ended: true };
-      }, false, false, true, true, undefined, "end");
+      }, false, true, true, undefined, "end");
     },
     release(id: string, reason: HostedEnd, deadline?: number): Promise<void> {
       return atSite("end", () => store.write(tx => store.end(tx, id, reason, now(), deadline)));

@@ -9,8 +9,7 @@ import { ATTACHMENT_LIMITS_CAPABILITY, DEFAULT_ATTACHMENT_LIMITS } from "../../s
 import { type AppSession, type AppSessionOptions, signedIn } from "../support/app_session.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
-import { GRAYBOARD_LAUNCHER_META } from "../../src/shared/session_meta.ts";
-import { bindFixture, type ClientSession, withMeta, withSession } from "../helpers/hosted.ts";
+import { bindFixture, type ClientSession, withSession } from "../helpers/hosted.ts";
 import { seed } from "../support/seed.ts";
 import { drained, row, rows } from "../support/repo_sql.ts";
 import { stubAuthRead } from "../support/auth_stub.ts";
@@ -393,42 +392,24 @@ test("production MCP storage errors are generic 500s, not invalid-token guesses"
   expect(app.mcp.activeContexts).toBe(app.mcp.activeGetStreams);
 });
 
-// #521 item 6: the launcher declaration rides a real HTTP request's `_meta` and is stored for that session; the
-// next initialize carries the launcher sentence only once delivery is live (#521 4).
-test("HTTP: a launcher declared in _meta is stored for its session; initialize carries the launcher sentence once a delivery lease opens", async () => {
-  // One grant with both scopes, as a harness installation holds (docs/server-hosted-mcp.md): the subscriber role adds only its header.
-  const token = await login("alice@example.com", ["grayboard:tools", "grayboard:delivery"]);
-  const open = async (session: ClientSession, launcher: boolean, subscriber = false) => {
-    const client = new Client({ name: "http-test", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
-    clients.push(client);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
-      requestInit: { headers: { Authorization: `Bearer ${token}`, ...(subscriber ? { "X-Grayboard-Client": "subscriber" } : {}) } },
-      fetch: async (input, init) => {
-        const req = await withSession(new Request(input, init), session);
-        return fetch(launcher ? await withMeta(req, GRAYBOARD_LAUNCHER_META, true) : req);
-      },
-    }));
-    return client;
-  };
+// #521 item 6, #1690 §3: the launcher declaration is a real HTTP session_update on the subscriber role (the driver's,
+// after its minting bind), stored for that session; the session's own instructions (whoami with its session) carry the
+// launcher sentence only once delivery is live (#521 4).
+test("HTTP: a launcher declared through session_update is stored for its session; its instructions carry the launcher sentence once a delivery lease opens", async () => {
   const sentence = "You're a launcher session";
-  const leadSession: ClientSession = {}, plainSession: ClientSession = {};
-  const lead = await open(leadSession, true), plain = await open(plainSession, false);
-  await bindFixture(lead, leadSession, "lead");
-  await bindFixture(plain, plainSession, "plain");
+  const lead = await srv.hosted("alice@example.com", "lead", { launcher: true, delivery: false });
+  const plain = await srv.hosted("alice@example.com", "plain", { delivery: false });
   // The declaration reached the server: the flag is stored for lead's session only.
-  const flags = (await rows<{ launcher: number }>(srv, `SELECT i.launcher FROM aliases a JOIN alias_holds h ON h.address = a.address JOIN ids i ON i.id = h.id WHERE a.address IN ('alice@example.com/lead', 'alice@example.com/plain') ORDER BY a.address`)).map((r) => r.launcher);
+  const flags = (await rows<{ launcher: number }>(srv, `SELECT launcher FROM ids WHERE id IN (?, ?) ORDER BY id = ? DESC`, lead.id, plain.id, lead.id)).map((r) => r.launcher);
   expect(flags).toEqual([1, 0]);
-  // A second initialize of each session, with no declaration on the wire and no delivery lease: neither carries
-  // the sentence, since a launcher whose delivery isn't live is no delegation target (#521 4).
-  expect((await open(leadSession, false)).getInstructions()).not.toContain(sentence);
-  expect((await open(plainSession, false)).getInstructions()).not.toContain(sentence);
-  // #883: a delivery lease opened over HTTP by each session's subscriber role: the next initialize follows the stored flag.
-  for (const session of [leadSession, plainSession]) {
-    const opened = await (await open(session, false, true)).callTool({ name: "delivery_open", arguments: {} });
-    expect(opened.isError).not.toBe(true);
-  }
-  expect((await open(leadSession, false)).getInstructions()).toContain(sentence);
-  expect((await open(plainSession, false)).getInstructions()).not.toContain(sentence);
+  // No delivery lease: neither carries the sentence, since a launcher whose delivery isn't live is no delegation
+  // target (#521 4).
+  expect(await lead.instructionsNow()).not.toContain(sentence);
+  expect(await plain.instructionsNow()).not.toContain(sentence);
+  // #883: a delivery lease opened over HTTP by each session's subscriber role: the instructions follow the stored flag.
+  for (const s of [lead, plain]) await s.subscriberCall("delivery_open");
+  expect(await lead.instructionsNow()).toContain(sentence);
+  expect(await plain.instructionsNow()).not.toContain(sentence);
 });
 
 // #1312: a revoke that lands after admission, while a tool call is in flight (here between bind's commit and its
