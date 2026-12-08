@@ -415,10 +415,13 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // under one ownership (the readRoot check), so a pair a commit split is refused. Whether the root holds a name is
   // the stamp's (#807 P3 B1b), read with it: it stands while the root's generation matches the stamp's. A native
   // live that isn't legacy may also stand unbound (docs/server-events.md §1): it reads sources by its principal, and
-  // a bind moves the generation, which stops it for one under the name.
+  // a bind moves the generation, which stops it for one under the name. So may one with no session row: a keyless
+  // client's (no session key), or a keyed one's that never bound; a bind writes the row its stamp lacks, and stops it.
   function bindingLive(context: Context, bound: Bound, legacy: boolean) {
-    if (!("id" in context.sessionContext)) return false;
+    const unbound = !legacy && context.role === "native";
+    if (!("id" in context.sessionContext)) return unbound;
     const { row, root } = bound;
+    if (!row && !root) return unbound && !context.stamp;
     if (!row || !root || root.session_id !== (row.root_session_id ?? row.session_id) || root.ownership_id !== row.ownership_id) return false;
     const named = context.stamp?.holding || root.writes_as !== null;
     return (named || !legacy && context.role === "native") && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
