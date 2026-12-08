@@ -3,7 +3,7 @@
 // composes with its write queue and change notices (`write`, `subscribe`) and the Postgres store (pg/) implements. The
 // row types stay in hosted-types.ts, which re-exports this interface. Type-only imports, so a module under pg/ may
 // import it (pg/isolation.test.ts).
-import type { ChildEnd, EndedChild, HostedEnd, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
+import type { ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 // grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose grant expired by
@@ -77,13 +77,22 @@ export interface HostedStore {
   grantExpired(r: Read, now: number, cutoff: number): Promise<HostedSession[]>;
   // `suggested`: the ownership's suggested name (#443), recorded in its `hosted.ownership_started` audit (#522).
   start(tx: Tx, session: string, user: number, client: string, now: number, suggested?: string | null): Promise<number>;
+  // Session handles (#1690 §2), keyed by the SHA-256 of the secret (`hash`, hex). `mintHandle` records a new one, never
+  // ended or presented; `handle` reads one with its session's row (absent once the session ended) in one indexed
+  // query; `presentHandle` sets presented_at on a live one's first presentation, whether it did; `pruneHandles` deletes
+  // the handles whose session ended before `endedBefore`, and says how many. `end` and `childEnd` end the handles of the rows they end.
+  mintHandle(tx: Tx, hash: string, handle: Omit<HostedHandle, "presented_at" | "ended_at" | "end_reason">): Promise<void>;
+  handle(r: Read, hash: string): Promise<HandleLookup | undefined>;
+  presentHandle(tx: Tx, hash: string, now: number): Promise<boolean>;
+  pruneHandles(tx: Tx, endedBefore: number): Promise<number>;
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
   // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
   // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still
-  // grantExpired's candidate at `now` (with `idleBefore` as its cutoff). Every end audits hosted.session_ended.
+  // grantExpired's candidate at `now` (with `idleBefore` as its cutoff). Every end audits hosted.session_ended and ends
+  // the handles of the root and its children with its reason.
   end(tx: Tx, session: string, reason: HostedEnd, now: number, deadline?: number, idleBefore?: number): Promise<boolean>;
-  // A child's release, or a root's end (each of its children), ends the child's ID in the same transaction. An
-  // eviction ends only a child still parked.
+  // A child's release, or a root's end (each of its children), ends the child's ID and its handle in the same
+  // transaction. An eviction ends only a child still parked.
   childEnd(tx: Tx, session: string, now: number, reason: ChildEnd): Promise<void>;
   // The child IDs ended since the last take: the application's post-commit wakes and bounce deliveries.
   takeEnded(): EndedChild[];

@@ -99,8 +99,14 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       if ((await sql`SELECT 1 FROM alias_holds WHERE id = ${ownership.holder} FOR UPDATE SKIP LOCKED`).length < holds) return false;
     }
     const [{ n }] = await sql`SELECT count(*)::int AS n FROM ids WHERE id = ANY(${ids}::text[])`;
-    return (await sql`SELECT 1 FROM ids WHERE id = ANY(${ids}::text[]) FOR UPDATE SKIP LOCKED`).length >= n;
+    if ((await sql`SELECT 1 FROM ids WHERE id = ANY(${ids}::text[]) FOR UPDATE SKIP LOCKED`).length < n) return false;
+    // The live handles the end marks ended (#1690 §2): a presentation's update holds one.
+    const [{ n: handles }] = await sql`SELECT count(*)::int AS n FROM hosted_handles WHERE session_id = ANY(${ids}::text[]) AND ended_at IS NULL`;
+    return (await sql`SELECT 1 FROM hosted_handles WHERE session_id = ANY(${ids}::text[]) AND ended_at IS NULL FOR UPDATE SKIP LOCKED`).length >= handles;
   };
+  // An end's handles (#1690 §2), as db.ts endHandles.
+  const endHandles = (sql: PgSql, sessions: readonly string[], reason: string, now: number) =>
+    sql`UPDATE hosted_handles SET ended_at = ${now}, end_reason = ${reason} WHERE session_id = ANY(${sessions}::text[]) AND ended_at IS NULL`;
 
   // db.ts hostedWrites' audit: the session's latest ownership names the actor and the client.
   const audit = async (sql: PgSql, session: string, action: AuditAction, detail: AuditDetail, now: number) => {
@@ -237,6 +243,8 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       await testPauseAsync(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       const children = (await sessions(sql`DELETE FROM hosted_sessions WHERE ownership_id = ${row.ownership_id} RETURNING ${cols(sql)}`)).sort(byStart);
       await sql`UPDATE hosted_ownerships SET ended_at = ${now}, end_reason = ${reason} WHERE id = ${row.ownership_id} AND ended_at IS NULL`;
+      // The DELETE's rows are the root's and its children's: every handle the end ends.
+      await endHandles(sql, children.map(c => c.session_id), reason, now);
       // The ownership's writes_as and launcher flag end with it (db.ts end's comment); clearing the flag is audited.
       const [ids] = await sql`SELECT launcher FROM ids WHERE id = ${session} FOR UPDATE`;
       await sql`UPDATE ids SET writes_as = NULL, launcher = false WHERE id = ${session}`;
@@ -269,8 +277,36 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       if (!row?.root_session_id || (reason === "evicted" && row.parked_at === null)) return;
       if (capped.has(tx) && !(await dependentsFree(sql, [session]))) return;
       await sql`DELETE FROM hosted_sessions WHERE session_id = ${session}`;
+      await endHandles(sql, [session], reason, now);
       await audit(sql, row.root_session_id, "hosted.child_released", { child: session, reason }, now);
       await endChild(tx, sql, session, reason, now);
+    },
+    async mintHandle(tx, hash, h) {
+      await pgOf(tx)`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at)
+        VALUES (${hash}, ${h.session_id}, ${h.root_session_id}::text, ${h.user_id}, ${h.client_id}, ${h.created_at})`;
+    },
+    async handle(r, hash) {
+      const sql = pgOf(r);
+      const [row]: Row[] = await sql`SELECT h.session_id AS h_session_id, h.root_session_id AS h_root_session_id, h.user_id AS h_user_id,
+        h.client_id AS h_client_id, h.created_at AS h_created_at, h.presented_at AS h_presented_at, h.ended_at AS h_ended_at,
+        h.end_reason AS h_end_reason, s.*
+        FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE h.handle_hash = ${hash}`;
+      if (!row) return undefined;
+      return {
+        handle: {
+          session_id: row.h_session_id as string, root_session_id: row.h_root_session_id as string | null, user_id: int8(row.h_user_id),
+          client_id: row.h_client_id as string, created_at: int8(row.h_created_at), presented_at: int8OrNull(row.h_presented_at),
+          ended_at: int8OrNull(row.h_ended_at), end_reason: row.h_end_reason as string | null,
+        },
+        session: row.session_id === null ? undefined : toSession(row),
+      };
+    },
+    async presentHandle(tx, hash, now) {
+      return (await pgOf(tx)`UPDATE hosted_handles SET presented_at = ${now}
+        WHERE handle_hash = ${hash} AND presented_at IS NULL AND ended_at IS NULL RETURNING 1`).length > 0;
+    },
+    async pruneHandles(tx, endedBefore) {
+      return (await pgOf(tx)`DELETE FROM hosted_handles WHERE ended_at < ${endedBefore} RETURNING 1`).length;
     },
     takeEnded() {
       const taken = ended;

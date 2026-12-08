@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { EndedChild, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
+import type { EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
 import { grantExpiredDue, type HostedPatch, type HostedStore } from "./store/hosted.ts";
 import { testPause } from "../shared/testpause.ts";
 import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
@@ -574,6 +574,17 @@ function initSchema(db: Database): void {
       told_at INTEGER, reported_at INTEGER, seen_at INTEGER,
       PRIMARY KEY (session_id, alias)
     );
+    -- A hosted session's handle (#1690 §2): the secret a call names its session by, stored only as its SHA-256, bound to
+    -- the authContext (user_id, client_id) that minted it. Its own table because an end deletes the hosted_sessions
+    -- row (and a child has none of its own past its release), so only this row can answer session_ended after it. An end
+    -- sets ended_at/end_reason in its transaction; ended rows are pruned after handleRetentionMs. presented_at: the
+    -- first call that carried it, which tells a held session from one whose bind answer may have been lost.
+    CREATE TABLE IF NOT EXISTS hosted_handles (
+      handle_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, root_session_id TEXT,
+      user_id INTEGER NOT NULL REFERENCES users(id), client_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL, presented_at INTEGER, ended_at INTEGER, end_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_hosted_handles_ended ON hosted_handles(ended_at);
     -- Server-wide scalar state. alive_at: the server's last heartbeat (epoch ms),
     -- so a restart can credit hosted leases with the downtime (#423). builtin_clients:
     -- when this database first ran with the built-in OAuth clients (#429), which revoked
@@ -2715,6 +2726,14 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).
     grantExpired: async (r, now, cutoff) => sqliteOf(r).query<HostedSession, [number, number]>(`SELECT * FROM hosted_sessions
       WHERE grant_expires_at <= ? AND +root_session_id IS NULL AND last_seen_at < ?`).all(now, cutoff),
+    mintHandle: async (tx, hash, h) => {
+      sqliteOf(tx).query("INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(hash, h.session_id, h.root_session_id, h.user_id, h.client_id, h.created_at);
+    },
+    handle: async (r, hash) => handleOf(sqliteOf(r), hash),
+    presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
+      "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
+    pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
     childEnd: ends.childEnd,
     takeEnded() {
       const taken = ended.list;
@@ -2743,6 +2762,21 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
   return store;
 }
 
+// A handle's row and its session's (#1690 §2): one primary-key lookup joined to hosted_sessions, the handle's columns
+// prefixed so the session's `SELECT *` (the same shape `get` returns) keeps its own names.
+const HANDLE_COLUMNS = ["session_id", "root_session_id", "user_id", "client_id", "created_at", "presented_at", "ended_at", "end_reason"] as const satisfies readonly (keyof HostedHandle)[];
+function handleOf(db: Database, hash: string): HandleLookup | undefined {
+  const row = db.query<Record<string, unknown>, [string]>(`SELECT ${HANDLE_COLUMNS.map(c => `h.${c} AS h_${c}`).join(", ")}, s.*
+    FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE h.handle_hash = ?`).get(hash);
+  if (!row) return undefined;
+  const handle = Object.fromEntries(HANDLE_COLUMNS.map(c => [c, row[`h_${c}`]])) as HostedHandle;
+  for (const c of HANDLE_COLUMNS) delete row[`h_${c}`];
+  return { handle, session: row.session_id === null ? undefined : row as HostedSession };
+}
+// An end's handles (#1690 §2): the live ones of the sessions it ended, with its reason, in its transaction.
+const endHandles = (db: Database, sessions: readonly string[], reason: string, now: number) => db.query(
+  "UPDATE hosted_handles SET ended_at = ?, end_reason = ? WHERE session_id IN (SELECT value FROM json_each(?)) AND ended_at IS NULL",
+).run(now, reason, JSON.stringify(sessions));
 const launcherOf = (db: Database, id: string) => db.query<{ launcher: number | null }, [string]>("SELECT launcher FROM ids WHERE id = ?").get(id)?.launcher === 1;
 const hostedRow = (db: Database, id: string) => db.query<HostedSession, [string]>("SELECT * FROM hosted_sessions WHERE session_id = ?").get(id) ?? undefined;
 // The columns a hosted row's update may write (HostedPatch), in a fixed order.
@@ -2785,6 +2819,7 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       // An eviction re-checks the row it ends: a request that woke the child since the sweep's read keeps it (#807 P3 C8).
       if (!row?.root_session_id || (reason === "evicted" && row.parked_at === null)) return;
       db.run("DELETE FROM hosted_sessions WHERE session_id = ?", [session]);
+      endHandles(db, [session], reason, now);
       hostedAudit(db, row.root_session_id, "hosted.child_released", { child: session, reason }, now);
       await endChild(tx, db, session, reason, now);
     },
@@ -2800,6 +2835,8 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       const children = db.query<HostedSession, [number]>("DELETE FROM hosted_sessions WHERE ownership_id = ? RETURNING *").all(row.ownership_id)
         .sort((a, b) => a.created_at - b.created_at || (a.session_id < b.session_id ? -1 : a.session_id > b.session_id ? 1 : 0));
       db.run("UPDATE hosted_ownerships SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL", [now, reason, row.ownership_id]);
+      // The DELETE's rows are the root's and its children's: every handle the end ends.
+      endHandles(db, children.map(c => c.session_id), reason, now);
       // A hosted root's ID row is never ended (the ID is the store's), so a tools-only root's writes_as would keep the
       // alias in use (aliasUser, aliasUses) after its ownership ends; the next ownership restates it. The
       // launcher flag (#473) is the ownership's too: a resumed session that no longer declares one isn't one. Clearing

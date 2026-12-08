@@ -16,7 +16,7 @@
 //   on Postgres. The rows observe it through `takeEnded`'s order and the harness's `idEnded`.
 // - Fixture writes the store doesn't offer (users, grants, ids rows, holds) and the raw reads are the harness's.
 import { expect, test } from "bun:test";
-import type { HostedSession } from "../hosted-types.ts";
+import type { HostedHandle, HostedSession } from "../hosted-types.ts";
 import type { HostedStore } from "./hosted.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
@@ -66,6 +66,7 @@ export function hostedContract(backend: HostedBackend): void {
   ends(it);
   audits(it);
   childEnds(it);
+  handles(it);
   lostHolds(it);
   facts(it);
   seams(it);
@@ -432,6 +433,94 @@ function childEnds(it: It): void {
     await h.write(tx => h.hosted.childEnd(tx, "c", T0 + 4, "evicted"));
     expect(await get(h, "c")).toBeUndefined();
     expect(h.hosted.takeEnded().map(e => e.id)).toEqual(["c"]);
+  });
+}
+
+// A handle for `row` (#1690 §2), minted at T0 under the row's user and client.
+async function mint(h: HostedHarness, hash: string, row: HostedSession): Promise<void> {
+  await h.write(tx => h.hosted.mintHandle(tx, hash, {
+    session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, created_at: T0,
+  }));
+}
+const handleOf = async (h: HostedHarness, hash: string) => {
+  const found = await h.hosted.handle(h.read, hash);
+  return found && { handle: found.handle, session: cols(found.session) };
+};
+const live = (row: HostedSession, over: Partial<HostedHandle> = {}): HostedHandle => ({
+  session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, created_at: T0,
+  presented_at: null, ended_at: null, end_reason: null, ...over,
+});
+
+function handles(it: It): void {
+  it("a minted handle reads back with its session's row, a parked child's too; an unknown hash reads nothing; the first presentation sets presented_at once", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u, { client_id: "c9" });
+    const c = await child(h, "c", r, { client_id: "c9", last_seen_at: T0 });
+    await mint(h, "hr", r);
+    await mint(h, "hc", c);
+    expect(await handleOf(h, "hr")).toEqual({ handle: live(r), session: r });
+    expect(await handleOf(h, "hc")).toEqual({ handle: live(c), session: c });
+    expect(await h.hosted.handle(h.read, "nope")).toBeUndefined();
+    await h.write(tx => h.hosted.park(tx, "c", T0 + 3, T0 + 1));
+    expect((await handleOf(h, "hc"))?.session).toEqual({ ...c, parked_at: T0 + 3 });
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 5))).toBe(true);
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 6))).toBe(false);
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "nope", T0 + 6))).toBe(false);
+    expect((await handleOf(h, "hr"))?.handle).toEqual(live(r, { presented_at: T0 + 5 }));
+    // A hash names one session, and a session has one handle.
+    expect(await failure(() => mint(h, "hr", { ...r, session_id: "other" }))).not.toBe("(no error)");
+    expect(await failure(() => mint(h, "hr2", r))).not.toBe("(no error)");
+  });
+
+  it("a root's end ends its handle and its live children's with its reason; a child released earlier keeps its own; a refused end and another root's handles stay live", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u, { last_seen_at: T0 + 5 });
+    const [a, b] = [await child(h, "a", r), await child(h, "b", r)];
+    const other = await root(h, "o", u);
+    for (const [hash, row] of [["hr", r], ["ha", a], ["hb", b], ["ho", other]] as const) await mint(h, hash, row);
+    await h.write(tx => h.hosted.childEnd(tx, "a", T0 + 10, "closed"));
+    expect(await handleOf(h, "ha")).toEqual({ handle: live(a, { ended_at: T0 + 10, end_reason: "closed" }), session: undefined });
+    expect(await handleOf(h, "hr")).toEqual({ handle: live(r), session: r });
+    // Seen since the idle cutoff: the end is refused and ends no handle.
+    expect(await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 20, undefined, T0 + 5))).toBe(false);
+    expect((await handleOf(h, "hb"))?.handle).toEqual(live(b));
+    expect(await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 30, undefined, T0 + 6))).toBe(true);
+    expect(await handleOf(h, "hr")).toEqual({ handle: live(r, { ended_at: T0 + 30, end_reason: "idle" }), session: undefined });
+    expect(await handleOf(h, "hb")).toEqual({ handle: live(b, { ended_at: T0 + 30, end_reason: "idle" }), session: undefined });
+    expect((await handleOf(h, "ha"))?.handle).toEqual(live(a, { ended_at: T0 + 10, end_reason: "closed" }));
+    expect(await handleOf(h, "ho")).toEqual({ handle: live(other), session: other });
+    // An ended handle is never presented.
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 31))).toBe(false);
+    expect((await handleOf(h, "hr"))?.handle.presented_at).toBeNull();
+  });
+
+  it("a child's end ends its handle with its reason, an eviction's too; a rolled-back one leaves it live", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u);
+    const c = await child(h, "c", r, { last_seen_at: T0 });
+    await mint(h, "hr", r);
+    await mint(h, "hc", c);
+    expect(await failure(() => h.write(async tx => { await h.hosted.childEnd(tx, "c", T0 + 1, "closed"); throw new Error("rolled back"); }))).toBe("rolled back");
+    expect(await handleOf(h, "hc")).toEqual({ handle: live(c), session: c });
+    await h.write(tx => h.hosted.park(tx, "c", T0 + 3, T0 + 1));
+    await h.write(tx => h.hosted.childEnd(tx, "c", T0 + 4, "evicted"));
+    expect(await handleOf(h, "hc")).toEqual({ handle: live(c, { ended_at: T0 + 4, end_reason: "evicted" }), session: undefined });
+    expect((await handleOf(h, "hr"))?.handle).toEqual(live(r));
+    h.hosted.takeEnded();
+  });
+
+  it("pruneHandles deletes the handles whose session ended before the cutoff, and no live one, and counts them", async h => {
+    const u = await h.seedUser(ME);
+    const rows = [await root(h, "early", u), await root(h, "late", u), await root(h, "live", u)];
+    for (const row of rows) await mint(h, `h-${row.session_id}`, row);
+    await h.write(tx => h.hosted.end(tx, "early", "closed", T0 + 10));
+    await h.write(tx => h.hosted.end(tx, "late", "closed", T0 + 20));
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 10))).toBe(0);
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 20))).toBe(1);
+    expect(await h.hosted.handle(h.read, "h-early")).toBeUndefined();
+    expect((await handleOf(h, "h-late"))?.handle.end_reason).toBe("closed");
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 1_000))).toBe(1);
+    expect((await handleOf(h, "h-live"))?.session).toEqual(rows[2]);
   });
 }
 

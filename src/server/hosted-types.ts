@@ -14,6 +14,14 @@ export type HostedSession = {
   grant_expires_at: number | null;
 };
 export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired";
+// A session's handle row (#1690 §2), without its hash: the session it names (a root, or a child with its root), the
+// authContext that minted it, when it was minted and first presented, and when and why its session ended.
+export type HostedHandle = {
+  session_id: string; root_session_id: string | null; user_id: number; client_id: string; created_at: number;
+  presented_at: number | null; ended_at: number | null; end_reason: string | null;
+};
+// A handle's lookup (#1690 §2): its row and, while its session is live, that session's row, in one query.
+export type HandleLookup = { handle: HostedHandle; session: HostedSession | undefined };
 // Why a child row ended (#584): its own session_end, or the parked ceiling evicting it.
 export type ChildEnd = "closed" | "evicted";
 // A child ID a release ended (#475 item 1), and the handles its end woke, for the application to run after commit.
