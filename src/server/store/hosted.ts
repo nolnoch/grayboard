@@ -3,7 +3,7 @@
 // composes with its write queue and change notices (`write`, `subscribe`) and the Postgres store (pg/) implements. The
 // row types stay in hosted-types.ts, which re-exports this interface. Type-only imports, so a module under pg/ may
 // import it (pg/isolation.test.ts).
-import type { ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
+import type { AuthContext, ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 // grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose grant expired by
@@ -85,6 +85,9 @@ export interface HostedStore {
   handle(r: Read, hash: string): Promise<HandleLookup | undefined>;
   presentHandle(tx: Tx, hash: string, now: number): Promise<boolean>;
   pruneHandles(tx: Tx, endedBefore: number): Promise<number>;
+  // The authContext a session ran under (#1690 §5), live or ended: its handle's (a child's handle carries its own), else
+  // its root ownership's, which is never deleted. Undefined for a session neither knows (a child whose handle was pruned).
+  authContextOf(r: Read, session: string): Promise<AuthContext | undefined>;
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
   // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
   // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still

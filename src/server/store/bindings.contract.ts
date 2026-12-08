@@ -449,4 +449,20 @@ function writes(it: It): void {
     // The newest row is a refusal: the stream's head is the newest row in it.
     expect(await h.bindings.lastEventId(h.read)).toBe(all[2]!.id);
   });
+
+  // #1690 §5: an unheld address's visibility is judged by its latest binder.
+  it("latestBinder is the session of a name's newest bound or moved event, past later releases and refusals; null with none", async h => {
+    const s1 = "id:0000000000001", s2 = "id:0000000000002", fe = `${B}/fe`, be = `${B}/be`;
+    const log = (id: string, name: string, event: "bound" | "moved" | "refused" | "released", at: number) => h.write(tx => h.bindings.log(tx, id, name, event, event === "refused" ? "held" : null, at));
+    expect(await h.bindings.latestBinder(h.read, fe)).toBeNull();
+    await log(s1, fe, "bound", 1000);
+    await log(s1, fe, "released", 1001);
+    await log(s2, fe, "refused", 1002);
+    expect(await h.bindings.latestBinder(h.read, fe)).toBe(s1);
+    await log(s2, fe, "moved", 1003);
+    await log(s2, fe, "released", 1004);
+    expect(await h.bindings.latestBinder(h.read, fe)).toBe(s2);
+    await log(s1, be, "refused", 1005);
+    expect(await h.bindings.latestBinder(h.read, be)).toBeNull();
+  });
 }

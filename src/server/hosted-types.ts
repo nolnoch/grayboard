@@ -13,6 +13,9 @@ export type HostedSession = {
   // Null only on a row an older release inserted after the column's backfill.
   grant_expires_at: number | null;
 };
+// The key every per-caller rule uses (#1690 §2): today the user and the OAuth client. A session carries its own.
+export type AuthContext = { user_id: number; client_id: string };
+export const sameAuthContext = (a: AuthContext, b: AuthContext): boolean => a.user_id === b.user_id && a.client_id === b.client_id;
 export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired";
 // A session's handle row (#1690 §2), without its hash: the session it names (a root, or a child with its root), the
 // authContext that minted it, when it was minted and first presented, and when and why its session ended.

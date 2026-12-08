@@ -46,9 +46,12 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function open(user: AuthedUser, name: string | null) {
-  const s = new AppSession(application, store.repo, user, name);
+// A session with the hosted ownership a root's start writes: the authContext (user, client) an address source is
+// judged by (#1690 §5).
+async function open(user: AuthedUser, name: string | null, client = "test") {
+  const s = new AppSession(application, store.repo, user, name, { client });
   await s.connect();
+  await seed(store.repo, tx => store.repo.hosted.start(tx, s.session.sessionId!, user.user_id, client, clock));
   return s;
 }
 // alice and bob share a collaborative team: a write of one wakes the other (msg.wake), so it isn't ungranted.
@@ -185,22 +188,34 @@ test("an inbox: a bound session's DMs per address, never consumed; unbound is Fo
   expect(await refusal(() => page(unbound.session, "grayboard://inbox", null))).toBe(EVENT_ERRORS.Forbidden);
 });
 
-test("an inbox address: the principal reads it unbound while its own session holds it; another's, unheld or human is Forbidden", async () => {
+test("an inbox address (#1690 §5): its authContext reads it while it holds it and, unheld, while it bound it last; another user, another client, unheld-never-bound or human is Forbidden", async () => {
   await collaborate();
   const a = await open(alice, "be");
   const b = await open(bob, "fe");
   const reader = await open(alice, null);
   const uri = inboxAddressUri("alice@example.com/be");
+  const bodies = async (s: ApplicationSession, cursor: string) => (await page(s, uri, cursor)).events.map(e => (e.event.data.record as { body: string }).body);
   const start = await page(reader.session, uri, null);
   await b.send("alice@example.com/be", "for be");
-  expect((await page(reader.session, uri, start.cursor)).events.map(e => (e.event.data.record as { body: string }).body)).toEqual(["for be"]);
+  expect(await bodies(reader.session, start.cursor)).toEqual(["for be"]);
   const bobs = await open(bob, null);
-  expect(await refusal(() => page(bobs.session, uri, null))).toBe(EVENT_ERRORS.Forbidden);
+  const elsewhere = await open(alice, null, "other-client");
+  for (const s of [bobs.session, elsewhere.session]) expect(await refusal(() => page(s, uri, null))).toBe(EVENT_ERRORS.Forbidden);
   expect(await refusal(() => page(reader.session, inboxAddressUri("alice@example.com/nobody"), null))).toBe(EVENT_ERRORS.Forbidden);
   expect(await refusal(() => page(reader.session, inboxAddressUri("alice@example.com/human"), null))).toBe(EVENT_ERRORS.Forbidden);
-  // Released: refused on the next read.
+  // Released by its holder, then its holder ended: still this authContext's, and the next DM shows.
   await a.unbind("be");
+  await a.close();
+  await b.send("alice@example.com/be", "after the end");
+  expect(await bodies(reader.session, start.cursor)).toEqual(["for be", "after the end"]);
+  // A rebind from the same authContext stays visible.
+  const again = await open(alice, "be");
+  expect(await bodies(reader.session, start.cursor)).toEqual(["for be", "after the end"]);
+  await again.unbind("be");
+  // Another client of the same user binds it: refused from the next read, and visible to that client instead.
+  await open(alice, "be", "other-client");
   expect(await refusal(() => page(reader.session, uri, start.cursor))).toBe(EVENT_ERRORS.Forbidden);
+  expect(await bodies(elsewhere.session, start.cursor)).toEqual(["for be", "after the end"]);
 });
 
 test("claims and peers: any principal reads them, queue keys and refusals left out", async () => {

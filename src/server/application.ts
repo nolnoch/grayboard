@@ -196,6 +196,9 @@ export class ApplicationSession {
   afterRollback?: (write: RefusalRow) => void;
   constructor(
     readonly authed: AuthedUser,
+    // The OAuth client a hosted session runs under, with `authed` its authContext (#1690 §5); null for the Slack
+    // bridge's in-process `human` connections, which have none.
+    readonly clientId: string | null,
     readonly sink: DeliverySink,
     readonly human: boolean,
     readonly push: boolean,
@@ -873,7 +876,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     validNow(session, true);
     const principal = userOf(session);
     return {
-      principal: session.authed.user_email,
+      authContext: session.clientId === null ? null : { user_id: session.authed.user_id, client_id: session.clientId },
       addresses: session.readOnly ? [] : [...session.addresses],
       boardViewer: session.readOnly ? principal : [...session.addresses],
       claimViewer: session.readOnly ? principal : session.primary,
@@ -1111,7 +1114,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       if (late) fail("unauthenticated", late);
       return hello;
     }, hello => {
-      const session = new ApplicationSession(authed, sink, true, true);
+      const session = new ApplicationSession(authed, null, sink, true, true);
       session.primary = addr;
       session.addresses = [addr];
       // A bridge connection never pongs: a newer one for the user replaces it.
@@ -1294,8 +1297,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       const readOnly = shape.holds.length === 0 && shape.writesAs === null;
       return { own, hello, ...(readOnly && !(shape.root !== null && own) ? { candidates: await candidates(hub, r, authed, shape.suggested) } : {}) };
     },
-    hostedBuild(authed: AuthedUser, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
-      const session = new ApplicationSession(authed, sink, false, push);
+    hostedBuild(authed: AuthedUser, clientId: string, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
+      const session = new ApplicationSession(authed, clientId, sink, false, push);
       session.transport = "hosted";
       session.sessionId = id;
       session.hostedRoot = root ?? id;
@@ -1326,9 +1329,9 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return { session, info };
     },
     // Both, on `r`: a build that may await between its reads and its registration.
-    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, push = false, root: string | null = null) {
+    async hostedSession(r: Read, authed: AuthedUser, clientId: string, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, push = false, root: string | null = null) {
       const facts = await application.hostedBuildFacts(r, authed, id, { holds, writesAs, suggested: row?.suggested ?? null, root });
-      return application.hostedBuild(authed, id, holds, writesAs, row, sink, facts, push, root);
+      return application.hostedBuild(authed, clientId, id, holds, writesAs, row, sink, facts, push, root);
     },
     // The root a hosted child acts under (#523), recorded on the child's ids row, where it outlives the
     // child's source row (deleted at the child's end) so a send or mention to the child's ID keeps
@@ -1605,7 +1608,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return handleInbox(hub, r, session, [...session.addresses], session.primary, days);
     },
     // The `grayboard://inbox/<address>` resource (docs/server-events.md §1): dm_inbox's answer for that one address,
-    // read by any session of the principal while a live session of it holds the address (the events view's rule).
+    // read by a session of the authContext that holds the address or, unheld, last bound it (the events view's rule).
     async addressInbox(r: Read, session: ApplicationSession, address: string): Promise<InboxResult> {
       await valid(session, true, r);
       // Refused as missing, as a hidden board's snapshot is, so an address's existence doesn't leak.

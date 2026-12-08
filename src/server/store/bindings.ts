@@ -23,6 +23,9 @@ export interface BindingsStore {
   holderOf(r: Read, address: string): Promise<string | null>;
   // holderOf for each of addresses in one statement; a free address is absent.
   holdersOf(r: Read, addresses: string[]): Promise<Map<string, string>>;
+  // The session of the name's latest bound or moved binding event (core latestBinder), or null with none. Prune keeps
+  // each name's latest such event, so it answers past retention.
+  latestBinder(r: Read, name: string): Promise<string | null>;
   // An unended session acting as an address (core aliasUser): holding it, or a tools-only session writing as it
   // (writes_as); with exceptPrincipal, only another principal's (a null principal counts as another). One answer
   // whatever the plan: the holder before a writer, then the earliest started_at, then the earliest registered (the

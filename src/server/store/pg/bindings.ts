@@ -54,6 +54,11 @@ export function makePgBindings({ clock, aliases }: { clock: () => number; aliase
     const [row] = await pgOf(r)`SELECT id FROM alias_holds WHERE address = ${address}`;
     return (row?.id as string | undefined) ?? null;
   };
+  // core latestBinder.
+  const latestBinder: BindingsStore["latestBinder"] = async (r, name) => {
+    const [row] = await pgOf(r)`SELECT session_id FROM binding_events WHERE name = ${name} AND event IN ('bound', 'moved') ORDER BY id DESC LIMIT 1`;
+    return (row?.session_id as string | undefined) ?? null;
+  };
   const idRow: BindingsStore["idRow"] = async (r, id) => {
     const [x] = await pgOf(r)`SELECT principal, ended_at, place, writes_as, viewer FROM ids WHERE id = ${id}`;
     return x ? { principal: x.principal, ended_at: int8OrNull(x.ended_at), place: x.place, writes_as: x.writes_as, viewer: x.viewer === true } : undefined;
@@ -86,6 +91,7 @@ export function makePgBindings({ clock, aliases }: { clock: () => number; aliase
       return out;
     },
     holderOf,
+    latestBinder,
     async holdersOf(r, addresses) {
       const rows: Row[] = await pgOf(r)`SELECT id, address FROM alias_holds WHERE address = ANY(${addresses}::text[])`;
       return new Map(rows.map(x => [x.address as string, x.id as string]));

@@ -14,6 +14,7 @@ import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { EVENT_ERRORS, EVENT_TYPE, EVENTS_EXTENSION } from "../../src/server/events.ts";
 import { NO_MEMBER_AUTHORITY } from "../../src/server/store/identity.ts";
 import { inboxAddressUri } from "../../src/shared/source_uri.ts";
+import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 
 const SUBSCRIPTION = "io.modelcontextprotocol/subscriptionId";
 const LISTENS = 3;
@@ -39,14 +40,18 @@ async function until(predicate: () => boolean, ms = 5000) {
   while (!predicate() && Date.now() < end) await Bun.sleep(5);
   expect(predicate()).toBe(true);
 }
-// A caller: a grant's token, with the session key it forwards ("keyed") or none (a generic stateless client).
-type Who = { token: string; key?: string; headers?: Record<string, string> };
-const grant = async (email = "alice@example.com", scopes = ["grayboard:tools", "grayboard:delivery"], now = Date.now()) => (await issueOAuth(app.repo, app.oauth.resource, email, scopes, now, OPENCODE_CLIENT)).token;
+// A caller: a grant's token, with the session key it forwards ("keyed") or none (a generic stateless client), under
+// OpenCode's key unless `meta` names the generic one (a built-in client's).
+type Who = { token: string; key?: string; meta?: string; headers?: Record<string, string> };
+const grant = async (email = "alice@example.com", scopes = ["grayboard:tools", "grayboard:delivery"], now = Date.now(), client = OPENCODE_CLIENT) => (await issueOAuth(app.repo, app.oauth.resource, email, scopes, now, client)).token;
+// The same user's grant under another client: another authContext (#1690 §5).
+const PI_CLIENT = "grayboard-pi";
+const piGrant = () => grant("alice@example.com", undefined, undefined, PI_CLIENT);
 type Frame = { jsonrpc: "2.0"; id?: number; method?: string; params?: Record<string, any>; result?: Record<string, any>; error?: { code: number; message: string; data?: unknown } };
 let ids = 0;
 function request(who: Who, method: string, params: Record<string, unknown>, opts: { name?: string | null; signal?: AbortSignal; id?: number } = {}) {
   const id = opts.id ?? ++ids;
-  const meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "events-test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {}, ...(who.key ? { [OPENCODE_SESSION_META]: who.key } : {}) };
+  const meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "events-test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {}, ...(who.key ? { [who.meta ?? OPENCODE_SESSION_META]: who.key } : {}) };
   const name = opts.name === undefined ? (typeof params.name === "string" ? params.name : undefined) : opts.name ?? undefined;
   return fetch(base + "/mcp", {
     method: "POST", signal: opts.signal,
@@ -213,7 +218,7 @@ test("3: a hidden board and a missing one are the same Forbidden, polled or stre
   expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["not_found"]);
 });
 
-test("4: unbound, a principal polls a board, claims and peers; it is refused the inbox, another's address and human; a released address ends its stream", async () => {
+test("4: unbound, a principal polls a board, claims and peers; it is refused the inbox, another's address and human; an address another authContext binds ends its stream", async () => {
   const token = await grant();
   const be: Who = { token, key: "be" }, reader: Who = { token };
   await bind(be, "be");
@@ -235,6 +240,8 @@ test("4: unbound, a principal polls a board, claims and peers; it is refused the
   const s = stream(reader, own, { cursor: head.cursor });
   await s.next("notifications/events/active");
   await tool(be, "unbind", { name: "be" });
+  const other: Who = { token: await piGrant(), key: "pi", meta: GRAYBOARD_SESSION_META };
+  await bind(other, "be");
   const terminated = await s.next("notifications/events/terminated");
   expect(terminated.params!.error).toEqual(forbidden);
   expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri: own }, cursor: head.cursor })).toEqual(forbidden);
@@ -242,6 +249,41 @@ test("4: unbound, a principal polls a board, claims and peers; it is refused the
   // Closed with no session id: the row names the principal and grant.
   const [closed] = await accessAudits(srv, "hosted.stream_closed");
   expect(closed!.detail).toEqual(expect.objectContaining({ reason: "not_found", grant: expect.any(String), client_id: OPENCODE_CLIENT }));
+});
+
+test("27 (#1690 §5): an idle-ended holder's address stream survives the end and carries the next DM; a same-authContext rebind stays visible; another client's bind terminates it Forbidden", async () => {
+  const token = await grant();
+  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" }, reader: Who = { token };
+  const pi: Who = { token: await piGrant(), key: "pi", meta: GRAYBOARD_SESSION_META }, piReader: Who = { token: pi.token };
+  await bind(be, "be"); await bind(fe, "fe");
+  const address = "alice@example.com/be", own = inboxAddressUri(address);
+  const forbidden = { code: EVENT_ERRORS.Forbidden, message: "Forbidden" };
+  // Another client of the same user is another authContext: refused while alice's OpenCode session holds it.
+  expect(await refusal(piReader, "events/poll", { name: "record", arguments: { uri: own }, cursor: null })).toEqual(forbidden);
+  const head = await poll(reader, own, null);
+  const s = stream(reader, own, { cursor: head.cursor });
+  await s.next("notifications/events/active");
+  // The holder is ended idle, by the store end the sweep's idle pass makes. TODO(#1690 1e): once one clock drops the
+  // hold exemption, backdate last_seen_at and run app.mcp.sessions.sweep() instead.
+  const holder = (await app.repo.bindings.holderOf(app.repo.read, address))!;
+  expect(await seed(app.repo, tx => app.repo.hosted.end(tx, holder, "idle", Date.now()))).toBe(true);
+  expect(await app.repo.bindings.holderOf(app.repo.read, address)).toBeNull();
+  expect((await rows<{ end_reason: string }>(srv, "SELECT end_reason FROM hosted_ownerships WHERE session_id = ?", holder)).map(r => r.end_reason)).toEqual(["idle"]);
+  await tool(fe, "dm_send", { to: address, body: "after the end" });
+  expect((await s.next("notifications/events/event")).params!.data.record.body).toBe("after the end");
+  // A rebind from the same authContext keeps it visible.
+  const again: Who = { token, key: "be-again" };
+  await bind(again, "be");
+  await tool(fe, "dm_send", { to: address, body: "after the rebind" });
+  expect((await s.next("notifications/events/event", 1)).params!.data.record.body).toBe("after the rebind");
+  expect(s.of("notifications/events/terminated")).toEqual([]);
+  // Released, then bound by another client: terminated on the next read, and refused to a poll.
+  await tool(again, "unbind", { name: "be" });
+  await bind(pi, "be");
+  expect((await s.next("notifications/events/terminated")).params!.error).toEqual(forbidden);
+  await s.done;
+  expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri: own }, cursor: head.cursor })).toEqual(forbidden);
+  expect((await poll(piReader, own, head.cursor)).events.map(body)).toEqual(["after the end", "after the rebind"]);
 });
 
 test("6: events never consume: after a poll and a stream, the delivery cursor, delivered_at and the outbox are unchanged and dm_inbox lists the message", async () => {

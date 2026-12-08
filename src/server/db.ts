@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
+import type { AuthContext, EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
 import { grantExpiredDue, type HostedPatch, type HostedStore } from "./store/hosted.ts";
 import { testPause } from "../shared/testpause.ts";
 import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
@@ -13,7 +13,7 @@ import { dirname } from "node:path";
 
 import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, lastPostId, postsAfter, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
 import { ackQueueClaim, addClaimWatch, claimRow, claimWatchers, expireClaims, holderUser, listClaims, liveClaim, logEvent, recentClaimEvents, releaseClaim, removeClaimWatch, takeClaim, takeClaimWatchers } from "../core/claims.ts";
-import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, logBinding, unendedIds } from "../core/bindings.ts";
+import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, latestBinder, logBinding, unendedIds } from "../core/bindings.ts";
 import type { AuditAction } from "./audit.ts";
 import { bindAttachments, blobNamed, dropAttachments, dropBlobEntry, dropUnsentUploads, getAttachment, insertUpload, pruneUnbound, removeUpload, unnamedBlobs, uploadDigests, withAttachments, type BlobStore, type Uploader } from "../core/attachments.ts";
 import { addressParts } from "../core/addresses.ts";
@@ -585,6 +585,7 @@ function initSchema(db: Database): void {
       created_at INTEGER NOT NULL, presented_at INTEGER, ended_at INTEGER, end_reason TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_hosted_handles_ended ON hosted_handles(ended_at);
+    CREATE INDEX IF NOT EXISTS idx_hosted_ownerships_session ON hosted_ownerships(session_id);
     -- Server-wide scalar state. alive_at: the server's last heartbeat (epoch ms),
     -- so a restart can credit hosted leases with the downtime (#423). builtin_clients:
     -- when this database first ran with the built-in OAuth clients (#429), which revoked
@@ -1363,6 +1364,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         return out;
       },
       holderOf: async (r, address) => holderOf(sqliteOf(r), address),
+      latestBinder: async (r, name) => latestBinder(sqliteOf(r), name),
       async holdersOf(r, addresses) {
         const rows = sqliteOf(r).query<{ id: string; address: string }, [string]>(
           `SELECT id, address FROM alias_holds WHERE address IN (SELECT value FROM json_each(?))`,
@@ -2734,6 +2736,9 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
       "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
     pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
+    // Either answer is the session's authContext (an ownership's session_id is its root's), so which comes first doesn't matter.
+    authContextOf: async (r, session) => sqliteOf(r).query<AuthContext, [string, string]>(`SELECT user_id, client_id FROM hosted_handles
+      WHERE session_id = ? UNION ALL SELECT user_id, client_id FROM hosted_ownerships WHERE session_id = ? LIMIT 1`).get(session, session) ?? undefined,
     childEnd: ends.childEnd,
     takeEnded() {
       const taken = ended.list;

@@ -52,6 +52,9 @@ export type AppSessionOptions = {
   key?: string;
   harness?: string;
   bind?: Record<string, unknown>;
+  // The OAuth client the session runs under, its authContext with the user's (#1690 §5); default "test". An
+  // application session has no hosted ownership: a test that judges an address by authContext writes one.
+  client?: string;
 };
 
 // What connect() answers: the session's ID and what its user's instructions
@@ -179,7 +182,7 @@ export class AppSession {
     const authed = await this.authed;
     if (!authed) throw new Error("appSession: the token doesn't authenticate");
     const toolsOnly = this.opts.push === false && this.opts.hold !== true;
-    const id = idAddress(this.key);
+    const id = idAddress(this.key), client = this.opts.client ?? "test";
     let info: IdentityInfo;
     // A refusal's rows, written after its rollback, as hosted registration hands them to `later` (#807 P1b-4f).
     const rows: RefusalRow[] = [], later = (w: RefusalRow) => { rows.push(w); };
@@ -189,8 +192,8 @@ export class AppSession {
           ? await this.application.hostedWritesAs(tx, authed, id, this.identity, true, (address, detail) => later(w => this.application.hostedRefused(w, id, address, detail)), later)
           : null;
         await this.application.hostedRegister(tx, authed, id, this.opts.harness ?? "test", writesAs, why => later(w => this.application.hostedCollided(w, authed, id, why)));
-        if (this.opts.launcher && writesAs === null) await this.application.hostedDeclareLauncher(tx, authed, id, { ownership: 0, client_id: "test" });
-        return await this.application.hostedSession(tx, authed, id, [], writesAs, null, this.sink(), this.opts.push !== false);
+        if (this.opts.launcher && writesAs === null) await this.application.hostedDeclareLauncher(tx, authed, id, { ownership: 0, client_id: client });
+        return await this.application.hostedSession(tx, authed, client, id, [], writesAs, null, this.sink(), this.opts.push !== false);
       }));
     } catch (e) {
       await this.flushRefusal(rows);

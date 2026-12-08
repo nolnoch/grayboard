@@ -16,7 +16,7 @@ import type { OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, harnessFor } from "./oauth-config.ts";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
 import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META, GRAYBOARD_WRITES_AS_META, validSourceId } from "../shared/session_meta.ts";
-import type { HostedEnd, HostedLost, HostedSession, LostReader } from "./hosted-types.ts";
+import { sameAuthContext, type AuthContext, type HostedEnd, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
@@ -41,6 +41,8 @@ export const handleHash = (handle: string): string => createHash("sha256").updat
 // Whether a tool needs a session handle (#1690 §2): all but the reads a principal may make without one, and bind and
 // whoami, which mint a session or read the principal without one.
 export const sessionRequired = (tool: string): boolean => !UNBOUND_READS.has(tool) && tool !== "bind" && tool !== "whoami";
+// The caller's authContext (#1690 §2): handle validation and every per-caller cap and limiter key on it.
+export const authContext = (p: OAuthPrincipal): AuthContext => ({ user_id: p.authed.user_id, client_id: p.clientId });
 export const UNBOUND_HINT = "call bind with a name; it returns your session handle";
 export function hostedSessionId(user: number, client: string, raw: string): string {
   const hash = createHash("sha256");
@@ -485,7 +487,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (!row || !held.length || holders.has(id) || build === null) return;
     // Only close() can change `holders` between the read and here, and it stops the apply first: defensive.
     if (!build) { console.error(`hosted ${id}: holder facts read without a build; reconciling every root`); void requestFull().catch(e => hostedFailure("hosted.reconcile", e)); return; }
-    holders.set(id, { row, session: application.hostedBuild(build.authed, id, held, null, row, quietSink, build.facts).session });
+    holders.set(id, { row, session: application.hostedBuild(build.authed, row.client_id, id, held, null, row, quietSink, build.facts).session });
   }
   // The full pass: one queued transaction reads every root and the builds it needs, and `committed` applies them
   // before the queue's next body, so no commit lands between the read and the apply. Coalesced: a request while one
@@ -552,7 +554,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     for (const row of rows) if (!holders.has(row.session_id)) {
       const build = builds.get(row.session_id);
       if (!build) continue; // its user is gone
-      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.session_id, held.get(row.session_id)!, null, row, quietSink, build.facts).session });
+      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.client_id, row.session_id, held.get(row.session_id)!, null, row, quietSink, build.facts).session });
     }
   }
   // The sweep finds its rows by query (#399); a request settles only its own (`settle`). `full`: the idle and
@@ -985,7 +987,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     const holds = root ? held ?? await application.hostedHolds(repo.read, root.session_id) : [];
     // A child acts under its root's addresses, and its writes carry its own ID as `via` (#523).
     const childOf = row && root && row.session_id !== root.session_id ? root.session_id : null;
-    return { ...await application.hostedSession(repo.read, p.authed, row?.session_id ?? "no-context", holds, root?.writes_as ?? null, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
+    return { ...await application.hostedSession(repo.read, p.authed, p.clientId, row?.session_id ?? "no-context", holds, root?.writes_as ?? null, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
   }
   // The rows are read after the token check's await. On the pool a commit can land between the two reads (#807 P3
   // A7h1); each is compared to what the caller selected, so a mixed read can only refuse.
@@ -1139,7 +1141,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       const unknown = () => new ApplicationError("session_unknown", `unknown session handle; ${UNBOUND_HINT}`);
       if (!found) throw unknown();
       const { handle, session } = found;
-      if (handle.user_id !== p.authed.user_id || handle.client_id !== p.clientId) {
+      if (!sameAuthContext(handle, authContext(p))) {
         if (session) {
           const rows = refusalRows();
           try { ownRow(p, session, rows.defer); } catch (e) { if (!(e instanceof ApplicationError)) throw e; } // the caller sees session_unknown
@@ -1322,7 +1324,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw.
           await (other.lease_deadline === null ? store.end(tx, other.session_id, "idle", now(), undefined, now() - idle) : store.end(tx, other.session_id, "expired", now(), other.lease_deadline));
         }
-        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, p.clientId, row.session_id, before, row.writes_as, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) });
@@ -1360,7 +1362,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     async unbind(p: OAuthPrincipal, context: SessionContext, args: { name: string }, declared?: DeclaredDelivery, signal?: AbortSignal) {
       const result = await service.owning(p, context, async (row, defer, tx) => {
         const before = await application.hostedHolds(tx, row.session_id);
-        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, p.clientId, row.session_id, before, row.writes_as, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.unbind(tx, selected.session, args.name);
