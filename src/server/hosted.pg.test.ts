@@ -2586,9 +2586,9 @@ describePg("keyed board_post (Postgres)", () => {
     await using db = await pgDatabase({ max: 2 });
     await using x = await leaseInstance(db.url);
     const log = (event: "bound" | "refused") => (tx: Tx) => x.repo.bindings.log(tx, "id:0000000000001", `${ME}/fe`, event, event === "refused" ? "held" : null, x.clock);
-    await expect(x.repo.writeKeyedPost!(["root:a"], log("bound"))).rejects.toThrow("binding_events insert");
+    await expect(x.repo.writeKeyedPost!(["root:a", "board:q1"], log("bound"))).rejects.toThrow("binding_events insert");
     expect((await db.sql`SELECT count(*)::int AS n FROM binding_events`)[0].n).toBe(0);
-    await x.repo.writeKeyedPost!(["root:a"], log("refused"));
+    await x.repo.writeKeyedPost!(["root:a", "board:q1"], log("refused"));
     expect((await db.sql`SELECT event FROM binding_events`).map((r: { event: string }) => r.event)).toEqual(["refused"]);
   });
 

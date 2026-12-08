@@ -1056,7 +1056,8 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
   const notices = makeNotices((_tx, effect) => afterCommit(db, effect));
   const { change, marks } = notices;
   const appendedSignal = makeAppendedSignal();
-  ownAppended(db, appendedSignal);
+  // After the caller's transaction commits (now, outside one).
+  ownAppended(db, a => { if (appendedSignal.active) afterCommit(db, () => appendedSignal.emit(a)); });
   const hosted = makeHostedStore(db, sessionEnd);
   const { ends: _ends, ...hostedStore } = hosted;
   const oauth = makeOAuthStore(hosted);
