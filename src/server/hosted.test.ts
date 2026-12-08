@@ -2547,7 +2547,7 @@ test("#807 P3 C8a: a same-ID row committed while a creating request waited for t
     await lockCapacity(tx);
     const ownership = await store.start(tx, id, principal.authed.user_id, principal.clientId, now);
     await store.insert(tx, { session_id: id, ownership_id: ownership, user_id: principal.authed.user_id, client_id: principal.clientId, grant_id: principal.grantId,
-      source_session_id: "seam-racer", writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null });
+      source_session_id: "seam-racer", writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null, grant_expires_at: null });
   });
   try { await hosted.whoami(principal, context("seam-racer")); } finally { spy.mockRestore(); }
   expect(database.db.query("SELECT count(*) AS n FROM hosted_ownerships WHERE session_id = ?").get(id)).toEqual({ n: 1 });

@@ -58,6 +58,7 @@ export type AuditAction =
   | "hosted.legacy_dropped"
   | "hosted.legacy_rehydrated"
   | "hosted.ownership_started"
+  | "hosted.session_ended"
   | "hosted.stale_capability"
   | "hosted.stream_closed"
   | "hosted.write"

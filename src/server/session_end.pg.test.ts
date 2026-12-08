@@ -352,7 +352,7 @@ describePg("hosted child end through the session-end port (Postgres)", () => {
   const ME = "you@example.com";
   const rowOf = (over: Partial<HostedSession> & Pick<HostedSession, "session_id" | "ownership_id" | "user_id">): HostedSession => ({
     client_id: "client", grant_id: "g", source_session_id: over.session_id, writes_as: null, bind_gen: 0, root_session_id: null, place: null,
-    lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, ...over,
+    lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, grant_expires_at: null, ...over,
   });
   // R's hosted row and C's, a child of it.
   async function hosted(p: PgPair, repo: Repo) {

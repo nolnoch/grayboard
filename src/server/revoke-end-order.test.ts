@@ -160,8 +160,8 @@ const CASES: Case[] = [
 
 // The rows each case writes, recorded from the synchronous bodies (master 5ba5b00f) and unchanged since: the child's
 // release and its ID's end (with its bounce to the root) come first, inside the revocation, and the revocation's own
-// OAuth audit row last.
-const rows = (audits: string[], detail: string) => ({ audits, bounces: ["bounce child->root"], bindings: [`released root you@example.com/fe ${detail}`], childEnded: true, hostedRows: 0 });
+// OAuth audit row last. The root's hosted.session_ended (#1683 B) follows its child's end, inside the revocation too.
+const rows = (audits: string[], detail: string) => ({ audits: [...audits.slice(0, 2), "hosted.session_ended root", ...audits.slice(2)], bounces: ["bounce child->root"], bindings: [`released root you@example.com/fe ${detail}`], childEnded: true, hostedRows: 0 });
 const EXPECTED: Record<string, ReturnType<typeof snapshot>> = {
   "redeemCode replay": rows(["hosted.child_released root", "id.ended child", "oauth.code_replay_revoked grant"], "revoked"),
   "rotateRefresh replay": rows(["hosted.child_released root", "id.ended child", "oauth.refresh_replay_revoked grant"], "revoked"),

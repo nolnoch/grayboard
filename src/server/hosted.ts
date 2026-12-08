@@ -319,9 +319,13 @@ export function createHostedSessions(application: Application, options: { now?: 
   // The request's grant, read in a write body that may write a hosted row under it (a root's insert, an unpark, an
   // attach, a child's insert) before any hosted lock that body takes: on Postgres its revoke then waits for the body, or the
   // body for the revoke and refuses, so no session outlives its grant's revoke (#807 P3 C8 R4, decision 3). Not inside
-  // `authorized`, which also runs on the pool and in the auth cache.
-  async function grantLive(tx: Tx, p: OAuthPrincipal) {
-    if (!await store.grantLive(tx, p.grantId, now())) throw new ApplicationError("unauthenticated", "unauthenticated");
+  // `authorized`, which also runs on the pool and in the auth cache. Returns the grant's expiry, which a row written under
+  // it records (grant_expires_at, #1683 B); grants never change expires_at. A writer of such a row reads it again
+  // after its first read in the body, holding the grant's share lock already, so the read waits on nothing.
+  async function grantLive(tx: Tx, p: OAuthPrincipal): Promise<number> {
+    const expires = await store.grantLive(tx, p.grantId, now());
+    if (expires === undefined) throw new ApplicationError("unauthenticated", "unauthenticated");
+    return expires;
   }
   // `later`: a refusal's row, handed to the caller's `refusalRows` (the throw rolls back a row written inside, #452).
   // `wake`: a parked child's request makes it active again; an exchange's selection (`snapshot`) and session_end
@@ -357,7 +361,8 @@ export function createHostedSessions(application: Application, options: { now?: 
       const writesAs = context.writesAs === undefined ? null : await application.hostedWritesAs(tx, p.authed, context.id, context.writesAs, true, (address, detail) => later(w => application.hostedRefused(w, context.id, address, detail)), later);
       row = { session_id: context.id, ownership_id: await store.start(tx, context.id, p.authed.user_id, p.clientId, t, context.suggested), user_id: p.authed.user_id,
         client_id: p.clientId, grant_id: p.grantId, source_session_id: context.raw, writes_as: writesAs, bind_gen: 0,
-        root_session_id: null, place: null, lease_deadline: null, created_at: t, last_seen_at: t, suggested: context.suggested ?? null, parked_at: null };
+        root_session_id: null, place: null, lease_deadline: null, created_at: t, last_seen_at: t, suggested: context.suggested ?? null, parked_at: null,
+        grant_expires_at: await grantLive(tx, p) };
       await application.hostedRegister(tx, p.authed, row.session_id, harnessFor(p.clientId, p.source ?? null, context.client), writesAs, why => later(w => application.hostedCollided(w, p.authed, context.id, why)), context.facts);
       // An ID that was a child (its source row ended) starts as a root: an address again (#523).
       await application.hostedRoot(tx, row.session_id, null);
@@ -418,9 +423,9 @@ export function createHostedSessions(application: Application, options: { now?: 
   async function unpark(tx: Tx, p: OAuthPrincipal, row: HostedSession): Promise<HostedSession> {
     const root = await rootOf(tx, row), t = now();
     await admit(tx, p.authed, [root.session_id, row.session_id], root.session_id);
-    await store.unpark(tx, row.session_id, root.grant_id, t);
+    await store.unpark(tx, row.session_id, root.grant_id, root.grant_expires_at, t);
     await audit(tx, root.session_id, "hosted.child_unparked", { child: row.session_id, ownership: row.ownership_id, parked_ms: t - row.parked_at! }, p);
-    return { ...row, parked_at: null, grant_id: root.grant_id, last_seen_at: t };
+    return { ...row, parked_at: null, grant_id: root.grant_id, grant_expires_at: root.grant_expires_at, last_seen_at: t };
   }
   // Whether the root holds a name or writes as one; a root with neither reads and nothing else. `held`: its holds, read
   // by the caller (#807 P3 B1b).
@@ -557,6 +562,8 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (full) for (const row of await store.disabled(tx)) await store.end(tx, row.session_id, "disabled", t);
       for (const row of await store.expired(tx, t)) await store.end(tx, row.session_id, "expired", t, row.lease_deadline!);
       if (!full) return;
+      // A root whose grant expired and that is idle too (#1683 B); the end re-checks it.
+      for (const row of await store.grantExpired(tx, t, t - idle)) if (!busy(row.session_id)) await store.end(tx, row.session_id, "grant_expired", t, undefined, t - idle);
       for (const row of await store.idle(tx, t - idle)) if (!row.root_session_id && !busy(row.session_id)) await store.end(tx, row.session_id, "idle", t, undefined, t - idle);
       // A child idle past the window is parked (#566): it stops counting against its root's capacity and the
       // user's rows, and its next request makes it active again. Roots ended above took their children with them.
@@ -589,7 +596,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       const t = now();
       if ((await store.expired(repo.read, t)).length) return true;
       if (!full) return false;
-      return (await store.disabled(repo.read)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
+      return (await store.disabled(repo.read)).length > 0 || (await store.grantExpired(repo.read, t, t - idle)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
     } catch (e) { hostedFailure("hosted.sweep", e); return true; }
   }
   // The store parks it only if it is still idle (#807 P3 C8 R6): a touch committed since the read keeps it active.
@@ -951,11 +958,13 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (fresh.grant_id === p.grantId) return fresh;
     testPause("hosted:attach:in-txn");
     await authorized(p, tx);
-    for (const child of await store.ofOwnership(tx, fresh.ownership_id)) await store.update(tx, child.session_id, { grant_id: p.grantId });
+    // Its callers read the grant before the root's lock (grantLive), so this read is re-entrant.
+    const expires = await grantLive(tx, p);
+    for (const child of await store.ofOwnership(tx, fresh.ownership_id)) await store.update(tx, child.session_id, { grant_id: p.grantId, grant_expires_at: expires });
     await audit(tx, row.session_id, "hosted.grant_attached", { from: fresh.grant_id, to: p.grantId, ownership: fresh.ownership_id });
     // The lease is tied to the grant (delivery.ts), so a reattach closes one only if it was open.
     if (fresh.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "reattached" });
-    return { ...fresh, grant_id: p.grantId };
+    return { ...fresh, grant_id: p.grantId, grant_expires_at: expires };
   }
   // `held`: the root's holds, when the caller read them for this row with no await since (#902).
   // `known`: row's root, when the caller just read it.
@@ -1357,7 +1366,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         const later = refusalRows();
         try { return await atSite("register", () => store.write(async tx => {
           await authorized(p, tx);
-          await grantLive(tx, p);
+          const grantExpires = await grantLive(tx, p);
           testPause("hosted:register:in-txn");
           // The root's row before the child's and before rowFor's or admit's capacity lock (#807 P3 C8 lock order):
           // grant, root, child, capacity. attach's lock of it below is then re-entrant. A missing root has no row to lock
@@ -1393,7 +1402,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           await application.hostedRegister(tx, p.authed, childId, harnessFor(p.clientId, p.source ?? null, context.client), null, why => later.defer(w => application.hostedCollided(w, p.authed, childId, why)));
           await application.hostedRoot(tx, childId, root.session_id);
           await store.insert(tx, { session_id: childId, ownership_id: attached.ownership_id, user_id: p.authed.user_id, client_id: p.clientId, grant_id: p.grantId,
-            source_session_id: child, writes_as: null, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: now(), last_seen_at: now(), suggested: null, parked_at: null });
+            grant_expires_at: grantExpires, source_session_id: child, writes_as: null, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: now(), last_seen_at: now(), suggested: null, parked_at: null });
           await audit(tx, root.session_id, "hosted.child_registered", { child: childId, ownership: root.ownership_id, source_session_id: child, via });
           return { message: "registered", child: childId, root: root.session_id };
         })); } catch (e) { await later.flushQueued(); throw e; }

@@ -33,7 +33,7 @@
 import { testPauseAsync } from "../../../shared/testpause.ts";
 import type { AuditAction } from "../../audit.ts";
 import type { EndedChild, HostedLost, HostedSession, LostReader } from "../../hosted-types.ts";
-import type { HostedPatch, HostedStore } from "../hosted.ts";
+import { grantExpiredDue, type HostedPatch, type HostedStore } from "../hosted.ts";
 import type { MessageRow } from "../messages.ts";
 import { afterCommitOf, isTx, type Read, type Tx } from "../tx_base.ts";
 import { pgCoreAuditSink } from "./audit.ts";
@@ -53,10 +53,10 @@ const toSession = (r: Row): HostedSession => ({
   grant_id: r.grant_id as string, source_session_id: r.source_session_id as string, writes_as: r.writes_as as string | null,
   bind_gen: int8(r.bind_gen), root_session_id: r.root_session_id as string | null, place: r.place as string | null,
   lease_deadline: int8OrNull(r.lease_deadline), created_at: int8(r.created_at), last_seen_at: int8(r.last_seen_at),
-  suggested: r.suggested as string | null, parked_at: int8OrNull(r.parked_at),
+  suggested: r.suggested as string | null, parked_at: int8OrNull(r.parked_at), grant_expires_at: int8OrNull(r.grant_expires_at),
 });
 const cols = (sql: PgSql) => sql.fragment`session_id, ownership_id, user_id, client_id, grant_id, source_session_id, writes_as, bind_gen,
-  root_session_id, place, lease_deadline, created_at, last_seen_at, suggested, parked_at`;
+  root_session_id, place, lease_deadline, created_at, last_seen_at, suggested, parked_at, grant_expires_at`;
 const sessions = async (q: Promise<Row[]>) => (await q).map(toSession);
 const one = async (q: Promise<Row[]>) => { const [r] = await q; return r ? toSession(r) : undefined; };
 // pg/messages.ts's row, restated (the bounces an ended child's end wrote).
@@ -67,7 +67,7 @@ const toMessage = (r: Row): MessageRow => ({
 });
 const byStart = (a: HostedSession, b: HostedSession) => a.created_at - b.created_at || (a.session_id < b.session_id ? -1 : a.session_id > b.session_id ? 1 : 0);
 // The columns a patch may write (HostedPatch), in a fixed order: the names come from here, never from the patch's keys.
-const PATCH_COLUMNS = ["grant_id", "bind_gen", "place", "lease_deadline", "last_seen_at"] as const satisfies readonly (keyof HostedPatch)[];
+const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lease_deadline", "last_seen_at"] as const satisfies readonly (keyof HostedPatch)[];
 // The hosted_alias_lost column each reader's take marks (#453).
 const LOST_READ: Record<LostReader, "told_at" | "seen_at"> = { agent: "told_at", controller: "seen_at" };
 type LostRow = { alias: string; reason: string; was_primary: boolean; at: unknown; seq: unknown };
@@ -156,8 +156,8 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
     },
     async grantLive(tx, grantId, now) {
       const sql = lockOn(tx);
-      const [g] = await sql`SELECT revoked_at IS NULL AND expires_at > ${now} AS live FROM oauth_grants WHERE id = ${grantId} FOR SHARE`;
-      return g?.live === true;
+      const [g] = await sql`SELECT revoked_at IS NULL AND expires_at > ${now} AS live, expires_at FROM oauth_grants WHERE id = ${grantId} FOR SHARE`;
+      return g?.live === true ? int8(g.expires_at) : undefined;
     },
     async owned(r, id) {
       const [row] = await pgOf(r)`SELECT EXISTS (SELECT 1 FROM hosted_ownerships WHERE session_id = ${id})
@@ -183,8 +183,8 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
         WHERE session_id = ${session} AND root_session_id IS NOT NULL AND parked_at IS NULL AND last_seen_at < ${idleBefore} RETURNING 1`;
       return parked.length > 0;
     },
-    async unpark(tx, session, grant, now) {
-      await pgOf(tx)`UPDATE hosted_sessions SET parked_at = NULL, grant_id = ${grant}, last_seen_at = ${now} WHERE session_id = ${session}`;
+    async unpark(tx, session, grant, grantExpiresAt, now) {
+      await pgOf(tx)`UPDATE hosted_sessions SET parked_at = NULL, grant_id = ${grant}, grant_expires_at = ${grantExpiresAt}::int8, last_seen_at = ${now} WHERE session_id = ${session}`;
     },
     async start(tx, session, user, client, now, suggested) {
       const sql = pgOf(tx);
@@ -194,9 +194,9 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       return id;
     },
     async insert(tx, row) {
-      await pgOf(tx)`INSERT INTO hosted_sessions (session_id, ownership_id, user_id, client_id, grant_id, source_session_id, writes_as, bind_gen,
+      await pgOf(tx)`INSERT INTO hosted_sessions (session_id, ownership_id, user_id, client_id, grant_id, grant_expires_at, source_session_id, writes_as, bind_gen,
           root_session_id, place, lease_deadline, created_at, last_seen_at, suggested)
-        VALUES (${row.session_id}, ${row.ownership_id}, ${row.user_id}, ${row.client_id}, ${row.grant_id}, ${row.source_session_id}, ${row.writes_as},
+        VALUES (${row.session_id}, ${row.ownership_id}, ${row.user_id}, ${row.client_id}, ${row.grant_id}, ${row.grant_expires_at}::int8, ${row.source_session_id}, ${row.writes_as},
           ${row.bind_gen}, ${row.root_session_id}, ${row.place}, ${row.lease_deadline}, ${row.created_at}, ${row.last_seen_at}, ${row.suggested})`;
     },
     async update(tx, id, patch) {
@@ -219,13 +219,20 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       const sql = pgOf(r);
       return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE user_id IN (SELECT id FROM users WHERE disabled_at IS NOT NULL) AND root_session_id IS NULL`);
     },
+    // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).
+    grantExpired: (r, now, cutoff) => {
+      const sql = pgOf(r);
+      return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE grant_expires_at <= ${now} AND root_session_id IS NULL
+        AND last_seen_at < ${cutoff}`);
+    },
     // §2.7 of the C8 scope, as db.ts hostedWrites' end.
     async end(tx, session, reason, now, deadline, idleBefore) {
       const sql = pgOf(tx);
       // Locked before it is judged: a guard reads the row as the last committed write left it.
       const row = await lockRow(sql, tx, session);
       if (!row || row.root_session_id || (deadline !== undefined && row.lease_deadline !== deadline)) return false;
-      if (idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      // A grant_expired end re-checks its rule on the locked row (#1683 B), as an idle end re-checks idleness.
+      if (reason === "grant_expired" ? !grantExpiredDue(row, now, idleBefore ?? -Infinity) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
       if (capped.has(tx) && !(await dependentsFree(sql, [session], { id: row.ownership_id, holder: session }))) return false;
       await testPauseAsync(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       const children = (await sessions(sql`DELETE FROM hosted_sessions WHERE ownership_id = ${row.ownership_id} RETURNING ${cols(sql)}`)).sort(byStart);
@@ -251,6 +258,8 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
         await endChild(tx, sql, child.session_id, reason, now);
       }
       if (row.lease_deadline !== null) await audit(sql, session, "hosted.lease_closed", { reason, ownership: row.ownership_id }, now);
+      // Every root end, whatever its reason (#1683 B), as db.ts.
+      await audit(sql, session, "hosted.session_ended", { reason, ownership: row.ownership_id, grant: row.grant_id }, now);
       return true;
     },
     async childEnd(tx, session, now, reason) {

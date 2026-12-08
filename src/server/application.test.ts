@@ -475,7 +475,7 @@ test("unbound hosted sessions cannot use named operations or persist synthetic h
     const ownership = await store.repo.hosted.start(tx, "hosted-unbound", alice.user_id, "test", now);
     await store.repo.hosted.insert(tx, {
       session_id: "hosted-unbound", ownership_id: ownership, user_id: alice.user_id, client_id: "test", grant_id: "grant", source_session_id: "hosted-unbound",
-      writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null,
+      writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null, grant_expires_at: null,
     });
   });
   const { session, info } = await application.hostedSession(store.repo.read, alice, "hosted-unbound", [], null, null, delivery());
