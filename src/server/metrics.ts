@@ -27,6 +27,19 @@ const tools = new Map<string, Histogram>();
 export function countRefusal(kind: RefusalKind) { refusals.set(kind, refusals.get(kind)! + 1); }
 export function refusalCount(kind: RefusalKind): number { return refusals.get(kind)!; }
 
+// The Events view (#1683, docs/server-events.md §6): requests by method, events sent by delivery, refusals by the
+// extension's error name; streams refused at the listen cap count as `mcp_listen` refusals above.
+export const EVENT_METHODS = ["list", "poll", "stream"] as const;
+export const EVENT_DELIVERIES = ["poll", "push"] as const;
+export const EVENT_REFUSALS = ["HeaderMismatch", "InvalidParams", "NotFound", "Forbidden", "ResourceExhausted", "Unsupported", "Terminated"] as const;
+const eventRequests = new Map<typeof EVENT_METHODS[number], number>(EVENT_METHODS.map(k => [k, 0]));
+const eventsSent = new Map<typeof EVENT_DELIVERIES[number], number>(EVENT_DELIVERIES.map(k => [k, 0]));
+const eventRefusals = new Map<typeof EVENT_REFUSALS[number], number>(EVENT_REFUSALS.map(k => [k, 0]));
+export function countEventRequest(method: typeof EVENT_METHODS[number]) { eventRequests.set(method, eventRequests.get(method)! + 1); }
+export function countEventsSent(delivery: typeof EVENT_DELIVERIES[number], n: number) { eventsSent.set(delivery, eventsSent.get(delivery)! + n); }
+export function countEventRefusal(code: typeof EVENT_REFUSALS[number]) { eventRefusals.set(code, eventRefusals.get(code)! + 1); }
+export function eventCounts() { return { requests: Object.fromEntries(eventRequests), sent: Object.fromEntries(eventsSent), refusals: Object.fromEntries(eventRefusals) }; }
+
 export function observeTool(tool: string, seconds: number) {
   if (!tools.has(tool) && tools.size >= MAX_TOOL_SERIES) tool = "other";
   let h = tools.get(tool);
@@ -275,6 +288,13 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_capacity_refusals_total", "counter", "Requests refused at a capacity limit, by limit.");
   for (const [kind, n] of refusals) out.push(`grayboard_capacity_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_events_requests_total", "counter", "Events view requests (events/list, events/poll, events/stream), by method, refusals included.");
+  for (const [method, n] of eventRequests) out.push(`grayboard_events_requests_total${labelText({ method })} ${n}`);
+  family("grayboard_events_sent_total", "counter", "Events view events sent, by delivery: a poll's result or a stream's event frames.");
+  for (const [delivery, n] of eventsSent) out.push(`grayboard_events_sent_total${labelText({ delivery })} ${n}`);
+  family("grayboard_events_refusals_total", "counter", "Events view refusals, by the extension's error name; Terminated is a stream the server ended with notifications/events/terminated.");
+  for (const [code, n] of eventRefusals) out.push(`grayboard_events_refusals_total${labelText({ code })} ${n}`);
 
   family("grayboard_tool_call_duration_seconds", "histogram", "Native hosted MCP tool-call latency, by tool, authorization and refusals included.");
   for (const [tool, h] of tools) {

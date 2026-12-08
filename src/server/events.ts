@@ -26,6 +26,28 @@ export const EVENT_ERRORS = { HeaderMismatch: -32020, InvalidParams: -32602, Not
 export const POLL_DEFAULT_EVENTS = 50;
 export const POLL_MAX_EVENTS = 100;
 export const POLL_SCAN_ROWS = 200;
+// events/poll's `nextPollMs` when configuration names none (§4).
+export const DEFAULT_NEXT_POLL_MS = 5000;
+// events/stream's heartbeat grant (§4): the client's suggestion clamped to these, below the listener's 75 s idle timeout.
+export type HeartbeatBounds = { min: number; max: number; default: number };
+export const HEARTBEAT_BOUNDS: HeartbeatBounds = { min: 5000, max: 60_000, default: 30_000 };
+export function grantHeartbeat(requested: unknown, bounds: HeartbeatBounds): number {
+  if (requested === undefined) return bounds.default;
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested <= 0) return invalid("heartbeatMs must be a positive number");
+  return Math.min(bounds.max, Math.max(bounds.min, Math.round(requested)));
+}
+
+// The `Mcp-Name` header's value as the transport defines it (SEP-2243): HTTP whitespace stripped, and a
+// `=?base64?…?=` value decoded as UTF-8; undefined for a sentinel whose payload isn't canonical base64 or UTF-8. The
+// SDK checks the header only for its own methods, and doesn't export its decoder.
+const BASE64_CANONICAL = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+export function decodeNameHeader(value: string): string | undefined {
+  const v = value.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (!(v.startsWith("=?base64?") && v.endsWith("?=") && v.length >= 11)) return v;
+  const b64 = v.slice(9, -2);
+  if (!BASE64_CANONICAL.test(b64)) return undefined;
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(b64, "base64")); } catch { return undefined; }
+}
 
 const KINDS = ["dm", "post", "claim", "binding"] as const;
 export type EventKind = (typeof KINDS)[number];
