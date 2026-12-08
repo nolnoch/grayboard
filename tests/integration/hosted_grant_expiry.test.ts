@@ -59,3 +59,35 @@ test("a never-leased keyed root whose grant expired stays while it keeps calling
   const inbox = await back.call<{ unanswered: { body: string }[] }>("dm_inbox", {});
   expect(inbox.unanswered.map(m => m.body)).toEqual(["while you were out"]);
 });
+
+test("a keyed root that keeps calling under a re-consented grant outlives its first grant's expiry", async () => {
+  const clock = { t: Date.now() };
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, { now: () => clock.t });
+  await srv.app.ready;
+  const first = await issueOAuth(srv.app.repo, srv.app.oauth.resource, A, HOSTED_SCOPES, clock.t, HOSTED_CLIENT);
+  const expiresAt = clock.t + 10 * 60_000;
+  await exec(srv, "UPDATE oauth_grants SET expires_at = ? WHERE id = ?", expiresAt, first.grantId);
+  let token = first.token;
+  const be = new HostedSession(`${srv.base}/mcp`, first.token, "be", { delivery: false, token: async () => token });
+  sessions.push(be);
+  await be.connect();
+  const [root] = await srv.app.repo.hosted.all(srv.app.repo.read);
+  const live = async () => (await srv!.app.repo.hosted.all(srv!.app.repo.read)).some(r => r.session_id === root!.session_id);
+
+  // The first grant expires; the user consents again, and the harness's next calls carry the new grant's token.
+  clock.t = expiresAt + 1_000;
+  const second = await issueOAuth(srv.app.repo, srv.app.oauth.resource, A, HOSTED_SCOPES, clock.t, HOSTED_CLIENT);
+  token = second.token;
+  // It keeps calling, each call inside the idle window of the last, for more than a window past the first expiry.
+  for (let i = 1; i <= 3; i++) {
+    clock.t = expiresAt + 1_000 + i * (IDLE_MS / 2);
+    await be.call("whoami");
+    await srv.app.mcp.sessions.sweep();
+    expect(await live()).toBe(true);
+  }
+  // Its row still records the first grant (only bind and delivery_open attach), so once it goes idle the sweep ends it.
+  expect((await srv.app.repo.hosted.all(srv.app.repo.read)).find(r => r.session_id === root!.session_id)).toMatchObject({ grant_id: first.grantId });
+  clock.t += IDLE_MS + 1;
+  await srv.app.mcp.sessions.sweep();
+  expect(await live()).toBe(false);
+});

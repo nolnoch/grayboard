@@ -106,10 +106,15 @@ export const accessFits = (g: OAuthGrant, accessScopes: string[], resource: stri
 
 // findActiveAccess (#1683 B): a grant with its bit, else not found (a 401 for that grant only, never a 500), logged and
 // counted; an older binary still writing during a rolling deploy, or after a rollback, writes grants without it. A read
-// writes no audit row, so the log line and grayboard_oauth_grants_invalid_total are the record.
+// writes no audit row, so the log line and grayboard_oauth_grants_invalid_total are the record. Every lookup counts; the
+// line is logged once per grant per process (up to GRANTS_LOGGED grants), so a client retrying its token can't flood it.
+const GRANTS_LOGGED = 4096;
+const grantsLogged = new Set<string>();
 export const grantWritable = (g: OAuthGrant): boolean | undefined => {
   if (typeof g.writeCapable === "boolean") return g.writeCapable;
   countGrantInvalid("no_write_capable");
+  if (grantsLogged.has(g.id) || grantsLogged.size >= GRANTS_LOGGED) return undefined;
+  grantsLogged.add(g.id);
   console.error(`[grayboard] OAuth grant ${g.id} (client ${g.clientId}) has no writeCapable; refusing its tokens (written by an older binary?)`);
   return undefined;
 };

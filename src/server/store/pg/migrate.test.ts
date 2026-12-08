@@ -138,3 +138,25 @@ describePg("0003_users_idp_checked_at", () => {
     expect(Number(rows[1]!.idp_checked_at)).toBeGreaterThanOrEqual(before);
   });
 });
+
+// #1683 B: 0005 backfills every hosted row's grant expiry from its grant, or the cutover time when cleanup already
+// deleted the grant (grant_id has no foreign key); the pg twin of the SQLite open's backfill (db.ts migrateHostedHolds).
+describePg("0005_hosted_grant_expiry", () => {
+  test("backfills from the row's grant, or the cutover time for a deleted grant", async () => {
+    await using db = await pgEmptyDatabase();
+    const v5 = MIGRATIONS.findIndex(m => m.version === 5);
+    await migrate(db.sql, MIGRATIONS.slice(0, v5));
+    const [{ id: user }] = await db.sql`INSERT INTO users (email, created_at) VALUES ('you@example.com', 1) RETURNING id` as { id: string }[];
+    await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('g-live', ${user}, 7777, '{}'::jsonb)`;
+    const [{ id: own }] = await db.sql`INSERT INTO hosted_ownerships (session_id, user_id, client_id, started_at) VALUES ('r1', ${user}, 'c', 1) RETURNING id` as { id: string }[];
+    for (const [sid, grant] of [["r1", "g-live"], ["r2", "g-gone"]])
+      await db.sql`INSERT INTO hosted_sessions (session_id, ownership_id, user_id, client_id, grant_id, source_session_id, created_at, last_seen_at)
+        VALUES (${sid}, ${own}, ${user}, 'c', ${grant}, ${sid}, 1, 1)`;
+    const before = Date.now();
+    await migrate(db.sql, MIGRATIONS.slice(0, v5 + 1));
+    const rows = await db.sql`SELECT session_id, grant_expires_at FROM hosted_sessions ORDER BY session_id` as { session_id: string; grant_expires_at: string }[];
+    expect(Number(rows[0]!.grant_expires_at)).toBe(7777);
+    expect(Number(rows[1]!.grant_expires_at)).toBeGreaterThanOrEqual(before);
+    expect(Number(rows[1]!.grant_expires_at)).toBeLessThanOrEqual(Date.now());
+  });
+});
