@@ -10,7 +10,7 @@ import { HUMAN_NAME, isValidIdentityName } from "../shared/addressing.ts";
 import { ATTACHMENT_LIMITS_CAPABILITY } from "../shared/attachments.ts";
 import { GRAYBOARD_ALIAS_LOST_META } from "../shared/session_meta.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
-import { ApplicationError, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
+import { ApplicationError, UNBOUND_READS, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
 import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
@@ -29,7 +29,7 @@ import { RateLimiter } from "./rate_limit.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
-import { countEventRefusal, countEventRequest, countEventsSent, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
+import { countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
 
@@ -193,6 +193,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
   const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
   const refusalLogs = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
+  const writeRefusals = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
   // A request its client abandoned (#1535: it aborted while the request waited, in the write queue or in `select`) is
   // the client's timeout, i.e. server latency, not a server failure: its own line and category, at warn. A request the
   // server cut (#1541) is neither: the endpoint closing, or the app stopping, which cuts every connection before it
@@ -1007,6 +1008,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       server.server.setRequestHandler("resources/unsubscribe", (req, ctx) => serialized(req.params.uri, ctx, false));
     }
     if (role !== "subscriber") registerNativeTools(server, application, hosted, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
+    if (!context.principal.writable) server.gateTools(READ_ONLY_TOOLS[role], tool => writeRefused(context, tool));
     return server;
   }
   const modernFactory = async () => {
@@ -1060,7 +1062,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       auditContext(context, "hosted.stream_closed", { reason: why, role: context.role, ...(context.stamp ? { ownership: context.stamp.ownership } : {}) });
     } catch (e) { hostedFailure("mcp.stream", e); }
   }
-  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened", detail: Record<string, unknown>) {
+  // A write tool under a grant that isn't writable (#1683 B): refused `read_only`, counted, and audited at most once per
+  // grant per ten seconds (writeRefusals), so a client looping on a cached write tool can't write unbounded rows.
+  function writeRefused(context: Context, tool: string): CallToolResult {
+    countHostedRefusal("read_only");
+    writeRefusals.sweep();
+    if (writeRefusals.size < 4096 && writeRefusals.take(context.principal.grantId).ok) {
+      try { auditContext(context, "hosted.write_refused", { tool, reason: "read_only" }); }
+      catch (e) { hostedFailure("mcp.write_refused", e); }
+    }
+    return { ...text(`error: ${tool} needs a write-capable grant, and this client's grant is read-only; it can call ${[...READ_ONLY_TOOLS[context.role]].join(", ")}`), structuredContent: { code: "read_only" }, isError: true };
+  }
+  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.write_refused", detail: Record<string, unknown>) {
     if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
     else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId });
   }
@@ -1574,7 +1587,35 @@ const WHOAMI_INPUT = z.strictObject({});
 // disabled tool, this defers to the SDK unchanged.
 const INPUT_SCHEMA_JSON = new WeakMap<object, Record<string, unknown>>();
 type RegisteredTools = Record<string, { enabled: boolean; inputSchema?: object } | undefined>;
+// A grant that isn't writable (#1683 B, docs/server-hosted-mcp.md) lists only the tools it can call, per role: the
+// reads that need no bound name, and whoami. Its tools stay registered, so a call to an unlisted one reaches the gate
+// below and gets the `read_only` refusal, audited, not the SDK's unaudited "Tool disabled".
+export const READ_ONLY_TOOLS: Record<HostedRole, ReadonlySet<string>> = {
+  native: new Set(["whoami", ...UNBOUND_READS]),
+  subscriber: new Set(["whoami"]),
+};
+type ToolsHandler = (request: { params?: { name?: unknown } }, ctx: ServerContext) => Promise<Record<string, unknown>>;
 export class HostedMcpServer extends McpServer {
+  // Filters tools/list to `listed` and refuses a tools/call of a registered tool outside it with `refuse`, before the
+  // SDK validates its arguments. It wraps the SDK's stored handlers (setToolRequestHandlers puts both in
+  // `server._requestHandlers`, a Map, when the server is built with the tools capability), so call it once the
+  // server is built; it throws if the SDK no longer stores them there, rather than serve an ungated list.
+  gateTools(listed: ReadonlySet<string>, refuse: (name: string) => CallToolResult) {
+    const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
+    const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
+    const call = handlers instanceof Map ? handlers.get("tools/call") as ToolsHandler | undefined : undefined;
+    if (!(handlers instanceof Map) || typeof list !== "function" || typeof call !== "function") throw new Error(`@modelcontextprotocol/server ${pkg.dependencies["@modelcontextprotocol/server"]} stores no tools/list and tools/call handlers in Server._requestHandlers: the #1683 read-only gate in src/server/mcp.ts needs updating for this SDK`);
+    const registered = (this as unknown as { _registeredTools: RegisteredTools })._registeredTools;
+    handlers.set("tools/list", async (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
+      const result = await list(request, ctx);
+      return { ...result, tools: (result.tools as { name: string }[]).filter(tool => listed.has(tool.name)) };
+    });
+    handlers.set("tools/call", (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
+      const name = request.params?.name;
+      if (typeof name === "string" && !listed.has(name) && Object.hasOwn(registered, name)) return Promise.resolve(refuse(name));
+      return call(request, ctx);
+    });
+  }
   override toolInputSchemaJson(name: string): Record<string, unknown> | undefined {
     const tool = (this as unknown as { _registeredTools?: RegisteredTools })._registeredTools?.[name];
     if (!tool?.enabled || tool.inputSchema === undefined) return super.toolInputSchemaJson(name);

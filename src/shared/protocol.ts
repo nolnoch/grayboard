@@ -63,6 +63,8 @@ export type ErrorCode =
   // Hosted MCP only (src/server/hosted.ts): a hosted
   // call that needs a bound name, and the hosted child-session registration refusals.
   | "unbound"
+  // a write tool called under a grant that isn't writable (#1683 B): the grant lists only the reads it can call
+  | "read_only"
   | "invalid_registration"
   | "root_is_child"
   | "child_bound"
