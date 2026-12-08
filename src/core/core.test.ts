@@ -68,21 +68,20 @@ const drain = (h: string, all = false) => {
   return items;
 };
 
-test("committed board changes are explicit and separate from attention wake handles and public tool results", () => {
+// A board change that appends (a post, a claim's announcement) is the store's appended signal's (docs/server-events.md
+// §5), so no outcome names it; one that doesn't (a create, a purpose) is named in `boards`.
+test("committed non-append board changes are explicit and separate from attention wake handles and public tool results", () => {
   subscribe(db, "be", "e2e", "off");
   const taken = callBoardTool(db, "be", "claim_take", { key: "ticket:ENG-142", board: "#E2E" });
-  expect(taken.boards).toEqual(["e2e"]);
+  expect(taken.boards).toBeUndefined();
   expect(taken.wake).toEqual([]);
   expect(taken.result).not.toHaveProperty("boards");
-  expect(callBoardTool(db, "be", "claim_take", { key: "ticket:ENG-142" }).boards).toEqual([]);
-  expect(callBoardTool(db, "be", "claim_release", { key: "ticket:ENG-142" })).toEqual({
-    result: "released ticket:ENG-142", wake: [], boards: ["e2e"],
-  });
+  expect(callBoardTool(db, "be", "claim_release", { key: "ticket:ENG-142" })).toEqual({ result: "released ticket:ENG-142", wake: [] });
   claim(db, "be", "expire", { board: "e2e" });
   db.run("UPDATE claims SET expires_at = 0");
-  expect(sweepExpired(db)).toEqual({ wake: [], boards: ["e2e"] });
-  expect(sweepExpired(db)).toEqual({ wake: [], boards: [] });
-  expect(callBoardTool(db, "be", "board_post", { board: "#E2E", body: "post" }).boards).toEqual(["e2e"]);
+  expect(sweepExpired(db)).toEqual({ wake: [] });
+  expect(sweepExpired(db)).toEqual({ wake: [] });
+  expect(callBoardTool(db, "be", "board_post", { board: "#E2E", body: "post" }).boards).toBeUndefined();
   expect(callBoardTool(db, "be", "board_create", { name: "extra", purpose: "test" }).boards).toEqual(["extra"]);
 });
 
@@ -785,7 +784,7 @@ test("#807 P3 B2: an asynchronous expiry read arms when it resolves, and a stop 
   const reads: ((next: number | null) => void)[] = [];
   const timer = expiryTimer({
     next: () => new Promise<number | null>(resolve => { reads.push(resolve); }),
-    sweep: async () => { sweeps++; return { wake: [], boards: [] }; },
+    sweep: async () => { sweeps++; return { wake: [] }; },
   }, () => {});
   try {
     expect(reads).toHaveLength(1);
@@ -807,7 +806,7 @@ test("#1489: the expiry timer's stop resolves only once its running sweep and re
   let sweeping = false;
   const timer = expiryTimer({
     next: () => new Promise<number | null>(resolve => { finishRead = resolve; }),
-    sweep: () => { sweeping = true; return new Promise(resolve => { finishSweep = () => resolve({ wake: [], boards: [] }); }); },
+    sweep: () => { sweeping = true; return new Promise(resolve => { finishSweep = () => resolve({ wake: [] }); }); },
   }, () => {});
   // The first arm's read is running: stop waits for it.
   let stopped = false;
@@ -820,7 +819,7 @@ test("#1489: the expiry timer's stop resolves only once its running sweep and re
   // A sweep already running when stop lands: stop waits for it too.
   const second = expiryTimer({
     next: () => Date.now(),
-    sweep: () => { sweeping = true; return new Promise(resolve => { finishSweep = () => resolve({ wake: [], boards: [] }); }); },
+    sweep: () => { sweeping = true; return new Promise(resolve => { finishSweep = () => resolve({ wake: [] }); }); },
   }, () => {});
   await until(() => sweeping, 1000, "the sweep starts");
   let secondStopped = false;
@@ -841,7 +840,7 @@ test("#1390: the expiry timer's delay is measured on the source's clock", () => 
     delays.push(ms ?? 0);
     return real(fn, 3_600_000);
   }) as typeof setTimeout);
-  const timer = expiryTimer({ next: () => T0 + 600_000, sweep: () => ({ wake: [], boards: [] }), now: () => T0 }, () => {});
+  const timer = expiryTimer({ next: () => T0 + 600_000, sweep: () => ({ wake: [] }), now: () => T0 }, () => {});
   try {
     expect(delays).toEqual([600_000]);
   } finally { timer.stop(); spied.mockRestore(); }
@@ -851,7 +850,7 @@ test("#807 P3 B2: a failed asynchronous expiry read is logged", async () => {
   const reported = spyOn(console, "error").mockImplementation(() => {});
   const timer = expiryTimer({
     next: () => Promise.reject(new Error("read failed")),
-    sweep: async () => ({ wake: [], boards: [] }),
+    sweep: async () => ({ wake: [] }),
   }, () => {});
   try {
     expect(() => timer.arm()).not.toThrow();
@@ -869,8 +868,8 @@ test("#807 P3 B2: a failed asynchronous expiry read retries the arm", async () =
   let sweeps = 0, reads = 0;
   const timer = expiryTimer({
     next: () => ++reads === 1 ? Promise.reject(new Error("read failed")) : Promise.resolve(null),
-    sweep: async () => { sweeps++; return { wake: [], boards: [] }; },
-  }, () => {}, undefined, 10);
+    sweep: async () => { sweeps++; return { wake: [] }; },
+  }, () => {}, 10);
   try {
     for (let i = 0; i < 100 && reads < 2; i++) await Bun.sleep(10);
     expect(sweeps).toBe(1);
@@ -879,69 +878,23 @@ test("#807 P3 B2: a failed asynchronous expiry read retries the arm", async () =
   } finally { timer.stop(); reported.mockRestore(); }
 });
 
-test("expiry board callbacks observe commits and failures cannot poison wake or rearming", async () => {
-  subscribe(db, "sim", "e2e", "push");
-  const woken: string[][] = [], changed: string[][] = [], bodies: string[][] = [];
-  const timer = claimExpiryTimer(db, h => { woken.push(h); }, boards => {
-    changed.push(boards);
-    bodies.push(snapshot(db, "sim", "e2e").posts.map(p => p.body));
-    if (changed.length === 1) throw new Error("sync hint failure");
-    return Promise.reject(new Error("async hint failure"));
-  });
-  try {
-    for (const key of ["first", "second"]) {
-      claim(db, "be", key, { board: "e2e", ttl_minutes: 0.001 });
-      timer.arm();
-      await Bun.sleep(150);
-    }
-    expect(changed).toEqual([["e2e"], ["e2e"]]);
-    expect(woken).toEqual([["sim"], ["sim"]]);
-    expect(bodies[0]!.at(-1)).toStartWith("[expired] first:");
-    expect(bodies[1]!.at(-1)).toStartWith("[expired] second:");
-  } finally { timer.stop(); }
-});
-
-for (const failure of ["none", "sync", "async"] as const) {
-  test(`stopping in an expiry board callback is terminal (${failure})`, async () => {
-    subscribe(db, "sim", "e2e", "push");
-    claim(db, "be", "first", { board: "e2e", ttl_minutes: 0.001 });
-    claim(db, "be", "second", { board: "e2e", ttl_minutes: 0.004 });
-    let changed = 0, woken = 0;
-    const timer = claimExpiryTimer(db, () => { woken++; }, () => {
-      changed++;
-      timer.stop();
-      timer.arm();
-      if (failure === "sync") throw new Error("stopped board callback");
-      if (failure === "async") return Promise.reject(new Error("stopped board callback"));
-    });
-    try {
-      await Bun.sleep(400);
-      expect(changed).toBe(1);
-      expect(woken).toBe(0);
-      expect(db.query("SELECT key FROM claims").all()).toEqual([{ key: "second" }]);
-      expect(snapshot(db, "sim", "e2e").posts.filter(p => p.body.startsWith("[expired]"))).toHaveLength(1);
-    } finally { timer.stop(); }
-  });
-}
-
 for (const fail of [false, true]) {
   test(`stopping in an expiry wake callback prevents rearm and retry (throws=${fail})`, async () => {
     subscribe(db, "sim", "e2e", "push");
     claim(db, "be", "first", { board: "e2e", ttl_minutes: 0.001 });
     claim(db, "be", "second", { board: "e2e", ttl_minutes: 0.004 });
-    let changed = 0, woken = 0;
+    let woken = 0;
     const timer = claimExpiryTimer(db, () => {
       woken++;
       timer.stop();
       timer.arm();
       if (fail) throw new Error("stopped wake callback");
-    }, () => { changed++; });
+    });
     // The throwing case's sweep failure is the product's own report: assert it rather than let it reach the log.
     const reported = spyOn(console, "error").mockImplementation(() => {});
     try {
       await Bun.sleep(fail ? 5_400 : 400);
       expect(reported.mock.calls).toEqual(fail ? [["[grayboard] claim expiry sweep failed:", new Error("stopped wake callback")]] : []);
-      expect(changed).toBe(1);
       expect(woken).toBe(1);
       expect(db.query("SELECT key FROM claims").all()).toEqual([{ key: "second" }]);
       expect(snapshot(db, "sim", "e2e").posts.filter(p => p.body.startsWith("[expired]"))).toHaveLength(1);

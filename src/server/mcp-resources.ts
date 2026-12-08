@@ -7,7 +7,9 @@ import type { OAuthPrincipal } from "./oauth.ts";
 import type { Delivery } from "./delivery.ts";
 import type { HostedSessions, SessionContext, Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
-import { parseBoardResourceUri, type Resources } from "./resources.ts";
+import type { Resources } from "./resources.ts";
+import { EventsRefusal, parseBoardResourceUri, parseSource, type Source } from "./events.ts";
+import { CLAIMS_URI, INBOX_ADDRESS_PREFIX, PEERS_URI } from "../shared/source_uri.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { isValidIdentityName } from "../shared/addressing.ts";
 import { BIND_NAME_RULE, BIND_PARAM_TEXT } from "../core/bindings.ts";
@@ -81,6 +83,14 @@ const toolError = (error: unknown) => {
   if (!expected(error)) hostedFailure("mcp.subscriber", error);
   return { isError: true, structuredContent: domainData(error), content: [{ type: "text" as const, text: `error: ${message(error)}` }] };
 };
+
+// A URI of no source's shape names no resource.
+function resourceSource(uri: string): Source {
+  try { return parseSource(uri); } catch (e) {
+    if (e instanceof EventsRefusal) throw new ApplicationError("not_found", "resource not found");
+    throw e;
+  }
+}
 
 function boardRead(uri: string) {
   const separator = uri.indexOf("?");
@@ -158,8 +168,18 @@ export function registerHostedResources(server: McpServer, context: {
         if (params.uri !== inboxUri) throw new ApplicationError("not_found", "resource not found");
         return json(params.uri, { items: await delivery.pending(principal, sessionContext, leaseCapability(checked), 100, context.current(ctx).verdict) });
       }
+      // The §1 sources besides a board (docs/server-events.md): each what its read tool returns.
+      if (params.uri === CLAIMS_URI || params.uri === PEERS_URI) {
+        const tool = params.uri === CLAIMS_URI ? "claim_list" : "peer_list";
+        return json(params.uri, await hosted.run(principal, sessionContext, tool, (session, tx) => hosted.application.call(tx, session, tool, {})));
+      }
+      if (params.uri.startsWith(INBOX_ADDRESS_PREFIX)) {
+        const source = resourceSource(params.uri);
+        if (source.kind !== "address") throw new ApplicationError("not_found", "resource not found");
+        return json(params.uri, await hosted.readResource(principal, sessionContext, "dm_inbox", (session, tx) => hosted.application.addressInbox(tx, session, source.address)));
+      }
       const read = boardRead(params.uri);
-      return json(params.uri, await hosted.readResource(principal, sessionContext, (session, tx) => resources.read(tx, session, read.uri, read.options)));
+      return json(params.uri, await hosted.readResource(principal, sessionContext, "board_read", (session, tx) => resources.read(tx, session, read.uri, read.options)));
     } catch (error) {
       if (role === "subscriber") throw resourceError(error);
       if (error instanceof CoreError || error instanceof ApplicationError && error.code === "not_found") throw new ResourceNotFoundError(params.uri, "resource not found");

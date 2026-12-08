@@ -261,6 +261,32 @@ function readsAndWatches(it: It): void {
     await h.hold(sid, "id:holder0000000");
     expect(await user(sid)).toBe("id@example.com");
   });
+
+  // docs/server-events.md §1: the events view's stream.
+  it("eventsAfter is the events past an id, oldest first, less queue keys and refusals; lastEventId is its newest", async h => {
+    await h.board("hall");
+    expect(await h.claims.eventsAfter(h.read, 0, 10)).toEqual([]);
+    expect(await h.claims.lastEventId(h.read)).toBe(0);
+    await h.write(async tx => {
+      await h.claims.logEvent(tx, "take", FE, { key: "k", note: "n", board: "hall", expires_at: T0 + 9 }, T0 + 1);
+      await h.claims.logEvent(tx, "refused", BE, { key: "k" }, T0 + 2, FE);
+      await h.claims.logEvent(tx, "take", BE, { key: "queue:hall:1", board: "hall" }, T0 + 3);
+      await h.claims.logEvent(tx, "release", FE, { key: "k", note: null }, T0 + 4);
+      await h.claims.logEvent(tx, "take", BE, { key: "queued", note: null }, T0 + 5, FE);
+      await h.claims.logEvent(tx, "release", BE, { key: "queue:hall:1", board: "hall" }, T0 + 6);
+    });
+    const all = await h.claims.eventsAfter(h.read, 0, 10);
+    expect(all.map(({ id: _, ...e }) => e)).toEqual([
+      { key: "k", handle: FE, event: "take", note: "n", board: "hall", expires_at: T0 + 9, held_by: null, at: T0 + 1 },
+      { key: "k", handle: FE, event: "release", note: null, board: null, expires_at: null, held_by: null, at: T0 + 4 },
+      { key: "queued", handle: BE, event: "take", note: null, board: null, expires_at: null, held_by: FE, at: T0 + 5 },
+    ]);
+    expect(all.map(e => e.id)).toEqual([...all.map(e => e.id)].sort((a, b) => a - b));
+    expect(await h.claims.eventsAfter(h.read, all[0]!.id, 1)).toEqual([all[1]!]);
+    expect(await h.claims.eventsAfter(h.read, all[2]!.id, 10)).toEqual([]);
+    // The newest event is a queue key's: the stream's head is the newest row in it.
+    expect(await h.claims.lastEventId(h.read)).toBe(all[2]!.id);
+  });
 }
 
 function ack(it: It): void {

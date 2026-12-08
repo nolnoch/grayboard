@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { describeLocation } from "../shared/identity.ts";
 import type { Pending, Post } from "../shared/notifications.ts";
 import { bindAttachments, dropAttachments, withAttachments, type FileSend } from "./attachments.ts";
+import { appended } from "./appended.ts";
 import { CoreError, IdCollision, notAPostText } from "./errors.ts";
 import { cleanFact, cleanPlace, oneLine } from "./text.ts";
 import { ackQueueClaim, logEvent } from "./claims.ts";
@@ -1453,12 +1454,14 @@ export type NewPost = {
 
 /** Writes a post's row, with its author's root as of now (author_root, #540). */
 export function insertPost(db: Database, p: NewPost): Post {
-  return showPost(db
+  const post = showPost(db
     .prepare(
       `INSERT INTO posts (board, author, body, parent_id, created_at, expires_at, author_id, via, author_user, human, author_root)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, COALESCE((SELECT root_id FROM ids WHERE id = ?7), ?7)) RETURNING ${POST_COLS}`,
     )
     .get(p.board, p.author, p.body, p.parentId, p.now, p.expiresAt, p.authorId, p.via, p.authorUser, p.human ? 1 : 0) as PostRow);
+  appended(db, { kind: "post", board: p.board });
+  return post;
 }
 
 /**
@@ -2033,6 +2036,17 @@ export function snapshotPage(db: Database, board: string, opts: SnapshotOptions 
   const more = rows.length > limit;
   const posts = rows.slice(0, limit).reverse().map(showPost);
   return { posts: withAttachments(db, "post", posts), next_before_id: more ? posts[0]!.id : null };
+}
+
+/** A board's posts past `afterId`, oldest first, at most `limit`: the events view's read (docs/server-events.md). */
+export function postsAfter(db: Database, board: string, afterId: number, limit: number): Post[] {
+  const rows = db.prepare(`SELECT ${POST_COLS} FROM posts WHERE board = ? AND id > ? ORDER BY id ASC LIMIT ?`).all(board, afterId, limit) as PostRow[];
+  return withAttachments(db, "post", rows.map(showPost));
+}
+
+/** The id of a board's newest post, 0 with none. */
+export function lastPostId(db: Database, board: string): number {
+  return (db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM posts WHERE board = ?`).get(board) as { id: number }).id;
 }
 
 export type ReadResult = { board: string; posts: Post[]; unread_remaining: number };

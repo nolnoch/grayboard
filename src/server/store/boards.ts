@@ -43,6 +43,11 @@ export interface BoardsStore {
   // (default 20) posts before `before_id` (or the newest), oldest first, with their attachments; next_before_id is the
   // page's oldest id when older posts remain, else null.
   snapshotPage(r: Read, board: string, opts: SnapshotOptions): Promise<Omit<BoardSnapshot, "board">>;
+  // The events view's stream (docs/server-events.md §1): a board's posts past `afterId`, oldest first, at most
+  // `limit`, with their attachments. Its ids commit in allocation order: insertPost holds `board:<name>` or is exclusive.
+  postsAfter(r: Read, board: string, afterId: number, limit: number): Promise<Post[]>;
+  // The id of a board's newest post, 0 with none.
+  lastPostId(r: Read, board: string): Promise<number>;
   // The handle's undelivered pushes by post id, oldest first, with attachments; wake a boolean (core pendingPushes).
   pendingPushes(r: Read, handle: string): Promise<PushRow[]>;
   // The handle's due digests (core pendingDigests, DIGEST_SQL): one per digest subscription (queue boards excluded)

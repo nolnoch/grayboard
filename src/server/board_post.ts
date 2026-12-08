@@ -145,7 +145,7 @@ async function writePost(
 export async function systemPost(
   repo: Repo, access: BoardAccess, tx: Tx, actor: string, board: string, body: string, parentId: number | null,
   o: { allowArchived: boolean; session?: string; via?: string; user?: string; addresses?: string[]; seenBy?: string },
-): Promise<{ wake: string[]; boards: string[]; postId: number }> {
+): Promise<{ wake: string[]; postId: number }> {
   // core PostOpts.seenBy: a claim's end post for the claimant's user `seenBy`, whose sight passes the gate in the
   // holder's stead (#1286). Only the claim paths pass it, from the claim row.
   const viewer = o.seenBy === undefined ? actor : ((await userPrincipal(repo, tx, o.seenBy)) ?? []);
@@ -155,7 +155,7 @@ export async function systemPost(
   const { post, out } = await writePost(repo, access, tx, actor, b, gate, {
     body: text, parentId, strict: false, system: true, addresses: o.addresses, session: o.session, via: o.via, user: o.user,
   });
-  return { wake: out.wake, boards: [post.board], postId: post.id };
+  return { wake: out.wake, postId: post.id };
 }
 
 // core viewers on `r`.

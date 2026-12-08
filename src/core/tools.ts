@@ -547,7 +547,7 @@ export function callBoardTool(
         { online: ctx.online, author_id: ctx.session, author_user: ctx.user, via: ctx.via, addresses: ctx.addresses, attachments: { ids: attachmentIds(a.attachment_ids), send: ctx.files }, strictIds: true },
       );
       const result = boardPostResult(p, { wake, deferred, unresolved }, str(a, "body"), viewers(db), (hs) => seenHandles(db, ctx.session ?? handle, hs));
-      return { result, wake, boards: [p.board] };
+      return { result, wake };
     }
 
     case "board_read": {
@@ -600,14 +600,14 @@ export function callBoardTool(
         via: ctx.via,
         user: ctx.user,
       });
-      const { wake, boards, ...rest } = r;
-      return { result: rest, wake, boards };
+      const { wake, ...rest } = r;
+      return { result: rest, wake };
     }
 
     case "claim_release": {
       const key = str(a, "key");
-      const { wake, boards, releasedAt } = release(db, handle, key, optStr(a, "note"), { addresses: ctx.addresses, session: ctx.session, via: ctx.via, user: ctx.user });
-      return { result: releasedAt === undefined ? releasedText(key) : alreadyReleasedText(releasedAt), wake, boards };
+      const { wake, releasedAt } = release(db, handle, key, optStr(a, "note"), { addresses: ctx.addresses, session: ctx.session, via: ctx.via, user: ctx.user });
+      return { result: releasedAt === undefined ? releasedText(key) : alreadyReleasedText(releasedAt), wake };
     }
 
     case "claim_watch":

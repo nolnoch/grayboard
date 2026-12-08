@@ -33,7 +33,6 @@ type ServerClaimCtx = ClaimCtx & { announced?: Announced; now?: number };
  */
 export async function sweepClaims(repo: Repo, access: BoardAccess, tx: Tx, now: number): Promise<ClaimChanges> {
   const wake = new Set<string>();
-  const boards = new Set<string>();
   for (const c of queuePostOrder(await repo.claims.expire(tx, now), (c) => c.key)) {
     await repo.claims.logEvent(tx, "expire", c.holder, c, now);
     let changed: ClaimChanges;
@@ -48,9 +47,8 @@ export async function sweepClaims(repo: Repo, access: BoardAccess, tx: Tx, now: 
       });
     }
     for (const h of changed.wake) wake.add(h);
-    for (const b of changed.boards) boards.add(b);
   }
-  return { wake: [...wake], boards: [...boards] };
+  return { wake: [...wake] };
 }
 
 /** The refusal of a claim take by an ID that has ended (#807 P3 C10d2-b, E4). */
@@ -67,7 +65,7 @@ export const endedClaimText = (id: string) => `session ${id} has ended; it can't
 export async function requeue(repo: Repo, access: BoardAccess, tx: Tx, c: ClaimRow, now: number, ctx: ClaimCtx = {}): Promise<ClaimChanges> {
   const cc = await repo.claims.takeWatchers(tx, c.key);
   const f = await repo.boards.redeliveryFacts(tx, c.key, c.holder);
-  if (!f) return { wake: [], boards: [] };
+  if (!f) return { wake: [] };
   const rows = await repo.boards.laneRows(tx, f.board.name, f.poster);
   const viewers = await repo.bindings.viewerIds(tx);
   const sees = rows.length ? await access.canSeeMany(tx, rows, f.board) : new Set<string>();
@@ -78,7 +76,7 @@ export async function requeue(repo: Repo, access: BoardAccess, tx: Tx, c: ClaimR
     // (a manual claim_take of the queue: key; its push is reset, undelivered and waking, for its next drain). Either
     // way this run wakes nobody.
     const took = await repo.boards.claimQueuePost(tx, f.board.name, f.postId, lane, now, { note: REDELIVERED_NOTE, push: true });
-    return { wake: took ? [lane] : [], boards: [] };
+    return { wake: took ? [lane] : [] };
   }
   const text = unclaimedText(c.key, f.takers, cc);
   const refusedAsNull = async (o: Parameters<typeof systemPost>[7], as: string): Promise<ClaimChanges | null> => {
@@ -100,11 +98,11 @@ export async function requeue(repo: Repo, access: BoardAccess, tx: Tx, c: ClaimR
     if (done) return done;
   }
   // The post's own author, as its post's writer, so its address set is kept out of its own fan-out (core requeue).
-  if (await repo.aliases.isHuman(tx, f.author.handle)) return { wake: [], boards: [] };
+  if (await repo.aliases.isHuman(tx, f.author.handle)) return { wake: [] };
   const done = await refusedAsNull(
     { allowArchived: true, session: f.author.id ?? undefined, user: f.author.user ?? undefined }, f.author.handle,
   );
-  return done ?? { wake: [], boards: [] };
+  return done ?? { wake: [] };
 }
 
 /**
@@ -136,13 +134,13 @@ export async function callClaimTool(
   switch (tool) {
     case "claim_take": {
       const { key, ...take } = claimTakeArgs(a);
-      const { wake, boards, ...result } = await serverClaim(repo, access, tx, actor, key, { ...take, ...who });
-      return { result, wake, boards };
+      const { wake, ...result } = await serverClaim(repo, access, tx, actor, key, { ...take, ...who });
+      return { result, wake };
     }
     case "claim_release": {
       const key = str(a, "key");
-      const { wake, boards, releasedAt } = await serverRelease(repo, access, tx, actor, key, optStr(a, "note"), who);
-      return { result: releasedAt === undefined ? releasedText(key) : alreadyReleasedText(releasedAt), wake, boards };
+      const { wake, releasedAt } = await serverRelease(repo, access, tx, actor, key, optStr(a, "note"), who);
+      return { result: releasedAt === undefined ? releasedText(key) : alreadyReleasedText(releasedAt), wake };
     }
     case "claim_watch":
       return { result: await serverWatch(repo, access, tx, actor, str(a, "key"), optBool(a, "off"), ctx.addresses, ctx.session ?? actor), wake: [] };
@@ -191,7 +189,7 @@ export async function serverClaim(
     const say = (text: string, ending: boolean) => systemPost(repo, access, sp, d.as, row.board!, text, null, {
       allowArchived: ending, session: opts.session, via: opts.via, user: opts.user,
     });
-    let changed: ClaimChanges = { wake: [], boards: [] };
+    let changed: ClaimChanges = { wake: [] };
     if (!d.renewed) {
       if (row.board) {
         const said = await say(claimText(key, row.note), false);
@@ -206,7 +204,6 @@ export async function serverClaim(
     return {
       ok: true, claim: row, renewed: d.renewed,
       wake: [...new Set([...lapsed.wake, ...changed.wake])],
-      boards: [...new Set([...lapsed.boards, ...changed.boards])],
     };
   });
 }
@@ -221,7 +218,7 @@ export async function serverRelease(
     const now = ctx.now ?? repo.now();
     const refuse = async (cur: ClaimRow | undefined) => {
       const releasedAt = releasedByRule(await repo.claims.recentEvents(sp, key), key, addresses);
-      if (releasedAt !== undefined) return { wake: [], boards: [], releasedAt };
+      if (releasedAt !== undefined) return { wake: [], releasedAt };
       // A queue post's claim on a board the caller can't see answers as no claim: its key names the board (#270 D5).
       if (cur && isQueueKey(key) && !(cur.board && (await boardVisible(repo, access, sp, handle, cur.board)))) throw releaseRefusal(key, undefined, now, false);
       const live = !!cur && cur.expires_at > now;
@@ -239,7 +236,7 @@ export async function serverRelease(
     // A holder who lost the board releases for its user, without the note, or quietly (core endReachRule, #1286);
     // its watchers go either way, since they're told through the board.
     const end = await endReach(repo, access, sp, gone);
-    if (!end) return { wake: [], boards: [] };
+    if (!end) return { wake: [] };
     if (end.user) {
       // The system's post for the claimant's user: no caller's note, session or hook reaches it, so the caller's
       // answer and its own deliveries are a quiet release's.

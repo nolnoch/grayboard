@@ -2,10 +2,10 @@
 // their event log, which Repo (db.ts) composes and the Postgres store (pg/claims.ts) implements. The row types are
 // core's (src/core/claims.ts), whose SQL the SQLite store runs. Type-only imports, so a module under pg/ may import it
 // (pg/isolation.test.ts); db.ts re-exports the interface.
-import type { Claim, ClaimEvent, ClaimEventRow, ClaimRow, TakeRow } from "../../core/claims.ts";
+import type { Claim, ClaimEvent, ClaimEventRecord, ClaimEventRow, ClaimRow, TakeRow } from "../../core/claims.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
-export type { Claim, ClaimEvent, ClaimEventRow, ClaimRow, TakeRow };
+export type { Claim, ClaimEvent, ClaimEventRecord, ClaimEventRow, ClaimRow, TakeRow };
 
 // Claims' reads and writes (#807 P3 B2, B5b3), on the caller's handle. The sweep and the claim tools are the server's
 // (src/server/claims.ts); every rule they apply is core's. Every write that ends a claim (release, expire, ackQueue,
@@ -26,6 +26,12 @@ export interface ClaimsStore {
   release(tx: Tx, key: string, holder: string, now: number): Promise<ClaimRow | null>;
   // The key's latest two events, newest first (core recentClaimEvents), for releasedByRule.
   recentEvents(r: Read, key: string): Promise<ClaimEventRow[]>;
+  // The events view's stream (docs/server-events.md §1): claim events past `afterId`, oldest first, at most `limit`,
+  // less the queue keyspace's (`queue:`) and the refusals. Its ids commit in allocation order: only an exclusive body
+  // writes one (pg insertClaimEvent refuses every keyed body for a non-queue key).
+  eventsAfter(r: Read, afterId: number, limit: number): Promise<ClaimEventRecord[]>;
+  // The id of that stream's newest event, 0 with none.
+  lastEventId(r: Read): Promise<number>;
   // The claim's watchers, by handle (core claimWatchers): an [update]'s cc.
   watchers(r: Read, key: string): Promise<string[]>;
   // The key's live claim, for a watch (core liveClaim). Postgres reads it FOR SHARE (W1), so a release racing the

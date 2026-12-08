@@ -1022,7 +1022,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (taken.length) told!(await lostNotice(p, row!, taken));
       const root = row ? await rootOf(repo.read, row) : undefined;
       const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
-      if (!(root && named(root, held)) && !UNBOUND_READS.has(tool) && tool !== "whoami") {
+      if (!(root && named(root, held)) && !UNBOUND_READS.has(tool) && !pure && tool !== "whoami") {
         throw new ApplicationError("unbound", row?.root_session_id ? childUnbound(row.root_session_id) : "unbound; bind a name first, or have this session's root register it as a child (session_register)");
       }
       const selected = await snapshot(p, row, held, root);
@@ -1145,11 +1145,13 @@ export function createHostedSessions(application: Application, options: { now?: 
     async run<T>(p: OAuthPrincipal, context: SessionContext, tool: string, fn: (session: ApplicationSession, tx: Tx) => T | Promise<T>, told?: (notice: string) => void, prior?: Verdict, signal?: AbortSignal): Promise<T> {
       return runTool(p, context, tool, fn, told, prior, signal);
     },
-    // A board's snapshot resource (`mcp-resources.ts` resources/read): `run` under board_read's name and gate, its body
-    // keyed on the root in a read-only probe on Postgres (#1604), as the read tools' are. The snapshot writes nothing
-    // (no cursor, no outbox); a write it ever made would refuse in the probe and run the exclusive body.
-    async readResource<T>(p: OAuthPrincipal, context: SessionContext, fn: (session: ApplicationSession, tx: Tx) => T | Promise<T>): Promise<T> {
-      return runTool(p, context, "board_read", fn, undefined, undefined, undefined, undefined, true);
+    // A resource's content (`mcp-resources.ts` resources/read): `run` under the name of the read tool whose answer it
+    // gives (a board's snapshot: board_read; an address's inbox: dm_inbox) and its gate, unbound allowed (a resource is
+    // judged by its source's read rule, docs/server-events.md §1), its body keyed on the root in a read-only probe on
+    // Postgres (#1604), as the read tools' are. It writes nothing (no cursor, no outbox); a write it ever made would
+    // refuse in the probe and run the exclusive body.
+    async readResource<T>(p: OAuthPrincipal, context: SessionContext, tool: "board_read" | "dm_inbox", fn: (session: ApplicationSession, tx: Tx) => T | Promise<T>): Promise<T> {
+      return runTool(p, context, tool, fn, undefined, undefined, undefined, undefined, true);
     },
     // The dm_send tool: `run`, with a keyed body first on Postgres (#1537 PR 5, docs/future/postgres-server.md D4).
     async dmSend(p: OAuthPrincipal, context: SessionContext, to: string, body: string, options: Parameters<Application["send"]>[4] = {}, told?: (notice: string) => void, prior?: Verdict, signal?: AbortSignal) {

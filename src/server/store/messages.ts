@@ -59,6 +59,12 @@ export interface MessagesStore {
   // The whole thread containing the message, root to leaves, by id.
   thread(r: Read, id: number): Promise<MessageRow[]>;
   unreadSince(r: Read, streams: { type: "direct" | "team"; ref: string; since: number }[]): Promise<MessageRow[]>;
+  // The events view's stream (docs/server-events.md §1): direct messages to `recipient` past `afterId`, oldest first,
+  // at most `limit`, with their attachments. Its ids commit in allocation order: every insert holds `dm:<recipient>`
+  // or is exclusive. Reads only: no cursor moves and nothing is stamped delivered.
+  after(r: Read, recipient: string, afterId: number, limit: number): Promise<MessageRow[]>;
+  // The id of the newest direct message to `recipient`, 0 with none.
+  lastTo(r: Read, recipient: string): Promise<number>;
   // Direct messages to each of recipients still past its cursor, sent by
   // someone else; recipients with none are absent.
   queuedTo(r: Read, recipients: string[]): Promise<Map<string, number>>;

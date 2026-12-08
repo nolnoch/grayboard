@@ -24,6 +24,7 @@ import { lagWindow, queueWaitersNow, refusalCount, REFUSAL_KINDS, serveMetrics, 
 import { testPauseAsync } from "../shared/testpause.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
+import type { HeartbeatBounds } from "./events.ts";
 
 export type StartOptions = ApplicationOptions & {
   hostname?: string;
@@ -37,6 +38,8 @@ export type StartOptions = ApplicationOptions & {
   repo?: Repo;
   // How long stop() waits for the requests in flight to finish before it closes the store anyway (#218).
   stopDrainMs?: number;
+  // Trusted test injection: an events stream's heartbeat bounds (docs/server-events.md §4), so a test needn't wait 5 s.
+  eventsHeartbeat?: HeartbeatBounds;
 };
 
 // stop()'s default drain deadline: inside a supervisor's usual stop grace (systemd's 90 s, Kubernetes' 30 s).
@@ -97,7 +100,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     try { running = run(() => stopping); } catch (e) { running = Promise.reject(e); }
     pass(what, running.catch(e => console.error(`[grayboard] ${what} failed:`, e)));
   };
-  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background });
+  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
   const { revalidate, disconnectUser, accessChanged, stopExpiry, wake } = application;
 
   const authGate = new AuthGate(repo, {
@@ -117,7 +120,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
@@ -220,7 +223,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (!isJsonRequest(req)) return Response.json({ code: "unsupported_media_type", message: "sign-in takes Content-Type: application/json" }, { status: 415 });
       authGate.charge(caller, req, path, "sign-in");
     }
-    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, application.boardsChanged, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
+    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
   }
 
   // Every value an O(1) getter (vision P13): no row count, no walk over sessions.
@@ -232,7 +235,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       hosted_sessions_holding: { help: "Bound hosted sessions this process holds a name for.", values: [{ value: mcp.sessions.holderCount }] },
       delivery_leases: { help: "Open delivery leases.", values: [{ value: mcp.activeLeases }] },
       resource_watches: { help: "Open board resource watches.", values: [{ value: mcp.activeWatches }] },
-      board_observers: { help: "Board observers server-wide (the resource watch global cap bounds them).", values: [{ value: application.observerCount }] },
+      source_observers: { help: "Source observers server-wide (the resource watch global cap bounds them).", values: [{ value: application.observerCount }] },
       hosted_refusal_rows_lost: { help: "Refusal audit rows that failed to write.", values: [{ value: mcp.sessions.refusalRowsLost }] },
     };
   };
@@ -327,9 +330,11 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (stopRetention) pass("retention pass", stopRetention());
       stopLag?.();
       void metrics?.stop(true);
+      // Events streams end with their last frame before the connections are cut (docs/server-events.md §6). First:
+      // stopExpiry removes every source observer, whose close would otherwise end a stream as `terminated`.
+      void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server.stop(true));
       pass("claim expiry pass", stopExpiry());
       touches.cancelAll();
-      void server.stop(true);
       // After the startup writes settle: closing the database under a queued one would fail it mid-flight. Then the
       // requests still in flight, once hosted MCP and the attachment routes have refused theirs (#218), and the
       // background passes already running (#1489).

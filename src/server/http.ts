@@ -247,7 +247,7 @@ async function ownAddress(r: Read, input: string | null | undefined, authed: Aut
 type ClaimTool = "claim_take" | "claim_release" | "claim_watch";
 const CLAIM_TOOLS = new Set<string>(["claim_take", "claim_release", "claim_watch"] satisfies ClaimTool[]);
 
-async function claimCall(req: Request, authed: AuthedUser, repo: Repo, access: BoardAccess, wake: (handles: string[]) => void, onBoardsChanged?: (boards: string[]) => void | Promise<void>): Promise<Response> {
+async function claimCall(req: Request, authed: AuthedUser, repo: Repo, access: BoardAccess, wake: (handles: string[]) => void): Promise<Response> {
   const body = await parseBody<{ as?: string; tool?: string; args?: Record<string, unknown> }>(req);
   if (!body?.as || !body.tool || !CLAIM_TOOLS.has(body.tool)) return badRequest("as and a claim tool required");
   const tool = body.tool, args = body.args ?? {};
@@ -281,9 +281,6 @@ async function claimCall(req: Request, authed: AuthedUser, repo: Repo, access: B
     }
   }, outcome => {
     if (outcome instanceof Response) return outcome;
-    if (outcome.boards?.length) {
-      try { void Promise.resolve(onBoardsChanged?.(outcome.boards)).catch(() => {}); } catch {}
-    }
     wake(outcome.wake);
     return json(outcome.result);
   });
@@ -1078,7 +1075,6 @@ export async function handleHttp(
   sessions: SessionHooks,
   // The client's address as the auth gate resolved it (src/server/client_addr.ts).
   ip: string | null,
-  onBoardsChanged?: (boards: string[]) => void | Promise<void>,
   // The request's URL when the caller already parsed it (the server's fetch does, #278).
   parsed?: URL,
 ): Promise<Response> {
@@ -1107,7 +1103,7 @@ export async function handleHttp(
   if (path === "/api/whoami"      && method === "GET")  return whoami(authed, repo);
 
   if (path === "/api/claims" && method === "GET") return claimList(url, authed, repo, access);
-  if (path === "/api/claims/call" && method === "POST") return claimCall(req, authed, repo, access, wake, onBoardsChanged);
+  if (path === "/api/claims/call" && method === "POST") return claimCall(req, authed, repo, access, wake);
 
   if (path === "/api/identities" && method === "GET")  return identityList(authed, repo);
   if (path === "/api/identities" && method === "POST") return identityCreate(req, authed, repo, config);

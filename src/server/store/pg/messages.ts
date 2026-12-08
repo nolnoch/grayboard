@@ -31,7 +31,7 @@ import { insertAudit } from "./audit_row.ts";
 import { bindLocked, dropAttachments, lockUnsent, withAttachments } from "./attachment_rows.ts";
 import { missingParent } from "./errors.ts";
 import { int8, int8OrNull } from "./sql.ts";
-import { pgOf, refuseKeyed, type PgSql } from "./tx.ts";
+import { appendedOn, pgOf, refuseKeyed, type PgSql } from "./tx.ts";
 
 type Row = Record<string, unknown>;
 const toMessage = (r: Row): MessageRow => ({
@@ -64,6 +64,7 @@ export function makePgMessages({ clock, attachmentLimits }: { clock: () => numbe
         throw (parentId !== null && missingParent(e, parentId)) || e;
       }
       if (files) await bindLocked(sql, "message", row.id, locked, files.uploader);
+      if (recipientType === "user") appendedOn(tx, { kind: "dm", recipient });
       return locked.length ? { ...row, attachments: locked } : row;
     },
     async getById(r, id) {
@@ -133,6 +134,15 @@ export function makePgMessages({ clock, attachmentLimits }: { clock: () => numbe
       }
       all.sort((a, b) => a.id - b.id);
       return att(sql, all);
+    },
+    async after(r, recipient, afterId, limit) {
+      const sql = pgOf(r);
+      return att(sql, await rows(sql`SELECT ${cols(sql)} FROM messages
+        WHERE recipient_type = 'user' AND recipient = ${recipient} AND id > ${afterId} ORDER BY id ASC LIMIT ${limit}`));
+    },
+    async lastTo(r, recipient) {
+      const [row] = await pgOf(r)`SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE recipient_type = 'user' AND recipient = ${recipient}`;
+      return int8(row!.id);
     },
     async queuedTo(r, recipients) {
       const found: Row[] = await pgOf(r)`SELECT m.recipient, count(*) AS n FROM messages m
@@ -234,6 +244,7 @@ export function makePgMessages({ clock, attachmentLimits }: { clock: () => numbe
       const [row] = await rows(sql`INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, kind, human)
         VALUES (${from}, ${from}, 'user', ${to}, ${body}, ${parentId}, ${now}, false, 'bounce', false)
         RETURNING ${cols(sql)}`);
+      appendedOn(tx, { kind: "dm", recipient: to });
       return row!;
     },
     async dropReader(tx, id) {

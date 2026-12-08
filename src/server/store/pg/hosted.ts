@@ -41,7 +41,7 @@ import { insertAudit } from "./audit_row.ts";
 import type { PgSessionEndPort } from "./hosted_port.ts";
 import type { AuditDetail } from "./sql.ts";
 import { int8, int8OrNull } from "./sql.ts";
-import { pgOf, refuseKeyed, type PgSql } from "./tx.ts";
+import { appendedOn, pgOf, refuseKeyed, type PgSql } from "./tx.ts";
 
 // pg_advisory_xact_lock(class, 0) for admission (`full()`): the two-int4 form beside ALIAS_CAP_LOCK and the OAuth
 // classes, one key for every user, since the global cap spans them.
@@ -237,9 +237,12 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       // Every hold the ownership has (#451), oldest first (core HOLD_ORDER), each released: core dropHold and logBinding.
       const holds: { address: string; bound_at: unknown }[] = await sql`DELETE FROM alias_holds WHERE id = ${session} RETURNING address, bound_at`;
       holds.sort((a, b) => int8(a.bound_at) - int8(b.bound_at) || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+      // As bindings.log: a binding event's id commits in allocation order (docs/server-events.md §1).
+      if (holds.length) refuseKeyed(tx, "binding_events insert");
       for (const { address } of holds) {
         await sql`INSERT INTO binding_events (session_id, name, event, at, detail) VALUES (${session}, ${address}, 'released', ${now}, ${reason})`;
       }
+      if (holds.length) appendedOn(tx, { kind: "binding" });
       // A released name's last_seen is its holder's last request, the row's, never moved back (#1640, docs/handles.md §3).
       // After the delete, as unbind's touch; end is an exclusive body, so no bind's take holds an alias row meanwhile on one process.
       if (holds.length) await sql`UPDATE aliases SET last_seen = ${row.last_seen_at}::int8 WHERE address = ANY(${holds.map(h => h.address)}::text[]) AND last_seen < ${row.last_seen_at}::int8`;

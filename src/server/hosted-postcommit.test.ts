@@ -17,6 +17,7 @@ import { issueOAuth } from "../../tests/helpers/oauth.ts";
 import { afterCommit } from "../core/sqlite.ts";
 import { seed } from "../../tests/support/seed.ts";
 import type { Tx } from "./store/tx.ts";
+import { boardResourceUri } from "./events.ts";
 
 const origin = "https://grayboard.example.com";
 let dir: string;
@@ -172,7 +173,7 @@ test("rolled-back board post neither publishes payload nor invalidates observers
     await application.call(tx, recipient.session, "board_subscribe", { board: "updates", mode: "push" });
   });
   const observer = mock(() => {});
-  application.observeBoard(recipient.session, "updates", { changed: observer });
+  application.observe(recipient.session, boardResourceUri("updates"), { changed: observer });
   events.length = 0;
   failAudit("hosted.write");
   await expect(mcp.sessions.run(principal, context(), "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "no ghost post" }))).rejects.toThrow();
