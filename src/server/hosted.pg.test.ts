@@ -3316,7 +3316,7 @@ describePg("keyed read tools (Postgres)", () => {
     await callOf(x, p, "root-s1", "board_post", { board: "b1", body: "one" });
     const resources = createResources(x.application, { isCurrent: () => true, isAuthorized: () => true });
     const at = { keyed: gateCount("tool", "keyed", "board_read"), miss: gateCount("tool", "miss", "board_read"), skipped: gateCount("tool", "skipped", "board_read") };
-    const snap = await x.hosted.readResource(p, ctx(p, "root-rd"), (session, tx) => resources.read(tx, session, "grayboard://boards/b1"));
+    const snap = await x.hosted.readResource(p, ctx(p, "root-rd"), "board_read", (session, tx) => resources.read(tx, session, "grayboard://boards/b1"));
     expect(snap.posts.map(q => q.body)).toEqual(["one"]);
     expect({ keyed: gateCount("tool", "keyed", "board_read") - at.keyed, miss: gateCount("tool", "miss", "board_read") - at.miss, skipped: gateCount("tool", "skipped", "board_read") - at.skipped })
       .toEqual({ keyed: 1, miss: 0, skipped: 0 });

@@ -351,3 +351,33 @@ test("11: token expiry ends a stream with the empty result, not terminated; open
   expect(closed.map(a => a.detail.reason)).toEqual(["access_expired", "access_expired"]);
   expect(closed.some(a => a.detail.grant !== undefined)).toBe(true);
 });
+
+test("resources/read: claims, peers and an inbox address, each what its read tool returns, unbound; another's address is not found", async () => {
+  const token = await grant();
+  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" }, reader: Who = { token };
+  await bind(be, "be"); await bind(fe, "fe");
+  await tool(be, "claim_take", { key: "ticket:ENG-142", note: "mine" });
+  await tool(fe, "dm_send", { to: "be", body: "to be" });
+  const read = async (who: Who, uri: string) => {
+    const r = await rpc(who, "resources/read", { uri }, { name: uri });
+    if (r.error) throw new Error(`read ${uri}: ${JSON.stringify(r.error)}`);
+    expect(r.result!.contents).toEqual([{ uri, mimeType: "application/json", text: expect.any(String) }]);
+    return JSON.parse(r.result!.contents[0].text);
+  };
+  expect(await read(reader, "grayboard://claims")).toEqual(await tool(reader, "claim_list"));
+  expect(await read(reader, "grayboard://peers")).toEqual(await tool(reader, "peer_list"));
+  const own = inboxAddressUri("alice@example.com/be");
+  const inbox = await read(reader, own);
+  expect(inbox).toEqual(await tool(be, "dm_inbox"));
+  expect(inbox.unanswered.map((m: { body: string }) => m.body)).toEqual(["to be"]);
+  // Only that address: fe's own sent-pending and queue state aren't be's.
+  expect((await read(reader, inboxAddressUri("alice@example.com/fe"))).unanswered).toEqual([]);
+  // A read consumes nothing.
+  expect((await tool(be, "dm_inbox")).unanswered).toHaveLength(1);
+  const bob: Who = { token: await grant("bob@example.com"), key: "qa" };
+  await bind(bob, "qa");
+  for (const uri of [own, inboxAddressUri("alice@example.com/human"), inboxAddressUri("alice@example.com/nobody"), "grayboard://inbox/alice@example.com/be"]) {
+    const r = await rpc({ token: bob.token }, "resources/read", { uri }, { name: uri });
+    expect(r.error).toEqual({ code: -32602, message: "resource not found", data: { uri } });
+  }
+});

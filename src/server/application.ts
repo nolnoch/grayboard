@@ -24,7 +24,7 @@ import { atSite } from "./store/queue.ts";
 import { MissingParent } from "./store/errors.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, formatTeamAddress } from "../shared/addressing.ts";
 import { describeLocation } from "../shared/identity.ts";
-import { INBOX_URI, appendedSources, boardUri } from "../shared/source_uri.ts";
+import { INBOX_URI, appendedSources, boardUri, inboxAddressUri } from "../shared/source_uri.ts";
 import { authorize, recordDecision, type Actor, type AuthzRequest, type Decision, type HumanReach, type WakePost } from "./policy.ts";
 import { writeAudit } from "./audit.ts";
 import { endSessionServer } from "./session_end.ts";
@@ -54,7 +54,7 @@ import { callBoardTool, claimsSeen, serverBoardActor } from "./boards.ts";
 import { lastSeen as lastSeenOf } from "./presence.ts";
 import { PROMISE_DAYS, STALE_UNDELIVERED_MS, alreadyRetracted, historyLimit, inboxDays, promised, queuedNote, retractRefusal, showMessage, unanswered, undeliveredInstruction, type InboxItem, type PromiseItem } from "../shared/inbox.ts";
 import type { Pending } from "../shared/notifications.ts";
-import type { EventDeps, EventReader } from "./events.ts";
+import { EventsRefusal, authorizeSource, parseSource, type EventDeps, type EventReader } from "./events.ts";
 
 // Every code an operation refuses with is a wire code (src/shared/protocol.ts).
 export type ApplicationCode = ErrorCode;
@@ -852,6 +852,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // disabled user with no await since, or of one that rechecks (the board observers' `changed` hook).
   // eventReader for a caller that has just checked the session's user and token itself (mcp's authorize, a resource
   // watch's check): only the session's own state, no read, so a live's tick adds none (#899).
+  const eventDeps: EventDeps = { repo, access: hub.access, now, retentionMs: (opts.retentionDays ?? DEFAULT_RETENTION_DAYS) * 86_400_000 };
   function eventReaderNow(session: ApplicationSession): EventReader {
     validNow(session, true);
     const principal = userOf(session);
@@ -1585,7 +1586,16 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     async inbox(r: Read, session: ApplicationSession, days?: number) {
       await valid(session, false, r);
       childState(session, "dm_inbox");
-      return handleInbox(hub, r, session, days);
+      return handleInbox(hub, r, session, [...session.addresses], session.primary, days);
+    },
+    // The `grayboard://inbox/<address>` resource (docs/server-events.md §1): dm_inbox's answer for that one address,
+    // read by any session of the principal while a live session of it holds the address (the events view's rule).
+    async addressInbox(r: Read, session: ApplicationSession, address: string): Promise<InboxResult> {
+      await valid(session, true, r);
+      // Refused as missing, as a hidden board's snapshot is, so an address's existence doesn't leak.
+      try { await authorizeSource(eventDeps, r, eventReaderNow(session), parseSource(inboxAddressUri(address))); }
+      catch (e) { if (e instanceof EventsRefusal) fail("not_found", "resource not found"); throw e; }
+      return handleInbox(hub, r, session, [address], address, undefined);
     },
     // Reads retain durable cursors; pendingOf still cleans inaccessible outbox rows.
     async pending(r: Read, session: ApplicationSession, limit = 100): Promise<DeliveryEvent[]> {
@@ -1631,7 +1641,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return eventReaderNow(session);
     },
     eventReaderNow,
-    eventDeps: { repo, access: hub.access, now, retentionMs: (opts.retentionDays ?? DEFAULT_RETENTION_DAYS) * 86_400_000 } satisfies EventDeps,
+    eventDeps,
     // O(1), for the metrics scrape (#805).
     get observerCount() { return observers.size; },
     // Keys in the observer indexes: a board or session with no observers left has none (#831).
@@ -2579,9 +2589,9 @@ async function handleHistory(hub: Hub, r: Read, session: ApplicationSession, pee
   return messages.map((m) => ({ ...showMessage(m), ...marks.message(m.id) }));
 }
 
-async function handleInbox(hub: Hub, r: Read, session: ApplicationSession, days: number | undefined): Promise<InboxResult> {
+// `mine`: the addresses read, the session's own for dm_inbox; `primary` the one it answers as.
+async function handleInbox(hub: Hub, r: Read, session: ApplicationSession, mine: string[], primary: string, days: number | undefined): Promise<InboxResult> {
   const { repo } = hub;
-  const mine = session.addresses;
   let since: number;
   try {
     since = hub.now() - inboxDays(days) * 86_400_000;
@@ -2589,7 +2599,7 @@ async function handleInbox(hub: Hub, r: Read, session: ApplicationSession, days:
     return fail("bad_request", (e as Error).message);
   }
   const received = await repo.messages.receivedUnacked(r, mine, since);
-  const owed = unanswered(mine, received, await threadsOf(repo, r, received), session.primary);
+  const owed = unanswered(mine, received, await threadsOf(repo, r, received), primary);
   const sentPending = await repo.messages.sentPending(r, mine, hub.now() - PROMISE_DAYS * 86_400_000);
   const promises = promised(mine, sentPending, await threadsOf(repo, r, sentPending));
   const undelivered = await repo.messages.undeliveredFrom(r, mine);
