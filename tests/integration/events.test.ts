@@ -383,6 +383,28 @@ test("11: server shutdown ends a stream with the empty result, not terminated, a
   expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["shutdown"]);
 });
 
+test("a bind on a stream's keyed session ends it with the empty result, not terminated, audited rebound: first bind and a rebind", async () => {
+  const token = await grant();
+  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" };
+  await bind(be, "be");
+  await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
+  // fe has never bound: its first bind writes the row the stream's stamp lacks. Then, bound, another name moves the generation.
+  for (const name of ["fe", "fe-2"]) {
+    const s = stream(fe, boardUri);
+    await s.next("notifications/events/active");
+    await bind(fe, name);
+    await s.done;
+    expect(s.of("notifications/events/terminated")).toEqual([]);
+    expect(structuredClone(s.frames.at(-1))).toMatchObject({ id: s.id, result: { resultType: "complete", _meta: { [SUBSCRIPTION]: s.id } } });
+  }
+  // Reconnected under the new binding, the stream reads on.
+  const again = stream(fe, boardUri);
+  await again.next("notifications/events/active");
+  await tool(be, "board_post", { board: "e2e", body: "after the rebind" });
+  expect(body((await again.next("notifications/events/event")).params! as Occurrence)).toBe("after the rebind");
+  expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["rebound", "rebound"]);
+});
+
 test("resources/read: claims, peers and an inbox address, each what its read tool returns, unbound; another's address is not found", async () => {
   const token = await grant();
   const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" }, reader: Who = { token };

@@ -94,7 +94,7 @@ type Bound = { row: HostedSession | undefined; root?: HostedSession };
 type Live = { context: Context; rows: Set<string>; bound: Bound; rechecking?: Context; noted?: Map<string, number>; uris: Map<string, string | null>; watches: string[]; stream?: OwnedStream; handler?: McpHttpHandler; legacy?: Legacy; events?: EventsLive; stopped: boolean; hint(uri: string): void; stop(): void };
 // An events/stream live's own half (docs/server-events.md §5, §6): `kick` runs the poll read from its position and sends
 // what it finds; `end` writes the stream's last frame, as it owns its close; `attached` hands it the forwarded stream.
-type EventsLive = { closeAs?: "complete"; kick(): void; end(): void; attached(stream: OwnedStream): void };
+type EventsLive = { closeAs?: "complete"; readonly opened: boolean; kick(): void; end(): void; attached(stream: OwnedStream): void };
 // The extension's request params: `name` is checked by the schema, the rest by events.ts, which owns their refusals.
 const EVENTS_PARAMS = z.looseObject({ name: z.string() });
 type EventsParams = z.infer<typeof EVENTS_PARAMS> & { arguments?: unknown; cursor?: unknown; maxEvents?: unknown; maxAgeMs?: unknown; heartbeatMs?: unknown };
@@ -511,10 +511,29 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       live.stop();
     }));
   }
+  // A bind (or unbind) on the session moved its root's generation under the same ownership, or wrote the row a
+  // never-bound keyed session lacked: what the session reads changed, not its access. The pair must still be one
+  // ownership's, so a split or ended binding is not mistaken for one.
+  function rebound(context: Context, bound: Bound) {
+    if (!("id" in context.sessionContext)) return false;
+    const { row, root } = bound;
+    if (!row || !root || root.session_id !== (row.root_session_id ?? row.session_id) || root.ownership_id !== row.ownership_id) return false;
+    return !context.stamp || root.ownership_id === context.stamp.ownership && root.bind_gen !== context.stamp.generation;
+  }
+  // An events stream the judge stops owns its close (docs/server-events.md §6): a rebind ends it with the empty
+  // result, as the reconnect reads under the new binding; anything else is revocation, `terminated`.
   function judge(live: Live) {
     if (live.stopped) return;
-    try { if (!idle(live) && !bindingLive(live.context, live.bound, !!live.legacy)) live.stop(); }
-    catch (e) { hostedFailure("mcp.binding", e); live.stop(); }
+    try {
+      if (idle(live) || bindingLive(live.context, live.bound, !!live.legacy)) return;
+      if (live.events) {
+        const again = rebound(live.context, live.bound);
+        if (again) live.events.closeAs = "complete";
+        // Before `active` the open's refusal answers: no stream was opened to close.
+        if (live.events.opened) streamClosed(live.context, undefined, again ? "rebound" : "unbound");
+      }
+      live.stop();
+    } catch (e) { hostedFailure("mcp.binding", e); live.stop(); }
   }
   // A row from a commit (null: gone) into a live's bound: its own, its root's, or both for a root.
   function note(live: Live, id: string, row: HostedSession | undefined) {
@@ -814,6 +833,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         return run;
       };
       const events: EventsLive = {
+        get opened() { return opened; },
         // A hint's read: a failure before `active` is the open's to answer, so only one after it closes here.
         kick() { track(pump().catch(failed)); },
         end() {
@@ -836,8 +856,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       const exchange = exchanges.getStore();
       if (exchange) exchange.live = created;
       await pump();
-      // Stopped (a lost watch, a judge) before `active` was sent.
-      if (!opened) throw new EventsRefusal(EVENT_ERRORS.Forbidden, "Forbidden");
+      // Stopped (a lost watch, a judge) before `active` was sent; a rebind's stop is the empty result, as after it.
+      if (!opened) { if (events.closeAs === "complete") return result; throw new EventsRefusal(EVENT_ERRORS.Forbidden, "Forbidden"); }
       auditContext(created.context, "hosted.events_opened", { source: source.uri, client_id: created.context.principal.clientId, grant: created.context.principal.grantId });
       arm();
       if (created.stopped) return await finished;
