@@ -1027,11 +1027,12 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const auditedStreams = new WeakSet<Context>();
   // `reason` names a close the server chose (an events stream's expiry or shutdown). With no session id the row names
   // the principal and grant, so a stateless client is on the record too (docs/server-events.md §6).
+  // An events read's refusal is audited as the recheck audits the same lost source: `not_found`.
   function streamClosed(context: Context, error: unknown, reason?: string) {
     if (context.request.signal.aborted || auditedStreams.has(context)) return;
     auditedStreams.add(context);
     try {
-      const why = reason ?? (context.principal.accessExpiry <= now() ? "access_expired" : error instanceof ApplicationError ? error.code : error instanceof EventsRefusal ? "forbidden" : "failed");
+      const why = reason ?? (context.principal.accessExpiry <= now() ? "access_expired" : error instanceof ApplicationError ? error.code : error instanceof EventsRefusal ? "not_found" : "failed");
       auditContext(context, "hosted.stream_closed", { reason: why, role: context.role, ...(context.stamp ? { ownership: context.stamp.ownership } : {}) });
     } catch (e) { hostedFailure("mcp.stream", e); }
   }
@@ -1083,8 +1084,10 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       while (next < items.length) { try { await fn(items[next++]!); } catch (e) { hostedFailure("mcp.stream", e); } }
     }));
   }
-  // An access expiry or revoke is an expected close, audited by streamClosed; only other failures are logged (#494 item 10).
-  const unexpected = (e: unknown) => { if (!(e instanceof ApplicationError && e.code === "unauthenticated")) hostedFailure("mcp.stream", e); };
+  // An access expiry or revoke, a lost binding and a source that turned unreadable are expected closes, audited by
+  // streamClosed; only other failures are logged (#494 item 10).
+  const EXPECTED_CLOSES = new Set(["unauthenticated", "unbound", "not_found"]);
+  const unexpected = (e: unknown) => { if (!(e instanceof EventsRefusal || e instanceof ApplicationError && EXPECTED_CLOSES.has(e.code))) hostedFailure("mcp.stream", e); };
   // A full check under one generation read, which its stamp keeps: a commit after the read moves the generation and
   // stales the stamp. The notice number is read before it, so a notice during the check stales it too.
   async function fullCheck(context: Context, rest: (checked: Checked) => Checked, uris: () => Iterable<string> = () => []): Promise<{ gen: string | undefined; start: number; checked: Checked }> {

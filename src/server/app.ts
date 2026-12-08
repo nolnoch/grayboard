@@ -24,6 +24,7 @@ import { lagWindow, queueWaitersNow, refusalCount, REFUSAL_KINDS, serveMetrics, 
 import { testPauseAsync } from "../shared/testpause.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
+import type { HeartbeatBounds } from "./events.ts";
 
 export type StartOptions = ApplicationOptions & {
   hostname?: string;
@@ -37,6 +38,8 @@ export type StartOptions = ApplicationOptions & {
   repo?: Repo;
   // How long stop() waits for the requests in flight to finish before it closes the store anyway (#218).
   stopDrainMs?: number;
+  // Trusted test injection: an events stream's heartbeat bounds (docs/server-events.md §4), so a test needn't wait 5 s.
+  eventsHeartbeat?: HeartbeatBounds;
 };
 
 // stop()'s default drain deadline: inside a supervisor's usual stop grace (systemd's 90 s, Kubernetes' 30 s).
@@ -117,7 +120,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
