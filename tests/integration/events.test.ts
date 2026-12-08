@@ -1,4 +1,4 @@
-// The Events view on the wire (docs/server-events.md; #1683 spec §8): events/list, events/poll and events/stream over
+// The Events view on the wire (docs/server-events.md; the tests of #1683's spec): events/list, events/poll and events/stream over
 // real HTTP against a TestServer, on either store (GRAYBOARD_TEST_BACKEND=pg). Requests are raw 2026-07-28 JSON-RPC
 // POSTs, since the SDK client has no events methods; the poll read itself (sources, cursor, redaction, paging) is
 // src/server/events.test.ts's.
