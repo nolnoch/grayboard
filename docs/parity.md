@@ -78,6 +78,8 @@ The admin dashboard (`/admin`, #1651; `server-admin-dashboard.md`) is a browser 
 
 The hosted MCP Events view (`events/list`, `events/poll`, `events/stream`, and `subscriptions/listen` and `resources/read` for every source; #1683, `server-events.md`) is a server protocol surface any MCP client may call, not something a harness adapter does: no row. Local cells would be n/a (server-only); no hosted adapter calls it yet. Proof: `tests/integration/events.test.ts`, `src/server/events.test.ts`.
 
+Per-grant write capability and grant-expiry ends (#1683 B; `server-grant-write.md`, `server-hosted-ownership.md`) are server-side: every hosted cell's client (the built-ins, OpenCode's CIMD client) stays write-trusted and its grants are migrated writable, so no cell changes; local cells would be n/a (grants exist only on a server). Proof: `tests/integration/hosted_read_only.test.ts`, `tests/integration/hosted_grant_expiry.test.ts`.
+
 The Rust client SDK (`sdk/rust`, #929) is a library for services, not a harness adapter: no column, no cell. Its envelope is proved equal to hosted-core's by `tests/integration/rust_fixtures.test.ts` and the Rust test `requests_match_the_reference_clients_recording`, and its round trip by `tests/integration/rust_sdk.test.ts` (`scripts/e2e.sh rust-sdk`); its push delivery stream (`sdk-rust.md` §2), a typed method per native tool (`sdk-rust.md` §3) and its conformance driver, which runs every hosted scenario of `tests/conformance/` as `hosted/rust` (`sdk-rust.md` §4), are built, and so is its use of the server's service credential (row 21): `ClientCredentials` mints its own run tokens with a `generic` credential, which the example and the conformance run use (`sdk-rust.md` §5).
 
 ### 17. Repo-name suggestion while unbound
