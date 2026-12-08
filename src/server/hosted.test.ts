@@ -44,7 +44,7 @@ beforeEach(async () => {
   database = openDatabase(scratchDbPath(), { blobDir , sessionEnd: sessionEndPort("team") });
   application = createApplication(database.repo);
   const user = await seed(database.repo, tx => database.repo.users.upsertByEmail(tx, "you@example.com", null));
-  principal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  principal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
   await liveGrants(database.repo, user.id, ["G1", "G2"]);
   now = Date.now(); authorized = true;
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
@@ -2547,7 +2547,7 @@ test("#807 P3 C8a: a same-ID row committed while a creating request waited for t
     await lockCapacity(tx);
     const ownership = await store.start(tx, id, principal.authed.user_id, principal.clientId, now);
     await store.insert(tx, { session_id: id, ownership_id: ownership, user_id: principal.authed.user_id, client_id: principal.clientId, grant_id: principal.grantId,
-      source_session_id: "seam-racer", writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null });
+      source_session_id: "seam-racer", writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null, grant_expires_at: null });
   });
   try { await hosted.whoami(principal, context("seam-racer")); } finally { spy.mockRestore(); }
   expect(database.db.query("SELECT count(*) AS n FROM hosted_ownerships WHERE session_id = ?").get(id)).toEqual({ n: 1 });

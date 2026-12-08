@@ -55,13 +55,13 @@ async function issue(email: string, clientId = OPENCODE_CLIENT) {
     await repo.oauth.createBrowserSession(tx, { sessionHash, userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.browser }, now);
     await repo.oauth.createRequest(tx, request, now);
     await repo.oauth.bindRequestSession(tx, request.requestHash, request.browserHash, sessionHash, now);
-    const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code };
+    const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code, writeCapable: true };
     await repo.oauth.decideRequest(tx, { requestHash: request.requestHash, browserHash: request.browserHash, csrfHash: request.csrfHash, sessionHash, approve: true, code }, now);
     const token = random(), refreshToken = random(), grantId = random();
     const tokens = { ...binding, accessHash: hashToken(token), refreshHash: hashToken(refreshToken), accessExpiresAt: now + OAUTH_TTL.access, refreshExpiresAt: now + OAUTH_TTL.refresh };
     const r = await repo.oauth.redeemCode(tx, { ...binding, codeHash: code.codeHash, grantId, grantExpiresAt: now + OAUTH_TTL.grant, tokens }, now);
     if (r.status !== "ok") throw new Error(`issue: ${r.status}`);
-    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, sourceKey: OPENCODE_SESSION_META,
+    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, writable: true, sourceKey: OPENCODE_SESSION_META,
       grantId, accessHash: tokens.accessHash, accessExpiry: tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
     return { principal, binding, tokens, codeHash: code.codeHash, refreshToken, userId: user.id, grantId };
   });
@@ -160,8 +160,8 @@ const CASES: Case[] = [
 
 // The rows each case writes, recorded from the synchronous bodies (master 5ba5b00f) and unchanged since: the child's
 // release and its ID's end (with its bounce to the root) come first, inside the revocation, and the revocation's own
-// OAuth audit row last.
-const rows = (audits: string[], detail: string) => ({ audits, bounces: ["bounce child->root"], bindings: [`released root you@example.com/fe ${detail}`], childEnded: true, hostedRows: 0 });
+// OAuth audit row last. The root's hosted.session_ended (#1683 B) follows its child's end, inside the revocation too.
+const rows = (audits: string[], detail: string) => ({ audits: [...audits.slice(0, 2), "hosted.session_ended root", ...audits.slice(2)], bounces: ["bounce child->root"], bindings: [`released root you@example.com/fe ${detail}`], childEnded: true, hostedRows: 0 });
 const EXPECTED: Record<string, ReturnType<typeof snapshot>> = {
   "redeemCode replay": rows(["hosted.child_released root", "id.ended child", "oauth.code_replay_revoked grant"], "revoked"),
   "rotateRefresh replay": rows(["hosted.child_released root", "id.ended child", "oauth.refresh_replay_revoked grant"], "revoked"),

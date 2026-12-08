@@ -6,9 +6,14 @@
 import type { ChildEnd, EndedChild, HostedEnd, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
+// grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose grant expired by
+// `now` and that was last seen before `cutoff`.
+export const grantExpiredDue = (row: HostedSession, now: number, cutoff: number): boolean =>
+  !row.root_session_id && row.grant_expires_at !== null && row.grant_expires_at <= now && row.last_seen_at < cutoff;
+
 // The columns a row's `update` may change, each written only when the patch names it (#807 P3 C8 decision 2): a caller
 // writes what it means to change, so a write from a row read earlier can't undo another writer's column.
-export type HostedPatch = Partial<Pick<HostedSession, "grant_id" | "bind_gen" | "place" | "lease_deadline" | "last_seen_at">>;
+export type HostedPatch = Partial<Pick<HostedSession, "grant_id" | "grant_expires_at" | "bind_gen" | "place" | "lease_deadline" | "last_seen_at">>;
 
 export interface HostedStore {
   // The store's reads all return promises, on the caller's handle (#807 P3 A7h1).
@@ -34,10 +39,10 @@ export interface HostedStore {
   // Admission's lock (`full()`): one for every count-then-insert, taken before the first count. A creating request
   // reads its row again after it, so a racer that inserted the same ID first is found rather than inserted twice.
   lockCapacity(tx: Tx): Promise<void>;
-  // Whether the grant is unrevoked and unexpired at `now`, read so that its revoke waits for this body (or this body
-  // for the revoke, then reads it revoked): a session written under it can't outlive the revoke's end. False for a
-  // missing grant.
-  grantLive(tx: Tx, grantId: string, now: number): Promise<boolean>;
+  // The grant's expires_at when it is unrevoked and unexpired at `now`, read so that its revoke waits for this body (or
+  // this body for the revoke, then reads it revoked): a session written under it can't outlive the revoke's end. What
+  // a row written under it records as grant_expires_at (#1683 B). Undefined for a missing or ended grant.
+  grantLive(tx: Tx, grantId: string, now: number): Promise<number | undefined>;
   // Whether the session ID is a hosted session's: a root's ownership row
   // stays after it ends; a child's row only while it is registered.
   owned(r: Read, id: string): Promise<boolean>;
@@ -53,9 +58,9 @@ export interface HostedStore {
   // A user's live roots, oldest first (#475): peer_list's unbound sessions are those holding nothing.
   roots(r: Read, user: number): Promise<HostedSession[]>;
   // Park an idle child (#566) last seen before `idleBefore`, so a touch committed after the sweep's read keeps it
-  // active; whether it parked. Or make a parked one active again under its root's current grant.
+  // active; whether it parked. Or make a parked one active again under its root's current grant and its expiry.
   park(tx: Tx, session: string, now: number, idleBefore: number): Promise<boolean>;
-  unpark(tx: Tx, session: string, grant: string, now: number): Promise<void>;
+  unpark(tx: Tx, session: string, grant: string, grantExpiresAt: number | null, now: number): Promise<void>;
   insert(tx: Tx, row: HostedSession): Promise<void>;
   // The patch's columns only; an empty patch writes nothing.
   update(tx: Tx, id: string, patch: HostedPatch): Promise<void>;
@@ -66,11 +71,16 @@ export interface HostedStore {
   expired(r: Read, now: number): Promise<HostedSession[]>;
   idle(r: Read, cutoff: number): Promise<HostedSession[]>;
   disabled(r: Read): Promise<HostedSession[]>;
+  // Roots whose grant expired by `now` and that were last seen before `cutoff` (#1683 B, idx_hosted_grant_expiry): a
+  // root's row keeps the old grant until its next attach while its calls run under the caller's live grant, so only an
+  // idle one is gone.
+  grantExpired(r: Read, now: number, cutoff: number): Promise<HostedSession[]>;
   // `suggested`: the ownership's suggested name (#443), recorded in its `hosted.ownership_started` audit (#522).
   start(tx: Tx, session: string, user: number, client: string, now: number, suggested?: string | null): Promise<number>;
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
-  // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline, and
-  // `idleBefore` (an idle end) that the row was last seen before it.
+  // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
+  // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still
+  // grantExpired's candidate at `now` (with `idleBefore` as its cutoff). Every end audits hosted.session_ended.
   end(tx: Tx, session: string, reason: HostedEnd, now: number, deadline?: number, idleBefore?: number): Promise<boolean>;
   // A child's release, or a root's end (each of its children), ends the child's ID in the same transaction. An
   // eviction ends only a child still parked.

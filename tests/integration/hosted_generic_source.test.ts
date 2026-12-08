@@ -212,12 +212,14 @@ test("the same client without sessionSource, and a non-OpenCode CIMD client, get
     expect(json(await call(native, "whoami")), label).toMatchObject({ primary: null, held: [], unbound: true });
     expect(json(await call(native, "board_list")).map((b: { name: string }) => b.name), label).toContain("brokered");
     expect(json(await call(native, "board_read", { board: "brokered" })).posts.map((p: { body: string }) => p.body), label).toEqual(["readable"]);
-    expect(refused(await call(native, "bind", { name: "owner" })), label).toBe("unbound");
-    expect(refused(await call(native, "bind", { name: "intruder", create: true })), label).toBe("unbound");
-    expect(refused(await call(native, "board_post", { board: "brokered", body: "write" })), label).toBe("unbound");
-    expect(refused(await call(native, "dm_send", { to: "owner", body: "write" })), label).toBe("unbound");
-    expect(refused(await call(sub, "session_register", { child: "child" })), label).toBe("unbound");
-    expect(refused(await call(sub, "delivery_open")), label).toBe("unbound");
+    // A grant that isn't writable lists no write tool, and calling one is refused read_only (#1683 B); the attachment
+    // routes, outside the tool surface, refuse a request with no session context unbound.
+    expect(refused(await call(native, "bind", { name: "owner" })), label).toBe("read_only");
+    expect(refused(await call(native, "bind", { name: "intruder", create: true })), label).toBe("read_only");
+    expect(refused(await call(native, "board_post", { board: "brokered", body: "write" })), label).toBe("read_only");
+    expect(refused(await call(native, "dm_send", { to: "owner", body: "write" })), label).toBe("read_only");
+    expect(refused(await call(sub, "session_register", { child: "child" })), label).toBe("read_only");
+    expect(refused(await call(sub, "delivery_open")), label).toBe("read_only");
     for (const [route, response] of [["upload", attachment(token, "owner")], ["GET", attachment(token, "owner", id)], ["DELETE", attachment(token, "owner", id, "DELETE")]] as const) {
       const r = await response;
       expect(r.status, `${label} ${route}`).toBe(403);

@@ -70,7 +70,7 @@ describePg("hosted delivery across two instances (Postgres)", () => {
     await using b = await instance(db.url, "b");
     const user = await seed(a.repo, tx => a.repo.users.upsertByEmail(tx, ME, null));
     await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
     const root = sessionContext(principal, { [OPENCODE_SESSION_META]: "root" });
     const rootId = (root as { id: string }).id;
 
@@ -188,7 +188,7 @@ type Instance = Awaited<ReturnType<typeof keyedInstance>>;
 
 async function principalOf(x: Instance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], grant: string): Promise<OAuthPrincipal> {
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
 }
 const ctx = (p: OAuthPrincipal, source: string) => sessionContext(p, { [OPENCODE_SESSION_META]: source });
 const idOf = (p: OAuthPrincipal, source: string) => (ctx(p, source) as { id: string }).id;
@@ -854,7 +854,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     const script = async (x: GateInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"]) => {
       const user = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, ME, null));
       await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-      const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+      const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
       x.state.defer = gate();
       const reg = (root: string, kid: string) => atSite("other", () => x.hosted.register(p, sessionContext(p, { [OPENCODE_SESSION_META]: root }), kid));
       const d = delta();
@@ -1124,7 +1124,7 @@ async function leaseInstance(url: string, opts: { keyed?: false; keyedTools?: fa
 type LeaseInstance = Awaited<ReturnType<typeof leaseInstance>>;
 const leasePrincipal = async (x: LeaseInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], grant = "G1"): Promise<OAuthPrincipal> => {
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb) ON CONFLICT DO NOTHING`;
-  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, sourceKey: OPENCODE_SESSION_META, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
 };
 // A root `source` bound to `name` with an open lease; `changed` counts the lease's wakes.
 async function leased(x: LeaseInstance, p: OAuthPrincipal, source: string, name: string) {

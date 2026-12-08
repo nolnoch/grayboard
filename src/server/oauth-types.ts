@@ -14,7 +14,9 @@ export type OAuthRequest = OAuthAuthorization & {
   createdAt: number; expiresAt: number;
 };
 export type OAuthBrowserSession = { sessionHash: string; userId: number; createdAt: number; expiresAt: number };
-export type OAuthCode = OAuthAuthorization & { codeHash: string; userId: number; createdAt: number; expiresAt: number };
+// `writeCapable` (#1683 B): whether the grant the code redeems to may act (bind, post, send, claim, take delivery),
+// fixed at consent from the config of that moment and shown on the consent page. A login or admin code carries false.
+export type OAuthCode = OAuthAuthorization & { codeHash: string; userId: number; createdAt: number; expiresAt: number; writeCapable: boolean };
 // A new grant's id: 32 random bytes as base64url (43 characters), redrawn while it starts with '-', which a command
 // line reads as an option (#1583). Ids already issued keep that shape and may start with '-'; the CLI accepts them.
 export function newGrantId(draw: () => Buffer = () => randomBytes(32)): string {
@@ -23,8 +25,11 @@ export function newGrantId(draw: () => Buffer = () => randomBytes(32)): string {
     if (id[0] !== "-") return id;
   }
 }
+// `writeCapable` (#1683 B): copied from its code at redemption (a service credential's is true), never rewritten. A
+// request's write capability is this AND the client's trust in the current config (writeTrusted): config can lower an
+// issued grant, never raise one.
 export type OAuthGrant = OAuthBinding & {
-  id: string; userId: number; createdAt: number; expiresAt: number; revokedAt: number | null;
+  id: string; userId: number; createdAt: number; expiresAt: number; revokedAt: number | null; writeCapable: boolean;
 };
 // A service credential's session source (#270 D3): which `_meta` key carries its sessions' source.
 export const CREDENTIAL_SOURCES = ["opencode", "generic"] as const;
@@ -36,6 +41,8 @@ export type OAuthAccess = OAuthBinding & {
   // A service credential's source (#270 D3), read in the same join; null for any other client. Immutable after
   // insert, so the cache may hold it.
   source: CredentialSource | null;
+  // The grant's bit (#1683 B), immutable after insert like `source`.
+  writeCapable: boolean;
 };
 // A service credential's client (#270 D2): what client authentication and the mint need, read live.
 export type ServiceCredential = {
@@ -60,6 +67,7 @@ export type OAuthTokenPair = OAuthBinding & {
 export type GrantSummary = { id: string; clientId: string; createdAt: number; expiresAt: number; lastUsedAt: number; credential: boolean };
 // The most grants one list returns, newest use first: a user consents once per harness and machine, so far fewer.
 export const GRANT_LIST_MAX = 500;
+export type GrantCapabilityMigration = { writeCapable: number; readOnly: number; codesDropped: number };
 export type OAuthFailure = { status: "invalid" | "not_found" | "replay" | "capacity" };
 export type OAuthResult<T> = { status: "ok"; value: T } | OAuthFailure;
 // Writes take the body's `Tx`, reads a `Read` (#807 D2): the caller's `Tx` inside a write body, `repo.read` outside one.
@@ -103,6 +111,11 @@ export interface OAuthStore {
   // grant, and drops every unredeemed code, under `clientIds`, audits each grant, then records the cutover under
   // `key` so grants those clients issue later survive restarts. Returns the grants revoked; 0 after the first run.
   revokePreBuiltinGrants(tx: Tx, clientIds: readonly string[], now: number, key?: "builtin_clients" | "builtin_clients_cli" | "builtin_clients_admin"): Promise<number>;
+  // Once per database (#1683 B, server_state key grant_write_capable): sets every grant's writeCapable by the rule
+  // before the bit existed, a service credential's grant (joined, not by prefix) or a grant under `writeIds` true and
+  // every other false, drops every unspent code, and writes one oauth.grant_capability_migrated row. Returns the
+  // counts; null after the first run.
+  migrateGrantCapability(tx: Tx, writeIds: readonly string[], now: number): Promise<GrantCapabilityMigration | null>;
   cleanup(tx: Tx, now: number): Promise<void>;
   // Service credentials (#270 D2). Each write is one transaction with its audit row where the store writes one.
   // add: the credential, its grant (expiry = the credential's) and its first secret; invalid unless userId is an

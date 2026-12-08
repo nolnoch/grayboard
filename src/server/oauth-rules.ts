@@ -6,6 +6,7 @@
 // secret liveness (the joins), the counts the limits below bound, and a run token's expiry clamp (mintServiceToken
 // computes it from the credential row inside its INSERT ... SELECT, so the clamp and the bucket see one snapshot).
 // Nothing here reads a database; nothing it imports at runtime reaches bun:sqlite or db.ts (store/pg/isolation.test.ts).
+import { countGrantInvalid } from "./metrics.ts";
 import { LOGIN_SCOPE, OAUTH_SCOPES } from "./oauth-config.ts";
 import { CREDENTIAL_SOURCES, OAUTH_TTL, SERVICE_TOKEN_MIN_SECONDS, type CredentialSource, type OAuthAuthorization, type OAuthBinding,
   type OAuthBrowserSession, type OAuthCode, type GrantSummary, type OAuthGrant, type OAuthRequest, type OAuthTokenPair, type ServiceTokenLimits } from "./oauth-types.ts";
@@ -70,7 +71,7 @@ export const requestData = (r: OAuthRequest): OAuthRequest => ({ ...authorizatio
 export const browserData = (b: OAuthBrowserSession): OAuthBrowserSession => ({ sessionHash: b.sessionHash,
   userId: b.userId, createdAt: b.createdAt, expiresAt: b.expiresAt });
 export const codeData = (c: OAuthCode): OAuthCode => ({ ...authorizationData(c),
-  codeHash: c.codeHash, userId: c.userId, createdAt: c.createdAt, expiresAt: c.expiresAt });
+  codeHash: c.codeHash, userId: c.userId, createdAt: c.createdAt, expiresAt: c.expiresAt, writeCapable: c.writeCapable });
 
 // createRequest: a fresh, unbound request with hashed capabilities.
 export const requestInput = (r: OAuthRequest, now: number) => authorization(r) && r.consentSessionHash === null &&
@@ -78,15 +79,16 @@ export const requestInput = (r: OAuthRequest, now: number) => authorization(r) &
 export const browserSessionInput = (b: OAuthBrowserSession, now: number) => hash(b.sessionHash) && deadline(b.createdAt, b.expiresAt, now, OAUTH_TTL.browser);
 // decideRequest's approval: the code carries the request's authorization exactly, for the browser session's user.
 export const codeInput = (r: OAuthRequest, c: OAuthCode, userId: number, now: number) => sameAuthorization(r, c) && c.userId === userId &&
-  hash(c.codeHash) && deadline(c.createdAt, c.expiresAt, now, OAUTH_TTL.code);
+  typeof c.writeCapable === "boolean" && hash(c.codeHash) && deadline(c.createdAt, c.expiresAt, now, OAUTH_TTL.code);
 // A token pair bound to `b`, fresh, hashed, within its lifetimes and no later than `cap`.
 export const validPair = (p: OAuthTokenPair, b: OAuthBinding, now: number, cap: number) =>
   same(b, p) && hash(p.accessHash) && hash(p.refreshHash) && p.accessHash !== p.refreshHash &&
   deadline(now, p.accessExpiresAt, now, OAUTH_TTL.access) && p.accessExpiresAt <= cap &&
   deadline(now, p.refreshExpiresAt, now, OAUTH_TTL.refresh) && p.refreshExpiresAt <= cap;
-// redeemCode's grant: its id, its absolute deadline, and a first pair inside it.
+// redeemCode's grant: its id, its absolute deadline, and a first pair inside it. A code an older binary wrote, without
+// the bit (#1683 B), redeems to nothing.
 export const grantInput = (input: { grantId: string; grantExpiresAt: number; tokens: OAuthTokenPair }, c: OAuthCode, now: number) =>
-  grantId(input.grantId) && deadline(now, input.grantExpiresAt, now, OAUTH_TTL.grant) && validPair(input.tokens, c, now, input.grantExpiresAt);
+  typeof c.writeCapable === "boolean" && grantId(input.grantId) && deadline(now, input.grantExpiresAt, now, OAUTH_TTL.grant) && validPair(input.tokens, c, now, input.grantExpiresAt);
 export const loginInput = (input: { tokenHash: string; label: string | null }) =>
   hash(input.tokenHash) && (input.label === null || typeof input.label === "string");
 // rotateRefresh: the requested binding is the grant's, with scopes inside the original grant's.
@@ -102,6 +104,20 @@ export const clampPair = (p: OAuthTokenPair, grantExpiresAt: number): OAuthToken
 export const accessFits = (g: OAuthGrant, accessScopes: string[], resource: string, requiredScopes: string[]) =>
   scopes(accessScopes) && accessScopes.every(s => g.scopes.includes(s)) && g.resource === resource && requiredScopes.every(s => accessScopes.includes(s));
 
+// findActiveAccess (#1683 B): a grant with its bit, else not found (a 401 for that grant only, never a 500), logged and
+// counted; an older binary still writing during a rolling deploy, or after a rollback, writes grants without it. A read
+// writes no audit row, so the log line and grayboard_oauth_grants_invalid_total are the record. Every lookup counts; the
+// line is logged once per grant per process (up to GRANTS_LOGGED grants), so a client retrying its token can't flood it.
+const GRANTS_LOGGED = 4096;
+const grantsLogged = new Set<string>();
+export const grantWritable = (g: OAuthGrant): boolean | undefined => {
+  if (typeof g.writeCapable === "boolean") return g.writeCapable;
+  countGrantInvalid("no_write_capable");
+  if (grantsLogged.has(g.id) || grantsLogged.size >= GRANTS_LOGGED) return undefined;
+  grantsLogged.add(g.id);
+  console.error(`[grayboard] OAuth grant ${g.id} (client ${g.clientId}) has no writeCapable; refusing its tokens (written by an older binary?)`);
+  return undefined;
+};
 // addServiceCredential (#270 D2): a generated client and grant id, a known source, a lifetime of at least the mint
 // bucket's window, a future expiry, a hashed secret, and a grant binding for both OAUTH_SCOPES.
 export const serviceCredentialInput = (input: { clientId: string; grantId: string; resource: string; source: CredentialSource; tokenSeconds: number; expiresAt: number; secretHash: string }, now: number) =>

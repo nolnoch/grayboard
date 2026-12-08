@@ -5,7 +5,7 @@ import { checkIdpConfig, recheckConfig, type Config } from "./config.ts";
 import { createIdpRecheck, type IdpRecheck } from "./idp_recheck.ts";
 import type { AuthPeek, Repo, User } from "./db.ts";
 import type { Read, Tx } from "./store/tx.ts";
-import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseOAuthClients, sourceKeyFor, type OAuthClient } from "./oauth-config.ts";
+import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, sessionKeyFor, writeTrusted, type OAuthClient } from "./oauth-config.ts";
 import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
 import { isValidEmail } from "../shared/addressing.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
@@ -18,11 +18,12 @@ import { SITE_LIMIT_FACTOR } from "./auth_gate.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 
-// `sourceKey` is the `_meta` key that maps this client's hosted session source, or null
-// (unmapped: reads only). A pure function of the client ID, the startup config and, for a service credential,
-// its source (#270 D3), which the access read carries; `source` is that, null (or absent) for any other client.
+// `writable` (#1683 B): the grant's consent-time bit AND writeTrusted under the startup config; a pure function of the
+// grant, the client ID and, for a service credential, its source (#270 D3), which the access read carries. `sourceKey`
+// is the `_meta` key that maps a writable grant's hosted session source, null when not writable (reads only); `source`
+// is a service credential's source, null (or absent) for any other client.
 export type OAuthPrincipal = {
-  authed: AuthedUser; grantId: string; clientId: string; sourceKey: string | null; scopes: string[]; accessHash: string; accessExpiry: number;
+  authed: AuthedUser; grantId: string; clientId: string; writable: boolean; sourceKey: string | null; scopes: string[]; accessHash: string; accessExpiry: number;
   source?: CredentialSource | null;
 };
 export type OAuthOptions = {
@@ -137,7 +138,15 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   const metadataPath = "/.well-known/oauth-protected-resource" + prefix + "/mcp";
   const resourceMetadata = base.origin + metadataPath;
   // Built-ins, the CLI and the dashboard first; parseOAuthClients refuses an operator entry that reuses one of their IDs.
-  const clients = new Map([...BUILTIN_CLIENTS, CLI_CLIENT, adminClient(issuer), ...parseOAuthClients(JSON.stringify(config.oauthClients ?? []))].map(c => [c.clientId, c]));
+  const operatorClients = parseOAuthClients(JSON.stringify(config.oauthClients ?? []));
+  const clients = new Map([...BUILTIN_CLIENTS, CLI_CLIENT, adminClient(issuer), ...operatorClients].map(c => [c.clientId, c]));
+  // Only listed metadata documents are clients (F-16): any HTTPS URL could otherwise publish
+  // redirects that authorize errors follow, and a name the consent page shows.
+  const cimdClients = new Set(config.oauthCimdClients ?? [OPENCODE_CLIENT]);
+  // Of those, the ones whose new grants may write (#1683 B); checked again here, as the operator list is, for a config
+  // built without loadConfig.
+  const cimdWrite = new Set(parseCimdWriteClients((config.oauthCimdWriteClients ?? []).join(",") || undefined, [...cimdClients], operatorClients));
+  const trusted = (clientId: string, source: CredentialSource | null = null) => writeTrusted(clientId, clients, cimdWrite, source);
   const now = options.now ?? Date.now;
   const recheck = options.recheck ?? createIdpRecheck(repo, providers, recheckConfig(config),
     { disconnectUser() {}, userChanged() {}, background: (what, run) => void run().catch(e => console.error(`[grayboard] ${what} failed:`, e)) }, now);
@@ -157,11 +166,14 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     atSite("oauth", () => repo.write(tx => repo.oauth.revokePreBuiltinGrants(tx, [ADMIN_CLIENT_ID], now(), "builtin_clients_admin"))).then(revokedAdmin => {
       if (revokedAdmin) console.error(`[grayboard] revoked ${revokedAdmin} OAuth grant(s) issued under ${ADMIN_CLIENT_ID} before this server reserved it for the admin dashboard`);
     }),
+    // Grants carry their write capability (#1683 B): once, set every grant's bit by the rule before it existed, from
+    // this config's operator clients, and drop unspent codes, which predate the bit.
+    atSite("oauth", () => repo.write(tx => repo.oauth.migrateGrantCapability(tx, preCapabilityWriteIds(operatorClients), now()))).then(migrated => {
+      // Its audit row is the record; a fresh database's run has nothing to say.
+      if (migrated && migrated.writeCapable + migrated.readOnly + migrated.codesDropped > 0) console.error(`[grayboard] OAuth grants now record write capability: ${migrated.writeCapable} write-capable, ${migrated.readOnly} read-only; dropped ${migrated.codesDropped} unredeemed code(s), whose clients sign in again`);
+    }),
   ]);
   const cimd = createCimdResolver({ ...options.cimd, now });
-  // Only listed metadata documents are clients (F-16): any HTTPS URL could otherwise publish
-  // redirects that authorize errors follow, and a name the consent page shows.
-  const cimdClients = new Set(config.oauthCimdClients ?? [OPENCODE_CLIENT]);
   // defer: the token routes take the CIMD rows instead of their being written, and
   // write them with their refusal row while refusalRows has room (F-18, #933), so a
   // bogus-post flood, or token posts during a listed document's outage, can't write one each.
@@ -390,7 +402,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     // A login code mints a CLI token, not access to the resource it's stored with (#928 D8).
     const grants = r.scopes.includes(LOGIN_SCOPE) ? "<p>Grants: a grayboard CLI sign-in (an API token on this machine)</p>"
       : r.scopes.includes(ADMIN_SCOPE) ? "<p>Grants: read-only access to this server's admin dashboard, for one hour</p>"
-      : `<p>Resource: ${escapeHTML(r.resource)}</p>`;
+      : `<p>Resource: ${escapeHTML(r.resource)}</p><p>${trusted(client.clientId) ? "Can act as you: bind names, post, send messages, take claims and receive delivery"
+        : "Read-only: can read boards, claims and peers; cannot post or send"}</p>`;
     return html(`${headline}<p>Account: ${escapeHTML(user.email)}</p>${grants}<p>Redirect: ${escapeHTML(r.redirectUri)}</p><p>Permissions: ${escapeHTML(r.scopes.join(" "))}</p>${new URL(r.redirectUri).protocol === "http:" ? "<p>Local callback: only approve if you started this client.</p>" : ""}<form method="post" action="${escapeHTML(endpoint("/oauth/consent"))}"><input type="hidden" name="request" value="${escapeHTML(id)}"><input type="hidden" name="csrf" value="${escapeHTML(f.csrf)}"><button name="decision" value="approve">Approve</button><button name="decision" value="deny">Deny</button></form>`, 200, new URL(r.redirectUri).origin);
   };
 
@@ -554,6 +567,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
       if (!["approve", "deny"].includes(decision) || !c.session) fail();
       const sessionHash = hashToken(c.session!);
       const code = random();
+      // The bit the consent page showed (#1683 B): the client's trust in this config. A login or admin client's is false.
+      const writeCapable = trusted(f.client.clientId);
       // The browser session is read in the decision's transaction, so it can't lapse between them.
       // The deciding user's email is read there too, for the audit row after it (#807 P3 A7u2).
       const { email, result } = await atSite("oauth", () => repo.write(async tx => {
@@ -562,10 +577,11 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
         if (!b) fail();
         const email = (await repo.users.findById(tx, b!.userId))?.email ?? null;
         return { email, result: await repo.oauth.decideRequest(tx, { requestHash: r.requestHash, browserHash: r.browserHash, sessionHash, csrfHash: hashToken(required(p, "csrf")),
-          approve: decision === "approve", code: { ...r, codeHash: hashToken(code), userId: b!.userId, createdAt: t, expiresAt: t + OAUTH_TTL.code } }, t) };
+          approve: decision === "approve", code: { ...r, codeHash: hashToken(code), userId: b!.userId, createdAt: t, expiresAt: t + OAUTH_TTL.code, writeCapable } }, t) };
       }));
       if (result.status !== "ok") fail();
-      writeAudit(repo, repo.read, decision === "approve" ? "oauth.consent_approved" : "oauth.consent_denied", email, null, { client_id: r.clientId });
+      writeAudit(repo, repo.read, decision === "approve" ? "oauth.consent_approved" : "oauth.consent_denied", email, null,
+        decision === "approve" ? { client_id: r.clientId, write_capable: writeCapable } : { client_id: r.clientId });
       flows.delete(r.requestHash);
       return returnToClient(r, f, decision === "approve" ? { code } : { error: "access_denied" });
     }
@@ -773,8 +789,9 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     if (!found) return bearerError(401, "invalid_token", requiredScopes);
     const { access, email, kind } = found;
     if (!requiredScopes.every(s => access.scopes.includes(s))) return bearerError(403, "insufficient_scope", requiredScopes);
+    const writable = access.writeCapable && trusted(access.clientId, access.source);
     return { authed: { user_id: access.userId, user_email: email, kind, session_id: 0 }, grantId: access.grantId, clientId: access.clientId,
-      sourceKey: sourceKeyFor(access.clientId, clients, access.source), source: access.source, scopes: [...access.scopes], accessHash, accessExpiry: access.expiresAt };
+      writable, sourceKey: writable ? sessionKeyFor(access.clientId, access.source) : null, source: access.source, scopes: [...access.scopes], accessHash, accessExpiry: access.expiresAt };
   }
   function authorizedBy(principal: OAuthPrincipal, a: OAuthAccess | undefined): boolean {
     return !!a && principal.scopes.every(s => a.scopes.includes(s)) && a.grantId === principal.grantId && a.userId === principal.authed.user_id && a.clientId === principal.clientId && a.expiresAt === principal.accessExpiry;

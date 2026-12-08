@@ -58,6 +58,7 @@ flowchart TD
 | What grayboard is for, who it serves, the principles that decide features | `docs/vision.md` |
 | Process model, mode selection; the server's data, auth layers and tokens, Postgres seam | `docs/architecture.md` |
 | The server's embedded OAuth authorization server, client sources, built-in clients, CLI login | `docs/server-oauth.md` |
+| Whether a hosted grant may write: the consent-time bit, write trust, the CIMD write list, the read-only tool gate | `docs/server-grant-write.md` |
 | The server's HTTP MCP endpoint: session binding, streams, legacy sessions, hosted core's server contract, plugin children, attachment transfer | `docs/server-hosted-mcp.md` |
 | The hosted MCP Events view: sources, event type, cursor, `events/*`, hint path, authority, limits and audit | `docs/server-events.md` |
 | The as-built Rust client SDK: transport, wire fixture, delivery stream and its rules, typed tools, the Stage 3 example, the conformance driver, its credentials | `docs/sdk-rust.md` |

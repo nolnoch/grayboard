@@ -34,11 +34,10 @@ export const isServiceClientId = (id: string) => id.startsWith(SERVICE_CLIENT_PR
 // for the AS and for the admin route that writes a credential's grant.
 export const mcpResource = (publicUrl: string, devAuth: boolean) => new URL(oauthPublicUrl(publicUrl, devAuth) + "/mcp").href;
 
-// Hosted session source mapping (#414): the `_meta` key that carries a client's raw
-// session source, and the harness its sessions show in peer_list. OpenCode's CIMD client
-// keeps its own key; the built-in clients and an operator client with `sessionSource` map
-// the generic key (GRAYBOARD_SESSION_META, src/shared/session_meta.ts); every other
-// client is unmapped (reads only).
+// Hosted session source mapping (#414, #1683 B): a writable grant's requests carry their session source under a `_meta`
+// key, and its sessions show a harness in peer_list. Whether a grant is writable is its consent-time bit AND
+// writeTrusted below, on every request; a non-writable grant maps no key (reads only). OpenCode's CIMD client keeps its
+// own key; every other writable client maps the generic key (GRAYBOARD_SESSION_META, src/shared/session_meta.ts).
 export const OPENCODE_CLIENT = "https://opencode.ai/oauth/opencode/client.json";
 export const OPENCODE_SESSION_META = "ai.opencode/sessionID";
 // Built-in native clients (#429): the hosted adapters ship these IDs as constants, so every
@@ -76,15 +75,30 @@ export const adminClient = (issuer: string): OAuthClient => ({
   clientId: ADMIN_CLIENT_ID, name: "Grayboard admin dashboard", redirectUris: [issuer + "/admin/callback"],
   scopes: [ADMIN_SCOPE], tokenEndpointAuthMethod: "none", allowRefresh: false, tokenTtl: ADMIN_TOKEN_TTL, exactRedirect: true,
 });
-// `source`: a service credential's (#270 D3), carried on the access read; it decides alone for such a client.
-export function sourceKeyFor(clientId: string, clients: ReadonlyMap<string, OAuthClient>, source: CredentialSource | null = null): string | null {
-  if (source !== null) return source === "opencode" ? OPENCODE_SESSION_META : GRAYBOARD_SESSION_META;
-  if (clientId === OPENCODE_CLIENT) return OPENCODE_SESSION_META;
-  if (builtinHarness.has(clientId)) return GRAYBOARD_SESSION_META;
-  return clients.get(clientId)?.sessionSource === true ? GRAYBOARD_SESSION_META : null;
+// Whether the current config trusts a client to write (#1683 B): a service credential by its source (#270 D3), which
+// the access read carries; OpenCode's client by its ID, as before grants carried the bit; then in resolveClient's
+// precedence (src/server/oauth.ts) an ID in the startup map (built-ins, the CLI, the dashboard, operator clients) by
+// that entry alone, a built-in or an operator entry with `sessionSource`, else a CIMD ID in
+// GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS. A grant is writable only if its own bit is set too, so this lowers an issued grant
+// and never raises one.
+export function writeTrusted(clientId: string, clients: ReadonlyMap<string, OAuthClient>, cimdWrite: ReadonlySet<string>, source: CredentialSource | null = null): boolean {
+  if (source !== null || clientId === OPENCODE_CLIENT) return true;
+  const manual = clients.get(clientId);
+  if (manual) return builtinHarness.has(clientId) || manual.sessionSource === true;
+  return cimdWrite.has(clientId);
 }
-// Only a mapped client registers sessions; a built-in shows its harness, and the parser
-// keeps an opted-in operator ID within SESSION_FACT_MAX, so that label is the exact ID. A service credential's
+// A writable grant's session key: a service credential's by its source, OpenCode's own, else the generic key.
+export const sessionKeyFor = (clientId: string, source: CredentialSource | null = null): string =>
+  source !== null ? (source === "opencode" ? OPENCODE_SESSION_META : GRAYBOARD_SESSION_META)
+    : clientId === OPENCODE_CLIENT ? OPENCODE_SESSION_META : GRAYBOARD_SESSION_META;
+// The client IDs whose grants were write-capable before grants carried the bit (#1683 B's one-time cutover, frozen): a
+// built-in, OpenCode's client, or an operator `sessionSource` client whose ID isn't https: (the parser refused those
+// then). Service credentials' grants the store finds by join. Never writeTrusted: a first start that also lists a CIMD
+// ID for writes, or adds an https: operator `sessionSource` entry, must raise no grant consented before it.
+export const preCapabilityWriteIds = (operator: readonly OAuthClient[]): string[] =>
+  [...BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, ...operator.filter(c => c.sessionSource === true && !httpsId(c.clientId)).map(c => c.clientId)];
+// Only a writable grant registers sessions; a built-in shows its harness, and the parsers keep an opted-in operator ID
+// and a CIMD write-list ID within SESSION_FACT_MAX, so that label is the exact ID. A service credential's
 // opencode source shows opencode. Its generic one names no harness, so its session shows the built-in client its
 // MCP client info declares (`declared`, hosted core's wire sends the built-in ID, #1298): a display label that grants
 // nothing, bounded to the built-in IDs; any other name, or none, shows the client ID (svc_ and 32 hex digits). No
@@ -141,6 +155,21 @@ export function matchesRedirect(client: OAuthClient, raw: string): boolean {
   });
 }
 
+// GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS (#1683 B): metadata-document client IDs whose new grants are write-capable. Unset
+// or blank lists none. Each must be in the CIMD allowlist (`cimd`) and not an operator client's ID (the startup map
+// wins over CIMD, so the entry would never apply), and fit SESSION_FACT_MAX, since peer_list shows it as the harness.
+export function parseCimdWriteClients(raw: string | undefined, cimd: readonly string[], operator: readonly OAuthClient[]): string[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  const ids = raw.split(",").map(s => s.trim());
+  for (const id of ids) {
+    if (!cimd.includes(id)) throw new Error(`GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry ${JSON.stringify(id)} is not in GRAYBOARD_OAUTH_CIMD_CLIENTS (unset allows ${OPENCODE_CLIENT} only)`);
+    if (operator.some(c => c.clientId === id)) throw new Error(`GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry ${id} is also a GRAYBOARD_OAUTH_CLIENTS entry, which decides for it; set sessionSource there instead`);
+    if (id.length > SESSION_FACT_MAX) throw new Error(`GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry ${id} is longer than ${SESSION_FACT_MAX} characters`);
+  }
+  if (new Set(ids).size !== ids.length) throw new Error("duplicate GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry");
+  return ids;
+}
+
 export function parseOAuthClients(raw: string | undefined): OAuthClient[] {
   let value: unknown;
   try { value = raw === undefined ? [] : JSON.parse(raw); } catch { throw new Error("invalid OAuth client configuration"); }
@@ -163,10 +192,6 @@ export function parseOAuthClients(raw: string | undefined): OAuthClient[] {
     if (v.clientId === ADMIN_CLIENT_ID) throw new Error(`OAuth client ID ${v.clientId} is reserved for the admin dashboard's client; rename that GRAYBOARD_OAUTH_CLIENTS entry`);
     // The startup map wins over the store, so a configured svc_ ID would shadow a service's credential (#270 D2).
     if (isServiceClientId(v.clientId)) throw new Error(`OAuth client ID ${v.clientId} is under the prefix ${SERVICE_CLIENT_PREFIX}, reserved for service credentials; rename that GRAYBOARD_OAUTH_CLIENTS entry`);
-    // CIMD resolves only https: identifiers and grants keep only the client ID string, so an
-    // https: ID never maps the generic key: a grant consented under a metadata document can't
-    // turn write-capable because the operator later registers the same ID.
-    if (v.sessionSource === true && httpsId(v.clientId)) throw new Error("sessionSource is refused on an https: client ID");
     // peer_list shows an opted-in client's ID as its sessions' harness; a longer ID would be cut.
     if (v.sessionSource === true && v.clientId.length > SESSION_FACT_MAX) throw new Error(`sessionSource needs a client ID of at most ${SESSION_FACT_MAX} characters`);
     if (v.tokenEndpointAuthMethod === "none" ? v.clientSecretHash !== undefined :

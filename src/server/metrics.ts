@@ -27,6 +27,20 @@ const tools = new Map<string, Histogram>();
 export function countRefusal(kind: RefusalKind) { refusals.set(kind, refusals.get(kind)! + 1); }
 export function refusalCount(kind: RefusalKind): number { return refusals.get(kind)!; }
 
+// A grant whose record lacks a field the server requires (#1683 B: writeCapable, which an older binary still writing
+// during a rolling deploy, or after a rollback, leaves out): its requests answer 401, and each one counts here.
+export const GRANT_INVALID_REASONS = ["no_write_capable"] as const;
+const grantsInvalid = new Map<typeof GRANT_INVALID_REASONS[number], number>(GRANT_INVALID_REASONS.map(r => [r, 0]));
+export function countGrantInvalid(reason: typeof GRANT_INVALID_REASONS[number]) { grantsInvalid.set(reason, grantsInvalid.get(reason)! + 1); }
+export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]): number { return grantsInvalid.get(reason)!; }
+
+// Hosted MCP tool calls refused by the grant, not the call (#1683 B): `read_only`, a write tool called under a grant
+// that isn't writable. Every refusal counts here, past the audit-row budget too.
+export const HOSTED_REFUSALS = ["read_only"] as const;
+const hostedRefusals = new Map<typeof HOSTED_REFUSALS[number], number>(HOSTED_REFUSALS.map(k => [k, 0]));
+export function countHostedRefusal(kind: typeof HOSTED_REFUSALS[number]) { hostedRefusals.set(kind, hostedRefusals.get(kind)! + 1); }
+export function hostedRefusalCount(kind: typeof HOSTED_REFUSALS[number]): number { return hostedRefusals.get(kind)!; }
+
 // The Events view (#1683, docs/server-events.md §6): requests by method, events sent by delivery, refusals by the
 // extension's error name; streams refused at the listen cap count as `mcp_listen` refusals above.
 export const EVENT_METHODS = ["list", "poll", "stream"] as const;
@@ -287,6 +301,12 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_capacity_refusals_total", "counter", "Requests refused at a capacity limit, by limit.");
   for (const [kind, n] of refusals) out.push(`grayboard_capacity_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_oauth_grants_invalid_total", "counter", "Access-token lookups refused because the grant's record lacks a required field, by reason; each is a 401.");
+  for (const [reason, n] of grantsInvalid) out.push(`grayboard_oauth_grants_invalid_total${labelText({ reason })} ${n}`);
+
+  family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
+  for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);
 
   family("grayboard_events_requests_total", "counter", "Events view requests (events/list, events/poll, events/stream), by method, refusals included.");
   for (const [method, n] of eventRequests) out.push(`grayboard_events_requests_total${labelText({ method })} ${n}`);

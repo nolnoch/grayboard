@@ -9,8 +9,11 @@ export type HostedSession = {
   suggested: string | null;
   // When the sweep parked this child for idleness (#566); null while active, and always null for a root.
   parked_at: number | null;
+  // When its grant_id's grant expires (#1683 B), written with grant_id: the sweep ends a root past it (grant_expired).
+  // Null only on a row an older release inserted after the column's backfill.
+  grant_expires_at: number | null;
 };
-export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired";
+export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired";
 // Why a child row ended (#584): its own session_end, or the parked ceiling evicting it.
 export type ChildEnd = "closed" | "evicted";
 // A child ID a release ended (#475 item 1), and the handles its end woke, for the application to run after commit.

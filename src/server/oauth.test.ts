@@ -57,7 +57,7 @@ function makeService(cimd?: import("./oauth-cimd.ts").CimdOptions) {
       return { email: "you@example.com", displayName: "You", subject: "google-you@example.com" };
     })] });
 }
-beforeEach(() => {
+beforeEach(async () => {
   clock = Date.now(); exchanges = 0;
   dir = mkdtempSync(join(tmpdir(), "gb-oauth-http-"));
   storage = openDatabase(join(dir, "db.sqlite"), { blobDir: join(dir, "blobs") , sessionEnd: sessionEndPort("team") });
@@ -84,6 +84,9 @@ beforeEach(() => {
     });
     return s;
   }, { legacy: "stateless" });
+  // The first boot's cutover drops unspent codes (#1683 B), so no test's flow starts before it commits, as no
+  // server's request does.
+  await service.ready;
 });
 afterEach(async () => {
   await Promise.all(liveClients.splice(0).map(c => c.close()));
@@ -331,6 +334,40 @@ test("each built-in client completes code and refresh on a random loopback port 
     grants.add(granted.grantId);
   }
   expect(grants.size).toBe(BUILTIN_CLIENT_IDS.length * 2);
+});
+
+// #1683 B: the consent page states the write capability the config trusts the client with; the code, the grant and both
+// audit rows carry that bit; a principal is writable only while the bit and the config's trust both hold, and only a
+// writable one has a session key. Mutation: writable from the config alone (the raised grant writes), or from the bit
+// alone (the lowered grant writes).
+test("consent states write capability; the bit rides code, grant and audits; a principal writes only while bit and trust both hold", async () => {
+  const pi = BUILTIN_CLIENT_IDS[0]!;
+  const builtin = await issue(pi, "grayboard:delivery grayboard:tools");
+  expect(builtin.consent.content).toContain("<p>Can act as you: bind names, post, send messages, take claims and receive delivery</p>");
+  expect(await principal(await redeem(builtin), ["grayboard:tools"])).toMatchObject({ clientId: pi, writable: true, sourceKey: GRAYBOARD_SESSION_META });
+  const readOnly = await issue();
+  expect(readOnly.consent.content).toContain("<p>Read-only: can read boards, claims and peers; cannot post or send</p>");
+  expect(readOnly.consent.content).not.toContain("Can act as you");
+  const readOnlyTokens = await redeem(readOnly);
+  expect(await principal(readOnlyTokens)).toMatchObject({ clientId: "native", writable: false, sourceKey: null });
+  const detail = (action: string) => accessAudits(storage.db, action).map(a => a.detail);
+  expect(detail("oauth.consent_approved")).toEqual([{ client_id: pi, write_capable: true }, { client_id: "native", write_capable: false }]);
+  expect(detail("oauth.grant_issued")).toEqual([{ client_id: pi, write_capable: true }, { client_id: "native", write_capable: false }]);
+  const trustNative = (sessionSource: boolean) => {
+    service.close();
+    config = { ...config, oauthClients: registrations.map(c => c.clientId === "native" && sessionSource ? { ...c, sessionSource } : c) };
+    service = makeService();
+  };
+  // Trust added later raises no grant consented without it.
+  trustNative(true);
+  expect(await principal(readOnlyTokens)).toMatchObject({ writable: false, sourceKey: null });
+  const trusted = await issue();
+  expect(trusted.consent.content).toContain("Can act as you");
+  const trustedTokens = await redeem(trusted);
+  expect(await principal(trustedTokens)).toMatchObject({ writable: true, sourceKey: GRAYBOARD_SESSION_META });
+  // Trust withdrawn lowers a grant consented with it.
+  trustNative(false);
+  expect(await principal(trustedTokens)).toMatchObject({ writable: false, sourceKey: null });
 });
 
 test("a built-in client's non-loopback or other-path redirect is refused before a flow is created", async () => {
