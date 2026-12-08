@@ -308,12 +308,6 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
     async pruneHandles(tx, endedBefore) {
       return (await pgOf(tx)`DELETE FROM hosted_handles WHERE ended_at < ${endedBefore} RETURNING 1`).length;
     },
-    // As SQLite's: either answer is the session's authContext.
-    async authContextOf(r, session) {
-      const [row] = await pgOf(r)`SELECT user_id, client_id FROM hosted_handles WHERE session_id = ${session}
-        UNION ALL SELECT user_id, client_id FROM hosted_ownerships WHERE session_id = ${session} LIMIT 1`;
-      return row ? { user_id: int8(row.user_id), client_id: row.client_id as string } : undefined;
-    },
     takeEnded() {
       const taken = ended;
       ended = [];

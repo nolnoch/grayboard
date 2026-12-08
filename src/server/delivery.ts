@@ -252,7 +252,7 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
         if (previous) finish(previous);
         const { row, expiresAt, holds, facts } = result;
         let lease!: Lease;
-        const selected = application.hostedBuild(p.authed, row.client_id, row.session_id, holds, null, row, {
+        const selected = application.hostedBuild(p.authed, row.session_id, holds, null, row, {
           deliver() { if (lease && matches(lease, lease.row)) { lease.session.inflight.clear(); notify("delivery.changed", lease.hooks.changed); } },
           closed() { if (lease) finish(lease); },
         }, facts, true);

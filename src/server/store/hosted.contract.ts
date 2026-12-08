@@ -522,26 +522,6 @@ function handles(it: It): void {
     expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 1_000))).toBe(1);
     expect((await handleOf(h, "h-live"))?.session).toEqual(rows[2]);
   });
-
-  it("authContextOf: a session's handle's authContext, live or ended; a root's ownership's once its handle is pruned; a pruned child's, or an unknown session's, is undefined", async h => {
-    const u = await h.seedUser(ME);
-    const r = await root(h, "r", u, { client_id: "c9" });
-    const c = await child(h, "c", r, { client_id: "c9" });
-    const bare = await root(h, "bare", u, { client_id: "c7" });
-    for (const row of [r, c]) await mint(h, `h-${row.session_id}`, row);
-    const ctx = (client: string) => ({ user_id: u, client_id: client });
-    expect(await h.hosted.authContextOf(h.read, "r")).toEqual(ctx("c9"));
-    expect(await h.hosted.authContextOf(h.read, "c")).toEqual(ctx("c9"));
-    // A root without a handle (one an older release started) answers from its ownership.
-    expect(await h.hosted.authContextOf(h.read, bare.session_id)).toEqual(ctx("c7"));
-    await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 10));
-    expect(await h.hosted.authContextOf(h.read, "r")).toEqual(ctx("c9"));
-    expect(await h.hosted.authContextOf(h.read, "c")).toEqual(ctx("c9"));
-    await h.write(tx => h.hosted.pruneHandles(tx, T0 + 1_000));
-    expect(await h.hosted.authContextOf(h.read, "r")).toEqual(ctx("c9"));
-    expect(await h.hosted.authContextOf(h.read, "c")).toBeUndefined();
-    expect(await h.hosted.authContextOf(h.read, "nope")).toBeUndefined();
-  });
 }
 
 function lostHolds(it: It): void {

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { AuthContext, EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
+import type { EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
 import { grantExpiredDue, type HostedPatch, type HostedStore } from "./store/hosted.ts";
 import { testPause } from "../shared/testpause.ts";
 import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
@@ -585,7 +585,6 @@ function initSchema(db: Database): void {
       created_at INTEGER NOT NULL, presented_at INTEGER, ended_at INTEGER, end_reason TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_hosted_handles_ended ON hosted_handles(ended_at);
-    CREATE INDEX IF NOT EXISTS idx_hosted_ownerships_session ON hosted_ownerships(session_id);
     -- Server-wide scalar state. alive_at: the server's last heartbeat (epoch ms),
     -- so a restart can credit hosted leases with the downtime (#423). builtin_clients:
     -- when this database first ran with the built-in OAuth clients (#429), which revoked
@@ -2736,9 +2735,6 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
       "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
     pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
-    // Either answer is the session's authContext (an ownership's session_id is its root's), so which comes first doesn't matter.
-    authContextOf: async (r, session) => sqliteOf(r).query<AuthContext, [string, string]>(`SELECT user_id, client_id FROM hosted_handles
-      WHERE session_id = ? UNION ALL SELECT user_id, client_id FROM hosted_ownerships WHERE session_id = ? LIMIT 1`).get(session, session) ?? undefined,
     childEnd: ends.childEnd,
     takeEnded() {
       const taken = ended.list;

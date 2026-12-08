@@ -487,7 +487,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (!row || !held.length || holders.has(id) || build === null) return;
     // Only close() can change `holders` between the read and here, and it stops the apply first: defensive.
     if (!build) { console.error(`hosted ${id}: holder facts read without a build; reconciling every root`); void requestFull().catch(e => hostedFailure("hosted.reconcile", e)); return; }
-    holders.set(id, { row, session: application.hostedBuild(build.authed, row.client_id, id, held, null, row, quietSink, build.facts).session });
+    holders.set(id, { row, session: application.hostedBuild(build.authed, id, held, null, row, quietSink, build.facts).session });
   }
   // The full pass: one queued transaction reads every root and the builds it needs, and `committed` applies them
   // before the queue's next body, so no commit lands between the read and the apply. Coalesced: a request while one
@@ -554,7 +554,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     for (const row of rows) if (!holders.has(row.session_id)) {
       const build = builds.get(row.session_id);
       if (!build) continue; // its user is gone
-      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.client_id, row.session_id, held.get(row.session_id)!, null, row, quietSink, build.facts).session });
+      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.session_id, held.get(row.session_id)!, null, row, quietSink, build.facts).session });
     }
   }
   // The sweep finds its rows by query (#399); a request settles only its own (`settle`). `full`: the idle and
@@ -987,7 +987,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     const holds = root ? held ?? await application.hostedHolds(repo.read, root.session_id) : [];
     // A child acts under its root's addresses, and its writes carry its own ID as `via` (#523).
     const childOf = row && root && row.session_id !== root.session_id ? root.session_id : null;
-    return { ...await application.hostedSession(repo.read, p.authed, p.clientId, row?.session_id ?? "no-context", holds, root?.writes_as ?? null, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
+    return { ...await application.hostedSession(repo.read, p.authed, row?.session_id ?? "no-context", holds, root?.writes_as ?? null, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
   }
   // The rows are read after the token check's await. On the pool a commit can land between the two reads (#807 P3
   // A7h1); each is compared to what the caller selected, so a mixed read can only refuse.
@@ -1324,7 +1324,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw.
           await (other.lease_deadline === null ? store.end(tx, other.session_id, "idle", now(), undefined, now() - idle) : store.end(tx, other.session_id, "expired", now(), other.lease_deadline));
         }
-        const selected = await application.hostedSession(tx, p.authed, p.clientId, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) });
@@ -1362,7 +1362,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     async unbind(p: OAuthPrincipal, context: SessionContext, args: { name: string }, declared?: DeclaredDelivery, signal?: AbortSignal) {
       const result = await service.owning(p, context, async (row, defer, tx) => {
         const before = await application.hostedHolds(tx, row.session_id);
-        const selected = await application.hostedSession(tx, p.authed, p.clientId, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.unbind(tx, selected.session, args.name);

@@ -436,9 +436,9 @@ test("unbound hosted reads never use the human address and still list and read b
   const principalOf = store.repo.principals.of.bind(store.repo.principals);
   store.repo.principals.of = (r, address) => { asked.push(address); return principalOf(r, address); };
   // One with no ids row (a foreign or pre-context ID), and one registered as hosted does at create.
-  const unregistered = (await application.hostedSession(store.repo.read, alice, "test", "id:0000000000000", [], null, null, delivery())).session;
+  const unregistered = (await application.hostedSession(store.repo.read, alice, "id:0000000000000", [], null, null, delivery())).session;
   await seed(store.repo, tx => application.hostedRegister(tx, alice, "id:1111111111111", "opencode", null, () => { throw new Error("unexpected id_collision"); }));
-  const registered = (await application.hostedSession(store.repo.read, alice, "test", "id:1111111111111", [], null, null, delivery())).session;
+  const registered = (await application.hostedSession(store.repo.read, alice, "id:1111111111111", [], null, null, delivery())).session;
   for (const session of [unregistered, registered]) {
     expect((await application.boardCatalog(store.repo.read, session)).boards.map(b => b.name)).toContain("e2e");
     expect((await application.boardCatalog(store.repo.read, session)).boards.map(b => b.name)).not.toContain("secret");
@@ -458,7 +458,7 @@ test("a hosted session whose hello facts throw is left unregistered (#385 item 9
   const pushed: unknown[] = [];
   const teams = spyOn(store.repo.teams, "listForUser").mockImplementation(() => Promise.reject(new Error("db gone")));
   try {
-    await expect(application.hostedSession(store.repo.read, alice, "test", "id:2222222222222", ["alice@example.com/be"], null, null, { deliver: e => { pushed.push(e); }, closed: () => {} }, true)).rejects.toThrow("db gone");
+    await expect(application.hostedSession(store.repo.read, alice, "id:2222222222222", ["alice@example.com/be"], null, null, { deliver: e => { pushed.push(e); }, closed: () => {} }, true)).rejects.toThrow("db gone");
   } finally { teams.mockRestore(); }
   // An unheld "be": a DM to it is pushed only to a session the hub routes it to.
   await seed(store.repo, tx => store.repo.aliases.create(tx, { scope_kind: "person", scope_ref: "alice@example.com", name: "be" }, "alice@example.com"));
@@ -478,7 +478,7 @@ test("unbound hosted sessions cannot use named operations or persist synthetic h
       writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null, grant_expires_at: null,
     });
   });
-  const { session, info } = await application.hostedSession(store.repo.read, alice, "test", "hosted-unbound", [], null, null, delivery());
+  const { session, info } = await application.hostedSession(store.repo.read, alice, "hosted-unbound", [], null, null, delivery());
   expect(session.writerId).toBeUndefined();
   expect(info.candidates).toEqual([]);
   expect((await store.repo.aliases.listForScope(store.repo.read, "person", alice.user_email))).toEqual([]);
@@ -512,7 +512,7 @@ test("hold sessions block binding and candidates without push or online presence
   const owner = await connect(alice, "held", { push: false, hold: true, key: "hold-secret" });
   await owner.call("peer_status", { text: "working" });
   const tools = await connect(alice, "held", { push: false });
-  const observer = (await application.hostedSession(store.repo.read, alice, "test", "hosted-observer", [], null, null, delivery())).session;
+  const observer = (await application.hostedSession(store.repo.read, alice, "hosted-observer", [], null, null, delivery())).session;
   expect(((await seed(store.repo, tx => application.call(tx, observer, "peer_list", { include_offline: true }))) as { peers: unknown[] }).peers).toMatchObject([{ online: false }]);
   expect(tools.session.toolsOnly).toBe(true);
   expect(tools.session.holds).toEqual([]);

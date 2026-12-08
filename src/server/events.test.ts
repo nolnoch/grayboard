@@ -46,12 +46,9 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-// A session with the hosted ownership a root's start writes: the authContext (user, client) an address source is
-// judged by (#1690 §5).
-async function open(user: AuthedUser, name: string | null, client = "test") {
-  const s = new AppSession(application, store.repo, user, name, { client });
+async function open(user: AuthedUser, name: string | null) {
+  const s = new AppSession(application, store.repo, user, name);
   await s.connect();
-  await seed(store.repo, tx => store.repo.hosted.start(tx, s.session.sessionId!, user.user_id, client, clock));
   return s;
 }
 // alice and bob share a collaborative team: a write of one wakes the other (msg.wake), so it isn't ungranted.
@@ -188,7 +185,7 @@ test("an inbox: a bound session's DMs per address, never consumed; unbound is Fo
   expect(await refusal(() => page(unbound.session, "grayboard://inbox", null))).toBe(EVENT_ERRORS.Forbidden);
 });
 
-test("an inbox address (#1690 §5): its authContext reads it while it holds it and, unheld, while it bound it last; another user, another client, unheld-never-bound or human is Forbidden", async () => {
+test("an inbox address (#1690 §5): its user reads it while a session of it holds it and, unheld, while it bound it last; another user, unheld-never-bound or human is Forbidden", async () => {
   await collaborate();
   const a = await open(alice, "be");
   const b = await open(bob, "fe");
@@ -199,23 +196,29 @@ test("an inbox address (#1690 §5): its authContext reads it while it holds it a
   await b.send("alice@example.com/be", "for be");
   expect(await bodies(reader.session, start.cursor)).toEqual(["for be"]);
   const bobs = await open(bob, null);
-  const elsewhere = await open(alice, null, "other-client");
-  for (const s of [bobs.session, elsewhere.session]) expect(await refusal(() => page(s, uri, null))).toBe(EVENT_ERRORS.Forbidden);
+  expect(await refusal(() => page(bobs.session, uri, null))).toBe(EVENT_ERRORS.Forbidden);
   expect(await refusal(() => page(reader.session, inboxAddressUri("alice@example.com/nobody"), null))).toBe(EVENT_ERRORS.Forbidden);
   expect(await refusal(() => page(reader.session, inboxAddressUri("alice@example.com/human"), null))).toBe(EVENT_ERRORS.Forbidden);
-  // Released by its holder, then its holder ended: still this authContext's, and the next DM shows.
+  // Released by its holder, then its holder ended: still this user's, and the next DM shows.
   await a.unbind("be");
   await a.close();
   await b.send("alice@example.com/be", "after the end");
   expect(await bodies(reader.session, start.cursor)).toEqual(["for be", "after the end"]);
-  // A rebind from the same authContext stays visible.
+  // A rebind by the same user stays visible.
   const again = await open(alice, "be");
   expect(await bodies(reader.session, start.cursor)).toEqual(["for be", "after the end"]);
   await again.unbind("be");
-  // Another client of the same user binds it: refused from the next read, and visible to that client instead.
-  await open(alice, "be", "other-client");
-  expect(await refusal(() => page(reader.session, uri, start.cursor))).toBe(EVENT_ERRORS.Forbidden);
-  expect(await bodies(elsewhere.session, start.cursor)).toEqual(["for be", "after the end"]);
+  // A person's address is bound only by its user; a team's, by any member. Another user binding it refuses the reader
+  // from the next read, and it is visible to that user instead.
+  const team = inboxAddressUri("eng/deploy");
+  const deploy = await open(alice, "eng/deploy");
+  const head = await page(reader.session, team, null);
+  await b.send("eng/deploy", "for deploy");
+  await deploy.unbind("eng/deploy");
+  expect((await page(reader.session, team, head.cursor)).events).toHaveLength(1);
+  await open(bob, "eng/deploy");
+  expect(await refusal(() => page(reader.session, team, head.cursor))).toBe(EVENT_ERRORS.Forbidden);
+  expect((await page(bobs.session, team, head.cursor)).events).toHaveLength(1);
 });
 
 test("claims and peers: any principal reads them, queue keys and refusals left out", async () => {

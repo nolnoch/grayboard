@@ -13,7 +13,6 @@ import { ApplicationError } from "./application.ts";
 import { BOARD_NAME_RE } from "../core/boards.ts";
 import { CLAIMS_URI, INBOX_ADDRESS_PREFIX, INBOX_URI, PEERS_URI, boardUri, inboxAddressUri } from "../shared/source_uri.ts";
 import type { Repo } from "./db.ts";
-import { sameAuthContext, type AuthContext } from "./hosted-types.ts";
 import type { MessageRow } from "./store/messages.ts";
 import type { BindingEventRecord } from "./store/bindings.ts";
 import type { ClaimEventRecord } from "./store/claims.ts";
@@ -162,9 +161,8 @@ export function pageOptions(params: { maxEvents?: unknown; maxAgeMs?: unknown },
 // and peer_list's do.
 type Mark = { other_user?: true; ungranted?: true; delegated?: true };
 export type EventReader = {
-  // The reader's authContext (#1690 §5), which an address source is judged by; null for a reader with none (the Slack
-  // bridge's `human`), which is refused every address.
-  authContext: AuthContext | null;
+  // The principal's name (a user's email, a service's name), as the ids table records it.
+  principal: string;
   // A bound session's addresses (its inbox); empty unbound.
   addresses: string[];
   // Who board visibility is judged for: a board source and a post, as board_read's.
@@ -185,7 +183,7 @@ export type Occurrence = { eventId: string; name: typeof EVENT_NAME; timestamp: 
 export type Page = { events: { event: Occurrence; cursor: string }[]; cursor: string; start: string; truncated: boolean; hasMore: boolean };
 
 // The streams `source` reads for this reader, or Forbidden (§1). Called on every poll and every emit, so an address
-// that another authContext binds, or a board that becomes hidden, is refused on the next read.
+// that another user binds, or a board that becomes hidden, is refused on the next read.
 export async function authorizeSource(deps: EventDeps, r: Read, reader: EventReader, source: Source): Promise<string[]> {
   const { repo, access } = deps;
   switch (source.kind) {
@@ -199,17 +197,16 @@ export async function authorizeSource(deps: EventDeps, r: Read, reader: EventRea
       if (!reader.addresses.length) forbidden();
       return [...reader.addresses];
     case "address": {
-      // The reader's authContext's while a live session of it holds the address, or, unheld, while the session of
-      // its latest bound/moved event ran under it (#1690 §5): a watcher outlives its holder's end and is refused once
-      // another authContext binds the address. The reserved `human` address is the Slack bridge's, with no session
-      // row and no client path to it.
-      const slash = source.address.lastIndexOf("/"), ctx = reader.authContext;
-      if (slash < 0 || source.address.slice(slash + 1) === HUMAN_NAME || !ctx) forbidden();
+      // The reader's user's while a live session of it holds the address, or, unheld, while its latest bound/moved
+      // binder was (#1690 §5): a watcher outlives its holder's end and is refused once another user binds the address.
+      // Only a root binds, and a hosted root's ids row is never ended or pruned, so the binder's principal is there.
+      // The reserved `human` address is the Slack bridge's, with no session row and no client path to it.
+      const slash = source.address.lastIndexOf("/");
+      if (slash < 0 || source.address.slice(slash + 1) === HUMAN_NAME) forbidden();
       const holder = await repo.bindings.holderOf(r, source.address);
-      if (holder !== null && (await repo.bindings.idRow(r, holder))?.ended_at !== null) forbidden();
       const session = holder ?? await repo.bindings.latestBinder(r, source.address);
-      const owner = session === null ? undefined : await repo.hosted.authContextOf(r, session);
-      if (!owner || !ctx || !sameAuthContext(owner, ctx)) forbidden();
+      const row = session === null ? undefined : await repo.bindings.idRow(r, session);
+      if (!row || (holder !== null && row.ended_at !== null) || row.principal !== reader.principal) forbidden();
       return [source.address];
     }
   }

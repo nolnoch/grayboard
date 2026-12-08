@@ -47,6 +47,12 @@ const grant = async (email = "alice@example.com", scopes = ["grayboard:tools", "
 // The same user's grant under another client: another authContext (#1690 §5).
 const PI_CLIENT = "grayboard-pi";
 const piGrant = () => grant("alice@example.com", undefined, undefined, PI_CLIENT);
+// alice and bob as members of team eng, whose addresses either may bind.
+const engTeam = () => seed(app.repo, async tx => {
+  const [alice, bob] = [await app.repo.users.upsertByEmail(tx, "alice@example.com", null), await app.repo.users.upsertByEmail(tx, "bob@example.com", null)];
+  const eng = await app.repo.teams.create(tx, "eng", alice.id);
+  for (const u of [alice, bob]) await app.repo.teams.addMember(tx, eng.id, u.id, NO_MEMBER_AUTHORITY);
+});
 type Frame = { jsonrpc: "2.0"; id?: number; method?: string; params?: Record<string, any>; result?: Record<string, any>; error?: { code: number; message: string; data?: unknown } };
 let ids = 0;
 function request(who: Who, method: string, params: Record<string, unknown>, opts: { name?: string | null; signal?: AbortSignal; id?: number } = {}) {
@@ -218,7 +224,7 @@ test("3: a hidden board and a missing one are the same Forbidden, polled or stre
   expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["not_found"]);
 });
 
-test("4: unbound, a principal polls a board, claims and peers; it is refused the inbox, another's address and human; an address another authContext binds ends its stream", async () => {
+test("4: unbound, a principal polls a board, claims and peers; it is refused the inbox, another's address and human; an address another user binds ends its stream", async () => {
   const token = await grant();
   const be: Who = { token, key: "be" }, reader: Who = { token };
   await bind(be, "be");
@@ -235,32 +241,33 @@ test("4: unbound, a principal polls a board, claims and peers; it is refused the
   for (const uri of ["grayboard://inbox", inboxAddressUri("bob@example.com/fe"), inboxAddressUri("alice@example.com/human"), inboxAddressUri("alice@example.com/nobody")]) {
     expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri }, cursor: null })).toEqual(forbidden);
   }
-  const own = inboxAddressUri("alice@example.com/be");
-  const head = await poll(reader, own, null);
-  const s = stream(reader, own, { cursor: head.cursor });
+  // A person's address is bound only by its user; a team's, by any member: another user binding it ends the stream.
+  await engTeam();
+  await bind(be, "eng/deploy");
+  const team = inboxAddressUri("eng/deploy");
+  const head = await poll(reader, team, null);
+  const s = stream(reader, team, { cursor: head.cursor });
   await s.next("notifications/events/active");
-  await tool(be, "unbind", { name: "be" });
-  const other: Who = { token: await piGrant(), key: "pi", meta: GRAYBOARD_SESSION_META };
-  await bind(other, "be");
+  await tool(be, "unbind", { name: "eng/deploy" });
+  await bind(bob, "eng/deploy");
   const terminated = await s.next("notifications/events/terminated");
   expect(terminated.params!.error).toEqual(forbidden);
-  expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri: own }, cursor: head.cursor })).toEqual(forbidden);
+  expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri: team }, cursor: head.cursor })).toEqual(forbidden);
   await s.done;
   // Closed with no session id: the row names the principal and grant.
   const [closed] = await accessAudits(srv, "hosted.stream_closed");
   expect(closed!.detail).toEqual(expect.objectContaining({ reason: "not_found", grant: expect.any(String), client_id: OPENCODE_CLIENT }));
 });
 
-test("27 (#1690 §5): an idle-ended holder's address stream survives the end and carries the next DM; a same-authContext rebind stays visible; another client's bind terminates it Forbidden", async () => {
+test("27 (#1690 §5): an idle-ended holder's address stream survives the end and carries the next DM; a rebind by the same user, from any client, stays visible", async () => {
   const token = await grant();
   const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" }, reader: Who = { token };
   const pi: Who = { token: await piGrant(), key: "pi", meta: GRAYBOARD_SESSION_META }, piReader: Who = { token: pi.token };
   await bind(be, "be"); await bind(fe, "fe");
   const address = "alice@example.com/be", own = inboxAddressUri(address);
-  const forbidden = { code: EVENT_ERRORS.Forbidden, message: "Forbidden" };
-  // Another client of the same user is another authContext: refused while alice's OpenCode session holds it.
-  expect(await refusal(piReader, "events/poll", { name: "record", arguments: { uri: own }, cursor: null })).toEqual(forbidden);
+  // Visibility is the user's: another client of the same user reads it while alice's OpenCode session holds it.
   const head = await poll(reader, own, null);
+  expect((await poll(piReader, own, head.cursor)).events).toEqual([]);
   const s = stream(reader, own, { cursor: head.cursor });
   await s.next("notifications/events/active");
   // The holder is ended idle, by the store end the sweep's idle pass makes. TODO(#1690 1e): once one clock drops the
@@ -271,19 +278,19 @@ test("27 (#1690 §5): an idle-ended holder's address stream survives the end and
   expect((await rows<{ end_reason: string }>(srv, "SELECT end_reason FROM hosted_ownerships WHERE session_id = ?", holder)).map(r => r.end_reason)).toEqual(["idle"]);
   await tool(fe, "dm_send", { to: address, body: "after the end" });
   expect((await s.next("notifications/events/event")).params!.data.record.body).toBe("after the end");
-  // A rebind from the same authContext keeps it visible.
+  // A rebind by the same user keeps it visible.
   const again: Who = { token, key: "be-again" };
   await bind(again, "be");
   await tool(fe, "dm_send", { to: address, body: "after the rebind" });
   expect((await s.next("notifications/events/event", 1)).params!.data.record.body).toBe("after the rebind");
   expect(s.of("notifications/events/terminated")).toEqual([]);
-  // Released, then bound by another client: terminated on the next read, and refused to a poll.
+  // Released, then bound from another client of the same user: still visible to both.
   await tool(again, "unbind", { name: "be" });
   await bind(pi, "be");
-  expect((await s.next("notifications/events/terminated")).params!.error).toEqual(forbidden);
-  await s.done;
-  expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri: own }, cursor: head.cursor })).toEqual(forbidden);
-  expect((await poll(piReader, own, head.cursor)).events.map(body)).toEqual(["after the end", "after the rebind"]);
+  await tool(fe, "dm_send", { to: address, body: "after the other client" });
+  expect((await s.next("notifications/events/event", 2)).params!.data.record.body).toBe("after the other client");
+  expect(s.of("notifications/events/terminated")).toEqual([]);
+  expect((await poll(piReader, own, head.cursor)).events.map(body)).toEqual(["after the end", "after the rebind", "after the other client"]);
 });
 
 test("6: events never consume: after a poll and a stream, the delivery cursor, delivered_at and the outbox are unchanged and dm_inbox lists the message", async () => {
