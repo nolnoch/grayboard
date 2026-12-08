@@ -258,6 +258,8 @@ type Hub = {
   // `on`: when its effect runs: a request's `trackedCommit(hub, handle, what)` (after that handle's commit, or now for
   // `repo.read`), or a background pass's `backgroundCommit(what)` (now).
   boardChanged: (on: Commit, board: string) => void;
+  // The session's address set changed (setHolds): its `grayboard://inbox` observers move to the new addresses.
+  addressesChanged: (session: ApplicationSession) => void;
   // ApplicationOptions.runBackground, or a stand-in that runs the work at once, untracked.
   background: Background;
 };
@@ -459,6 +461,7 @@ function setHolds(hub: Hub, session: ApplicationSession, holds: string[]): void 
   session.primary = primaryOf(holds, id);
   session.addresses = [...holds, id];
   if (session.push) for (const a of session.addresses) hub.registry.set(a, session);
+  hub.addressesChanged(session);
 }
 
 // What `as` may name (#284 S3): any of the session's addresses; the Slack
@@ -692,6 +695,9 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     aliasScopeCap: opts.aliasScopeCap ?? ALIAS_SCOPE_CAP,
     // A board's state changed by anything but an append (its purpose, an archive, a prune, an admin edit): its
     // observers are told as an append's are (sourceChanged).
+    addressesChanged(session) {
+      for (const o of observersBySession.get(session) ?? []) if (o.uri === INBOX_URI) { indexInbox(o, false); indexInbox(o, true); }
+    },
     boardChanged(on, board) {
       on(async () => {
         if (testPaused("board-change:observers-read")) await testPauseAsync("board-change:observers-read");
@@ -716,26 +722,36 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // The service tier's (#270 D4), picked by the principal's kind, which the access read already carries.
   const serviceRequestLimiter = hostedLimiter("native", opts.serviceLimits?.hostedRequest ?? DEFAULT_SERVICE_LIMITS.hostedRequest);
   const serviceSubscriberLimiter = hostedLimiter("subscriber", opts.serviceLimits?.hostedSubscriber ?? DEFAULT_SERVICE_LIMITS.hostedSubscriber);
-  type Observer = { session: ApplicationSession; uri: string; hooks: SourceObserver };
-  // Every observer, and the same ones indexed by source URI and by session, so a change's fan-out walks only its
-  // source's observers and a close only its session's (#831, vision P13): neither grows with the server-wide watch cap.
+  // `inboxKeys`: the addresses a `grayboard://inbox` observer is indexed under, its session's when last indexed.
+  type Observer = { session: ApplicationSession; uri: string; hooks: SourceObserver; inboxKeys?: string[] };
+  // Every observer, and the same ones indexed by source URI, by session and (an inbox's) by each address its session
+  // holds, so a change's fan-out walks only its source's observers, a DM's only its recipient's, and a close only its
+  // session's (#831, vision P13): none grows with the server-wide watch cap.
   const observers = new Set<Observer>();
   const observersByUri = new Map<string, Set<Observer>>();
   const observersBySession = new Map<ApplicationSession, Set<Observer>>();
+  const inboxObserversByAddress = new Map<string, Set<Observer>>();
   function index<K>(map: Map<K, Set<Observer>>, key: K, observer: Observer, add: boolean) {
     let set = map.get(key);
     if (add) { if (!set) map.set(key, set = new Set()); set.add(observer); return; }
     if (set?.delete(observer) && set.size === 0) map.delete(key);
   }
+  function indexInbox(observer: Observer, add: boolean) {
+    if (add) observer.inboxKeys = [...observer.session.addresses];
+    for (const a of observer.inboxKeys ?? []) index(inboxObserversByAddress, a, observer, add);
+    if (!add) observer.inboxKeys = undefined;
+  }
   function addObserver(observer: Observer) {
     observers.add(observer);
     index(observersByUri, observer.uri, observer, true);
     index(observersBySession, observer.session, observer, true);
+    if (observer.uri === INBOX_URI) indexInbox(observer, true);
   }
   function removeObserver(observer: Observer) {
     if (!observers.delete(observer)) return;
     index(observersByUri, observer.uri, observer, false);
     index(observersBySession, observer.session, observer, false);
+    if (observer.uri === INBOX_URI) indexInbox(observer, false);
     notify(observer.hooks.closed);
   }
   // Tells `uri`'s observers whose session is still valid that it changed; the rest are removed. Synchronous: it runs
@@ -744,7 +760,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // `grayboard://inbox` observers whose session holds it.
   function sourceChanged(uri: string, recipient?: string) {
     const list = [...observersByUri.get(uri) ?? []];
-    if (recipient !== undefined) for (const o of observersByUri.get(INBOX_URI) ?? []) if (o.session.addresses.includes(recipient)) list.push(o);
+    if (recipient !== undefined) list.push(...inboxObserversByAddress.get(recipient) ?? []);
     for (const o of list) {
       if (!observers.has(o)) continue;
       try { validNow(o.session, true); } catch { removeObserver(o); continue; }
@@ -1645,7 +1661,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // O(1), for the metrics scrape (#805).
     get observerCount() { return observers.size; },
     // Keys in the observer indexes: a board or session with no observers left has none (#831).
-    get observerIndexKeys() { return { uris: observersByUri.size, sessions: observersBySession.size }; },
+    get observerIndexKeys() { return { uris: observersByUri.size, sessions: observersBySession.size, inboxAddresses: inboxObserversByAddress.size }; },
     // The caller has judged the source visible to the session, with no await since (resources.watch, #807 P3 B5a2),
     // and passes its canonical URI: this registers, and each later change's `changed` hook judges it again.
     observe(session: ApplicationSession, uri: string, hooks: SourceObserver): () => void {
@@ -1657,7 +1673,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     },
     // Of `boards`, which the session may receive: one of its addresses, as they stand at the call, may see the board;
     // a missing board is false (#807 P3 B5a2). Read on `r`, so inside a body it sees the body's writes. A sync caller
-    // judges the answer later (mcp's `Checked.boards`, read before the hosted row, the check's last await).
+    // judges the answer later (mcp's `Checked.sources`, read before the hosted row, the check's last await).
     async boardsVisible(r: Read, session: ApplicationSession, boards: Iterable<string>): Promise<Map<string, boolean>> {
       validNow(session);
       return boardsVisibleTo(r, [...session.addresses], boards);

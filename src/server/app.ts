@@ -330,10 +330,11 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (stopRetention) pass("retention pass", stopRetention());
       stopLag?.();
       void metrics?.stop(true);
+      // Events streams end with their last frame before the connections are cut (docs/server-events.md §6). First:
+      // stopExpiry removes every source observer, whose close would otherwise end a stream as `terminated`.
+      void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server.stop(true));
       pass("claim expiry pass", stopExpiry());
       touches.cancelAll();
-      // Events streams end with their last frame before the connections are cut (docs/server-events.md §6).
-      void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server.stop(true));
       // After the startup writes settle: closing the database under a queued one would fail it mid-flight. Then the
       // requests still in flight, once hosted MCP and the attachment routes have refused theirs (#218), and the
       // background passes already running (#1489).

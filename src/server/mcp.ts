@@ -704,7 +704,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const heartbeatBounds = opts.heartbeat ?? HEARTBEAT_BOUNDS;
   function eventsRequest(params: EventsParams): { source: Source; paging: PageOptions } {
     if (params.name !== EVENT_NAME) throw new EventsRefusal(EVENT_ERRORS.NotFound, "NotFound");
-    return { source: parseSource(isPlainObject(params.arguments) ? params.arguments.uri : undefined), paging: pageOptions(params) };
+    return { source: parseSource(isPlainObject(params.arguments) ? params.arguments.uri : undefined), paging: pageOptions(params, application.eventDeps.now()) };
   }
   // A refusal in the extension's terms: an unreadable source, or a binding that no longer stands, is Forbidden, one
   // answer whether it is hidden or doesn't exist. `unauthenticated` is noted for the response point's bearer check.
@@ -746,10 +746,13 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       const { source, paging } = eventsRequest(params);
       const heartbeatMs = grantHeartbeat(params.heartbeatMs, heartbeatBounds);
       const checked = await authorize(context, ctx.mcpReq.signal, true, [source.uri]);
-      watchable(context, source.uri, checked, false);
-      const created: Live = live = makeLive(context, checked, new Map([[source.uri, null]]));
       const meta = { [SUBSCRIPTION_ID_META_KEY]: ctx.mcpReq.id };
       const result: StreamResult = { resultType: "complete", _meta: meta };
+      // Shutdown began while the open awaited: endEventStreams has passed, so the empty result now, and the client
+      // reconnects with its cursor. From here to the live's registration nothing awaits.
+      if (ending) return result;
+      watchable(context, source.uri, checked, false);
+      const created: Live = live = makeLive(context, checked, new Map([[source.uri, null]]));
       let position: unknown = params.cursor ?? null, sends = 0, dirty = false, running: Promise<void> | undefined;
       let heartbeat: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
       let settle!: (value: StreamResult) => void;
@@ -783,11 +786,12 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
             if (created.stopped) return;
             const page = await readPage(application.eventDeps, application.repo.read, application.eventReaderNow(created.context.session), source, position, paging);
             if (created.stopped) return;
-            // The first page's `active` carries the client's cursor (its events carry their own); a later page that
-            // finds a gap sends a fresh one with `truncated` (the extension's Cursor Lifecycle).
+            // The first page's `active` carries where it began (its events carry their own); a later page that finds
+            // a gap sends a fresh one with `truncated` (the extension's Cursor Lifecycle). A truncated start's time is
+            // the gap's cutoff, so a reconnect from it isn't told of the same gap again.
             // `opened` is set before the send: a stop while it awaits then ends the stream after `active`.
-            if (!opened) { opened = true; await send("notifications/events/active", { cursor: position ?? page.cursor, truncated: page.truncated, heartbeatMs }); }
-            else if (page.truncated) await send("notifications/events/active", { cursor: position, truncated: true, heartbeatMs });
+            if (!opened) { opened = true; await send("notifications/events/active", { cursor: page.start, truncated: page.truncated, heartbeatMs }); }
+            else if (page.truncated) await send("notifications/events/active", { cursor: page.start, truncated: true, heartbeatMs });
             for (const e of page.events) await send("notifications/events/event", { ...e.event, cursor: e.cursor });
             countEventsSent("push", page.events.length);
             position = page.cursor;

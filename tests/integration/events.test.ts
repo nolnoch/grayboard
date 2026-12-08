@@ -296,6 +296,22 @@ test("8: a stream with no signal still delivers on its heartbeat", async () => {
   expect(body((await s.next("notifications/events/event")).params as Occurrence)).toBe("silent");
 });
 
+test("9: maxAgeMs bounds a stream's replay, not its live reads: under maxAgeMs 0 a later post arrives, with no truncated active", async () => {
+  const token = await grant();
+  const be: Who = { token, key: "be" };
+  await bind(be, "be");
+  await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
+  const { cursor } = await poll(be, boardUri, null);
+  await Bun.sleep(5);
+  const s = stream(be, boardUri, { cursor, maxAgeMs: 0, heartbeatMs: 50 });
+  await s.next("notifications/events/active");
+  // Heartbeat reads run past the open's time before the post.
+  await s.next("notifications/events/heartbeat", 1);
+  await tool(be, "board_post", { board: "e2e", body: "live" });
+  expect(body((await s.next("notifications/events/event")).params as Occurrence)).toBe("live");
+  expect(s.of("notifications/events/active")).toHaveLength(1);
+});
+
 test("11: Mcp-Name must match; the stream cap; -32601 on the legacy and subscriber roles", async () => {
   const token = await grant();
   const who: Who = { token };
@@ -350,6 +366,21 @@ test("11: token expiry ends a stream with the empty result, not terminated; open
   const closed = await accessAudits(srv, "hosted.stream_closed");
   expect(closed.map(a => a.detail.reason)).toEqual(["access_expired", "access_expired"]);
   expect(closed.some(a => a.detail.grant !== undefined)).toBe(true);
+});
+
+test("11: server shutdown ends a stream with the empty result, not terminated, audited shutdown", async () => {
+  const be: Who = { token: await grant(), key: "be" };
+  await bind(be, "be");
+  await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
+  const s = stream(be, boardUri);
+  await s.next("notifications/events/active");
+  // A restart on the same database: the stop's audit rows are read from the next server.
+  srv = await srv.restart({}, { hostname: "127.0.0.1" });
+  app = srv.app;
+  await s.done;
+  expect(s.of("notifications/events/terminated")).toEqual([]);
+  expect(structuredClone(s.frames.at(-1))).toMatchObject({ id: s.id, result: { resultType: "complete", _meta: { [SUBSCRIPTION]: s.id } } });
+  expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["shutdown"]);
 });
 
 test("resources/read: claims, peers and an inbox address, each what its read tool returns, unbound; another's address is not found", async () => {

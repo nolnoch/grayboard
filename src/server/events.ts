@@ -146,12 +146,14 @@ export function decodeCursor(source: Source, text: unknown): Cursor | null {
 }
 
 // events/poll's and events/stream's paging arguments (§4).
-export type PageOptions = { maxEvents: number; maxAgeMs?: number };
-export function pageOptions(params: { maxEvents?: unknown; maxAgeMs?: unknown }): PageOptions {
+// `floor`: the created-at before which rows are skipped, fixed when the request arrives (now − maxAgeMs): a stream's
+// later reads keep its open's floor, so maxAgeMs bounds where replay starts and never drops a live row.
+export type PageOptions = { maxEvents: number; floor?: number };
+export function pageOptions(params: { maxEvents?: unknown; maxAgeMs?: unknown }, now: number): PageOptions {
   const { maxEvents, maxAgeMs } = params;
   if (maxEvents !== undefined && (typeof maxEvents !== "number" || !Number.isInteger(maxEvents) || maxEvents < 1)) invalid("maxEvents must be a positive integer");
   if (maxAgeMs !== undefined && (typeof maxAgeMs !== "number" || !Number.isFinite(maxAgeMs) || maxAgeMs < 0)) invalid("maxAgeMs must be a non-negative number");
-  return { maxEvents: Math.min((maxEvents as number | undefined) ?? POLL_DEFAULT_EVENTS, POLL_MAX_EVENTS), ...(maxAgeMs !== undefined ? { maxAgeMs: maxAgeMs as number } : {}) };
+  return { maxEvents: Math.min((maxEvents as number | undefined) ?? POLL_DEFAULT_EVENTS, POLL_MAX_EVENTS), ...(maxAgeMs !== undefined ? { floor: now - (maxAgeMs as number) } : {}) };
 }
 
 // Who reads (§1, §6): built by the application from its session, which alone knows its marks. A bound session is
@@ -176,7 +178,9 @@ export type EventDeps = { repo: Repo; access: BoardAccess; now: () => number; re
 
 export type Occurrence = { eventId: string; name: typeof EVENT_NAME; timestamp: string; data: { kind: EventKind; uri: string; id: number; record: unknown } };
 // A page: its events, each with the cursor just past it (a stream frame's), then the page's own cursor.
-export type Page = { events: { event: Occurrence; cursor: string }[]; cursor: string; truncated: boolean; hasMore: boolean };
+// `start`: where the page began, the cursor a stream's `active` carries: the request's positions, its time moved up to
+// the cutoff a truncation was measured against, so a client told of a gap once isn't told again from the same cursor.
+export type Page = { events: { event: Occurrence; cursor: string }[]; cursor: string; start: string; truncated: boolean; hasMore: boolean };
 
 // The streams `source` reads for this reader, or Forbidden (§1). Called on every poll and every emit, so an address
 // that moves to another principal, or a board that becomes hidden, is refused on the next read.
@@ -286,11 +290,13 @@ export async function readPage(deps: EventDeps, r: Read, reader: EventReader, so
   const now = deps.now();
   const positions: Record<string, number> = {};
   for (const s of streams) positions[s] = cursor?.p[s] ?? (await kind.head(r, s));
-  if (!cursor) return { events: [], cursor: encodeCursor({ u: source.uri, p: positions, t: now }), truncated: false, hasMore: false };
+  if (!cursor) { const head = encodeCursor({ u: source.uri, p: positions, t: now }); return { events: [], cursor: head, start: head, truncated: false, hasMore: false }; }
 
   // Rows before the floor are skipped; truncated says rows past the cursor may be missing (pruned, or under the floor).
-  const floor = opts.maxAgeMs !== undefined ? now - opts.maxAgeMs : -Infinity;
-  const truncated = cursor.t < now - deps.retentionMs || cursor.t < floor;
+  const floor = opts.floor ?? -Infinity;
+  const cutoff = Math.max(now - deps.retentionMs, floor);
+  const truncated = cursor.t < cutoff;
+  const start = encodeCursor({ u: source.uri, p: { ...positions }, t: truncated ? cutoff : cursor.t });
 
   const fetched = new Map<string, number>();
   const rows: (Row & { row: { id: number } })[] = [];
@@ -319,5 +325,5 @@ export async function readPage(deps: EventDeps, r: Read, reader: EventReader, so
   const t = Math.min(now, ...incomplete.map((s) => lastAt.get(s) ?? cursor.t));
   // An event's cursor is complete no later than its row, nor than the page: the rest of the page is still unread.
   const events = shownAt.map((e) => ({ event: e.event, cursor: encodeCursor({ u: source.uri, p: e.p, t: Math.min(e.at, t) }) }));
-  return { events, cursor: encodeCursor({ u: source.uri, p: positions, t }), truncated, hasMore: incomplete.length > 0 };
+  return { events, cursor: encodeCursor({ u: source.uri, p: positions, t }), start, truncated, hasMore: incomplete.length > 0 };
 }

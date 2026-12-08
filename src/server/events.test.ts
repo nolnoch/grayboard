@@ -64,7 +64,7 @@ async function collaborate() {
 const deps = (): EventDeps => ({ ...application.eventDeps, now: () => clock });
 async function page(session: ApplicationSession, uri: string, cursor: string | null, opts: { maxEvents?: number; maxAgeMs?: number } = {}) {
   const r = store.repo.read;
-  return readPage(deps(), r, await application.eventReader(r, session), parseSource(uri), cursor, pageOptions(opts));
+  return readPage(deps(), r, await application.eventReader(r, session), parseSource(uri), cursor, pageOptions(opts, deps().now()));
 }
 async function refusal(run: () => Promise<unknown>): Promise<number> {
   try { await run(); } catch (e) { if (e instanceof EventsRefusal) return e.code; throw e; }
@@ -93,10 +93,10 @@ test("cursor: another source's, a forged shape and a non-string are InvalidParam
   for (const bad of [encodeCursor({ u: "grayboard://claims", p: { "": 3 }, t: 5 }), encodeCursor({ u: board.uri, p: { "": -1 }, t: 5 }), encodeCursor({ u: board.uri, p: { "": 1.5 }, t: 5 }), "not json", 4]) {
     expect(await refusal(async () => decodeCursor(board, bad))).toBe(EVENT_ERRORS.InvalidParams);
   }
-  expect(pageOptions({}).maxEvents).toBe(50);
-  expect(pageOptions({ maxEvents: 1000 }).maxEvents).toBe(POLL_MAX_EVENTS);
-  expect(await refusal(async () => pageOptions({ maxEvents: 0 }))).toBe(EVENT_ERRORS.InvalidParams);
-  expect(await refusal(async () => pageOptions({ maxAgeMs: -1 }))).toBe(EVENT_ERRORS.InvalidParams);
+  expect(pageOptions({}, 0).maxEvents).toBe(50);
+  expect(pageOptions({ maxEvents: 1000 }, 0).maxEvents).toBe(POLL_MAX_EVENTS);
+  expect(await refusal(async () => pageOptions({ maxEvents: 0 }, 0))).toBe(EVENT_ERRORS.InvalidParams);
+  expect(await refusal(async () => pageOptions({ maxAgeMs: -1 }, 0))).toBe(EVENT_ERRORS.InvalidParams);
 });
 
 test("a board: a null cursor is the head with no events; later posts come back in order, marked as board_read marks them", async () => {
@@ -163,7 +163,11 @@ test("truncated: a cursor older than retention, or past the maxAgeMs floor, whic
   // maxAgeMs ignored with a null cursor.
   expect((await page(a.session, "grayboard://boards/e2e", null, { maxAgeMs: 0 })).truncated).toBe(false);
   clock += 31 * DAY;
-  expect((await page(a.session, "grayboard://boards/e2e", start.cursor)).truncated).toBe(true);
+  const pruned = await page(a.session, "grayboard://boards/e2e", start.cursor);
+  expect(pruned.truncated).toBe(true);
+  // Its start keeps the request's position, its time moved to the cutoff: the same gap isn't reported from it again.
+  expect(decodeCursor(parseSource("grayboard://boards/e2e"), pruned.start)!.p).toEqual(decodeCursor(parseSource("grayboard://boards/e2e"), start.cursor)!.p);
+  expect((await page(a.session, "grayboard://boards/e2e", pruned.start)).truncated).toBe(false);
 });
 
 test("an inbox: a bound session's DMs per address, never consumed; unbound is Forbidden", async () => {

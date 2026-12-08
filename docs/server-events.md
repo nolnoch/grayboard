@@ -38,7 +38,7 @@ A source is a resource URI (`src/shared/source_uri.ts`); each is at once a resou
 
 - Opaque base64url JSON: the source URI, a position per stream (one per inbox address) and a time. A position is a committed row's id the read reached, or 0: never a table maximum or sequence value, which a keyed body in flight would put past an uncommitted row.
 - **The time is how far the position is complete**: the last scanned row's created-at in a stream that stopped early, else the read's time. So a cursor from a page that stopped early truncates as soon as its unread rows may have been pruned.
-- **`truncated`**: the time is before the retention cutoff, or before the `maxAgeMs` floor (whose older rows are skipped). Never an error; the read goes on over what remains.
+- **`truncated`**: the time is before the retention cutoff, or before the `maxAgeMs` floor (whose older rows are skipped). The floor is fixed when the request arrives: on a stream it bounds where replay starts, never a live read. Never an error; the read goes on over what remains. A truncated stream's `active` carries the request's positions with its time at the cutoff, so a reconnect from it isn't told of the same gap again.
 - A position, not a capability: every read re-derives visibility per row, and an inbox read walks the caller's current addresses, never one because the cursor names it. Another URI's cursor or a malformed one is `InvalidParams`. An address the cursor lacks starts at its head. `cursor: null` returns no events and the head.
 - A retracted DM is deleted: a reader that hadn't reached it never sees it; one that had gets no retraction event.
 - Events never consume: no delivery cursor, `delivered_at` or outbox row moves.

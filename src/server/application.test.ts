@@ -6,6 +6,7 @@ import { createApplication, type DeliverySink } from "./application.ts";
 import { openDatabase } from "./db.ts";
 import type { AuthedUser } from "./auth.ts";
 import { boardResourceUri } from "./events.ts";
+import { INBOX_URI } from "../shared/source_uri.ts";
 import type { Tx } from "./store/tx.ts";
 import { writeAudit } from "./audit.ts";
 import { tokenSessionIn } from "../../tests/support/token_session.ts";
@@ -152,7 +153,7 @@ test("#831: source and session observer indexes: a post tells its board's observ
   application.close(a);
   expect(seen.sort()).toEqual(["a1-", "a2-"]);
   expect(application.observerCount).toBe(2);
-  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1, inboxAddresses: 0 });
   seen.length = 0;
   await seed(store.repo, tx => application.call(tx, b, "board_post", { board: "two", body: "y" }));
   await until(() => seen.length >= 1);
@@ -160,9 +161,9 @@ test("#831: source and session observer indexes: a post tells its board's observ
 
   // "two"'s last observer leaves, emptying its index entry; a new one on the emptied board is told.
   b2off();
-  expect(application.observerIndexKeys).toEqual({ uris: 1, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 1, sessions: 1, inboxAddresses: 0 });
   watch(b, "two", "b2'");
-  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1, inboxAddresses: 0 });
   seen.length = 0;
   await seed(store.repo, tx => application.call(tx, b, "board_post", { board: "two", body: "u" }));
   await until(() => seen.length >= 1);
@@ -189,10 +190,34 @@ test("#831: source and session observer indexes: a post tells its board's observ
   await until(() => seen.length >= 2);
   expect(seen.sort()).toEqual(["b1+", "c1-"]);
   expect(application.observerCount).toBe(2);
-  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1, inboxAddresses: 0 });
   application.close(b);
   expect(application.observerCount).toBe(0);
-  expect(application.observerIndexKeys).toEqual({ uris: 0, sessions: 0 });
+  expect(application.observerIndexKeys).toEqual({ uris: 0, sessions: 0, inboxAddresses: 0 });
+});
+
+// A `grayboard://inbox` observer is indexed by each address its session holds, and moves with its holds: a DM tells
+// only its recipient's inbox observers, never every one on the server (#1683, #831).
+test("#1683: inbox observers are indexed by address and follow the session's holds", async () => {
+  const a = await connect(alice, "be");
+  const b = await connect(bob, "fe");
+  const seen: string[] = [];
+  application.observe(a.session, INBOX_URI, { changed: () => { seen.push("a"); }, closed: () => {} });
+  application.observe(b.session, INBOX_URI, { changed: () => { seen.push("b"); }, closed: () => {} });
+  expect(application.observerIndexKeys.inboxAddresses).toBe(a.session.addresses.length + b.session.addresses.length);
+  await b.send("alice@example.com/be", "one");
+  await until(() => seen.length >= 1);
+  expect(seen).toEqual(["a"]);
+  // A name bound after the observer opened is indexed too; a released one no longer is.
+  await a.bind("be2", { create: true });
+  seen.length = 0;
+  await b.send("alice@example.com/be2", "two");
+  await until(() => seen.length >= 1);
+  expect(seen).toEqual(["a"]);
+  await a.unbind("be2");
+  expect(application.observerIndexKeys.inboxAddresses).toBe(a.session.addresses.length + b.session.addresses.length);
+  application.close(a.session); application.close(b.session);
+  expect(application.observerIndexKeys).toEqual({ uris: 0, sessions: 0, inboxAddresses: 0 });
 });
 
 // The server's catalog walks the async branch of core's catalogWalk (board_reads.ts boardCatalog; #1214 item 5): past a

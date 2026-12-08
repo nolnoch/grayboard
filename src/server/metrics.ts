@@ -38,7 +38,6 @@ const eventRefusals = new Map<typeof EVENT_REFUSALS[number], number>(EVENT_REFUS
 export function countEventRequest(method: typeof EVENT_METHODS[number]) { eventRequests.set(method, eventRequests.get(method)! + 1); }
 export function countEventsSent(delivery: typeof EVENT_DELIVERIES[number], n: number) { eventsSent.set(delivery, eventsSent.get(delivery)! + n); }
 export function countEventRefusal(code: typeof EVENT_REFUSALS[number]) { eventRefusals.set(code, eventRefusals.get(code)! + 1); }
-export function eventCounts() { return { requests: Object.fromEntries(eventRequests), sent: Object.fromEntries(eventsSent), refusals: Object.fromEntries(eventRefusals) }; }
 
 export function observeTool(tool: string, seconds: number) {
   if (!tools.has(tool) && tools.size >= MAX_TOOL_SERIES) tool = "other";
