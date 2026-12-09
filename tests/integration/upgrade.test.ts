@@ -25,6 +25,7 @@ import { GOOGLE_ISSUER } from "../../src/server/idp_google.ts";
 import { HostedSession } from "../support/hosted_session.ts";
 import { CLI } from "../support/paths.ts";
 import { newer } from "../../src/cli/update.ts";
+import { ReleaseHostedSession } from "../support/release_hosted.ts";
 import { releaseToken } from "../support/release_token.ts";
 import { latestRelease, releaseBinaries, type ReleaseBinaries } from "../support/releases.ts";
 import { keep } from "../support/run_dir.ts";
@@ -47,7 +48,7 @@ let slack: FakeSlack | undefined;
 let oldBridge: Subprocess | undefined;
 let bridge: BridgeHandle | undefined;
 // Hosted sessions on the release's server; each closes before it stops.
-const releaseHosted: HostedSession[] = [];
+const releaseHosted: ReleaseHostedSession[] = [];
 
 beforeAll(async () => {
   rel = await releaseBinaries(FROM);
@@ -197,29 +198,15 @@ function pluginWriter(s: Session, cwd: string): Writer {
   };
 }
 
-// A release's attachment upload: before #1690 the routes named the session by its raw source ID, URI-encoded in
-// X-Grayboard-Session (the ID the wires send in `_meta`); HostedSession sends this tree's handle there.
-async function releaseUpload(url: string, s: HostedSession, filename: string, data: Uint8Array<ArrayBuffer>): Promise<number> {
-  const r = await fetch(`${url}/attachments?filename=${encodeURIComponent(filename)}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${s.token}`, "X-Grayboard-Session": encodeURIComponent(s.sessionId), "Content-Type": "application/octet-stream" },
-    body: data,
-  });
-  if (!r.ok) throw new Error(`POST attachments?filename=${filename} answered ${r.status}: ${await r.text()}`);
-  const stored: unknown = await r.json();
-  if (stored && typeof stored === "object" && "id" in stored && typeof stored.id === "number") return stored.id;
-  throw new Error(`the attachment upload answered ${JSON.stringify(stored)}`);
-}
-
-// `url`: the release server's MCP endpoint, which the session's wires reach.
-function hostedWriter(url: string, s: HostedSession): Writer {
-  const tools = async () => surface(await s.native.listTools());
+// A release server's hosted session (tests/support/release_hosted.ts): the release's own protocol.
+function hostedWriter(s: ReleaseHostedSession): Writer {
+  const tools = async () => surface(await s.listTools());
   return {
     call: (tool, args) => s.call(tool, args),
     tools,
     withFile: async (tool, args) => {
       if (!(await tools()).get(tool)!.has("attachment_ids")) return undefined;
-      const id = await releaseUpload(url, s, "shot.png", PNG);
+      const id = await s.upload("shot.png", PNG);
       await s.call(tool, { ...args, attachment_ids: [id] });
       return id;
     },
@@ -407,10 +394,10 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
   if (HOSTED_ONLY) for (const email of Object.keys(signIns)) tokens[email] = await releaseToken(old, dbPath, email);
   const session = async (email: string, identity: string): Promise<Writer> => {
     if (!HOSTED_ONLY) return pluginWriter(await mcpSession({ bin: rel.cli, env: serverEnv(dir, old!.base, signIns[email]!, identity), cwd: dir, args: ["mcp", "--mode", "server"] }), dir);
-    const s = new HostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
+    const s = new ReleaseHostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
     releaseHosted.push(s);
     await s.connect();
-    return hostedWriter(`${old!.base}/mcp`, s);
+    return hostedWriter(s);
   };
   const be = await session("alice@example.com", "be");
   const fe = await session("bob@example.com", "fe");
