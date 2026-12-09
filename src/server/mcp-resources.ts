@@ -52,14 +52,30 @@ const domainCode = (error: unknown) => error instanceof ApplicationError && erro
 // A holder names another session of the same account (bind only searches the caller's own); it reaches the
 // subscriber so a refused rebind can say who holds the name. Free text: bounded, and no control or bidi characters.
 const holderText = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 2048 && !/[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩]/.test(value);
+// An ended session's public ID, end reason and time (#1690 §2: `session_ended {id, reason, ended_at}`).
+export type EndedSession = { id: string; reason: string | null; ended_at: number };
+const endedSession = (value: unknown): EndedSession | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const field = (k: string) => Object.getOwnPropertyDescriptor(value, k)?.value;
+  const id = field("id"), reason = field("reason"), endedAt = field("ended_at");
+  if (typeof id !== "string" || id.length === 0 || id.length > 64 || !/^[\x21-\x7e]+$/.test(id)) return undefined;
+  if (reason !== null && (typeof reason !== "string" || !/^[a-z_]{1,32}$/.test(reason))) return undefined;
+  if (!Number.isSafeInteger(endedAt) || endedAt < 0) return undefined;
+  return { id, reason, ended_at: endedAt };
+};
 // A refusal's wire data, the same on every role's tool and resource errors (#806): its code, and for
-// identity_unknown/alias_held the sanitized known names or holder.
-export function domainData(error: unknown): { code: string; known?: string[]; holder?: string } {
-  const result: { code: string; known?: string[]; holder?: string } = { code: domainCode(error) };
-  if (!(error instanceof ApplicationError) || (result.code !== "identity_unknown" && result.code !== "alias_held")) return result;
+// identity_unknown/alias_held/session_ended the sanitized known names, holder or ended session.
+export function domainData(error: unknown): { code: string; known?: string[]; holder?: string; session?: EndedSession } {
+  const result: { code: string; known?: string[]; holder?: string; session?: EndedSession } = { code: domainCode(error) };
+  if (!(error instanceof ApplicationError) || (result.code !== "identity_unknown" && result.code !== "alias_held" && result.code !== "session_ended")) return result;
   try {
     const extra = Object.getOwnPropertyDescriptor(error, "extra")?.value;
     if (!extra || typeof extra !== "object") return result;
+    if (result.code === "session_ended") {
+      const session = endedSession(Object.getOwnPropertyDescriptor(extra, "session")?.value);
+      if (session) result.session = session;
+      return result;
+    }
     if (result.code === "alias_held") {
       const holder = Object.getOwnPropertyDescriptor(extra, "holder")?.value;
       if (holderText(holder)) result.holder = holder;

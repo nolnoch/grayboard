@@ -5,7 +5,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { accessAudits } from "../support/audit.ts";
-import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession } from "../support/hosted_session.ts";
+import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession, HostedToolError } from "../support/hosted_session.ts";
 import { drained, exec, rows } from "../support/repo_sql.ts";
 import { TestServer } from "../support/server.ts";
 
@@ -100,3 +100,58 @@ test("a keyed root that keeps calling under a re-consented grant attaches to it 
   expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === root!.session_id).map(a => [a.detail.reason, a.detail.grant]))
     .toEqual([["idle", second.grantId]]);
 });
+
+// #1690 §14 tests 24 and 25: an agent quiet past the idle window. 24: the same connection's next call finds its root
+// idle (no sweep ran) and is refused session_ended {idle}; 25: the harness suspended (dropped, no release), a sweep
+// ended the root meanwhile, and a new connection resumes from the saved handle. Either way the agent binds its name
+// again with a fresh session and finds what its address owned: the claim and the DM queued while it was gone.
+// Mutation: the gate's own-row idle rule removed (24's call succeeds on the idle root).
+for (const mode of ["quiet", "suspended"] as const) test(`${mode === "quiet" ? "24" : "25"}: an agent ${mode} past the idle window gets session_ended {idle}, rebinds its name and finds its claim and queued mail`, async () => {
+  const clock = { t: Date.now() };
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, { now: () => clock.t });
+  await srv.app.ready;
+  const grant = await issueOAuth(srv.app.repo, srv.app.oauth.resource, A, HOSTED_SCOPES, clock.t, HOSTED_CLIENT);
+  const be = new HostedSession(`${srv.base}/mcp`, grant.token, "be", { delivery: false });
+  sessions.push(be);
+  await be.connect();
+  const saved = { handle: be.handle!, id: be.id! };
+  await be.call("claim_take", { key: "ticket:ENG-142" });
+  clock.t += IDLE_MS + 60_000;
+  const bob = await srv.hosted(B, "fe", { delivery: false });
+  await bob.call("dm_send", { to: `${A}/be`, body: "while you were out" });
+
+  let agent = be;
+  if (mode === "suspended") {
+    await be.drop();
+    await srv.app.mcp.sessions.sweep();
+    expect((await srv.app.repo.hosted.all(srv.app.repo.read)).some(r => r.session_id === saved.id)).toBe(false);
+    agent = new HostedSession(`${srv.base}/mcp`, grant.token, null, { delivery: false });
+    sessions.push(agent);
+    await agent.connect();
+    agent.handle = saved.handle;
+    agent.id = saved.id;
+  }
+  const refused = await agent.call("whoami").then(() => undefined, (e: unknown) => e);
+  expect(refused).toBeInstanceOf(HostedToolError);
+  expect((refused as HostedToolError).code).toBe("session_ended");
+  expect(refusalFields(refused as HostedToolError)).toMatchObject({ session: { id: saved.id, reason: "idle" } });
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === saved.id).map(a => (a.detail as { reason: string }).reason)).toEqual(["idle"]);
+
+  // The agent binds again with no handle: a new session takes the name, and the address's claim and mail are there.
+  agent.handle = undefined;
+  agent.id = undefined;
+  await agent.bind("be", { create: false });
+  expect(agent.id).not.toBe(saved.id);
+  const claims = await agent.call<{ key: string; holder: string }[]>("claim_list", {});
+  expect(claims.map(c => [c.key, c.holder])).toEqual([["ticket:ENG-142", `${A}/be`]]);
+  const inbox = await agent.call<{ unanswered: { body: string }[] }>("dm_inbox", {});
+  expect(inbox.unanswered.map(m => m.body)).toEqual(["while you were out"]);
+});
+
+// A refusal's fields: its structured content, else its text parsed.
+function refusalFields(e: HostedToolError): unknown {
+  if (e.result.structuredContent !== undefined) return e.result.structuredContent;
+  const first = e.result.content?.find(c => c.type === "text");
+  return first?.type === "text" ? JSON.parse(first.text) : undefined;
+}
