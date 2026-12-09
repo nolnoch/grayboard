@@ -7,6 +7,7 @@ import type { createOAuthServer } from "./oauth.ts";
 import type { UploadGate } from "./uploads.ts";
 import { permitsOrigin } from "./origin.ts";
 import { countRefusal } from "./metrics.ts";
+import { domainData } from "./mcp-resources.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 
@@ -91,7 +92,9 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
       });
     } catch (cause) {
       if (cause instanceof Refusal) return cause.response;
-      if (cause instanceof ApplicationError) return error(cause.code, cause.message, cause.code === "unauthenticated" ? 401 : 403);
+      // A refusal's body carries the wire data a tool error does (domainData: session_ended's {id, reason, ended_at},
+      // alias_held's holder; #1690 §2), with its own code and message.
+      if (cause instanceof ApplicationError) return Response.json({ ...domainData(cause), code: cause.code, message: cause.message }, { status: cause.code === "unauthenticated" ? 401 : 403 });
       if (req.signal.aborted && cause === req.signal.reason) return error("cancelled", "request cancelled", 499);
       // Cancellation is not evidence that a simultaneous storage fault was auth failure.
       // The client gets a bare 500; the operator's log gets a line (#1608). Hosted diagnostics carry no message or

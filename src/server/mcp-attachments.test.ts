@@ -141,6 +141,20 @@ test("all private attachment methods require a valid session handle, not a name 
   expect(count()).toBe(1);
 });
 
+// #1690 §14 test 15: an ended handle on a byte route gets §2's session_ended, naming the session and why, as a
+// tool call does; nothing is stored or served.
+test("an ended session's handle is refused session_ended on every attachment method", async () => {
+  const id = await uploaded();
+  await external("end", root.session);
+  for (const method of ["POST", "GET", "DELETE"]) {
+    const path = method === "POST" ? "/mcp/attachments?filename=report.txt" : `/mcp/attachments/${id}`;
+    const response = await send(request(method, path));
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ code: "session_ended", session: { id: root.id, reason: "closed", ended_at: expect.any(Number) }, message: `session ${root.id} ended (closed); call bind with a name; it returns your session handle` });
+  }
+  expect(count()).toBe(1);
+});
+
 test("registered child attachments resolve the root; query name is only an assertion", async () => {
   const sub = await child(hosted, await principal(), root, "attachment-child");
   const upload = request("POST", "/mcp/attachments?filename=child.txt"); upload.headers.set("X-Grayboard-Session", sub.session);
