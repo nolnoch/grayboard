@@ -13,7 +13,7 @@ import { dirname } from "node:path";
 
 import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, lastPostId, postsAfter, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
 import { ackQueueClaim, addClaimWatch, claimRow, claimWatchers, expireClaims, holderUser, listClaims, liveClaim, logEvent, recentClaimEvents, releaseClaim, removeClaimWatch, takeClaim, takeClaimWatchers } from "../core/claims.ts";
-import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, latestBinder, logBinding, unendedIds } from "../core/bindings.ts";
+import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, logBinding, unendedIds } from "../core/bindings.ts";
 import type { AuditAction } from "./audit.ts";
 import { bindAttachments, blobNamed, dropAttachments, dropBlobEntry, dropUnsentUploads, getAttachment, insertUpload, pruneUnbound, removeUpload, unnamedBlobs, uploadDigests, withAttachments, type BlobStore, type Uploader } from "../core/attachments.ts";
 import { addressParts } from "../core/addresses.ts";
@@ -1366,7 +1366,6 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         return out;
       },
       holderOf: async (r, address) => holderOf(sqliteOf(r), address),
-      latestBinder: async (r, name) => latestBinder(sqliteOf(r), name),
       async holdersOf(r, addresses) {
         const rows = sqliteOf(r).query<{ id: string; address: string }, [string]>(
           `SELECT id, address FROM alias_holds WHERE address IN (SELECT value FROM json_each(?))`,

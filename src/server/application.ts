@@ -870,6 +870,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     const principal = userOf(session);
     return {
       principal: session.authed.user_email,
+      userId: session.authed.user_id,
+      kind: session.authed.kind,
       addresses: session.readOnly ? [] : [...session.addresses],
       boardViewer: session.readOnly ? principal : [...session.addresses],
       claimViewer: session.readOnly ? principal : session.primary,
@@ -1524,7 +1526,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return handleInbox(hub, r, session, [...session.addresses], session.primary, days);
     },
     // The `grayboard://inbox/<address>` resource (docs/server-events.md §1): dm_inbox's answer for that one address,
-    // read by any session of the user while a live session of it holds the address or, unheld, it last bound it (the events view's rule).
+    // read by any session of a principal whose scope it's in, its own or a team's it belongs to (the events view's rule).
     async addressInbox(r: Read, session: ApplicationSession, address: string): Promise<InboxResult> {
       await valid(session, true, r);
       // Refused as missing, as a hidden board's snapshot is, so an address's existence doesn't leak.

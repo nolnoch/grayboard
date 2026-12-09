@@ -367,7 +367,7 @@ export function logBinding(db: Database, sessionId: string, name: string, event:
 export const REFUSED_COALESCE_MS = 60_000;
 
 /** The session ID of the name's latest bound or moved event, or null when it has none. */
-export function latestBinder(db: Database, name: string): string | null {
+function latestBinder(db: Database, name: string): string | null {
   const row = db.prepare(
     `SELECT session_id FROM binding_events WHERE name = ? AND event IN ('bound', 'moved') ORDER BY id DESC LIMIT 1`,
   ).get(name) as { session_id: string } | null;

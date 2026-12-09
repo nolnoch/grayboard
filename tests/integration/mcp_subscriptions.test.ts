@@ -521,7 +521,7 @@ test("an unbound principal listens to a board, claims and peers", async () => {
 });
 
 // A native watcher names the address (#1690 §5): the holder's own connection and an unbound one of its principal alike.
-test("inbox hints need no lease: a bound session's address and an unbound principal's held address", async () => {
+test("inbox hints need no lease: a bound session's address and an unbound principal's address in its scope", async () => {
   const grant = await issue();
   const owner = await connect(grant.token, "2026-07-28");
   const addressUri = inboxAddressUri("alice@example.com/be");
@@ -535,10 +535,12 @@ test("inbox hints need no lease: a bound session's address and an unbound princi
   expect(app.mcp.activeLeases).toBe(0);
   // A hint consumes nothing: the message is still unanswered.
   expect(JSON.stringify(await call(owner, "dm_inbox"))).toContain("no lease");
-  // The principal's own unheld address, another principal's and the reserved human address are refused, as is
-  // grayboard://inbox, which the native role has no session for.
-  for (const uri of [inboxAddressUri("alice@example.com/fe"), inboxAddressUri("bob@example.com/be"), inboxAddressUri("alice@example.com/human"), "grayboard://inbox"]) {
+  // The principal's own unheld address is in its scope, so it's accepted (#1690 §5). Another principal's and the
+  // reserved human address are refused, as is grayboard://inbox, which the native role has no session for.
+  const unheld = await keyless.client.listen({ resourceSubscriptions: [inboxAddressUri("alice@example.com/fe")] });
+  expect(unheld.honoredFilter.resourceSubscriptions).toEqual([inboxAddressUri("alice@example.com/fe")]);
+  for (const uri of [inboxAddressUri("bob@example.com/be"), inboxAddressUri("alice@example.com/human"), "grayboard://inbox"]) {
     await expect(keyless.client.listen({ resourceSubscriptions: [uri] })).rejects.toThrow();
   }
-  await own.close(); await byAddress.close();
+  await own.close(); await byAddress.close(); await unheld.close();
 });

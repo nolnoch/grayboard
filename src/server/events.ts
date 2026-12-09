@@ -161,8 +161,11 @@ export function pageOptions(params: { maxEvents?: unknown; maxAgeMs?: unknown },
 // and peer_list's do.
 type Mark = { other_user?: true; ungranted?: true; delegated?: true };
 export type EventReader = {
-  // The principal's name (a user's email, a service's name), as the ids table records it.
+  // The principal's name (a user's email, a service's name), as the ids table records it, its users row's id and its
+  // kind: an address's scope is judged against them (§1).
   principal: string;
+  userId: number;
+  kind: "user" | "service";
   // A bound session's addresses (its inbox); empty unbound.
   addresses: string[];
   // Who board visibility is judged for: a board source and a post, as board_read's.
@@ -197,16 +200,18 @@ export async function authorizeSource(deps: EventDeps, r: Read, reader: EventRea
       if (!reader.addresses.length) forbidden();
       return [...reader.addresses];
     case "address": {
-      // The reader's user's while a live session of it holds the address, or, unheld, while its latest bound/moved
-      // binder was (#1690 §5): a watcher outlives its holder's end and is refused once another user binds the address.
-      // Only a root binds, and a hosted root's ids row is never ended or pruned, so the binder's principal is there.
-      // The reserved `human` address is the Slack bridge's, with no session row and no client path to it.
+      // Visible by its scope alone (#1690 §5): the reader's own (a person's email, a service's name), or a team's the
+      // reader is a member of now. No holder or bind: a watcher outlives its holder's end, a never-bound own name reads
+      // empty, and a member removed from the team is refused on the next read. Only the scope's principal binds a person
+      // or service address (policy actIn), so the scope is the owner. The reserved `human` address is the Slack
+      // bridge's, with no session row and no client path to it.
       const slash = source.address.lastIndexOf("/");
       if (slash < 0 || source.address.slice(slash + 1) === HUMAN_NAME) forbidden();
-      const holder = await repo.bindings.holderOf(r, source.address);
-      const session = holder ?? await repo.bindings.latestBinder(r, source.address);
-      const row = session === null ? undefined : await repo.bindings.idRow(r, session);
-      if (!row || (holder !== null && row.ended_at !== null) || row.principal !== reader.principal) forbidden();
+      const scope = source.address.slice(0, slash);
+      if (scope !== reader.principal) {
+        const team = reader.kind === "user" ? await repo.teams.findByName(r, scope) : undefined;
+        if (!team || !(await repo.teams.isMember(r, team.id, reader.userId))) forbidden();
+      }
       return [source.address];
     }
   }
