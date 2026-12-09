@@ -83,9 +83,9 @@ export const QUEUE_DEPTH_BUCKETS = [0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
 // reconcile and heartbeat; a refusal's rows written after its rollback; mcp.ts's lapsed-lease settle; owning bodies
 // (bind, unbind, delivery open); register; session ends and releases; a tool's lost-hold take; the claim expiry
 // sweep; a lost-visibility push ack; alias rechecks and ends; the Slack bridge's human; startup and shutdown;
-// retention; uploads; the HTTP API (`admin`); OAuth; Slack; the IdP recheck; the CLI session touch; limiter rows. A
+// retention; uploads; a handle's first presentation (#1690 §2); the HTTP API (`admin`); OAuth; Slack; the IdP recheck; the CLI session touch; limiter rows. A
 // body queued with none (core's queuedTx, tests) is `other`.
-export const QUEUE_SITES = ["gate", "prior", "tool", "renew", "receipt", "touch", "audit", "sweep", "reconcile", "heartbeat", "refusal", "settle", "owning", "register", "update", "end", "lost",
+export const QUEUE_SITES = ["gate", "prior", "tool", "renew", "receipt", "touch", "audit", "sweep", "reconcile", "heartbeat", "refusal", "settle", "owning", "register", "update", "end", "lost", "present",
   "claims", "boards", "alias", "human", "startup", "retention", "attachments", "admin", "oauth", "slack", "idp", "session", "limiter", "other"] as const;
 export type QueueSite = typeof QUEUE_SITES[number];
 

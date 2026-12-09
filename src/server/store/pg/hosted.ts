@@ -230,6 +230,15 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       const sql = pgOf(r);
       return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE grant_expires_at <= ${now} AND root_session_id IS NULL`);
     },
+    // The cutover's (#1690 §10), as db.ts.
+    unhandled: r => {
+      const sql = pgOf(r);
+      return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions s WHERE root_session_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM hosted_handles h WHERE h.session_id = s.session_id)`);
+    },
+    async clearWritesAs(tx) {
+      return (await pgOf(tx)`UPDATE ids SET writes_as = NULL WHERE writes_as IS NOT NULL RETURNING 1`).length;
+    },
     // §2.7 of the C8 scope, as db.ts hostedWrites' end.
     async end(tx, session, reason, now, deadline, idleBefore) {
       const sql = pgOf(tx);
@@ -238,15 +247,18 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       if (!row || row.root_session_id || (deadline !== undefined && row.lease_deadline !== deadline)) return false;
       // A grant_expired end re-checks its rule on the locked row (#1683 B), as an idle end re-checks idleness.
       if (reason === "grant_expired" ? !grantExpiredDue(row, now) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      // An unconfirmed end re-checks on the locked handle that it is still unpresented (#1690 §2): presentHandle's
+      // UPDATE waits for this lock or this read for its commit, so a presentation either keeps the root or finds it ended.
+      if (reason === "unconfirmed" && !(await sql`SELECT 1 FROM hosted_handles WHERE session_id = ${session} AND presented_at IS NULL AND ended_at IS NULL FOR UPDATE`).length) return false;
       if (capped.has(tx) && !(await dependentsFree(sql, [session], { id: row.ownership_id, holder: session }))) return false;
       await testPauseAsync(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       const children = (await sessions(sql`DELETE FROM hosted_sessions WHERE ownership_id = ${row.ownership_id} RETURNING ${cols(sql)}`)).sort(byStart);
       await sql`UPDATE hosted_ownerships SET ended_at = ${now}, end_reason = ${reason} WHERE id = ${row.ownership_id} AND ended_at IS NULL`;
       // The DELETE's rows are the root's and its children's: every handle the end ends.
       await endHandles(sql, children.map(c => c.session_id), reason, now);
-      // The ownership's writes_as and launcher flag end with it (db.ts end's comment); clearing the flag is audited.
+      // The ownership's launcher flag ends with it (db.ts end's comment); clearing it is audited.
       const [ids] = await sql`SELECT launcher FROM ids WHERE id = ${session} FOR UPDATE`;
-      await sql`UPDATE ids SET writes_as = NULL, launcher = false WHERE id = ${session}`;
+      await sql`UPDATE ids SET launcher = false WHERE id = ${session}`;
       if (ids?.launcher === true) await audit(sql, session, "handle.launcher_set", { on: false, ownership: row.ownership_id, reason }, now);
       // Every hold the ownership has (#451), oldest first (core HOLD_ORDER), each released: core dropHold and logBinding.
       const holds: { address: string; bound_at: unknown }[] = await sql`DELETE FROM alias_holds WHERE id = ${session} RETURNING address, bound_at`;

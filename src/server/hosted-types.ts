@@ -17,7 +17,10 @@ export type HostedSession = {
 // The key every per-caller rule uses (#1690 §2): today the user and the OAuth client. A session carries its own.
 export type AuthContext = { user_id: number; client_id: string };
 export const sameAuthContext = (a: AuthContext, b: AuthContext): boolean => a.user_id === b.user_id && a.client_id === b.client_id;
-export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired";
+// `unconfirmed` (#1690 §2): a root whose handle was never presented, displaced by a bind of one of its names from its
+// own authContext (a retried bind whose answer was lost). `upgrade` (#1690 §10): the 4.0.0 cutover's end of a root with no
+// handle, which an older release wrote.
+export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired" | "unconfirmed" | "upgrade";
 // A session's handle row (#1690 §2), without its hash: the session it names (a root, or a child with its root), the
 // authContext that minted it, when it was minted and first presented, and when and why its session ended.
 export type HostedHandle = {

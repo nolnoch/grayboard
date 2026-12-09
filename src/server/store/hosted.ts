@@ -75,6 +75,11 @@ export interface HostedStore {
   // root's row keeps the old grant until its next attach while its calls run under the caller's live grant, so only an
   // idle one is gone.
   grantExpired(r: Read, now: number): Promise<HostedSession[]>;
+  // The 4.0.0 cutover's (#1690 §10), at each start: roots with no hosted_handles row, which only an older release writes
+  // (it minted none), and `clearWritesAs`, which clears every ids row's writes_as (only a removed tools-only hosted root
+  // set it) and says how many it cleared, so no server reader of it remains.
+  unhandled(r: Read): Promise<HostedSession[]>;
+  clearWritesAs(tx: Tx): Promise<number>;
   start(tx: Tx, session: string, user: number, client: string, now: number): Promise<number>;
   // Session handles (#1690 §2), keyed by the SHA-256 of the secret (`hash`, hex). `mintHandle` records a new one, never
   // ended or presented; `handle` reads one with its session's row (absent once the session ended) in one indexed
@@ -91,7 +96,8 @@ export interface HostedStore {
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
   // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
   // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still
-  // grantExpired's candidate at `now`. Every end audits hosted.session_ended and ends
+  // grantExpired's candidate at `now`, and for an unconfirmed end that the root's handle is live and still unpresented
+  // (#1690 §2; on Postgres the handle row is locked first, so a presentation waits or is seen). Every end audits hosted.session_ended and ends
   // the handles of the root and its children with its reason.
   end(tx: Tx, session: string, reason: HostedEnd, now: number, deadline?: number, idleBefore?: number): Promise<boolean>;
   // A child's release, or a root's end (each of its children), ends the child's ID and its handle in the same

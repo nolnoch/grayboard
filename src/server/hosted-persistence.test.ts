@@ -79,16 +79,18 @@ for (const revokeFirst of [false, true]) test(`forced attachment/revoke transact
   }
 }, 15_000);
 
+// Both mint from one authContext: the second finds the first's root never presented and ends it unconfirmed (#1690
+// §2), so the name still has one holder, the second's.
 test("forced bind/bind overlap on one name gives it one holder (#387 item 23)", async () => {
   const { principal } = await issue();
   const results = await overlap({ operation: "bind", principal }, { operation: "bind", principal }, "hosted:bind:in-txn");
-  expect(results[0]).toMatchObject({ ok: true });
-  expect(results[1]).toMatchObject({ ok: false });
+  expect(results).toMatchObject([{ ok: true }, { ok: true }]);
   const rows = await database.repo.hosted.all(database.repo.read);
   const holds = await Promise.all(rows.map(row => application.hostedHolds(application.repo.read, row.session_id)));
   const holders = rows.filter((_, i) => holds[i]!.map(short).includes("fe"));
   expect(holders).toHaveLength(1);
-  expect(holders[0]?.session_id).toBe(results[0].result.structuredContent.id);
+  expect(holders[0]?.session_id).toBe(results[1].result.structuredContent.id);
+  expect(rows.map(row => row.session_id)).not.toContain(results[0].result.structuredContent.id);
 }, 15_000);
 
 test("forced release/bind overlap hands the name to the contender only after the release commits (#387 item 23)", async () => {

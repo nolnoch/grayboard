@@ -29,11 +29,11 @@ export type HostedHarness = {
   // session's ids row; a hold (alias_holds).
   seedUser(email: string, disabled?: boolean): Promise<number>;
   seedGrant(id: string, user: number, expiresAt: number, revokedAt?: number | null): Promise<void>;
-  seedIds(id: string, facts?: { rootId?: string | null; endedAt?: number | null; heldAliasesJson?: string | null; writesAs?: string | null; launcher?: boolean | null }): Promise<void>;
+  seedIds(id: string, facts?: { rootId?: string | null; endedAt?: number | null; heldAliasesJson?: string | null; launcher?: boolean | null }): Promise<void>;
   seedHold(address: string, id: string, boundAt: number): Promise<void>;
   // Raw reads: an ids row's hosted facts; an ownership's end; every hold, binding event and audit row (in write order,
   // detail parsed); every hosted_alias_lost row's key.
-  ids(id: string): Promise<{ root_id: string | null; ended_at: number | null; held_aliases_json: string | null; writes_as: string | null; launcher: boolean } | undefined>;
+  ids(id: string): Promise<{ root_id: string | null; ended_at: number | null; held_aliases_json: string | null; launcher: boolean } | undefined>;
   ownership(id: number): Promise<{ session_id: string; ended_at: number | null; end_reason: string | null } | undefined>;
   holdRows(): Promise<{ address: string; id: string }[]>;
   bindingRows(): Promise<{ session_id: string; name: string; event: string; detail: string | null }[]>;
@@ -245,7 +245,7 @@ function rowWrites(it: It): void {
 async function family(h: HostedHarness) {
   const u = await h.seedUser(ME), v = await h.seedUser("them@example.com");
   const r = await root(h, "r", u, { lease_deadline: T0 + 1_000 });
-  await h.seedIds("r", { writesAs: `${ME}/fe`, launcher: true });
+  await h.seedIds("r", { launcher: true });
   await child(h, "c-new", r, { created_at: T0 + 20 });
   await child(h, "c-old", r, { created_at: T0 + 10 });
   for (const c of ["c-new", "c-old"]) await h.seedIds(c, { rootId: "r" });
@@ -265,7 +265,7 @@ function ends(it: It): void {
     for (const id of ["r", "c-new", "c-old"]) expect(await get(h, id)).toBeUndefined();
     expect(await get(h, "keep")).toEqual(keep);
     expect(await h.ownership(r.ownership_id)).toEqual({ session_id: "r", ended_at: T0 + 50, end_reason: "closed" });
-    expect(await h.ids("r")).toMatchObject({ writes_as: null, launcher: false, ended_at: null });
+    expect(await h.ids("r")).toMatchObject({ launcher: false, ended_at: null });
     expect(await h.holdRows()).toEqual([{ address: "them@example.com/x", id: "keep" }]);
     // Oldest hold first (HOLD_ORDER): fe was bound before be.
     expect((await h.bindingRows()).filter(b => b.session_id === "r").map(b => [b.name, b.event, b.detail]))
@@ -489,6 +489,20 @@ function handles(it: It): void {
     // An ended handle is never presented.
     expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 31))).toBe(false);
     expect((await handleOf(h, "hr"))?.handle.presented_at).toBeNull();
+  });
+
+  it("an unconfirmed end ends a root whose handle is live and unpresented; once presented, or with no handle, it is refused and ends nothing (#1690 §2)", async h => {
+    const u = await h.seedUser(ME);
+    const [a, b, c] = [await root(h, "a", u), await root(h, "b", u), await root(h, "c", u)];
+    await mint(h, "ha", a);
+    await mint(h, "hb", b);
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hb", T0 + 1))).toBe(true);
+    expect(await h.write(tx => h.hosted.end(tx, "b", "unconfirmed", T0 + 2))).toBe(false);
+    expect(await handleOf(h, "hb")).toEqual({ handle: live(b, { presented_at: T0 + 1 }), session: b });
+    expect(await h.write(tx => h.hosted.end(tx, "c", "unconfirmed", T0 + 2))).toBe(false);
+    expect(cols(await h.hosted.get(h.read, "c"))).toEqual(c);
+    expect(await h.write(tx => h.hosted.end(tx, "a", "unconfirmed", T0 + 2))).toBe(true);
+    expect(await handleOf(h, "ha")).toEqual({ handle: live(a, { ended_at: T0 + 2, end_reason: "unconfirmed" }), session: undefined });
   });
 
   it("idleReleaser names the authContext of the idle end that last released a name, since the cutoff; another reason's release names none", async h => {

@@ -281,11 +281,13 @@ test("27 (#1690 §5): an inbox address is visible by its scope alone: own scope 
   expect((await poll(piReader, own, head.cursor)).events).toEqual([]);
   const s = stream(reader, own, { cursor: head.cursor });
   await s.next("notifications/events/active");
-  // The holder is ended idle, by the store end the sweep's idle pass makes. TODO(#1690 1e): once one clock drops the
-  // hold exemption, backdate last_seen_at and run app.mcp.sessions.sweep() instead.
+  // The holder goes idle and the sweep ends it (#1690 §2: one clock, whether or not it holds a name).
   const held = (await app.repo.bindings.holderOf(app.repo.read, address))!;
-  expect(await seed(app.repo, tx => app.repo.hosted.end(tx, held, "idle", Date.now()))).toBe(true);
+  await exec(srv, "UPDATE hosted_sessions SET last_seen_at = ? WHERE session_id = ?", Date.now() - 24 * 3600_000, held);
+  await app.mcp.sessions.sweep();
   expect(await app.repo.bindings.holderOf(app.repo.read, address)).toBeNull();
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === held).map(a => a.detail.reason)).toEqual(["idle"]);
   await tool(fe, "dm_send", { to: "deploy", body: "after the end" });
   expect((await s.next("notifications/events/event")).params!.data.record.body).toBe("after the end");
   // Another client of the same user reads it throughout, and a rebind from it changes nothing.

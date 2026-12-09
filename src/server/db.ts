@@ -2729,6 +2729,9 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).
     grantExpired: async (r, now) => sqliteOf(r).query<HostedSession, [number]>(`SELECT * FROM hosted_sessions
       WHERE grant_expires_at <= ? AND +root_session_id IS NULL`).all(now),
+    unhandled: async r => sqliteOf(r).query<HostedSession, []>(`SELECT s.* FROM hosted_sessions s
+      WHERE s.root_session_id IS NULL AND NOT EXISTS (SELECT 1 FROM hosted_handles h WHERE h.session_id = s.session_id)`).all(),
+    clearWritesAs: async tx => sqliteOf(tx).query("UPDATE ids SET writes_as = NULL WHERE writes_as IS NOT NULL").run().changes,
     mintHandle: async (tx, hash, h) => {
       sqliteOf(tx).query("INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(hash, h.session_id, h.root_session_id, h.user_id, h.client_id, h.created_at);
@@ -2781,6 +2784,9 @@ function handleOf(db: Database, hash: string): HandleLookup | undefined {
 const endHandles = (db: Database, sessions: readonly string[], reason: string, now: number) => db.query(
   "UPDATE hosted_handles SET ended_at = ?, end_reason = ? WHERE session_id IN (SELECT value FROM json_each(?)) AND ended_at IS NULL",
 ).run(now, reason, JSON.stringify(sessions));
+// Whether a session's handle is live and was never presented (#1690 §2, the unconfirmed end's guard).
+const unpresented = (db: Database, session: string) => db.query<{ n: number }, [string]>(
+  "SELECT 1 AS n FROM hosted_handles WHERE session_id = ? AND presented_at IS NULL AND ended_at IS NULL").get(session) !== null;
 const launcherOf = (db: Database, id: string) => db.query<{ launcher: number | null }, [string]>("SELECT launcher FROM ids WHERE id = ?").get(id)?.launcher === 1;
 const hostedRow = (db: Database, id: string) => db.query<HostedSession, [string]>("SELECT * FROM hosted_sessions WHERE session_id = ?").get(id) ?? undefined;
 // The columns a hosted row's update may write (HostedPatch), in a fixed order.
@@ -2834,6 +2840,9 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       // An idle end re-checks idleness on the row it ends: a touch since the sweep's read keeps it (#807 P3 C8). A
       // grant_expired end re-checks its rule, so an attach since the read keeps the root (#1683 B, #1690 §2).
       if (reason === "grant_expired" ? !grantExpiredDue(row, now) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      // An unconfirmed end re-checks that the root's handle is still unpresented (#1690 §2): a call that presented it
+      // since the bind's read keeps the root, and the bind meets its hold.
+      if (reason === "unconfirmed" && !unpresented(db, session)) return false;
       testPause(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       // The children in start order, whatever order the DELETE returns them in.
       const children = db.query<HostedSession, [number]>("DELETE FROM hosted_sessions WHERE ownership_id = ? RETURNING *").all(row.ownership_id)
@@ -2841,12 +2850,10 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       db.run("UPDATE hosted_ownerships SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL", [now, reason, row.ownership_id]);
       // The DELETE's rows are the root's and its children's: every handle the end ends.
       endHandles(db, children.map(c => c.session_id), reason, now);
-      // A hosted root's ID row is never ended (the ID is the store's), so a tools-only root's writes_as would keep the
-      // alias in use (aliasUser, aliasUses) after its ownership ends; the next ownership restates it. The
-      // launcher flag (#473) is the ownership's too: a resumed session that no longer declares one isn't one. Clearing
-      // it is audited as its setting is (#532), so the trail shows when a hosted launcher stopped being one.
+      // The launcher flag (#473) is the ownership's: a hosted root's ID row is never ended (the ID is the store's), so the
+      // end clears it, audited as its setting is (#532), so the trail shows when a hosted launcher stopped being one.
       const launcher = db.query<{ launcher: number | null }, [string]>("SELECT launcher FROM ids WHERE id = ?").get(session)?.launcher === 1;
-      db.run("UPDATE ids SET writes_as = NULL, launcher = 0 WHERE id = ?", [session]);
+      db.run("UPDATE ids SET launcher = 0 WHERE id = ?", [session]);
       if (launcher) hostedAudit(db, session, "handle.launcher_set", { on: false, ownership: row.ownership_id, reason }, now);
       // Every hold the ownership has, not one name's (#451): ending it releases them all, oldest first (HOLD_ORDER), so
       // its binding events land in the order Postgres writes them (pg/hosted.ts).

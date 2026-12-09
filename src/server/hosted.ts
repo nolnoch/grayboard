@@ -608,6 +608,14 @@ export function createHostedSessions(application: Application, options: { now?: 
   function creditDowntime(): Promise<void> {
     return atSite("startup", () => store.write(async tx => {
       const t = now(), alive = await store.aliveAt(tx), downtime = alive === undefined ? null : t - alive;
+      // The 4.0.0 cutover (#1690 §10), at every start: a root with no handle was written by an older release (a 3.x
+      // database, or one a rollback ran on), and no call can ever name it, so it ends `upgrade` (audited
+      // hosted.session_ended, its children with it): its names are released, its claims and queued mail stay with
+      // them. Then no ids row keeps a writes_as, which only those releases' tools-only roots set.
+      let upgraded = 0;
+      for (const row of await store.unhandled(tx)) if (await store.end(tx, row.session_id, "upgrade", t)) upgraded++;
+      const writesAs = await store.clearWritesAs(tx);
+      if (upgraded || writesAs) writeAudit(repo, tx, "hosted.upgrade_cutover", null, null, { ended: upgraded, writes_as_cleared: writesAs });
       let credited = 0;
       if (alive !== undefined && downtime !== null && downtime > LIVE_STALENESS_MS) {
         // Disabled users' roots, by the sweep's query: no users read per row (#807 P3 A7u2).
@@ -1123,6 +1131,9 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (!sameAuthContext(handle, authContext(p))) throw await unknown(session);
       if (handle.ended_at !== null) throw sessionEnded(handle, now());
       if (!session) throw await unknown();
+      // The first valid call that carries it presents it (#1690 §2): from then on a bind of its names never takes them
+      // as unconfirmed. Once per handle; an end that committed since makes it a no-op, and the call's gate refuses it.
+      if (handle.presented_at === null) await atSite("present", () => store.write(tx => store.presentHandle(tx, hash!, now())));
       return { id: handle.session_id, raw: handle.session_id, handle: hash };
     },
     readRow: (id: string) => store.get(repo.read, id),
@@ -1292,9 +1303,16 @@ export function createHostedSessions(application: Application, options: { now?: 
         const address = await application.bindAddress(tx, p.authed, normalized.name);
         const holder = address ? await application.aliasHolderId(tx, address) : null;
         const other = holder && holder !== row.session_id ? await store.get(tx, holder) : undefined;
-        if (other && !other.root_session_id && ((other.lease_deadline !== null && other.lease_deadline <= now()) || (other.lease_deadline === null && idleAt(other)))) {
-          // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw.
-          await (other.lease_deadline === null ? store.end(tx, other.session_id, "idle", now(), undefined, now() - idle) : store.end(tx, other.session_id, "expired", now(), other.lease_deadline));
+        if (other && !other.root_session_id) {
+          const lapsed = (other.lease_deadline !== null && other.lease_deadline <= now()) || (other.lease_deadline === null && idleAt(other));
+          // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw. A live root of
+          // this authContext whose handle was never presented is a bind whose answer was lost (#1690 §2): it ends
+          // unconfirmed, the end re-checking the handle; once presented, the bind meets its hold (alias_held).
+          const reason: HostedEnd | undefined = lapsed ? (other.lease_deadline === null ? "idle" : "expired") : sameAuthContext(other, authContext(p)) ? "unconfirmed" : undefined;
+          const ended = reason === "idle" ? await store.end(tx, other.session_id, "idle", now(), undefined, now() - idle)
+            : reason === "expired" ? await store.end(tx, other.session_id, "expired", now(), other.lease_deadline!)
+            : reason === "unconfirmed" ? await store.end(tx, other.session_id, "unconfirmed", now()) : false;
+          if (ended) await audit(tx, row.session_id, "hosted.name_taken", { name: address, from: other.session_id, to: row.session_id, reason });
         }
         // Read before bindNow logs this bind's own row (#1690 §7): a name an idle end of this authContext released
         // within one window, counted at the commit when the bind added it.

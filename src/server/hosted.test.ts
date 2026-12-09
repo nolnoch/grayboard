@@ -1844,6 +1844,32 @@ test("the restart credit is what keeps an unbound idle root alive across a long 
   expect(lastStart()).toMatchObject({ credited: 1 });
 });
 
+test("the 4.0.0 cutover: at start a root with no handle (an older release's) ends upgrade with its children, its name binds afresh, and no ids row keeps a writes_as (#1690 §10)", async () => {
+  const old = await mint(hosted, principal, "be");
+  const kid = await child(hosted, principal, old, "kid");
+  const kept = await mint(hosted, principal, "fe");
+  await hosted.close();
+  // As a 3.x server left it: no handle rows for the root and its child, and a tools-only root's writes_as on an ID row.
+  await seed(database.repo, () => {
+    database.db.run("DELETE FROM hosted_handles WHERE session_id IN (?, ?)", [old.id, kid.id]);
+    database.db.run("UPDATE ids SET writes_as = 'you@example.com/tools' WHERE id = ?", [kept.id]);
+  });
+  hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
+  expect(await rowOf(old)).toBeUndefined();
+  expect(await rowOf(kid)).toBeUndefined();
+  expect(await rowOf(kept)).toBeDefined();
+  expect(database.db.query("SELECT 1 FROM ids WHERE writes_as IS NOT NULL").all()).toEqual([]);
+  const audits = (action: string) => database.db.query<{ target: string | null; detail: string }, [string]>("SELECT target, detail FROM access_log WHERE action = ? ORDER BY id").all(action).map(a => ({ target: a.target, ...JSON.parse(a.detail) }));
+  expect(audits("hosted.session_ended").filter(a => a.target === old.id).map(a => a.reason)).toEqual(["upgrade"]);
+  expect(audits("hosted.upgrade_cutover")).toEqual([{ target: null, ended: 1, writes_as_cleared: 1 }]);
+  const again = await mint(hosted, principal, "be", { create: false });
+  expect(database.db.query("SELECT id FROM alias_holds WHERE address = 'you@example.com/be'").get()).toEqual({ id: again.id });
+  // A second start finds nothing to cut over, and writes no row for it.
+  await hosted.close();
+  hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized }); await hosted.ready;
+  expect(audits("hosted.upgrade_cutover")).toHaveLength(1);
+});
+
 test("a disabled user's root earns no restart credit", async () => {
   const root = await mint(hosted, principal, "be");
   await delivery.open(principal, root);

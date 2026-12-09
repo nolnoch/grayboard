@@ -1024,8 +1024,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   }
   // Takes aliases from sessions whose principals may no longer act in their
   // scopes (S9). A holder keeps its ID and its other holds: only the revoked
-  // hold is released. A tools-only session writes only as its writes_as, so
-  // it has nothing left to be: its ownership ends. A hosted root's hold is
+  // hold is released (no server session writes as a name it doesn't hold: the 4.0.0 cutover cleared writes_as, #1690
+  // §10). A hosted root's hold is
   // released in the database (#408) and its generation bumped (#451): the live
   // holder is rebuilt and its lease closed. HTTP has no frame to tell it, so the
   // loss is kept (#453): the root's next native whoami or tool result takes it
@@ -1049,15 +1049,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   async function revokeUse(tx: Tx, u: AliasUse & { reason: string }, by: string | null, ended: string[], resync: string[]): Promise<void> {
     const { reason } = u;
     const hosted = await repo.hosted.owned(tx, u.id);
-    if (!u.held) {
-      // A hosted tools-only root ends its ownership, not an ID (hosted IDs are the store's).
-      await tx.savepoint(async sp => {
-        writeAudit(repo, sp, "alias.revoked", by, u.address, { session: u.id, principal: u.principal, writes_as: true, reason });
-        if (hosted) await repo.hosted.end(sp, u.id, "revoked", now());
-      });
-      if (!hosted) ended.push(u.id);
-      return;
-    }
     // A hosted root's change goes through the hosted store's writes, whose commit tells the hosted
     // service and delivery to close the lease now, not at its next renewal. Its row is locked on the caller's Tx, outside
     // the savepoint whose rollback would free it on Postgres, and read again inside (#807 P3 C8 R2).

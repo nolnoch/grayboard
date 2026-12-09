@@ -48,6 +48,8 @@ export type AuditAction =
   | "hosted.child_parked"
   | "hosted.child_registered"
   | "hosted.child_replaced"
+  | "hosted.name_taken"
+  | "hosted.upgrade_cutover"
   | "hosted.child_released"
   | "hosted.child_unparked"
   | "hosted.delivery_declared"

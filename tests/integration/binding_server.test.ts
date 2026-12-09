@@ -19,6 +19,10 @@ import { seed } from "../support/seed.ts";
 import { drained, exec, rows as sqlRows } from "../support/repo_sql.ts";
 import { endId } from "../support/end_id.ts";
 import { accessAudits } from "../support/audit.ts";
+import { issueOAuth } from "../helpers/oauth.ts";
+import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession, HostedToolError } from "../support/hosted_session.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
+import { handleHash } from "../../src/server/hosted.ts";
 
 let srv: TestServer;
 let alice: string;
@@ -160,6 +164,40 @@ test("2, 13: a second session on a held explicit name starts unbound and names t
   expect(ev.map((e) => e.event)).toEqual(["bound", "refused"]);
   expect(ev[1]!.detail).toStartWith(`the hosted session ${firstId}`);
   expect(ev[1]!.session_id).not.toBe(firstId);
+}, 20_000);
+
+test("#1690 test 9: a lost bind answer: an unpresented, unlapsed root's name is taken at once by a bind from its authContext (unconfirmed); a presented one's is not, nor another client's", async () => {
+  // A bind whose answer the client never kept: the session is minted, its handle never presented.
+  const s = await srv.hosted(A, null, { delivery: false });
+  const lost = await s.callRaw("bind", { name: "fe", create: true });
+  const orphan = (lost.structuredContent as { id: string; session: string });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/fe`)).toBe(orphan.id);
+  // The retry, from the same user and client, mints a new session and takes the name at once.
+  await s.bind("fe");
+  expect(s.id).not.toBe(orphan.id);
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/fe`)).toBe(s.id!);
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.name_taken")).map(a => [a.target, a.detail])).toEqual([[s.id!, { name: `${A}/fe`, from: orphan.id, to: s.id, reason: "unconfirmed", client_id: HOSTED_CLIENT }]]);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === orphan.id).map(a => a.detail.reason)).toEqual(["unconfirmed"]);
+  // The orphan's handle, presented now, is ended: its holder rebinds.
+  const late = await s.callRaw("whoami", { session: orphan.session });
+  expect(new HostedToolError("whoami", late)).toMatchObject({ code: "session_ended" });
+  // Once s presents its handle (any valid call carrying it), a bind from the same authContext is alias_held.
+  expect((await srv.app.repo.hosted.handle(srv.app.repo.read, handleHash(s.handle!)))!.handle.presented_at).toBeNull();
+  await s.call("whoami");
+  expect((await srv.app.repo.hosted.handle(srv.app.repo.read, handleHash(s.handle!)))!.handle.presented_at).toEqual(expect.any(Number));
+  const again = await srv.hosted(A, null, { delivery: false });
+  await expect(again.bind("fe")).rejects.toMatchObject({ code: "alias_held" });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/fe`)).toBe(s.id!);
+  // Another client's unpresented root is not this authContext's: its name stays held.
+  const { token } = await issueOAuth(srv.app.repo, srv.app.oauth.resource, A, HOSTED_SCOPES, Date.now(), OPENCODE_CLIENT);
+  const pi = new HostedSession(`${srv.base}/mcp`, token, null, { delivery: false });
+  await pi.connect();
+  const piLost = (await pi.callRaw("bind", { name: "pi-only", create: true })).structuredContent as { id: string };
+  await expect(again.bind("pi-only")).rejects.toMatchObject({ code: "alias_held" });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/pi-only`)).toBe(piLost.id);
+  await pi.close();
+  expect((await accessAudits(srv, "hosted.name_taken"))).toHaveLength(1);
 }, 20_000);
 
 test("4, 13: a never-seen name needs create; the refusal lists the closest names", async () => {
