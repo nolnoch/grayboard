@@ -715,6 +715,9 @@ export function createHostedSessions(application: Application, options: { now?: 
         throw error;
       }
       if (found === MISS) return MISS;
+      // A call under a grant other than its root's attaches (attachGrant), which moves every row of the ownership: an
+      // exclusive body's write, so the keyed body misses before its touch.
+      if (found.root.grant_id !== p.grantId && p.writable) return MISS;
       const { row, root } = found, t = now();
       const seen = await touchRow(tx, root, t);
       const at = row.session_id === root.session_id ? seen : Math.min(seen, await touchRow(tx, row, t));
@@ -899,7 +902,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // (grantLive), so this read is re-entrant. Returns the root as moved.
   async function attachGrant(tx: Tx, p: OAuthPrincipal, root: HostedSession): Promise<HostedSession> {
     if (root.grant_id === p.grantId || !p.writable) return root;
-    testPause("hosted:attach:in-txn");
+    await testPauseAsync("hosted:attach:in-txn");
     const expires = await grantLive(tx, p), leased = root.lease_deadline !== null;
     for (const row of await store.ofOwnership(tx, root.ownership_id)) {
       await store.update(tx, row.session_id, { grant_id: p.grantId, grant_expires_at: expires, ...(leased && row.session_id === root.session_id ? { lease_deadline: null } : {}) });

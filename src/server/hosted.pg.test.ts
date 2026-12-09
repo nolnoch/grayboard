@@ -9,11 +9,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppSession } from "../../tests/support/app_session.ts";
-import { child, mint, type Minted } from "../../tests/support/hosted_mint.ts";
-import { describePg, pgDatabase } from "../../tests/support/pg.ts";
+import { child, mint, resolved, type Minted } from "../../tests/support/hosted_mint.ts";
+import { describePg, pgDatabase, type PgDatabase } from "../../tests/support/pg.ts";
+import { blockedOrSettled } from "../../tests/support/pg_race.ts";
 import { seed } from "../../tests/support/seed.ts";
 import { until } from "../../tests/support/until.ts";
-import { createApplication, KeyedSendMiss } from "./application.ts";
+import { ApplicationError, createApplication, KeyedSendMiss } from "./application.ts";
 import { writeAudit } from "./audit.ts";
 import { createDelivery } from "./delivery.ts";
 import { createHostedSessions } from "./hosted.ts";
@@ -3220,5 +3221,70 @@ describePg("keyed board_read (Postgres)", () => {
     expect(exclusive.gates).toEqual({ keyed: 0, skipped: 1 });
     expect(keyed.events.some((e: { handle: string }) => e.handle === `${ME}/rd`)).toBe(true);
     expect({ body: keyed.body, claims: keyed.claims, events: keyed.events }).toEqual({ body: exclusive.body, claims: exclusive.claims, events: exclusive.events });
+  });
+});
+
+// #1690 test 17: a call under a second writable grant attaches the root (attachGrant: every row of its ownership moves
+// to the call's grant) while another instance revokes the root's old grant (revokeUserGrant: the grant's UPDATE, then
+// endForGrant, which locks the grant's roots FOR UPDATE). Forced both ways, each instance on its own pool and queue:
+// the attach held at its pause inside its gate body, holding the root's lock, or the revoke held open after its body.
+// Attach first: the revoke's end waits on the root, re-reads it on G2 and skips it, so the session lives on, moved.
+// Revoke first: the call's lock of the root waits, finds it ended and is refused session_ended {revoked}, attaching
+// nothing. Either way no row is left on the revoked grant. Mutations: endForGrant's FOR UPDATE dropped (attach first:
+// the revoke reads the root on G1 under the held attach and ends it); attachGrant moving the root alone (a child
+// stays on G1 and the revoke ends it).
+describePg("an attach racing the old grant's revoke (Postgres, #1690 test 17)", () => {
+  const live = async (sql: PgDatabase["sql"]) => (await sql`SELECT session_id, grant_id FROM hosted_sessions ORDER BY session_id`)
+    .map((r: { session_id: string; grant_id: string }) => ({ id: r.session_id, grant: r.grant_id }));
+  const world = async (db: PgDatabase) => {
+    const x = await instance(db.url, "a"), y = await instance(db.url, "b");
+    const user = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, ME, null));
+    const grant = async (id: string): Promise<OAuthPrincipal> => {
+      await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${id}, ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
+      return { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: id, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+    };
+    const g1 = await grant("G1"), g2 = await grant("G2");
+    const root = await mint(x.hosted, g1, "fe");
+    const kid = await child(x.hosted, g1, root, "kid");
+    // The call: the root's handle under G2, the grant it attaches to.
+    const call = async () => x.hosted.run(g2, await resolved(x.hosted, g2, root.session), "whoami", async () => "called");
+    const revoke = (tx: Tx) => y.repo.oauth.revokeUserGrant(tx, user.id, "G1", Date.now());
+    return { x, y, root, kid, call, revoke };
+  };
+
+  test("attach first: the revoke waits on the root, then leaves it and its child live on the new grant", async () => {
+    await using db = await pgDatabase({ max: 2 });
+    const w = await world(db);
+    await using _x = w.x; await using _y = w.y;
+    let revoked: Promise<unknown> | undefined, done = false, waitEvent: string | null = null;
+    const called = await hostedPause("hosted:attach:in-txn", w.call, async () => {
+      revoked = w.y.repo.write(w.revoke).finally(() => { done = true; });
+      waitEvent = await blockedOrSettled({ db }, () => done, "the revoke blocked on the attaching root");
+    });
+    expect(called).toBe("called");
+    expect(await revoked).toMatchObject({ status: "ok" });
+    expect(await live(db.sql)).toEqual([{ id: w.root.id, grant: "G2" }, { id: w.kid.id, grant: "G2" }].sort((a, b) => a.id.localeCompare(b.id)));
+    expect((await db.sql`SELECT revoked_at FROM oauth_grants WHERE id = 'G1'`)[0].revoked_at).not.toBeNull();
+    expect((await accessAudits(w.x.repo, "hosted.grant_attached")).map(a => a.detail)).toMatchObject([{ from: "G1", to: "G2" }]);
+    expect<string | null>(waitEvent).toBe("transactionid");
+  });
+
+  test("revoke first: the call waits on the root, finds it ended and is refused session_ended, attaching nothing", async () => {
+    await using db = await pgDatabase({ max: 2 });
+    const w = await world(db);
+    await using _x = w.x; await using _y = w.y;
+    const held = gate(), release = gate();
+    const revoked = w.y.repo.write(async tx => { const r = await w.revoke(tx); held.open(); await release.wait; return r; });
+    let called: Promise<unknown>, done = false, waitEvent: string | null;
+    try {
+      await held.wait;
+      called = w.call().then(v => ({ ok: true, v }), (e: ApplicationError) => ({ ok: false, code: e.code, session: e.extra.session })).finally(() => { done = true; });
+      waitEvent = await blockedOrSettled({ db }, () => done, "the call blocked on the revoking root", "a");
+    } finally { release.open(); }
+    expect(await revoked).toMatchObject({ status: "ok" });
+    expect(await called).toMatchObject({ ok: false, code: "session_ended", session: { id: w.root.id, reason: "revoked" } });
+    expect(await live(db.sql)).toEqual([]);
+    expect(await accessAudits(w.x.repo, "hosted.grant_attached")).toEqual([]);
+    expect(waitEvent).not.toBeNull();
   });
 });
