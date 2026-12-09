@@ -1,6 +1,6 @@
 // The server's rate limits: the core limiter (src/core/rate_limit.ts) with a
 // sweep failure reported through the hosted diagnostics, and the defaults.
-import { RateLimiter as CoreRateLimiter, type RateLimit, type StreakHooks } from "../core/rate_limit.ts";
+import { RateLimiter as CoreRateLimiter, retrySecs, type RateLimit, type StreakHooks } from "../core/rate_limit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 
 export { retrySecs, type RateLimit, type StreakContext, type StreakHooks, type Take } from "../core/rate_limit.ts";
@@ -38,3 +38,11 @@ export function callerOf(key: string): { email: string; client: string | null } 
 }
 // A streak row's client detail: `client_id`, as every hosted audit names it, when the key has one.
 export const clientDetail = (client: string | null): { client_id?: string } => client === null ? {} : { client_id: client };
+
+// A hosted 429 (#1536): the JSON-RPC `rate_limited` body with `retry_after_ms`, which hosted-core's wire retries. A
+// plain-text 429 on a connect's `server/discover` reads to the MCP SDK as a legacy server. `id`: the request's, null
+// when the body hasn't been read.
+export function rateLimitedResponse(message: string, retryAfterMs: number, id: string | number | null = null): Response {
+  return Response.json({ jsonrpc: "2.0", id, error: { code: -32000, message, data: { code: "rate_limited", retry_after_ms: retryAfterMs } } },
+    { status: 429, headers: { "Retry-After": String(retrySecs(retryAfterMs)) } });
+}

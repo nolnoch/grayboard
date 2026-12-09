@@ -83,6 +83,11 @@ export const ACTOR_TOUCH_MS = 60 * 60_000;
 // createActor's admission (§2): at most `cap` active actors per (user, client), an actor being active while it has a
 // live handle or was last used at or after `activeSince` (now less the handle retention). Revoked ones don't count.
 export type ActorLimits = { cap: number; activeSince: number };
+// The server's actor bounds (#1691 §2-3): the active cap per (user, client), a person's client's and a service's, and
+// the creation bucket per (user, client) that only new labels spend. GRAYBOARD_ACTORS_PER_CLIENT,
+// GRAYBOARD_ACTORS_PER_SERVICE, GRAYBOARD_ACTOR_CREATES_PER_MINUTE.
+export type ActorCaps = { perClient: number; perService: number; createsPerMinute: number };
+export const DEFAULT_ACTOR_CAPS: ActorCaps = { perClient: 1024, perService: 4096, createsPerMinute: 600 };
 // One actor as `grayboard grants` lists it (§2): its row, and its live root session's ID, if it has one.
 export type ActorSummary = OAuthActor & { session: string | null };
 // The most actors one list returns, newest use first: past a person's clients' caps, services' runs aside.

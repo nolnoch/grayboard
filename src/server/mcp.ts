@@ -25,7 +25,7 @@ import { hostedFailure } from "./hosted-diagnostics.ts";
 import { diagnosticOrigin, failureDiagnostic, type FailureSource } from "./diagnostics.ts";
 import { atSite, RequestAbortedError } from "./store/queue.ts";
 import { permitsOrigin } from "./origin.ts";
-import { rowBudget } from "./rate_limit.ts";
+import { rateLimitedResponse, rowBudget } from "./rate_limit.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
@@ -65,16 +65,10 @@ class RequestDeadlineError extends Error { override name = "RequestDeadlineError
 type CallToolResult = z.infer<typeof CallToolResultSchema>;
 const id = z.number().int().positive();
 const ids = z.array(id);
-// A request or exchange capacity refusal (#1536): the JSON-RPC `rate_limited` body admission's 429 uses, with a
-// jittered `retry_after_ms`, so hosted-core's wire retries it and a refused connect burst spreads out. A plain-text 429
-// on a connect's `server/discover` reads to the MCP SDK as a legacy server and fails as a causeless
-// ERA_NEGOTIATION_FAILED. The listen cap stays plain text: hosted-core's `listenCapacity` matches that body (#1394).
-// The caller counts the refusal. `id` is null: the body hasn't been read.
-function capacityRefused(message: string): Response {
-  const retryAfterMs = 500 + Math.floor(Math.random() * 1000);
-  return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message, data: { code: "rate_limited", retry_after_ms: retryAfterMs } } },
-    { status: 429, headers: { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) } });
-}
+// A request or exchange capacity refusal (#1536): rateLimitedResponse with a jittered `retry_after_ms`, so a refused
+// connect burst spreads out. The listen cap stays plain text: hosted-core's `listenCapacity` matches that body (#1394).
+// The caller counts the refusal.
+const capacityRefused = (message: string): Response => rateLimitedResponse(message, 500 + Math.floor(Math.random() * 1000));
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
 const LEGACY_GET_PRIME = ": keepalive\n\n";
 type Context = { request: Request; principal: OAuthPrincipal; sessionContext: SessionContext; stamp?: { ownership: number; generation: number; holding: boolean }; verdict?: Verdict; role: HostedRole; session: ApplicationSession; info: IdentityInfo; finish(): void };
@@ -362,7 +356,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       await testPauseAsync("mcp:select:refused");
       return refuse(principal);
     }
-    setRequestClient(principal.clientId);
+    setRequestClient(principal.clientId, principal.actor?.id ?? null);
     const routing = await route(request, principal, role, requestFacts(principal, exchanges.getStore()?.meta));
     let selected: Awaited<ReturnType<typeof hosted.snapshot>>;
     try {
@@ -376,9 +370,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       const exchange = exchanges.getStore();
       if (exchange && error instanceof ApplicationError && error.code === "rate_limited" && typeof error.extra.retry_after_ms === "number" && Number.isFinite(error.extra.retry_after_ms) && error.extra.retry_after_ms > 0) {
         const retryAfterMs = error.extra.retry_after_ms;
-        exchange.refusal = Response.json({ jsonrpc: "2.0", id: exchange.id ?? null,
-          error: { code: -32000, message: "too many connections; retry after the indicated delay", data: { code: "rate_limited", retry_after_ms: retryAfterMs } },
-        }, { status: 429, headers: { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) } });
+        exchange.refusal = rateLimitedResponse("too many connections; retry after the indicated delay", retryAfterMs, exchange.id ?? null);
       }
       if (error instanceof ApplicationError && error.code === "rate_limited" && !exchange?.refusal) throw new ApplicationError("internal", "internal error");
       if (!closed && !request.signal.aborted && error instanceof ApplicationError && error.code === "unauthenticated") {

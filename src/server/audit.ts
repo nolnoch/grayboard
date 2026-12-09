@@ -72,6 +72,7 @@ export type AuditAction =
   | "hosted.write"
   | "hosted.write_refused"
   | "oauth.actor_created"
+  | "oauth.actor_refused"
   | "oauth.authorize"
   | "oauth.authorize_refused"
   | "oauth.builtin_client_grant_revoked"
