@@ -11,7 +11,8 @@ import { DENY_ROW_LIMIT, recordDecision } from "../../src/server/policy.ts";
 import { asSessionId } from "../../src/core/bindings.ts";
 import { HUMAN_RESERVED } from "../../src/shared/addressing.ts";
 import { seed } from "../support/seed.ts";
-import { exec, rows as sqlRows } from "../support/repo_sql.ts";
+import { drained, exec, rows as sqlRows } from "../support/repo_sql.ts";
+import { hostedRefusalCount } from "../../src/server/metrics.ts";
 import { hostedPause } from "../support/hosted-pause.ts";
 
 const A = "alice@example.com";
@@ -305,6 +306,29 @@ describe("pre-seam refusals", () => {
     expect(JSON.stringify(result)).not.toContain(A);
     await until(async () => (await rows()).some((r) => r.verb === "hosted.session"));
     expect((await rows()).filter((r) => r.verb === "hosted.session")).toEqual([{ actor: B, target: a.id!, verb: "hosted.session", allow: false, rule: "hosted.other_user" }]);
+    // A loop on it, and on a handle nobody holds, under the same grant: each refused and counted, no further row
+    // inside ten seconds (#1690 §7's handleRefusals budget, one per grant).
+    const counted = hostedRefusalCount("session_unknown");
+    for (const session of [a.handle, a.handle, "x".repeat(43)]) {
+      expect(new HostedToolError("whoami", await b.callRaw("whoami", { session })).code).toBe("session_unknown");
+    }
+    expect(hostedRefusalCount("session_unknown")).toBe(counted + 3);
+    await drained(srv);
+    expect((await rows()).filter((r) => r.verb === "hosted.session")).toHaveLength(1);
+    expect(await accessAudits(srv, "hosted.handle_refused")).toEqual([]);
+  });
+
+  test("a call presenting a handle nobody holds is refused session_unknown, counted each time, one hosted.handle_refused row per grant per window", async () => {
+    const b = await srv.hosted(B, "be");
+    const counted = hostedRefusalCount("session_unknown");
+    for (const session of ["not-a-handle", "y".repeat(43), "z".repeat(43)]) {
+      expect(new HostedToolError("board_post", await b.callRaw("board_post", { session, board: "e2e", body: "x" })).code).toBe("session_unknown");
+    }
+    expect(hostedRefusalCount("session_unknown")).toBe(counted + 3);
+    await drained(srv);
+    const refused = await accessAudits(srv, "hosted.handle_refused");
+    expect(refused.map(a => [a.actor, a.target, a.detail.tool, a.detail.client_id])).toEqual([[B, null, "board_post", HOSTED_CLIENT]]);
+    expect(typeof refused[0]!.detail.grant).toBe("string");
   });
 
   test("a download another identity can't read reads as missing, as before, and leaves its download_refused row and one decision row; a readable one leaves none", async () => {

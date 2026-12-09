@@ -242,7 +242,7 @@ test("explicit release ends ownership and closes all children", async () => {
   expect(hostedRowCount(store.db)).toBe(0);
   // The ended session's context is refused before its lease is looked up (#1690 §2), and the child's handle ended with it.
   await expect(delivery.renew(bob, root, lease.capability)).rejects.toHaveProperty("code", "session_ended");
-  await expect(hosted.resolve(bob, kid.session)).rejects.toHaveProperty("code", "session_ended");
+  await expect(hosted.resolve(bob, kid.session, "whoami")).rejects.toHaveProperty("code", "session_ended");
   root = await mint(hosted, bob, "fe", { create: false });
   expect(await hosted.whoami(bob, root)).not.toHaveProperty("ownership", lease.ownership);
 });

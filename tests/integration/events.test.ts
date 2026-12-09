@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { TestServer } from "../support/server.ts";
 import { seed } from "../support/seed.ts";
-import { exec, rows } from "../support/repo_sql.ts";
+import { drained, exec, rows } from "../support/repo_sql.ts";
 import { accessAudits } from "../support/audit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
@@ -225,6 +225,11 @@ test("3: a hidden board and a missing one are the same Forbidden, polled or stre
     expect(await refusal(bob, "events/poll", { name: "record", arguments: { uri }, cursor: null })).toEqual(forbidden);
     expect(await refusal(bob, "events/stream", { name: "record", arguments: { uri } })).toEqual(forbidden);
   }
+  // Four Forbidden answers under one grant inside ten seconds: one hosted.events_refused row, the first (#1690 §7).
+  await drained(srv);
+  const refusedRows = await accessAudits(srv, "hosted.events_refused");
+  expect(refusedRows.map(a => a.detail)).toMatchObject([{ source: hidden, mode: "poll", reason: "Forbidden", client_id: OPENCODE_CLIENT }]);
+  expect(refusedRows[0]!.actor).toBe("bob@example.com");
   expect(structuredClone(await refusal(bob, "events/poll", { name: "nope", arguments: { uri: missing }, cursor: null }))).toMatchObject({ code: EVENT_ERRORS.NotFound });
   expect(structuredClone(await refusal(bob, "events/poll", { name: "record", arguments: { uri: "grayboard://boards/E2E" }, cursor: null }))).toMatchObject({ code: EVENT_ERRORS.InvalidParams });
   const s = stream({ token: alice }, hidden);

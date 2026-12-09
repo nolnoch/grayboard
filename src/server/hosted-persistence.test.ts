@@ -206,7 +206,7 @@ test("successful new and repeat registration refresh activity but refusals do no
   // "second" ended.
   expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(2);
   expect(await database.repo.hosted.children(database.repo.read, root.id)).toHaveLength(2);
-  await expect(hosted.resolve(p, sub.session)).rejects.toMatchObject({ code: "session_ended" });
+  await expect(hosted.resolve(p, sub.session, "whoami")).rejects.toMatchObject({ code: "session_ended" });
   // A refused registration, under another grant of the same authContext: it doesn't renew, but its gate attached the
   // ownership to that grant before the registration refused (#1690 §2: the valid handle is the proof).
   await expect(hosted.register(second.principal, current, "blocked")).rejects.toMatchObject({ code: "root_is_child" });
@@ -262,7 +262,7 @@ test("two restarts retain ownership and deadline; downtime is credited; expiry r
   const before = await hosted.whoami(principal, root);
   const lease = await delivery.open(principal, root);
   await close(); now += 5_000; await open();
-  expect(await hosted.whoami(principal, await hosted.resolve(principal, root.session))).toMatchObject(before);
+  expect(await hosted.whoami(principal, await hosted.resolve(principal, root.session, "whoami"))).toMatchObject(before);
   expect(database.db.query("SELECT address, id FROM alias_holds").all()).toEqual([{ address: "you@example.com/fe", id: root.id }]);
   const reopened = await delivery.open(principal, root);
   expect(reopened.ownership).toBe(lease.ownership);
@@ -296,8 +296,8 @@ test("a G2 ordinary write attaches; G1 revoke leaves it live, G2 revoke releases
   expect(await application.aliasHolderId(application.repo.read, "you@example.com/fe")).toBeNull();
   // The revoked sessions' handles stay ended: the name is a new session's.
   const third = await issue();
-  await expect(hosted.resolve(third.principal, root.session)).rejects.toMatchObject({ code: "session_ended" });
-  await expect(hosted.resolve(third.principal, sub.session)).rejects.toMatchObject({ code: "session_ended" });
+  await expect(hosted.resolve(third.principal, root.session, "whoami")).rejects.toMatchObject({ code: "session_ended" });
+  await expect(hosted.resolve(third.principal, sub.session, "whoami")).rejects.toMatchObject({ code: "session_ended" });
   const rebound = await mint(hosted, third.principal, "fe", { create: false });
   expect(await hosted.whoami(third.principal, rebound)).toHaveProperty("primary", "you@example.com/fe");
 });

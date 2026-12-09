@@ -18,7 +18,7 @@ let now = input.now;
 const isAuthorized = (p: OAuthPrincipal, r = repo.read) => repo.oauth.isGrantActive(r, p.grantId, now);
 const hosted = createHostedSessions(application, { now: () => now, isAuthorized }); await hosted.ready;
 // `session`: the handle the operation names (#1690 §2); none, a minting bind.
-const context = input.session === undefined ? UNBOUND : await hosted.resolve(input.principal, input.session);
+const context = input.session === undefined ? UNBOUND : await hosted.resolve(input.principal, input.session, "whoami");
 const delivery = createDelivery(hosted, { isAuthorized });
 const lease = input.operation === "receipt" ? await delivery.open(input.principal, context) : undefined;
 const pending = lease ? await delivery.pending(input.principal, context, lease.capability) : [];

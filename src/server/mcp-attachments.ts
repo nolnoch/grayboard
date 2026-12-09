@@ -45,7 +45,7 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
       }
       // The session's handle (#1690 §2), validated as a tool call's `session` is; none acts as no session, which
       // transfer refuses unbound.
-      const context = await opts.sessions.resolve(principal, req.headers.get("X-Grayboard-Session") ?? undefined);
+      const context = await opts.sessions.resolve(principal, req.headers.get("X-Grayboard-Session") ?? undefined, req.method === "POST" ? "attachment_upload" : "attachment_download");
       if (id !== undefined && (!/^[1-9]\d{0,14}$/.test(id) || !Number.isSafeInteger(Number(id)))) return error("bad_request", "invalid attachment id", 400);
       if (req.method === "POST") {
         const filename = url.searchParams.get("filename");

@@ -805,7 +805,7 @@ test("children cannot bind or own delivery, and child end leaves root", async ()
   expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/fe");
   // An ended child's handle never revives (#1690 §4).
   await expect(hosted.whoami(principal, sub)).rejects.toHaveProperty("code", "session_ended");
-  await expect(hosted.resolve(principal, sub.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: sub.id, reason: "closed" } } });
+  await expect(hosted.resolve(principal, sub.session, "whoami")).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: sub.id, reason: "closed" } } });
 });
 
 // #523: the root's inbox is its own; a child neither lists nor acks it, while the
@@ -888,11 +888,11 @@ test("registration rejects invalid ownership graphs without moving an existing c
   // A handle names its session only to its own authContext: another user's, or another client's, is unknown.
   const foreign = await seed(database.repo, tx => database.repo.users.upsertByEmail(tx, "peer@example.com", null));
   const outsider = { ...principal, authed: { user_id: foreign.id, user_email: foreign.email, kind: "user" as const, session_id: 0 } };
-  await expect(hosted.resolve(outsider, root.session)).rejects.toHaveProperty("code", "session_unknown");
+  await expect(hosted.resolve(outsider, root.session, "whoami")).rejects.toHaveProperty("code", "session_unknown");
   await mint(hosted, outsider, "fe");
   expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/fe");
   const wrongClient = { ...principal, clientId: "https://other.example/client.json" };
-  await expect(hosted.resolve(wrongClient, root.session)).rejects.toHaveProperty("code", "session_unknown");
+  await expect(hosted.resolve(wrongClient, root.session, "whoami")).rejects.toHaveProperty("code", "session_unknown");
 });
 
 test("#1690 §2: any call under another writable grant attaches the ownership, audited once per grant pair per window", async () => {
@@ -1657,7 +1657,7 @@ test("a repeat register of a child source ends the earlier child, replaced and a
   expect(second.session).not.toBe(first.session);
   expect(await rowOf({ id: first.child })).toBeUndefined();
   expect(await rowOf({ id: second.child })).toMatchObject({ root_session_id: root.id, source_session_id: "child", last_seen_at: now, parked_at: null });
-  await expect(hosted.resolve(principal, first.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.child, reason: "replaced" } } });
+  await expect(hosted.resolve(principal, first.session, "whoami")).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.child, reason: "replaced" } } });
   expect(childAudits("hosted.child_replaced")).toEqual([expect.objectContaining({ target: root.id, child: first.child, source_session_id: "child" })]);
   now += 900_001; await keepLive(root); await hosted.sweep();
   expect((await rowOf({ id: second.child }))?.parked_at).not.toBeNull();
@@ -1691,7 +1691,7 @@ test("a parked child goes with its root's ownership; its handle and an ended chi
   expect(await rowOf(parked)).toBeUndefined();
   for (const c of [parked, ended]) {
     await expect(hosted.whoami(principal, c)).rejects.toHaveProperty("code", "session_ended");
-    await expect(hosted.resolve(principal, c.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: c.id, reason: "closed" } } });
+    await expect(hosted.resolve(principal, c.session, "whoami")).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: c.id, reason: "closed" } } });
   }
 });
 
@@ -1724,7 +1724,7 @@ test("past the parked ceiling the sweep evicts a root's oldest parked children, 
   expect((await database.repo.hosted.children(database.repo.read, root.id)).map(r => r.session_id).sort()).toEqual([second.id, third.id].sort());
   expect(childAudits("hosted.child_parked").map(a => a.child)).toEqual([first.id, second.id, third.id]);
   expect(childAudits("hosted.child_released")).toEqual([expect.objectContaining({ target: root.id, child: first.id, reason: "evicted" })]);
-  await expect(hosted.resolve(principal, first.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.id, reason: "evicted" } } });
+  await expect(hosted.resolve(principal, first.session, "whoami")).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.id, reason: "evicted" } } });
 });
 
 test("children parked in one sweep past the ceiling are evicted by last activity, then ID (#584)", async () => {

@@ -25,7 +25,7 @@ export async function child(hosted: Hosted, p: OAuthPrincipal, root: SessionCont
 
 // `session`'s context for `p`, as a call naming it resolves.
 export async function resolved(hosted: Pick<Hosted, "resolve">, p: OAuthPrincipal, session: string): Promise<Minted> {
-  const context = await hosted.resolve(p, session);
+  const context = await hosted.resolve(p, session, "whoami");
   if (!("id" in context)) throw new Error(`session ${session} did not resolve: ${context.missing}`);
   return { ...context, session };
 }

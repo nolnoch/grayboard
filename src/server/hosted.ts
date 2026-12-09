@@ -20,8 +20,8 @@ import { sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, t
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
-import { countGate, countRefusal, type GateMethod, TOOL_METHODS } from "./metrics.ts";
-import { RateLimiter } from "./rate_limit.ts";
+import { countGate, countHostedRefusal, countRefusal, type GateMethod, TOOL_METHODS } from "./metrics.ts";
+import { rowBudget } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
 
@@ -185,8 +185,8 @@ export function createHostedSessions(application: Application, options: { now?: 
   if (!Number.isSafeInteger(rawIdle) || rawIdle < 1) throw new Error("hosted idle seconds must be a positive integer");
   const idle = rawIdle * 1000;
   const touchEvery = Math.min(TOUCH_EVERY_MS, Math.floor(idle / 10));
-  // attachGrant's audit budget: one hosted.grant_attached per (root, from, to) per ten seconds.
-  const attachAudits = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
+  // attachGrant's audit budget, per (root, from, to); resolve's refusal rows', per grant (#1690 §7).
+  const attachAudits = rowBudget(now), handleRefusals = rowBudget(now);
   // Returns the row's last_seen_at after the touch.
   const touchRow = async (tx: Tx, r: HostedSession, t: number): Promise<number> => {
     if (t - r.last_seen_at < touchEvery) return r.last_seen_at;
@@ -886,8 +886,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     for (const row of await store.ofOwnership(tx, root.ownership_id)) {
       await store.update(tx, row.session_id, { grant_id: p.grantId, grant_expires_at: expires, ...(leased && row.session_id === root.session_id ? { lease_deadline: null } : {}) });
     }
-    attachAudits.sweep();
-    if (attachAudits.size < 4096 && attachAudits.take(`${root.session_id} ${root.grant_id} ${p.grantId}`).ok) {
+    if (attachAudits(`${root.session_id} ${root.grant_id} ${p.grantId}`)) {
       await audit(tx, root.session_id, "hosted.grant_attached", { from: root.grant_id, to: p.grantId, ownership: root.ownership_id });
     }
     if (leased) await audit(tx, root.session_id, "hosted.lease_closed", { reason: "reattached" });
@@ -1078,26 +1077,33 @@ export function createHostedSessions(application: Application, options: { now?: 
     // The session a call's `session` argument names (#1690 §2), validated against the caller's authContext: one
     // indexed read. Absent: `missing`, which a tool that needs a session refuses unbound. A grant that isn't writable
     // never presents one (read_only). An unknown or malformed handle, or another authContext's, is session_unknown;
-    // another's live session also writes an authz.decision row (ownRow). An ended one is session_ended, naming the
-    // session and why, so the agent binds again.
-    async resolve(p: OAuthPrincipal, raw: unknown): Promise<SessionContext> {
+    // another's live session writes an authz.decision row (ownRow) in place of hosted.handle_refused. Each is counted
+    // (grayboard_hosted_refusals_total{kind="session_unknown"}) and its row written at most once per grant per ten
+    // seconds (handleRefusals, #1690 §7), so a guessing loop can't flood access_log. An ended one is session_ended,
+    // naming the session and why, so the agent binds again. `tool`: the call's, for the row.
+    async resolve(p: OAuthPrincipal, raw: unknown, tool: string): Promise<SessionContext> {
       if (raw === undefined) return { missing: UNBOUND_HINT };
       if (!p.writable) throw new ApplicationError("read_only", "this grant is read-only: its calls are reads, which take no session");
       const hash = typeof raw === "string" && SESSION_HANDLE.test(raw) ? handleHash(raw) : undefined;
       const found = hash === undefined ? undefined : await store.handle(repo.read, hash);
-      const unknown = () => new ApplicationError("session_unknown", `unknown session handle; ${UNBOUND_HINT}`);
-      if (!found) throw unknown();
-      const { handle, session } = found;
-      if (!sameAuthContext(handle, authContext(p))) {
-        if (session) {
-          const rows = refusalRows();
-          try { ownRow(p, session, rows.defer); } catch (e) { if (!(e instanceof ApplicationError)) throw e; } // the caller sees session_unknown
-          await rows.flushQueued();
+      const unknown = async (foreign?: HostedSession) => {
+        countHostedRefusal("session_unknown");
+        if (handleRefusals(p.grantId)) {
+          let decided = false;
+          if (foreign) {
+            const rows = refusalRows();
+            try { ownRow(p, foreign, rows.defer); } catch (e) { if (!(e instanceof ApplicationError)) throw e; decided = true; } // the caller sees session_unknown
+            await rows.flushQueued();
+          }
+          if (!decided) writeAudit(repo, repo.read, "hosted.handle_refused", p.authed.user_email, null, { client_id: p.clientId, grant: p.grantId, tool });
         }
-        throw unknown();
-      }
+        return new ApplicationError("session_unknown", `unknown session handle; ${UNBOUND_HINT}`);
+      };
+      if (!found) throw await unknown();
+      const { handle, session } = found;
+      if (!sameAuthContext(handle, authContext(p))) throw await unknown(session);
       if (handle.ended_at !== null) throw sessionEnded(handle, now());
-      if (!session) throw unknown();
+      if (!session) throw await unknown();
       return { id: handle.session_id, raw: handle.session_id, handle: hash };
     },
     readRow: (id: string) => store.get(repo.read, id),

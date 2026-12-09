@@ -25,7 +25,7 @@ import { hostedFailure } from "./hosted-diagnostics.ts";
 import { diagnosticOrigin, failureDiagnostic, type FailureSource } from "./diagnostics.ts";
 import { atSite, RequestAbortedError } from "./store/queue.ts";
 import { permitsOrigin } from "./origin.ts";
-import { RateLimiter } from "./rate_limit.ts";
+import { rowBudget } from "./rate_limit.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
@@ -198,8 +198,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const exchanges = new AsyncLocalStorage<Exchange>();
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
   const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
-  const refusalLogs = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
-  const writeRefusals = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
+  const refusalLogs = rowBudget(now), writeRefusals = rowBudget(now), eventRefusals = rowBudget(now);
   // A request its client abandoned (#1535: it aborted while the request waited, in the write queue or in `select`) is
   // the client's timeout, i.e. server latency, not a server failure: its own line and category, at warn. A request the
   // server cut (#1541) is neither: the endpoint closing, or the app stopping, which cuts every connection before it
@@ -221,8 +220,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     console.error(`[grayboard] hosted MCP failed: ${JSON.stringify({ principal: exchange?.principal, identity: exchange?.identity, session: exchange?.session, tool: exchange?.tool, protocol: exchange?.protocol, ...failureDiagnostic(source, error) })}`);
   };
   const logRefusal = (reason: string, exchange: Exchange, detail: Record<string, unknown> = {}) => {
-    refusalLogs.sweep();
-    if (refusalLogs.size >= 4096 || !refusalLogs.take(exchange.address).ok) return;
+    if (!refusalLogs(exchange.address)) return;
     console.error(`[grayboard] hosted MCP refused: ${JSON.stringify({ reason, address: exchange.address, origin: diagnosticOrigin(exchange.request.headers.get("Origin")), public_origin: trustedOrigin, principal: exchange.principal, identity: exchange.identity, protocol: exchange.protocol, ...detail })}`);
   };
   // A tool's `unauthenticated` refusal past admission (a revoke that landed mid-call, #1312): noted, so the response
@@ -343,7 +341,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const exchange = exchanges.getStore();
     if (exchange?.method === "tools/call") {
       try {
-        const resolved = await hosted.resolve(principal, exchange.handle);
+        const resolved = await hosted.resolve(principal, exchange.handle, String(exchange.call));
         if ("id" in resolved) return { ...resolved, ...facts };
         return { ...resolved, ...facts, ...(sessionRequired(String(exchange.call)) ? { refusal: new ApplicationError("unbound", `unbound; ${UNBOUND_HINT}`) } : {}) };
       } catch (error) {
@@ -729,13 +727,23 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   }
   // A refusal in the extension's terms: an unreadable source, or a binding that no longer stands, is Forbidden, one
   // answer whether it is hidden or doesn't exist. `unauthenticated` is noted for the response point's bearer check.
-  function eventsFailure(error: unknown): never {
+  // Every refusal counts; a Forbidden one with its request's context and source is also audited
+  // `hosted.events_refused {source, mode}` at most once per grant per ten seconds (eventRefusals, #1690 §7), so a
+  // client polling or reopening another's inbox/<address> is on the record without writing a row per request.
+  function eventsFailure(error: unknown, refused?: { context: Context; source: string; mode: "poll" | "stream" }): never {
+    const forbidden = () => {
+      if (!refused || !eventRefusals(refused.context.principal.grantId)) return;
+      try { auditContext(refused.context, "hosted.events_refused", { source: refused.source, mode: refused.mode, reason: "Forbidden" }); }
+      catch (e) { hostedFailure("mcp.events_refused", e); }
+    };
     if (error instanceof EventsRefusal) {
       countEventRefusal(EVENT_REFUSAL_NAMES.get(error.code)!);
+      if (error.code === EVENT_ERRORS.Forbidden) forbidden();
       throw new ProtocolError(error.code as ProtocolErrorCode, error.message, error.data);
     }
     if (error instanceof ApplicationError && (error.code === "unbound" || error.code === "not_found")) {
       countEventRefusal("Forbidden");
+      forbidden();
       throw new ProtocolError(EVENT_ERRORS.Forbidden as ProtocolErrorCode, "Forbidden");
     }
     noteRefused(error);
@@ -743,16 +751,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   }
   async function pollEvents(params: EventsParams, ctx: ServerContext) {
     countEventRequest("poll");
+    let refused: Parameters<typeof eventsFailure>[1];
     try {
       const context = current(ctx);
       const { source, paging } = eventsRequest(params);
+      refused = { context, source: source.uri, mode: "poll" };
       await authorize(context, ctx.mcpReq.signal, false);
       const r = application.repo.read;
       const reader = await application.eventReader(r, context.session);
       const page = await readPage(application.eventDeps, r, reader, source, params.cursor, paging);
       countEventsSent("poll", page.events.length);
       return { resultType: "complete" as const, events: page.events.map(e => e.event), cursor: page.cursor, truncated: page.truncated, hasMore: page.hasMore, nextPollMs: opts.eventsPollMs ?? DEFAULT_NEXT_POLL_MS };
-    } catch (error) { return eventsFailure(error); }
+    } catch (error) { return eventsFailure(error, refused); }
   }
   // Streams being ended: each waits for its last frame to reach the client, bounded, then stops (§6).
   const draining = new Set<Promise<unknown>>();
@@ -762,9 +772,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   async function streamEvents(params: EventsParams, ctx: ServerContext) {
     countEventRequest("stream");
     let live: Live | undefined, opened = false, finished: Promise<StreamResult> | undefined;
+    let refused: Parameters<typeof eventsFailure>[1];
     try {
       const context = current(ctx);
       const { source, paging } = eventsRequest(params);
+      refused = { context, source: source.uri, mode: "stream" };
       const heartbeatMs = grantHeartbeat(params.heartbeatMs, heartbeatBounds);
       const checked = await authorize(context, ctx.mcpReq.signal, true, [source.uri]);
       const meta = { [SUBSCRIPTION_ID_META_KEY]: ctx.mcpReq.id };
@@ -878,7 +890,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         return await finished!;
       }
       live?.stop();
-      return eventsFailure(error);
+      return eventsFailure(error, refused);
     }
   }
   function makeServer(context: Context, legacy?: Legacy) {
@@ -1057,14 +1069,13 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // grant per ten seconds (writeRefusals), so a client looping on a cached write tool can't write unbounded rows.
   function writeRefused(context: Context, tool: string): CallToolResult {
     countHostedRefusal("read_only");
-    writeRefusals.sweep();
-    if (writeRefusals.size < 4096 && writeRefusals.take(context.principal.grantId).ok) {
+    if (writeRefusals(context.principal.grantId)) {
       try { auditContext(context, "hosted.write_refused", { tool, reason: "read_only" }); }
       catch (e) { hostedFailure("mcp.write_refused", e); }
     }
     return { ...text(`error: ${tool} needs a write-capable grant, and this client's grant is read-only; it can call ${[...READ_ONLY_TOOLS[context.role]].join(", ")}`), structuredContent: { code: "read_only" }, isError: true };
   }
-  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.write_refused", detail: Record<string, unknown>) {
+  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.events_refused" | "hosted.write_refused", detail: Record<string, unknown>) {
     if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
     else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId });
   }

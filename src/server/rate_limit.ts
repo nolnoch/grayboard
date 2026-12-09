@@ -19,3 +19,11 @@ export class RateLimiter extends CoreRateLimiter {
     super(limit, { sweepFailed: (e) => hostedFailure("rate_limit.end", e), ...hooks }, now, maxKeys);
   }
 }
+
+// One row per key per ten seconds, for a row a client's loop could otherwise write per request (#1688's
+// writeRefusals): the returned check says whether `key`'s row may be written now. Past 4096 live keys it allows none,
+// so the budget's own memory is bounded too.
+export function rowBudget(now?: () => number): (key: string) => boolean {
+  const l = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
+  return (key) => { l.sweep(); return l.size < 4096 && l.take(key).ok; };
+}
