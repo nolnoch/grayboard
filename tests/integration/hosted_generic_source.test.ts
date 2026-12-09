@@ -15,7 +15,6 @@ import ts from "typescript";
 import { startServer } from "../../src/server/app.ts";
 import { MCP_PROTOCOL_VERSIONS } from "../../src/server/mcp.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, type OAuthClient } from "../../src/server/oauth-config.ts";
-import { GRAYBOARD_DELIVERY_META } from "../../src/shared/session_meta.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "../../src/server/rate_limit.ts";
 import { DEFAULT_TRUSTED_PROXIES } from "../../src/server/client_addr.ts";
 import { reprDigest } from "../../src/shared/attachments.ts";
@@ -355,7 +354,7 @@ test("a malformed delivery declaration is refused bad_request and stores nothing
     expect(refused(await declare(token, session, bad))).toBe("bad_request");
     // The same value under the old `_meta` key: neither initialize nor a tool call reads it (#1690 §3).
     for (const version of [MCP_PROTOCOL_VERSIONS[0]!, MCP_PROTOCOL_VERSIONS[1]!]) {
-      const c = await connect(token, [[GRAYBOARD_DELIVERY_META, bad]], { version });
+      const c = await connect(token, [["io.github.nolnoch.grayboard/delivery", bad]], { version });
       expect(json(await call(c, "whoami", { session }))).toMatchObject({ primary: "alice@example.com/omp-run" });
     }
   }

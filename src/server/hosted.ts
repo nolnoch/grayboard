@@ -8,7 +8,6 @@ import { launcherInstruction } from "../core/delegation.ts";
 import { channelInstructions, COORDINATION_INSTRUCTIONS, DEFAULT_CHANNEL_SOURCE, ownHumanInstruction } from "../core/tools.ts";
 import { normalizeAliasName } from "../core/addresses.ts";
 import { CoreError } from "../core/errors.ts";
-import { cleanFact } from "../core/text.ts";
 import { HUMAN_NAME, normalizeIdentityName } from "../shared/addressing.ts";
 import { ApplicationError, KeyedSendMiss, PURE_READS, UNBOUND_READS, type Application, type ApplicationSession, type BuildFacts, type DeliverySink, type IdentityInfo, type RefusalRow } from "./application.ts";
 import type { AuthedUser } from "./auth.ts";
@@ -552,7 +551,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     await audit(tx, row.root_session_id!, "hosted.child_parked", { child: row.session_id, ownership: row.ownership_id, idle_ms: now() - row.last_seen_at });
     parkedUnder.add(row.root_session_id!);
   }
-  // Past the parked ceiling, the oldest parked children are released (#584): one returning starts as a root.
+  // Past the parked ceiling, the oldest parked children are ended (#584): one returning is refused session_ended.
   async function evictParked(tx: Tx, parkedUnder: Set<string>) {
     for (const root of parkedUnder) {
       const parked = (await store.children(tx, root)).filter(r => r.parked_at !== null && !busy(r.session_id))
@@ -851,6 +850,9 @@ export function createHostedSessions(application: Application, options: { now?: 
         if (!fresh || !root || fresh.ownership_id !== prior.row.ownership_id || fresh.root_session_id !== prior.row.root_session_id || fresh.parked_at !== null
           || root.session_id !== id || root.ownership_id !== prior.root.ownership_id || root.bind_gen !== prior.root.bind_gen || root.root_session_id
           || (root.lease_deadline !== null && root.lease_deadline <= t) || idleAt(fresh) || idleAt(root)) return undefined;
+        // An attach moves every row of the ownership (attachGrant): an exclusive body's write, as in keyedBody, so a
+        // keyed body misses before its touch and the full gate attaches.
+        if (keyedFast && root.grant_id !== p.grantId && p.writable) return undefined;
         const seen = await touchRow(tx, root, t);
         const at = fresh === root ? seen : Math.min(seen, await touchRow(tx, fresh, t));
         return { row: attached(fresh, await attachGrant(tx, p, root)), seen: at };
@@ -1283,7 +1285,9 @@ export function createHostedSessions(application: Application, options: { now?: 
         // An await after `held` (#807 P3 A7g2; `root` was read before takeLost's): candidates are hints, so a bind
         // landing meanwhile only makes them a moment newer than `held`.
         const offered = !(root && held.length > 0) && !row?.root_session_id ? await application.hostedCandidates(repo.read, p.authed, suggested ?? null) : undefined;
-        const instructions = told && row && root ? await sessionInstructions(p, row, root, held) : undefined;
+        // The subscriber's principal read gets the connect text with its suggestion among the candidates, for the
+        // adapter to hand an unminted session's model (parity row 17): no connect carries the suggestion any more.
+        const instructions = told && row && root ? await sessionInstructions(p, row, root, held) : !told && !row ? hostedConnectInstruction(offered ?? []) : undefined;
         // `principal_kind` (#270 D3): OpenCode V2's static mode enrolls a root without a human only for a service.
         return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, held, primary: held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
           ...(instructions !== undefined ? { instructions } : {}),

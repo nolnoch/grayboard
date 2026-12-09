@@ -12,7 +12,8 @@ import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "../../src/server/r
 import { DEFAULT_TRUSTED_PROXIES } from "../../src/server/client_addr.ts";
 import type { Candidate } from "../../src/core/bindings.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
-import { GRAYBOARD_MODEL_META } from "../../src/shared/session_meta.ts";
+import { PASS_SESSION } from "../../src/shared/session_meta.ts";
+import { hostedConnectInstruction } from "../../src/server/hosted.ts";
 import { scratchDbPath } from "../support/scratch_db.ts";
 
 const A = "alice@example.com";
@@ -82,14 +83,19 @@ test("a model that isn't a string is refused and stores nothing (#364)", async (
 });
 
 test("a request's _meta model key means nothing: no fact is stored (#1690 §3)", async () => {
-  const native = await connect(await token(), "native", { [GRAYBOARD_MODEL_META]: "claude-opus-5-5" });
+  const native = await connect(await token(), "native", { "io.github.nolnoch.grayboard/model": "claude-opus-5-5" });
   const session = await bind(native, "be");
   await native.callTool({ name: "whoami", arguments: { session } });
   expect(stored()).toEqual([{ model: null, effort: null }]);
 });
 
-test("the subscriber whoami's suggested name is offered first among the principal's candidates (#443)", async () => {
+test("the subscriber whoami's suggested name is offered first among the principal's candidates (#443), and its connect text lists it (#1690, parity row 17)", async () => {
   const subscriber = await connect(await token(), "subscriber");
-  const answer = json<{ candidates?: Candidate[] }>(await subscriber.callTool({ name: "whoami", arguments: { suggested: "grayboard-gb-aux" } }));
+  const answer = json<{ candidates?: Candidate[]; instructions?: string }>(await subscriber.callTool({ name: "whoami", arguments: { suggested: "grayboard-gb-aux" } }));
   expect(answer.candidates?.[0]).toMatchObject({ name: "grayboard-gb-aux", suggested: true, fresh: true });
+  expect(answer.instructions).toBe(hostedConnectInstruction(answer.candidates!));
+  expect(answer.instructions).toStartWith(PASS_SESSION);
+  // The native principal read is the model's: it carries no text (every native token costs every agent).
+  const native = json<{ instructions?: string }>(await (await connect(await token(), "native")).callTool({ name: "whoami", arguments: {} }));
+  expect(native.instructions).toBeUndefined();
 });

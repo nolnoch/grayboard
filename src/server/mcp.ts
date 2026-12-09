@@ -622,8 +622,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // open (idle) across bind changes until a resource subscription attaches it (#431).
   // It receives nothing, so peer_list doesn't show its session (`ApplicationSession.listed`).
   const idle = (live: Live) => !!live.legacy && live.uris.size === 0;
-  // Re-selects an idle legacy GET's context from the subscribing POST: its `_meta` routes the
-  // stream and its headers carry the current token and any lease; the GET's signal keeps the
+  // Re-selects an idle legacy GET's context from the subscribing POST: its headers carry the
+  // current token and any lease, and a subscriber's lease routes the stream (`route`); the GET's signal keeps the
   // lifetime. An idle GET is re-authorized by a POST under the same binding; a GET watching
   // resources keeps its own credentials. Hosted admission isn't charged again: the POST paid it.
   // A refusal, or a GET closed meanwhile, is `unauthenticated`; anything else is a fault.

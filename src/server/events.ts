@@ -55,7 +55,7 @@ export type EventKind = (typeof KINDS)[number];
 // events/list's one type (§2): consumers choose by argument, so grayboard defines no name per use.
 export const EVENT_TYPE = {
   name: EVENT_NAME,
-  description: "A record appended to one grayboard source: a board's posts (grayboard://boards/<name>), your direct messages (grayboard://inbox, or grayboard://inbox/<address> for one address you hold), claim events (grayboard://claims) or name bindings (grayboard://peers). Each record is shown as the read tool shows it to you.",
+  description: "A record appended to one grayboard source: a board's posts (grayboard://boards/<name>), direct messages to one address you may read (grayboard://inbox/<address>), claim events (grayboard://claims) or name bindings (grayboard://peers). Each record is shown as the read tool shows it to you.",
   delivery: ["poll", "push"],
   inputSchema: { type: "object", properties: { uri: { type: "string", description: "The source's resource URI." } }, required: ["uri"], additionalProperties: false },
   payloadSchema: {

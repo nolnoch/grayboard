@@ -15,7 +15,8 @@ export type OAuthClient = {
   tokenEndpointAuthMethod: "none" | "client_secret_basic";
   clientSecretHash?: string;
   allowRefresh?: boolean;
-  // Operator opt-in to the generic hosted session source key; never set for a CIMD client.
+  // Operator opt-in to write trust (`writeTrusted`, #1683 B): its grants may bind, write and take delivery. Never set
+  // for a CIMD client.
   sessionSource?: boolean;
   // The lifetime of both the access token and the grant a code redeems to; absent, OAUTH_TTL's. Only adminClient sets it.
   tokenTtl?: number;

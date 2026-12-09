@@ -128,9 +128,9 @@ export type BindResult = { alias: string; held: string[]; notices?: string[] };
 export type UnbindResult = { alias: string; released: boolean; held: string[]; left?: string[] };
 
 /**
- * The reads a hosted session with no name may make (master's read-only
- * model, kept for hosted MCP). It doesn't act as its ID: the hosted session
- * ID is routing, not a capability (#229).
+ * The reads a hosted call with no name may make (master's read-only model,
+ * kept for hosted MCP): one naming no session handle, or a session holding no
+ * name. It acts as no ID, so it writes nothing (#229, #1690 §2).
  */
 export const UNBOUND_READS = new Set(["board_list", "board_read", "peer_list", "claim_list"]);
 // The board tools that change nothing (#1604): board_read is not one (it advances the reader's cursor and outbox).
@@ -1321,8 +1321,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     },
     // The root a hosted child acts under (#523), recorded on the child's ids row, where it outlives the
     // child's source row (deleted at the child's end) so a send or mention to the child's ID keeps
-    // being refused child_session; null when the ID starts as a root, which makes it an address again.
-    async hostedRoot(tx: Tx, id: string, root: string | null) { await repo.hosted.setRoot(tx, id, root); },
+    // being refused child_session. A minted ID never changes kind (#1690 §2), so it is set once, at registration.
+    async hostedRoot(tx: Tx, id: string, root: string) { await repo.hosted.setRoot(tx, id, root); },
     // `harness` comes from the principal's source mapping (#414): peer_list shows it and match:{harness} filters on it.
     // A minted ID is random and new (#1690 §2), so registration is its first row: no prior, collision or reopen.
     // No savepoint (#807 P3 A1): a throw fails the registration, and its caller's transaction rolls back with it.

@@ -777,6 +777,32 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     expect(d()).toEqual({ keyed: 0, miss: 0 });
   });
 
+  // A prior call whose root moved to another grant after its snapshot (#1690 §2, two grants alternating on one handle):
+  // attaching moves every row of the ownership, an exclusive body's write, so the keyed prior body misses and the full
+  // gate attaches root and child. Mutation: the prior body
+  // without its attach guard (prior keyed 1, the move written under the root key alone).
+  test("a prior call under another grant misses the keyed body; the full gate attaches the ownership", async () => {
+    await using db = await pgDatabase({ max: 2 });
+    await using x = await gateInstance(db.url, { oauth: true });
+    const first = (await issued(x)).p, second = (await issued(x)).p;
+    expect(second.grantId).not.toBe(first.grantId);
+    const root = await open(x, first, "root-a");
+    const kid = await openChild(x, first, "root-a", "kid-a");
+    const moved = await resolved(x.hosted, second, root.session);
+    // The exchange's snapshot attaches to `second`; a call under `first` lands before the tool call and moves it back.
+    const verdict = (await x.hosted.snapshot(second, moved, false)).verdict!;
+    await x.hosted.run(first, root, "whoami", async () => null);
+    expect((await db.sql`SELECT grant_id FROM hosted_sessions`).map((r: { grant_id: string }) => r.grant_id)).toEqual([first.grantId, first.grantId]);
+    const d = priorDelta();
+    await x.hosted.run(second, moved, "whoami", async () => null, undefined, verdict);
+    expect(d()).toEqual({ keyed: 0, miss: 1 });
+    expect((await db.sql`SELECT session_id, grant_id FROM hosted_sessions WHERE session_id IN (${root.id}, ${kid.id})`).map((r: { grant_id: string }) => r.grant_id)).toEqual([second.grantId, second.grantId]);
+    // Attached, the next prior call runs keyed.
+    const again = priorDelta();
+    await x.hosted.run(second, moved, "whoami", async () => null, undefined, (await x.hosted.snapshot(second, moved, false)).verdict!);
+    expect(again()).toEqual({ keyed: 1, miss: 0 });
+  });
+
   // The prior body share-locks its grant before it reads the rows: another process's revoke of the grant waits for the
   // body (and the body, reading after a revoke, refuses), so no call outlives its grant's revoke. Mutation: the prior
   // body without grantLive (the revoke's UPDATE commits while the body is held).
