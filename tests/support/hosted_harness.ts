@@ -233,11 +233,12 @@ export function hostedRefreshLogoutScenario(h: HostedHarness, dir: string): Prom
     }
     // The other process's next tool call offers a sign-in; once it lands,
     // both processes' roots restart (unbound: the logout's revoke ended their sessions).
-    await expectSignInOffer(srv, b, h.name, { results: 0, whoami: (nth) => toolResultNamed(b, `${h.prefix}whoami`, nth), idle: (p) => h.idle(p) });
-    for (const proc of [a, b]) await until(async () => {
+    const restarted = (proc: Pi) => until(async () => {
       const status = await statusOf(proc);
       return status.includes("\nsign-in: signed in\n") && !status.includes("paused") ? status : undefined;
-    }, 20_000, "both roots restarted signed in");
+    }, 20_000, "the root restarted signed in");
+    await expectSignInOffer(srv, b, h.name, { results: 0, whoami: (nth) => toolResultNamed(b, `${h.prefix}whoami`, nth), idle: (p) => h.idle(p), ready: () => restarted(b) });
+    for (const proc of [a, b]) await restarted(proc);
     await Promise.all([a.quit(), b.quit()]);
   });
 }

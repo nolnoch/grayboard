@@ -1415,8 +1415,10 @@ export async function expectDeliveryRecords(file: string, root: string, pings: n
 // the URL itself (#500), and so does a second refused call while the flow
 // is pending; the URL is on the notice line only (once: the second call
 // joins the flow), the server's consent page approves it, and the next call runs. `check` prompts the scripted
-// whoami; `results` is how many whoami results the session already holds.
-export async function expectSignInOffer(srv: HostedServer, proc: Pi, harness: string, o: { results: number; whoami(nth: number): Promise<PiMessage>; idle(proc: Pi): Promise<unknown> }): Promise<void> {
+// whoami; `results` is how many whoami results the session already holds. `ready`: what the sign-in restarts
+// settles first. omp's turn takes the instructions its `before_agent_start` fetched; a restart still in flight leaves
+// none, and its `context` hook then adds the restarted root's as a hidden message after the prompt (#441).
+export async function expectSignInOffer(srv: HostedServer, proc: Pi, harness: string, o: { results: number; whoami(nth: number): Promise<PiMessage>; idle(proc: Pi): Promise<unknown>; ready?(): Promise<unknown> }): Promise<void> {
   const check = async (nth: number) => {
     await proc.command({ type: "prompt", message: "check" });
     const result = await o.whoami(nth);
@@ -1440,6 +1442,7 @@ export async function expectSignInOffer(srv: HostedServer, proc: Pi, harness: st
   expect(url).toStartWith(`${srv.issuer}/`);
   expect(await browse(srv.issuer, url, harness)).toContain("Signed in to grayboard");
   await until(() => proc.notices().includes("grayboard: signed in"), 15_000, "the signed-in notice");
+  await o.ready?.();
   const ran = await check(o.results + 2);
   // The refusal's text, not a bare `true`, on a failure.
   expect(ran.isError ? resultText(ran) : undefined).toBeUndefined();
