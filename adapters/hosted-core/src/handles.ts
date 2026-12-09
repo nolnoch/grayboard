@@ -43,7 +43,7 @@ export interface SessionSource {
 
 // One tool call under a session's handle (#1690 §9), for every first-party adapter's forwarding path: the handle the
 // source names; a handle the server ended or doesn't know is recovered once and the call sent again (a second
-// refusal is the call's answer; a bind with nothing to recover is sent again as the session resolves now); a bind or session_register that minted one hands it to the source, and the result
+// refusal is the call's answer; a call with nothing to recover is sent again as the session resolves now); a bind or session_register that minted one hands it to the source, and the result
 // is redacted so the model never sees it (§7). `stopped`: the caller's abort, after which nothing is retried.
 // A session's binds run one at a time: two sent at once from an unbound session would each mint a server session,
 // and the first, overwritten in the store, would hold its name with no harness behind it. The later bind goes under
@@ -67,9 +67,14 @@ async function forward(sessions: SessionSource, sessionID: string, tool: string,
   if (handle && (code === "session_ended" || code === "session_unknown") && !stopped()) {
     const next = await sessions.recover(sessionID, handle);
     if (next) { handle = next; result = await dispatch(handle); }
-    // Nothing to rebind left the dead handle dropped: a bind is sent once more under what the session now resolves
-    // to, so a root's mints a new session and a child's goes under its root's current handle (or is refused there).
-    else if (tool === "bind") { handle = await sessions.handle(sessionID, tool); result = await dispatch(handle); }
+    // Nothing to rebind left the dead handle dropped: the call is sent once more under what the session now resolves
+    // to. A root's bind mints a new session, a child's call goes under its root's current handle (or is refused
+    // there), and an unbound root's call goes as the principal: whoami and the unbound reads answer, the rest are
+    // refused `unbound`. A refused call committed nothing, so the resend can't repeat a write.
+    else {
+      const now = await sessions.handle(sessionID, tool);
+      if (now !== handle) { handle = now; result = await dispatch(handle); }
+    }
   }
   const minted = (tool === "bind" || tool === "session_register") && !result.isError ? (result.structuredContent as { session?: unknown } | undefined)?.session : undefined;
   if (typeof minted !== "string") return result;

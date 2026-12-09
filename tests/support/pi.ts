@@ -1441,7 +1441,8 @@ export async function expectSignInOffer(srv: HostedServer, proc: Pi, harness: st
   expect(await browse(srv.issuer, url, harness)).toContain("Signed in to grayboard");
   await until(() => proc.notices().includes("grayboard: signed in"), 15_000, "the signed-in notice");
   const ran = await check(o.results + 2);
-  expect(ran.isError).toBeFalsy();
+  // The refusal's text, not a bare `true`, on a failure.
+  expect(ran.isError ? resultText(ran) : undefined).toBeUndefined();
   expect(resultText(ran)).not.toContain("Signed out");
 }
 
