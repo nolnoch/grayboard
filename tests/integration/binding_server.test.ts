@@ -977,3 +977,19 @@ test("audit F8: a raw call's as is honoured only by the tools whose schema takes
   await s.call("board_post", { board: "eng", body: "hi", as: "fe2" });
   expect(await rows(`SELECT author FROM posts`)).toEqual([{ author: `${A}/fe2` }]);
 }, 20_000);
+
+// #1690 §14 test 14, the subscriber half: a bind that adds a name closes the session's delivery lease as `rebound`,
+// audited under the session's public ID (never its handle), and the old lease's capability opens nothing more.
+test("a bind adding a name closes the delivery lease rebound, audited by public ID; the old capability is refused", async () => {
+  const s = await srv.hosted(A, "be");
+  const old = s.subscriber.capability!;
+  const watch = await s.watch();
+  await s.call("bind", { name: "be-2", create: true });
+  await drained(srv);
+  const closed = await accessAudits(srv, "hosted.lease_closed");
+  expect(closed.map(a => [a.target, a.detail])).toEqual([[s.id, { reason: "rebound", client_id: HOSTED_CLIENT }]]);
+  expect(JSON.stringify(closed)).not.toContain(s.handle!);
+  s.subscriber.capability = old;
+  await expect(s.subscriber.read("grayboard://inbox")).rejects.toThrow("not_found");
+  await watch.close().catch(() => {});
+});

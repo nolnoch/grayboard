@@ -8,6 +8,7 @@ import { seed } from "../support/seed.ts";
 import { drained, exec, rows } from "../support/repo_sql.ts";
 import { accessAudits } from "../support/audit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
+import { hashToken } from "../../src/server/auth.ts";
 import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
 import { OAUTH_TTL } from "../../src/server/oauth-types.ts";
 import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
@@ -497,6 +498,21 @@ test("14 (#1690 §5): a native stream on a board and on an inbox address stays o
     expect(s.of("notifications/events/terminated")).toEqual([]);
   }
   expect(await accessAudits(srv, "hosted.stream_closed")).toEqual([]);
+});
+
+test("14 (#1690 §5): revoking the grant closes a native stream, audited as its principal and grant", async () => {
+  const issued = await issueOAuth(app.repo, app.oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
+  const be: Who = { token: issued.token };
+  await bind(be, "be");
+  await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
+  const board = stream({ token: issued.token }, boardUri);
+  await board.next("notifications/events/active");
+  await seed(app.repo, tx => app.repo.oauth.revokeToken(tx, hashToken(issued.refreshToken), issued.binding.clientId, Date.now()));
+  await board.done;
+  // Revocation, not a reconnect: terminated Forbidden, then the empty result.
+  expect(board.of("notifications/events/terminated").map(f => f.params?.error?.code)).toEqual([-32024]);
+  const closed = await accessAudits(srv, "hosted.stream_closed");
+  expect(closed.map(a => [a.actor, a.target, a.detail])).toEqual([["alice@example.com", null, { reason: "unauthenticated", role: "native", grant: issued.grantId, client_id: OPENCODE_CLIENT }]]);
 });
 
 test("resources/read: claims, peers and an inbox address, each what its read tool returns, unbound; another's address is not found", async () => {
