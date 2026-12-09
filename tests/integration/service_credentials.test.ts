@@ -21,7 +21,7 @@ import { hostedRowCount } from "../support/hosted_rows.ts";
 import { ROOT as REPO_ROOT } from "../support/paths.ts";
 import { ServerProcess, TestServer, testSqlite } from "../support/server.ts";
 import { until } from "../support/until.ts";
-import { drained, exec, row, rows as sqlRows } from "../support/repo_sql.ts";
+import { everyRow, everyRowIn, exec, row, rows as sqlRows } from "../support/repo_sql.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com", SVC = "ingest";
 const LIMIT = { burst: 10_000, perSec: 10_000 };
@@ -45,25 +45,6 @@ async function token(base: string, c: { client_id: string; client_secret: string
 }
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
-// Every column of every row in a database, as one string: where a secret mustn't appear.
-function everyRow(dbPath: string): string {
-  const db = new Database(dbPath, { readonly: true });
-  try {
-    const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all();
-    return tables.map(t => JSON.stringify(db.query(`SELECT * FROM "${t.name}"`).all())).join("\n");
-  } finally { db.close(); }
-}
-
-// The same over the server's own database, whichever backend it's on, once every queued write (an audit row the
-// request posted, which on Postgres can commit after the response) has landed.
-async function everyRowIn(srv: TestServer): Promise<string> {
-  await drained(srv);
-  if (srv.config.store.kind === "sqlite") return everyRow(srv.dbPath);
-  const tables = await sqlRows<{ name: string }>(srv, "SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()");
-  expect(tables.length).toBeGreaterThan(10);
-  return (await Promise.all(tables.map(async t => JSON.stringify(await sqlRows(srv, `SELECT * FROM "${t.name}"`))))).join("\n");
-}
-
 let srv: TestServer;
 let sessions: HostedSession[] = [];
 const open = async (s: HostedSession) => { sessions.push(s); await s.connect(); return s; };

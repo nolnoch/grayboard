@@ -12,6 +12,7 @@
 //
 // pgText numbers every `?` outside '…' and "…": it doesn't handle a `?` in a `--` comment, a `$$` block or an E'' string,
 // nor the jsonb operators ?, ?| and ?&. Don't write those here.
+import { Database } from "bun:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Repo } from "../../src/server/db.ts";
 import { pgOf } from "../../src/server/store/pg/tx.ts";
@@ -100,6 +101,26 @@ export function exec(on: RepoLike, sql: string, ...params: unknown[]): Promise<v
 // Postgres, so a test reading what a request wrote waits here first. Don't call it while the test holds the queue.
 export function drained(on: RepoLike): Promise<void> {
   return repoOf(on).write(() => undefined);
+}
+
+// Every column of every row in a SQLite database file, as one string: where a secret mustn't appear. Opened read-only,
+// so it reads a local bus or a stopped server's file without taking a writer's lock.
+export function everyRow(dbPath: string): string {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const tables = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+    return tables.map(t => JSON.stringify(db.query(`SELECT * FROM "${t.name}"`).all())).join("\n");
+  } finally { db.close(); }
+}
+
+// The same over a server's own database, whichever backend it's on, once every queued write (an audit row the request
+// posted, which on Postgres can commit after the response) has landed.
+export async function everyRowIn(srv: RepoLike & { config: { store: { kind: string } }; dbPath: string }): Promise<string> {
+  await drained(srv);
+  if (srv.config.store.kind === "sqlite") return everyRow(srv.dbPath);
+  const tables = await rows<{ name: string }>(srv, "SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema()");
+  if (tables.length <= 10) throw new Error(`everyRowIn found ${tables.length} tables: not the server's schema`);
+  return (await Promise.all(tables.map(async t => JSON.stringify(await rows(srv, `SELECT * FROM "${t.name}"`))))).join("\n");
 }
 
 function isRepoLike(on: RepoLike | Tx): on is RepoLike {

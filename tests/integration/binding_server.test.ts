@@ -2,7 +2,7 @@
 // holds names by bind and unbind, a rebind leaves claims behind, and what the
 // server records. A session with no name only reads (#229, #282). Each
 // numbered title is the #182 acceptance criterion the test shows.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,7 @@ import { board, direct } from "../support/events.ts";
 import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
 import { seed } from "../support/seed.ts";
-import { drained, exec, rows as sqlRows } from "../support/repo_sql.ts";
+import { drained, everyRowIn, exec, rows as sqlRows } from "../support/repo_sql.ts";
 import { endId } from "../support/end_id.ts";
 import { accessAudits } from "../support/audit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
@@ -199,6 +199,65 @@ test("#1690 test 9: a lost bind answer: an unpresented, unlapsed root's name is 
   await pi.close();
   expect((await accessAudits(srv, "hosted.name_taken"))).toHaveLength(1);
 }, 20_000);
+
+test("#1690 test 5 (server): a session's handle appears only in the bind or session_register that minted it, never in another result, refusal, table, audit or the server's output", async () => {
+  // Everything the server prints while the script runs, through console and straight to stderr.
+  const printed: string[] = [];
+  const spies = (["log", "info", "warn", "error", "debug"] as const).map(level => spyOn(console, level).mockImplementation((...a: unknown[]) => { printed.push(a.map(String).join(" ")); }));
+  const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => { printed.push(String(chunk)); return true; }) as typeof process.stderr.write);
+  // Every answer the script reads, refusals included, whole: content, structuredContent and the error's message.
+  const seen: string[] = [];
+  const keep = async <T>(p: Promise<T>): Promise<T | undefined> => {
+    try { const r = await p; seen.push(JSON.stringify(r)); return r; } catch (e) { seen.push(e instanceof HostedToolError ? `${e.message} ${JSON.stringify(e.result)}` : String(e)); return undefined; }
+  };
+  try {
+    const root = await srv.hosted(A, null, { delivery: false });
+    const bound = (await root.callRaw("bind", { name: "fe", create: true })).structuredContent as { session: string; id: string };
+    await root.minted(bound);
+    const H = root.handle!;
+    expect(bound.session).toBe(H);
+    const registered = await root.subscriberCall("session_register", { child: "reviewer" }) as { session: string };
+    const C = registered.session;
+    expect(C).toMatch(/^gbs_[A-Za-z0-9_-]{43}$/);
+    const kid = await srv.hosted(A, null, { delivery: false });
+    kid.handle = C;
+    const peer = await srv.hosted(A, "be", { delivery: false });
+    for (const s of [root, kid]) {
+      await keep(s.callRaw("whoami"));
+      await keep(s.callRaw("peer_list"));
+      await keep(s.callRaw("board_post", { board: "e2e", body: `from ${s === root ? "root" : "kid"}` }));
+      await keep(s.callRaw("claim_take", { key: `ticket:ENG-${s === root ? 142 : 143}`, ttl_minutes: 60 }));
+      await keep(s.callRaw("dm_send", { to: "be", body: "hello" }));
+    }
+    await keep(peer.callRaw("peer_list"));
+    await keep(peer.callRaw("dm_inbox"));
+    await keep(peer.callRaw("whoami"));
+    // Refusals: a name the root holds; a well-formed handle no session has; the child's handle once it ended.
+    await keep(peer.call("bind", { name: "fe", create: false }));
+    await keep(root.call("whoami", { session: `gbs_${"A".repeat(43)}` }));
+    await keep(root.subscriberCall("session_end", { child: (await kid.call<{ id: string }>("whoami")).id }));
+    await keep(kid.call("whoami"));
+    await keep(kid.call("dm_send", { to: "be", body: "after the end" }));
+    expect(seen.some(r => r.includes("alias_held"))).toBe(true);
+    expect(seen.some(r => r.includes("session_unknown"))).toBe(true);
+    expect(seen.some(r => r.includes("session_ended"))).toBe(true);
+    for (const handle of [H, C]) {
+      expect(seen.filter(r => r.includes(handle))).toEqual([]);
+      expect(printed.filter(l => l.includes(handle))).toEqual([]);
+      expect((await everyRowIn(srv)).includes(handle)).toBe(false);
+    }
+    // Only the hash is stored, and only in hosted_handles.
+    const dump = await everyRowIn(srv);
+    for (const handle of [H, C]) {
+      expect(await rows(`SELECT 1 FROM hosted_handles WHERE handle_hash = ?`, handleHash(handle))).toHaveLength(1);
+      expect(dump.split(handleHash(handle)).length - 1).toBe(1);
+    }
+    expect(printed.length).toBeGreaterThan(0);
+  } finally {
+    stderr.mockRestore();
+    for (const spy of spies) spy.mockRestore();
+  }
+}, 30_000);
 
 test("4, 13: a never-seen name needs create; the refusal lists the closest names", async () => {
   const dead = await srv.hosted(A, "fe");
