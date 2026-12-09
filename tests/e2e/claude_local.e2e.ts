@@ -30,12 +30,15 @@ const CLI = [process.execPath, join(ROOT, "src/cli/main.ts")];
 
 let bin: string;
 let dir: string;
+// An uncached runner installs Claude Code from npm here, past bun's 5 s hook default (#1676).
 beforeAll(() => {
   bin = claudeCodeBin();
   dir = realpathSync(mkdtempSync(join(tmpdir(), "gb-claude-local-")));
-});
+}, 180_000);
 afterAll(async () => {
   await closeSessions();
+  // A failed install leaves no dir: its error, not this hook's, is the report.
+  if (dir === undefined) return;
   keep("claude-local", dir, (p) => basename(p) === "node_modules");
   rmSync(dir, { recursive: true, force: true });
 });

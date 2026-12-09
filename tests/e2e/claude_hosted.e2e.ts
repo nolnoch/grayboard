@@ -44,12 +44,15 @@ const NO_EFFORT = "claude-haiku-4-5";
 
 let bin: string;
 let dir: string;
+// An uncached runner installs Claude Code from npm here, past bun's 5 s hook default (#1676).
 beforeAll(() => {
   if (TAG && !SHA) throw new Error("GRAYBOARD_E2E_TAG needs GRAYBOARD_E2E_SHA, the tag's commit");
   bin = claudeCodeBin();
   dir = realpathSync(mkdtempSync(join(tmpdir(), "gb-claude-hosted-")));
-});
+}, 180_000);
 afterAll(() => {
+  // A failed install leaves no dir: its error, not this hook's, is the report.
+  if (dir === undefined) return;
   keep("claude-hosted", dir, (p) => basename(p) === "node_modules");
   rmSync(dir, { recursive: true, force: true });
 });
