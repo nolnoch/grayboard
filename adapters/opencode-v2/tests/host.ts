@@ -27,6 +27,8 @@ import { rootRetrying, rootStatus, SubscriberAdmission } from "./causal.ts";
 import { assertStable, barrier, bounded, drainSessions, sessionStates, savedInput } from "./reload-state.ts";
 import { assertWrote, audits, hostedRow } from "./server-db.ts";
 import { handleOwners } from "./handle-owners.ts";
+import { PASS_SESSION } from "../../../src/shared/session_meta.ts";
+import { BIND_SENTENCE } from "../src/core/handles.js";
 import { stubProvider } from "../../../tests/support/stub_provider.ts";
 
 const codeMode = process.env.GRAYBOARD_TEST_CODEMODE === "1";
@@ -355,6 +357,10 @@ try {
     const asking = invoke(ask.id, "dm_send", { to: "fe", body: "One permission answer", attachments: ["roundtrip.png"] });
     const permission = await wait(() => host!.permission.list({ sessionID: ask.id }), requests => requests.some(r => r.action === "grayboard_dm_send"), "Real namespaced ask request");
     const request = permission.find(r => r.action === "grayboard_dm_send")!;
+    // #1690 test 21: OpenCode's permission metadata for a grayboard call carries the call's input, never its handle.
+    const askHandle = await handleOwners(hostDatabase).handle(ask.id);
+    assert(askHandle && !JSON.stringify(request.metadata ?? {}).includes(askHandle), `The permission request names no handle: ${JSON.stringify(request.metadata)}`);
+    assert(!("session" in ((request.metadata?.input ?? {}) as object)), "The permission request's input has no session");
     await host.permission.reply({ sessionID: ask.id, requestID: request.id, decision: "once" });
     await bounded(asking, 20_000, "One once-answer completes the path-based send without a second permission prompt");
     assert.equal(permissionEvaluations.filter(p => p.sessionID === ask.id && p.action === "grayboard_dm_send").length, 1);
@@ -497,15 +503,16 @@ try {
       console.log("REAL_BACKEND_CRASH_OK");
     } finally { crashWorker.kill("SIGKILL"); await crashWorker.exited; }
   } else if (process.env.GRAYBOARD_TEST_REAL_RACE === "instructions") {
-    // #531: OpenCode's MCP client caches the session-less unbound text once per process; the plugin's
-    // context hook puts each enrolled root's current server instructions in its model requests.
+    // #531: OpenCode's MCP client caches the connect's principal text once per process; the plugin's
+    // context hook puts each enrolled root's current server instructions in its model requests, and swaps an
+    // unenrolled root's PASS_SESSION sentence for BIND_SENTENCE (#1690 §3).
     const said = (sessionID: string, needle?: string) => {
       const request = modelRequests.findLast(r => r.sessionID === sessionID && (!needle || r.body.includes(JSON.stringify(needle).slice(1, -1))));
       assert(request, `a model request for ${sessionID}${needle ? " carrying " + needle : ""}`);
       const strings: string[] = [], walk = (v: unknown): void => { if (typeof v === "string") strings.push(v); else if (v && typeof v === "object") Object.values(v).forEach(walk); };
       walk(JSON.parse(request.body)); return strings.join("\n");
     };
-    const unbound = "This session has no bus name yet.", channel = channelInstructions(DEFAULT_CHANNEL_SOURCE)[0]!, launcher = launcherInstruction()[0]!;
+    const sessionless = (text: string) => text.includes(PASS_SESSION) || text.includes(BIND_SENTENCE), channel = channelInstructions(DEFAULT_CHANNEL_SOURCE)[0]!, launcher = launcherInstruction()[0]!;
     const boundAs = (name: string) => `You are "you@example.com/${name}" on grayboard.`;
     const restart = async () => {
       const prior = ctx;
@@ -520,12 +527,13 @@ try {
     await restart();
     const late = await makeRoot("Bind before enroll");
     await invoke(late.id, "bind", { name: "late", create: true });
-    assert(said(late.id).includes(unbound), "An unenrolled root's request goes as OpenCode built it");
+    const asBuilt = said(late.id);
+    assert(asBuilt.includes(BIND_SENTENCE) && !asBuilt.includes(PASS_SESSION), "An unenrolled root's request goes as OpenCode built it, told only to bind");
     await rpc.enroll({ sessionID: late.id }, { location }); await active(late.id, "late root active");
     await invoke(late.id, "whoami", {});
     let text = said(late.id);
     assert(text.includes(boundAs("late")) && text.includes(channel) && text.includes(launcher), "After enroll the root's request carries its bound, pushed and launcher text");
-    assert(!text.includes(unbound));
+    assert(!sessionless(text));
     console.log("REAL_INSTRUCTIONS_BIND_BEFORE_ENROLL_OK");
     // A delegation request admitted to the launcher root: the request that carries it carries the launcher instruction.
     const ask = "[delegation request from you@example.com] Fixture delegation " + late.id;
@@ -543,7 +551,7 @@ try {
     await rpc.enroll({ sessionID: lead.id }, { location }); await active(lead.id, "configured root active");
     await invoke(lead.id, "whoami", {});
     text = said(lead.id);
-    assert(text.includes(boundAs("lead")) && text.includes(channel) && text.includes(launcher) && !text.includes(unbound), "Configured launcher root sees its bound and launcher text");
+    assert(text.includes(boundAs("lead")) && text.includes(channel) && text.includes(launcher) && !sessionless(text), "Configured launcher root sees its bound and launcher text");
     console.log("REAL_INSTRUCTIONS_CONFIGURED_LAUNCHER_OK");
     // #535: a subagent of the launcher root gets the server's child text from its first request: it writes
     // as the root, and is neither unbound nor a launcher.
@@ -553,7 +561,7 @@ try {
     assert(first, "a model request for the subagent");
     const subText = (() => { const strings: string[] = [], walk = (v: unknown): void => { if (typeof v === "string") strings.push(v); else if (v && typeof v === "object") Object.values(v).forEach(walk); }; walk(JSON.parse(first.body)); return strings.join("\n"); })();
     assert(subText.includes(`You are a subagent acting as "you@example.com/lead" on grayboard`), "The subagent's first request carries the server's child text");
-    assert(!subText.includes(unbound) && !subText.includes(launcher) && !subText.includes(boundAs("lead")), "A subagent's request carries neither the unbound, the launcher nor the root's text");
+    assert(!sessionless(subText) && !subText.includes(launcher) && !subText.includes(boundAs("lead")), "A subagent's request carries neither the unbound, the launcher nor the root's text");
     assert.equal((await row(sub.id))?.root_session_id, (await row(lead.id))?.session_id, "The subagent registered under its root");
     console.log("REAL_INSTRUCTIONS_SUBAGENT_OK");
     // No launcher option: bound and pushed, no launcher lines.
@@ -563,7 +571,7 @@ try {
     await rpc.enroll({ sessionID: plain.id, name: "plain", create: true }, { location }); await active(plain.id, "plain root active");
     await invoke(plain.id, "whoami", {});
     text = said(plain.id);
-    assert(text.includes(boundAs("plain")) && text.includes(channel) && !text.includes(unbound), "Plain root sees its bound text");
+    assert(text.includes(boundAs("plain")) && text.includes(channel) && !sessionless(text), "Plain root sees its bound text");
     assert(!text.includes(launcher), "A root that isn't a launcher gets no launcher lines");
     if (codeMode) assert(text.includes('Use tools from this server through `execute` under `tools["grayboard"]`.'), "The rebuilt entry keeps OpenCode's codemode line");
     console.log("REAL_INSTRUCTIONS_PLAIN_OK", { requests: modelRequests.length });
@@ -587,7 +595,7 @@ try {
     assert.equal(notices.length, 1, `OpenCode persisted one instructions-changed system message; the context's system messages: ${JSON.stringify(context.filter(m => m.type === "system"))}`);
     const stored = notices[0]!.text ?? "";
     assert(stored.startsWith(changed), `The persisted message starts with OpenCode's changed header: ${JSON.stringify(stored)}`);
-    assert(stored.includes(unbound) && stored.includes("spare (1 queued DM"), `The persisted message carries the changed session-less text: ${JSON.stringify(stored)}`);
+    assert(stored.includes(PASS_SESSION) && stored.includes("spare (1 queued DM"), `The persisted message carries the changed session-less text: ${JSON.stringify(stored)}`);
     const request = modelRequests.slice(prior).findLast(r => r.sessionID === plain.id && r.body.includes(changed));
     assert(request, "The root's next model request carries the persisted message");
     const update = (JSON.parse(request.body).messages as { role: string; content: string | { text?: string }[] }[]).filter(m => JSON.stringify(m.content).includes(changed));
@@ -597,10 +605,26 @@ try {
     assert(updateText.includes("<system-update>\n" + changed), "OpenCode lowered the role-system message as a <system-update>");
     // Only the context hook's role-"system" pass rewrites a message's entry; the lowering escapes the frame.
     assert(updateText.includes(`&lt;server name="grayboard"&gt;\n${codeMode ? "    Use tools from this server through `execute` under `tools[\"grayboard\"]`.\n" : ""}    ${boundAs("plain")}`), `The persisted message's grayboard entry carries the root's current text: ${JSON.stringify(updateText)}`);
-    assert(!updateText.includes(unbound) && !updateText.includes("spare ("), `and not the session-less unbound text: ${JSON.stringify(updateText)}`);
+    assert(!sessionless(updateText) && !updateText.includes("spare ("), `and not the session-less unbound text: ${JSON.stringify(updateText)}`);
     text = said(plain.id, changed);
-    assert(text.includes(boundAs("plain")) && !text.includes(unbound) && !text.includes("spare ("), "Nothing in the request carries the session-less text");
+    assert(text.includes(boundAs("plain")) && !sessionless(text) && !text.includes("spare ("), "Nothing in the request carries the session-less text");
     console.log("REAL_INSTRUCTIONS_PERSISTED_OK", { role: update[0]!.role, stored: stored.split("\n").slice(0, 3) });
+    // #1690 test 21: the strip and wrapper survive the reconnect above and a tool reload (what OpenCode runs on
+    // tools/list_changed, which this server never sends: it declares listChanged false). No listed grayboard tool
+    // offers `session`, and a call still names the root's handle on the wire.
+    const strippedAfter = async (label: string) => {
+      const listed = (await ctx.tool.list()).filter(t => t.id.startsWith("grayboard_"));
+      assert(listed.length > 1, `${label}: grayboard tools are listed`);
+      for (const t of listed) assert(!("session" in ((t.input as { properties?: object }).properties ?? {})), `${label}: ${t.id} offers no session`);
+      const before = calls.length;
+      await invoke(plain.id, "whoami", {});
+      const call = calls.slice(before).find(c => c.name === "whoami" && !c.subscriber);
+      assert(call && typeof call.args.session === "string" && call.session === plain.id, `${label}: the wrapper names the root's handle: ${JSON.stringify(call)}`);
+    };
+    await strippedAfter("reconnect");
+    await ctx.tool.reload();
+    await strippedAfter("reload");
+    console.log("REAL_STRIP_SURVIVES_OK");
   } else if (realServer) {
     const db = new Database(config.dbPath); db.run("PRAGMA busy_timeout = 5000");
     try {
@@ -803,11 +827,11 @@ try {
   };
   const g1 = (await row(a.id))!.grant_id, second = await signIn(native.integrationID); assert(second?.type === "credential");
   await wait(() => rpc.status({}, { location }), s => rootStatus(s, a.id)?.state === "paused", "native new grant latches receiving approval"); await host.mcp.connect({ server: "grayboard", location });
-  await invoke(a.id, "peer_list", {}); assert.equal((await row(a.id))!.grant_id, g1, "Ordinary G2 tools cannot attach ownership");
-  assert.equal(app.mcp.activeLeases, 1, "G1's lease is still live before the owning G2 call");
-  await invoke(a.id, "bind", { name: "final" }); assert.notEqual((await row(a.id))!.grant_id, g1, "Only owning G2 success attaches grant");
+  assert.equal(app.mcp.activeLeases, 1, "G1's lease is still live before the first G2 call");
+  // #1690 §2: any valid call under a writable grant other than the row's attaches, an ordinary tool included.
+  await invoke(a.id, "peer_list", {}); assert.notEqual((await row(a.id))!.grant_id, g1, "A valid G2 call attaches the grant");
   const attached = (await row(a.id))!;
-  assert.deepEqual(audits(app.db, "hosted.grant_attached").map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: attached.session_id, detail: { from: g1, to: attached.grant_id, ownership: attached.ownership_id, client_id: OPENCODE_CLIENT } }], "The owning G2 call writes one hosted.grant_attached row");
+  assert.deepEqual(audits(app.db, "hosted.grant_attached").map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: attached.session_id, detail: { from: g1, to: attached.grant_id, ownership: attached.ownership_id, client_id: OPENCODE_CLIENT } }], "The first G2 call writes one hosted.grant_attached row");
   assert.equal(audits(app.db, "hosted.lease_closed").filter(r => r.target === attached.session_id && r.detail.reason === "reattached").length, 1, "The attachment records closing G1's lease");
   await wait(() => app.mcp.activeLeases, n => n === 0, "Attaching closes G1's lease");
   await rpc.enroll({ sessionID: a.id }, { location }); await wait(() => app.mcp.activeLeases, n => n === 1, "G2 attached lease");

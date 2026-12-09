@@ -224,7 +224,7 @@ export async function transactionRace(f: TransactionRace) {
             // bind's first write is its admission's gate (settle and rowFor), whose BEGIN IMMEDIATE then waits in
             // SQLite's busy handler (5 s, on the server's one thread) for that lock: tracing the gate's last point
             // before it proves the server reached the write, not merely that the plugin sent the call (#1169). The hit
-            // names no request, so the marks are taken before arming and, at the hit, the bind must be the only request
+            // names no request, so the marks are taken before arming and, at the hit, the bind must be the only gated request
             // the plugin sent since: any other could have reached the gate first and left the bind unread behind it.
             // Armed before the revoke takes the lock (#1288): once it holds it, every hosted timer tick's sweep and
             // heartbeat write stalls the server's one thread in that busy handler, so a stdin command sent then could
@@ -237,7 +237,10 @@ export async function transactionRace(f: TransactionRace) {
             await until(() => f.calls.slice(mark).some(c => c.name === "bind" && c.session === root), 20_000, "The G2 owning call is sent while the revoke is held");
             await waiting.hit(60_000);
             assert.deepEqual(f.calls.slice(mark).map(c => [c.name, c.session]), [["bind", root]], "The bind is the only call sent since arming");
-            assert.deepEqual(f.methods.slice(marked).map(({ method, subscriber }) => ({ method, subscriber })), [{ method: "tools/call", subscriber: false }], "The bind's is the only request sent since arming, so the gate traced is its");
+            // Only a request that names a session reaches a gate (#1690 §2: a tools/call, or a subscriber's under its lease);
+            // a sessionless one, such as a new wire's server/discover, can't have been traced.
+            const gated = f.methods.slice(marked).filter(m => m.method === "tools/call" || m.subscriber);
+            assert.deepEqual(gated.map(({ method, subscriber }) => ({ method, subscriber })), [{ method: "tools/call", subscriber: false }], "The bind's is the only request since arming that could reach a gate, so the gate traced is its");
             await Bun.write(releaseFile, "release");
           }
           assert.equal(await bounded(revoker.proc.exited, 20_000, "Revoker exits"), 0); await revoker.done;
@@ -261,10 +264,14 @@ export async function transactionRace(f: TransactionRace) {
           assert.notEqual((await row(root))!.grant_id, g1, "The new ownership is G2's");
           // The traced bind was still waiting when the revoke released (#1181): its BEGIN IMMEDIATE waits out the lock in
           // SQLite's busy handler for 5 s, and a release later than that fails it with SQLITE_BUSY, which nothing on the
-          // server retries. So the bind that landed is that one only if the plugin sent no other: a retry after the
-          // commit (by the plugin or its transport, both under the fetch shim that records calls) would land the same.
-          // No other bind is legitimate here: the root is paused after G2's sign-in, so the subscriber's bindAll can't run.
-          assert.deepEqual(f.calls.slice(mark).filter(c => c.name === "bind").map(c => c.session), [root], "The bind that landed is the one traced at the gate: the plugin sent no other");
+          // server retries. Every bind the plugin or its transport sent is under the fetch shim that records calls.
+          // The root is paused after G2's sign-in, so the subscriber's bindAll can't run. The revoke ended the root (#1690
+          // §2), so the traced bind, under the ended root's handle, is refused session_ended and the plugin's one recovery
+          // (sessionCall) mints a new session with the same bind: exactly two binds, the traced one with the old handle,
+          // then the mint, with none, that landed.
+          const binds = f.calls.slice(mark).filter(c => c.name === "bind");
+          assert.deepEqual(binds.map(c => [c.session, typeof c.args.session]), [[root, "string"], [root, "undefined"]], "The traced bind under the ended handle, then one minting bind: the plugin sent no other");
+          assert.notEqual((await row(root))!.session_id, before.session_id, "The bind that landed minted a new session; IDs never recur");
         }
         console.log("REAL_TXN_ATTACH_REVOKE_OK", JSON.stringify({ boundary: f.boundary, attached: attached.length, revoked: revoked.length }));
         break;
