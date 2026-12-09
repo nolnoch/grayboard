@@ -114,7 +114,7 @@ test("the MCP URL must be canonical HTTPS or loopback HTTP, without credentials,
   expect(proxy({ token: async () => undefined }, { wire: { ...wire, url: "https://grayboard.example.com/mcp" } }).tools()).toEqual(hostTools(snapshotTools()));
 });
 
-test("a write tool round trip binds the calling session through _meta; results come back verbatim; hooks wrap each call", async () => {
+test("a write tool round trip binds the calling session under the handle bind minted for it; results come back verbatim; hooks wrap each call", async () => {
   const { token, authed } = await issue();
   const hooks = recorder();
   const changed: NativeTool[][] = [];

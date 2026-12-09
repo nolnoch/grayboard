@@ -57,7 +57,7 @@ export function staticMode(env: Record<string, string | undefined>, cwd: string)
   return { issuer, principal };
 }
 type Invocation = { tool: string; sessionID: string; id: string };
-const VERSION = "1.10.0";
+const VERSION = "2.0.0";
 // Sessions whose model is remembered: the most recently active ones.
 const FACTS_LIMIT = 256;
 // After a reconnect, how long a native call waits for OpenCode to list its tool again, and how often it looks.
