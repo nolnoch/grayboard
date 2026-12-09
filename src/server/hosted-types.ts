@@ -28,9 +28,10 @@ export const REQUEST_DEADLINE_MS = (IDLE_TIMEOUT_S - 5) * 1000;
 // handle, which an older release wrote.
 export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired" | "unconfirmed" | "upgrade";
 // A session's handle row (#1690 §2), without its hash: the session it names (a root, or a child with its root), the
-// authContext that minted it, when it was minted and first presented, and when and why its session ended.
+// authContext that minted it (with its actor, #1691 §4, or null for an actor-less mint), when it was minted and first
+// presented, and when and why its session ended.
 export type HostedHandle = {
-  session_id: string; root_session_id: string | null; user_id: number; client_id: string; created_at: number;
+  session_id: string; root_session_id: string | null; user_id: number; client_id: string; actor_id: string | null; created_at: number;
   presented_at: number | null; ended_at: number | null; end_reason: string | null;
 };
 // A handle's lookup (#1690 §2): its row and, while its session is live, that session's row, in one query.

@@ -10,11 +10,13 @@ CREATE TABLE oauth_actors (
   last_used_at int8 NOT NULL,
   revoked_at   int8,
   revoked_by   text COLLATE "C",
-  CONSTRAINT oauth_actors_user_client_label_key UNIQUE (user_id, client_id, label)
+  CONSTRAINT oauth_actors_user_id_client_id_label_key UNIQUE (user_id, client_id, label)
 );
 -- The actor whose request minted a handle (#1691 §4), and the one-root lookup: an actor holds at most one live root.
 ALTER TABLE hosted_handles ADD COLUMN actor_id text COLLATE "C";
 CREATE UNIQUE INDEX idx_hosted_handles_actor_root ON hosted_handles (actor_id) WHERE actor_id IS NOT NULL AND ended_at IS NULL AND root_session_id IS NULL;
+-- An actor's handles by end, for its latest ended root (actorRoot's fallback).
+CREATE INDEX idx_hosted_handles_actor ON hosted_handles (actor_id, ended_at) WHERE actor_id IS NOT NULL;
 -- The actor the request that wrote an audit row named (#1691 §2), as client_id is stamped.
 ALTER TABLE access_log ADD COLUMN actor_id text COLLATE "C";
 -- The auth generation (0001): the actor cache (store/auth_cache.ts) holds found rows, so a revoke, restore or prune

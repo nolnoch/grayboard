@@ -32,7 +32,7 @@
 // Runtime imports stay off bun:sqlite, db.ts, core/session_end.ts and core/bindings.ts (pg/isolation.test.ts).
 import { testPauseAsync } from "../../../shared/testpause.ts";
 import type { AuditAction } from "../../audit.ts";
-import type { EndedChild, HostedLost, HostedSession, LostReader } from "../../hosted-types.ts";
+import type { EndedChild, HandleLookup, HostedLost, HostedSession, LostReader } from "../../hosted-types.ts";
 import { grantExpiredDue, type HostedPatch, type HostedStore } from "../hosted.ts";
 import type { MessageRow } from "../messages.ts";
 import { afterCommitOf, isTx, type Read, type Tx } from "../tx_base.ts";
@@ -72,6 +72,24 @@ const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lea
 const LOST_READ: Record<LostReader, "told_at" | "seen_at"> = { agent: "told_at", controller: "seen_at" };
 type LostRow = { alias: string; reason: string; was_primary: boolean; at: unknown; seq: unknown };
 const toLost = (r: LostRow): HostedLost => ({ alias: r.alias, reason: r.reason, primary: r.was_primary });
+
+// A handle's lookup (#1690 §2) by `where` (a fragment over hosted_handles h), with its session's row while it lives.
+async function handleWhere(r: Read, where: (sql: PgSql) => ReturnType<PgSql["fragment"]>): Promise<HandleLookup | undefined> {
+  const sql = pgOf(r);
+  const [row]: Row[] = await sql`SELECT h.session_id AS h_session_id, h.root_session_id AS h_root_session_id, h.user_id AS h_user_id,
+    h.client_id AS h_client_id, h.actor_id AS h_actor_id, h.created_at AS h_created_at, h.presented_at AS h_presented_at, h.ended_at AS h_ended_at,
+    h.end_reason AS h_end_reason, s.*
+    FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE ${where(sql)}`;
+  if (!row) return undefined;
+  return {
+    handle: {
+      session_id: row.h_session_id as string, root_session_id: row.h_root_session_id as string | null, user_id: int8(row.h_user_id),
+      client_id: row.h_client_id as string, actor_id: row.h_actor_id as string | null, created_at: int8(row.h_created_at), presented_at: int8OrNull(row.h_presented_at),
+      ended_at: int8OrNull(row.h_ended_at), end_reason: row.h_end_reason as string | null,
+    },
+    session: row.session_id === null ? undefined : toSession(row),
+  };
+}
 
 export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): HostedStore {
   // The child IDs ended since the last take, pushed at their transaction's commit (#475 item 1).
@@ -293,25 +311,11 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       await endChild(tx, sql, session, reason, now);
     },
     async mintHandle(tx, hash, h) {
-      await pgOf(tx)`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at)
-        VALUES (${hash}, ${h.session_id}, ${h.root_session_id}::text, ${h.user_id}, ${h.client_id}, ${h.created_at})`;
+      await pgOf(tx)`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at)
+        VALUES (${hash}, ${h.session_id}, ${h.root_session_id}::text, ${h.user_id}, ${h.client_id}, ${h.actor_id}::text, ${h.created_at})`;
     },
-    async handle(r, hash) {
-      const sql = pgOf(r);
-      const [row]: Row[] = await sql`SELECT h.session_id AS h_session_id, h.root_session_id AS h_root_session_id, h.user_id AS h_user_id,
-        h.client_id AS h_client_id, h.created_at AS h_created_at, h.presented_at AS h_presented_at, h.ended_at AS h_ended_at,
-        h.end_reason AS h_end_reason, s.*
-        FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE h.handle_hash = ${hash}`;
-      if (!row) return undefined;
-      return {
-        handle: {
-          session_id: row.h_session_id as string, root_session_id: row.h_root_session_id as string | null, user_id: int8(row.h_user_id),
-          client_id: row.h_client_id as string, created_at: int8(row.h_created_at), presented_at: int8OrNull(row.h_presented_at),
-          ended_at: int8OrNull(row.h_ended_at), end_reason: row.h_end_reason as string | null,
-        },
-        session: row.session_id === null ? undefined : toSession(row),
-      };
-    },
+    handle: (r, hash) => handleWhere(r, sql => sql.fragment`h.handle_hash = ${hash}`),
+    actorRoot: (r, actorId) => handleWhere(r, sql => sql.fragment`h.actor_id = ${actorId} AND h.root_session_id IS NULL ORDER BY h.ended_at DESC NULLS FIRST LIMIT 1`),
     async presentHandle(tx, hash, now) {
       return (await pgOf(tx)`UPDATE hosted_handles SET presented_at = ${now}
         WHERE handle_hash = ${hash} AND presented_at IS NULL AND ended_at IS NULL RETURNING 1`).length > 0;

@@ -18,7 +18,7 @@ import { makePgTransactions } from "./tx.ts";
 const WITH_DATA = new Set<OAuthTable>(["oauth_requests", "oauth_browsers", "oauth_codes", "oauth_grants"]);
 const KEY: Record<OAuthTable, string> = {
   oauth_requests: "hash", oauth_browsers: "hash", oauth_codes: "hash", oauth_grants: "id", oauth_tokens: "hash",
-  service_credentials: "id", service_credential_secrets: "id", server_state: "key", sessions: "id",
+  service_credentials: "id", service_credential_secrets: "id", server_state: "key", sessions: "id", oauth_actors: "id",
 };
 
 async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {
@@ -41,6 +41,11 @@ async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {
           jsonb_build_object('sessionHash', 'fill-' || i, 'userId', ${userId}::int8, 'createdAt', 0, 'expiresAt', ${expiresAt}::int8)
         FROM generate_series(1, ${n}::int) i`;
     },
+    async handle(r) {
+      await sql`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at, ended_at, end_reason)
+        VALUES (${r.hash}, ${r.sessionId}, ${r.rootSessionId}, ${r.userId}, ${r.clientId}, ${r.actorId}, 0, ${r.endedAt}, ${r.endedAt === null ? null : "ended"})`;
+    },
+    async revokeActor(actorId, at) { await sql`UPDATE oauth_actors SET revoked_at = ${at}, revoked_by = 'you@example.com' WHERE id = ${actorId}`; },
     async dropGrantBit(grantId) { await sql`UPDATE oauth_grants SET data = data - 'writeCapable' WHERE id = ${grantId}`; },
     // to_jsonb renders int8 as JSON numbers and keeps `data` an object; data_type is the database's jsonb_typeof.
     async rows(table) {

@@ -162,7 +162,7 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
     authGeneration: auth.authGeneration,
     commitGeneration: auth.commitGeneration,
     // The revokes notify, as on SQLite (db.ts makeRepo): a credential's add, rotate and mint only add authority.
-    oauth: { ...oauth, findActiveAccess: auth.findActiveAccess, redeemCode: change(oauth.redeemCode, "oauth.redeemCode"), rotateRefresh: change(oauth.rotateRefresh, "oauth.rotateRefresh"),
+    oauth: { ...oauth, findActiveAccess: auth.findActiveAccess, findActor: auth.findActor, touchActor: auth.touchActor, redeemCode: change(oauth.redeemCode, "oauth.redeemCode"), rotateRefresh: change(oauth.rotateRefresh, "oauth.rotateRefresh"),
       revokeToken: change(oauth.revokeToken, "oauth.revokeToken"), revokeServiceCredential: change(oauth.revokeServiceCredential, "oauth.revokeServiceCredential"),
       revokeServiceSecret: change(oauth.revokeServiceSecret, "oauth.revokeServiceSecret"), revokeUserGrant: change(oauth.revokeUserGrant, "oauth.revokeUserGrant") },
     hosted: repoHosted,

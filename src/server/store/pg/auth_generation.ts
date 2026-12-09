@@ -197,9 +197,11 @@ export function makePgAuthGeneration({ url, transactions, heartbeatMs = 5000, st
 // The Postgres auth cache (#807 P3 C11a): store/auth_cache.ts over this generation and the stores' uncached reads, as
 // pg_repo.ts makePgRepo composes it (and tests/support/pg_auth.ts's pods, over counting wrappers of the same reads).
 // `pgOf` resolves the handle, so a kept Tx is refused on a cache hit too.
-export function makePgAuthCache(gen: AuthGenerationSource, oauth: Pick<OAuthStore, "findActiveAccess">, users: Pick<UsersStore, "findById">): AuthCache {
+export function makePgAuthCache(gen: AuthGenerationSource, oauth: Pick<OAuthStore, "findActiveAccess" | "findActor" | "touchActor">, users: Pick<UsersStore, "findById">): AuthCache {
   return makeAuthCache(gen, {
     findActiveAccess: (...a) => oauth.findActiveAccess(...a),
+    findActor: (...a) => oauth.findActor(...a),
+    touchActor: (...a) => oauth.touchActor(...a),
     userById: (r, id) => users.findById(r, id),
     check: r => { pgOf(r); },
   });

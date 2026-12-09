@@ -199,7 +199,7 @@ test("peekAuthorized is a miss on a token hit whose user isn't cached, reads no 
   } finally { query.mockRestore(); }
   const user = (await storage.repo.users.findById(storage.repo.read, grant.authed.user_id))!;
   const access = (await storage.repo.oauth.findActiveAccess(storage.repo.read, p.accessHash, service.resource, [], clock))!;
-  const peek = (u: typeof user | null) => ({ generation: "g", access: () => access, user: () => u });
+  const peek = (u: typeof user | null) => ({ generation: "g", access: () => access, user: () => u, actor: () => undefined });
   expect(service.peekAuthorized(p, peek(user))).toBe(true);
   expect(service.peekAuthorized(p, peek({ ...user, disabled_at: clock }))).toBe(false);
   expect(service.peekAuthorized(p, peek(null))).toBe(false);

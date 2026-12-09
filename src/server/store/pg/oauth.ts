@@ -29,13 +29,13 @@ import {
   accessFits, accessLookup, browserData, browserSessionInput, BROWSER_SESSIONS, clampPair, clientLookup, codeData, codeInput,
   grantInput, grantWritable, isLogin, LIVE_SECRETS, loginInput, lookup, MINT_WINDOW_MS, mintInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL,
   requestData, requestInput, rotationBinding, sameAuthorization, secretLookup, serviceCredentialInput, serviceSecretInput,
-  successorInput, time, grantSummary, userGrantLookup, userLookup,
+  successorInput, time, grantSummary, userGrantLookup, userLookup, actorId as isActorId, actorInput, actorLookup,
 } from "../../oauth-rules.ts";
 import type {
-  CredentialSource, GrantCapabilityMigration, OAuthAccess, OAuthAuthorization, OAuthBrowserSession, OAuthCode, OAuthFailure, OAuthGrant, OAuthRequest,
+  ActorSummary, OAuthActor, CredentialSource, GrantCapabilityMigration, OAuthAccess, OAuthAuthorization, OAuthBrowserSession, OAuthCode, OAuthFailure, OAuthGrant, OAuthRequest,
   OAuthStore, OAuthTokenPair, ServiceCredential,
 } from "../../oauth-types.ts";
-import { GRANT_LIST_MAX } from "../../oauth-types.ts";
+import { ACTOR_LIST_MAX, ACTOR_TOUCH_MS, GRANT_LIST_MAX } from "../../oauth-types.ts";
 import type { AuditAction } from "../../audit.ts";
 import type { Tx } from "../tx_base.ts";
 import { insertAudit } from "./audit_row.ts";
@@ -51,6 +51,8 @@ export const OAUTH_BROWSERS_LOCK = 0x67626273; // "gbbs": createBrowserSession, 
 // Per service credential, keyed by hashtext(client_id) (a collision only serializes two credentials).
 export const CREDENTIAL_SECRETS_LOCK = 0x67627373; // "gbss": rotate's two live secrets, revokeSecret's last one
 export const CREDENTIAL_MINT_LOCK = 0x67626d74; // "gbmt": mintServiceToken's bucket and unexpired cap
+// Per (user, client), keyed by hashtext of the two (#1691 §2).
+export const ACTORS_LOCK = 0x67626163; // "gbac": createActor's active cap
 
 type Row = Record<string, unknown>;
 const invalid = { status: "invalid" } as const;
@@ -546,5 +548,61 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       await audit(sql, "oauth.token_issued", g, now, { secret_id: secretId, expires_at: expiresAt });
       return ok({ expiresAt });
     },
+    async findActor(r, userId, clientId, label) {
+      if (!actorLookup(userId, clientId, label)) return undefined;
+      return actorRow(pgOf(r), userId, clientId, label);
+    },
+    async createActor(tx, { id, userId, clientId, label, limits }, now) {
+      if (!actorInput({ id, userId, clientId, label, limits }, now)) return invalid;
+      const sql = pgOf(tx);
+      const found = await actorRow(sql, userId, clientId, label);
+      if (found) return ok({ actor: found, created: false });
+      // The cap is counted after the (user, client)'s actor lock: two creators at cap-1 would otherwise both count cap-1.
+      await lock(sql, ACTORS_LOCK, `${userId}\n${clientId}`);
+      const inserted = await sql`INSERT INTO oauth_actors (id, user_id, client_id, label, created_at, last_used_at)
+        SELECT ${id}, ${userId}, ${clientId}, ${label}, ${now}, ${now}
+        WHERE (SELECT count(*) FROM oauth_actors a WHERE a.user_id = ${userId} AND a.client_id = ${clientId}
+          AND ${activeActor(sql, limits.activeSince)}) < ${limits.cap}
+        ON CONFLICT (user_id, client_id, label) DO NOTHING RETURNING id`;
+      // A conflicting creator committed first (its insert waited on ours or ours on its): a new statement reads its row.
+      const actor = await actorRow(sql, userId, clientId, label);
+      if (!actor) return capacity;
+      if (!inserted.length) return ok({ actor, created: false });
+      const [user] = await sql`SELECT email FROM users WHERE id = ${userId}`;
+      await insertAudit(sql, now, (user?.email as string | undefined) ?? null, "oauth.actor_created", actor.id, { actor: actor.id, label, client: clientId });
+      return ok({ actor, created: true });
+    },
+    async touchActor(tx, actorId, now) {
+      if (!time(now) || !isActorId(actorId)) return undefined;
+      const sql = pgOf(tx);
+      const [row] = await sql`UPDATE oauth_actors SET last_used_at = ${now} WHERE id = ${actorId} AND last_used_at <= ${now - ACTOR_TOUCH_MS} RETURNING last_used_at`;
+      const [held] = row ? [row] : await sql`SELECT last_used_at FROM oauth_actors WHERE id = ${actorId}`;
+      return held ? int8(held.last_used_at) : undefined;
+    },
+    async listActors(r, userId) {
+      if (!Number.isSafeInteger(userId)) return [];
+      const rows = await pgOf(r)`SELECT a.*, (SELECT h.session_id FROM hosted_handles h WHERE h.actor_id = a.id
+          AND h.ended_at IS NULL AND h.root_session_id IS NULL) AS session
+        FROM oauth_actors a WHERE a.user_id = ${userId} ORDER BY a.last_used_at DESC, a.id LIMIT ${ACTOR_LIST_MAX}`;
+      return rows.map((row: Row): ActorSummary => ({ ...actorOf(row), session: row.session as string | null }));
+    },
+    async pruneActors(tx, activeSince) {
+      if (!Number.isSafeInteger(activeSince)) throw new RangeError("invalid actor prune time");
+      const sql = pgOf(tx);
+      return (await sql`DELETE FROM oauth_actors a WHERE a.revoked_at IS NULL AND NOT (${activeActor(sql, activeSince)}) RETURNING 1`).length;
+    },
   };
 }
+
+// An actor row (#1691 §2) as OAuthActor.
+const actorOf = (row: Row): OAuthActor => ({
+  id: row.id as string, userId: int8(row.user_id), clientId: row.client_id as string, label: row.label as string,
+  createdAt: int8(row.created_at), lastUsedAt: int8(row.last_used_at), revokedAt: int8OrNull(row.revoked_at), revokedBy: row.revoked_by as string | null,
+});
+const actorRow = async (sql: PgSql, userId: number, clientId: string, label: string): Promise<OAuthActor | undefined> => {
+  const [row] = await sql`SELECT * FROM oauth_actors WHERE user_id = ${userId} AND client_id = ${clientId} AND label = ${label}`;
+  return row ? actorOf(row) : undefined;
+};
+// Whether actor `a` is active (§2), as db.ts activeActor: unrevoked, and used at or after `since` or holding a live handle.
+const activeActor = (sql: PgSql, since: number) => sql.fragment`a.revoked_at IS NULL AND (a.last_used_at >= ${since}
+  OR EXISTS (SELECT 1 FROM hosted_handles h WHERE h.actor_id = a.id AND h.ended_at IS NULL))`;

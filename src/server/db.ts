@@ -32,11 +32,11 @@ import { blobStore } from "./blobs.ts";
 import { requestOrigin } from "./request_context.ts";
 import { GOOGLE_ISSUER } from "./idp_google.ts";
 import { LOGIN_SCOPE, OAUTH_SCOPES } from "./oauth-config.ts";
-import type { CredentialSource, GrantCapabilityMigration, ServiceCredential, OAuthStore, OAuthAuthorization, OAuthRequest, OAuthBrowserSession, OAuthCode, OAuthGrant, OAuthTokenPair, OAuthAccess, OAuthFailure } from "./oauth-types.ts";
-import { GRANT_LIST_MAX } from "./oauth-types.ts";
+import type { ActorSummary, CredentialSource, GrantCapabilityMigration, OAuthActor, ServiceCredential, OAuthStore, OAuthAuthorization, OAuthRequest, OAuthBrowserSession, OAuthCode, OAuthGrant, OAuthTokenPair, OAuthAccess, OAuthFailure } from "./oauth-types.ts";
+import { ACTOR_LIST_MAX, ACTOR_TOUCH_MS, GRANT_LIST_MAX } from "./oauth-types.ts";
 import { accessFits, accessLookup, grantWritable, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
   loginInput, lookup, MINT_WINDOW_MS, mintInput, requestData, requestInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL, sameAuthorization, rotationBinding, secretLookup,
-  grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup } from "./oauth-rules.ts";
+  grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup, actorId, actorInput, actorLookup } from "./oauth-rules.ts";
 import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } from "./store/errors.ts";
 import type { Alias, AliasesStore } from "./store/aliases.ts";
 import type { MessageRow, MessagesStore, RetractResult } from "./store/messages.ts";
@@ -908,6 +908,8 @@ function initSchema(db: Database): void {
   const handleCols = db.prepare(`PRAGMA table_info(hosted_handles)`).all() as { name: string }[];
   if (!handleCols.some((c) => c.name === "actor_id")) db.exec(`ALTER TABLE hosted_handles ADD COLUMN actor_id TEXT`);
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_hosted_handles_actor_root ON hosted_handles(actor_id) WHERE actor_id IS NOT NULL AND ended_at IS NULL AND root_session_id IS NULL");
+  // An actor's handles by end, for its latest ended root (actorRoot's fallback: session_ended rather than unbound).
+  db.exec("CREATE INDEX IF NOT EXISTS idx_hosted_handles_actor ON hosted_handles(actor_id, ended_at) WHERE actor_id IS NOT NULL");
 }
 
 /**
@@ -1132,7 +1134,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
   const auth = makeAuthCache(
     { read: readGeneration, ownsTx: () => ownsTx(db), commit: () => ownsTx(db) ? undefined : readGeneration() },
     // The store's uncached read: Repo's oauth.findActiveAccess is the cache's wrapper over it.
-    { findActiveAccess: (...a) => oauth.findActiveAccess(...a), userById: async (r, userId) => userById(sqliteOf(r), userId), check: r => { sqliteOf(r); } },
+    { findActiveAccess: (...a) => oauth.findActiveAccess(...a), findActor: (...a) => oauth.findActor(...a), touchActor: (...a) => oauth.touchActor(...a), userById: async (r, userId) => userById(sqliteOf(r), userId), check: r => { sqliteOf(r); } },
   );
   // One SQL statement per read, on the connection a store read's handle names (sqliteOf(r)).
   const aliasAt = (c: Database, address: string): Alias | undefined =>
@@ -1189,7 +1191,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
     authGeneration: auth.authGeneration,
     commitGeneration: auth.commitGeneration,
 
-    oauth: { ...oauth, findActiveAccess: auth.findActiveAccess, redeemCode: change(oauth.redeemCode), rotateRefresh: change(oauth.rotateRefresh), revokeToken: change(oauth.revokeToken),
+    oauth: { ...oauth, findActiveAccess: auth.findActiveAccess, findActor: auth.findActor, touchActor: auth.touchActor, redeemCode: change(oauth.redeemCode), rotateRefresh: change(oauth.rotateRefresh), revokeToken: change(oauth.revokeToken),
       // A service credential's add, rotate and mint only add authority: no session's shrinks, so they send no change
       // notice (each null notice is a full hosted re-check pass, and mints come per run, #270 audit M-1). The
       // generation trigger on oauth_tokens still clears the access cache. Only the revokes notify.
@@ -2156,6 +2158,13 @@ function insertSession(db: Database, userId: number, tokenHash: string, label: s
   return db.query<Session, [number]>("SELECT * FROM sessions WHERE id = ?").get(Number(r.lastInsertRowid))!;
 }
 
+// An actor row (#1691 §2) under OAuthActor's names, from `oauth_actors a`.
+const ACTOR_COLS = `a.id, a.user_id AS userId, a.client_id AS clientId, a.label, a.created_at AS createdAt, a.last_used_at AS lastUsedAt,
+  a.revoked_at AS revokedAt, a.revoked_by AS revokedBy`;
+// Whether actor `a` is active (§2): unrevoked, and either used at or after `since` (a placeholder) or holding a live
+// handle. The cap's count and the prune's complement.
+const activeActor = (since: string) =>
+  `a.revoked_at IS NULL AND (a.last_used_at >= ${since} OR EXISTS (SELECT 1 FROM hosted_handles h WHERE h.actor_id = a.id AND h.ended_at IS NULL))`;
 // The OAuth store over its handle (#807 P1c-8): each method runs its statements on the connection its `Tx` or `Read`
 // names (sqliteOf refuses a settled Tx). The hosted sessions a revoked grant or disabled user ends go through the
 // hosted store bound to that same connection (P1c-11).
@@ -2195,6 +2204,11 @@ function makeOAuthStore(hosted: HostedStoreOf): OAuthStore {
     revokeServiceSecret: async (tx, ...a) => on(tx).revokeServiceSecret(...a),
     findServiceCredential: async (r, ...a) => on(r).findServiceCredential(...a),
     mintServiceToken: async (tx, ...a) => on(tx).mintServiceToken(...a),
+    findActor: async (r, ...a) => on(r).findActor(...a),
+    createActor: async (tx, ...a) => on(tx).createActor(...a),
+    touchActor: async (tx, ...a) => on(tx).touchActor(...a),
+    listActors: async (r, ...a) => on(r).listActors(...a),
+    pruneActors: async (tx, ...a) => on(tx).pruneActors(...a),
   };
 }
 
@@ -2220,6 +2234,8 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
   const invalid = { status: "invalid" } as const;
   const missing = { status: "not_found" } as const;
   const ok = <T>(value: T) => ({ status: "ok" as const, value });
+  const actorRow = (userId: number, clientId: string, label: string) => db.query<OAuthActor, [number, string, string]>(
+    `SELECT ${ACTOR_COLS} FROM oauth_actors a WHERE a.user_id = ? AND a.client_id = ? AND a.label = ?`).get(userId, clientId, label) ?? undefined;
   // Whether the user exists and is enabled (and, for `service`, is a service principal). `lock` is true in every write
   // that mints for the user (a grant, a code, a browser session, a CLI session, a credential): on Postgres that read
   // takes FOR SHARE on the users row, so a concurrent disable or revoke-all waits for the mint and then sees its row
@@ -2687,6 +2703,45 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         return ok({ expiresAt: row.expires_at });
       }).immediate();
     },
+    findActor(userId, clientId, label) {
+      if (!actorLookup(userId, clientId, label)) return undefined;
+      return actorRow(userId, clientId, label);
+    },
+    createActor({ id, userId, clientId, label, limits }, now) {
+      if (!actorInput({ id, userId, clientId, label, limits }, now)) return invalid;
+      return db.transaction(() => {
+        const found = actorRow(userId, clientId, label);
+        if (found) return ok({ actor: found, created: false });
+        // The cap counted in the INSERT (§2): active, unrevoked actors of this (user, client). SQLite's single writer
+        // orders two creators; Postgres takes ACTORS_LOCK first.
+        const inserted = db.query(`INSERT INTO oauth_actors (id, user_id, client_id, label, created_at, last_used_at)
+          SELECT ?1, ?2, ?3, ?4, ?5, ?5 WHERE (SELECT count(*) FROM oauth_actors a WHERE a.user_id = ?2 AND a.client_id = ?3
+            AND ${activeActor("?6")}) < ?7
+          ON CONFLICT (user_id, client_id, label) DO NOTHING`).run(id, userId, clientId, label, now, limits.activeSince, limits.cap).changes > 0;
+        const actor = actorRow(userId, clientId, label);
+        if (!actor) return { status: "capacity" } as const;
+        if (!inserted) return ok({ actor, created: false });
+        const user = db.query<{ email: string }, [number]>("SELECT email FROM users WHERE id = ?").get(userId);
+        insertAudit(db, now, user?.email ?? null, "oauth.actor_created", actor.id, JSON.stringify({ actor: actor.id, label, client: clientId }));
+        return ok({ actor, created: true });
+      }).immediate();
+    },
+    touchActor(id, now) {
+      if (!time(now) || !actorId(id)) return undefined;
+      return db.query<{ last_used_at: number }, [number, string, number]>(`UPDATE oauth_actors SET last_used_at = ?1 WHERE id = ?2 AND last_used_at <= ?3 RETURNING last_used_at`)
+        .get(now, id, now - ACTOR_TOUCH_MS)?.last_used_at
+        ?? db.query<{ last_used_at: number }, [string]>("SELECT last_used_at FROM oauth_actors WHERE id = ?").get(id)?.last_used_at;
+    },
+    listActors(userId) {
+      if (!Number.isSafeInteger(userId)) return [];
+      return db.query<ActorSummary, [number, number]>(`SELECT ${ACTOR_COLS}, (SELECT h.session_id FROM hosted_handles h WHERE h.actor_id = a.id
+          AND h.ended_at IS NULL AND h.root_session_id IS NULL) AS session
+        FROM oauth_actors a WHERE a.user_id = ? ORDER BY a.last_used_at DESC, a.id LIMIT ?`).all(userId, ACTOR_LIST_MAX);
+    },
+    pruneActors(activeSince) {
+      if (!Number.isSafeInteger(activeSince)) throw new RangeError("invalid actor prune time");
+      return db.query(`DELETE FROM oauth_actors AS a WHERE a.revoked_at IS NULL AND NOT (${activeActor("?1")})`).run(activeSince).changes;
+    },
   };
 }
 
@@ -2755,10 +2810,11 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
       WHERE s.root_session_id IS NULL AND NOT EXISTS (SELECT 1 FROM hosted_handles h WHERE h.session_id = s.session_id)`).all(),
     clearWritesAs: async tx => sqliteOf(tx).query("UPDATE ids SET writes_as = NULL WHERE writes_as IS NOT NULL").run().changes,
     mintHandle: async (tx, hash, h) => {
-      sqliteOf(tx).query("INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(hash, h.session_id, h.root_session_id, h.user_id, h.client_id, h.created_at);
+      sqliteOf(tx).query("INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(hash, h.session_id, h.root_session_id, h.user_id, h.client_id, h.actor_id, h.created_at);
     },
     handle: async (r, hash) => handleOf(sqliteOf(r), hash),
+    actorRoot: async (r, actorId) => handleWhere(sqliteOf(r), "h.actor_id = ? AND h.root_session_id IS NULL ORDER BY h.ended_at IS NOT NULL, h.ended_at DESC LIMIT 1", actorId),
     presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
       "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
     pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
@@ -2793,10 +2849,11 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
 
 // A handle's row and its session's (#1690 §2): one primary-key lookup joined to hosted_sessions, the handle's columns
 // prefixed so the session's `SELECT *` (the same shape `get` returns) keeps its own names.
-const HANDLE_COLUMNS = ["session_id", "root_session_id", "user_id", "client_id", "created_at", "presented_at", "ended_at", "end_reason"] as const satisfies readonly (keyof HostedHandle)[];
-function handleOf(db: Database, hash: string): HandleLookup | undefined {
+const HANDLE_COLUMNS = ["session_id", "root_session_id", "user_id", "client_id", "actor_id", "created_at", "presented_at", "ended_at", "end_reason"] as const satisfies readonly (keyof HostedHandle)[];
+const handleOf = (db: Database, hash: string) => handleWhere(db, "h.handle_hash = ?", hash);
+function handleWhere(db: Database, where: string, key: string): HandleLookup | undefined {
   const row = db.query<Record<string, unknown>, [string]>(`SELECT ${HANDLE_COLUMNS.map(c => `h.${c} AS h_${c}`).join(", ")}, s.*
-    FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE h.handle_hash = ?`).get(hash);
+    FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE ${where}`).get(key);
   if (!row) return undefined;
   const handle = Object.fromEntries(HANDLE_COLUMNS.map(c => [c, row[`h_${c}`]])) as HostedHandle;
   for (const c of HANDLE_COLUMNS) delete row[`h_${c}`];

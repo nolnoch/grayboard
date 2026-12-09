@@ -327,7 +327,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     await application.hostedRegister(tx, p.authed, id, harnessFor(p.clientId, p.source ?? null, context.client));
     await store.insert(tx, row);
     const handle = newHandle();
-    await store.mintHandle(tx, handleHash(handle), { session_id: id, root_session_id: null, user_id: p.authed.user_id, client_id: p.clientId, created_at: t });
+    await store.mintHandle(tx, handleHash(handle), { session_id: id, root_session_id: null, user_id: p.authed.user_id, client_id: p.clientId, actor_id: null, created_at: t });
     auditAs(tx, id, "hosted.session_opened", { id, grant: p.grantId, name, ownership: row.ownership_id }, p);
     return { row, handle };
   }
@@ -1434,7 +1434,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           await store.insert(tx, { session_id: childId, ownership_id: root.ownership_id, user_id: p.authed.user_id, client_id: p.clientId, grant_id: p.grantId,
             grant_expires_at: grantExpires, source_session_id: child, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: t, last_seen_at: t, parked_at: null, delivery_mode: null, delivery_source: null });
           const handle = newHandle();
-          await store.mintHandle(tx, handleHash(handle), { session_id: childId, root_session_id: root.session_id, user_id: p.authed.user_id, client_id: p.clientId, created_at: t });
+          await store.mintHandle(tx, handleHash(handle), { session_id: childId, root_session_id: root.session_id, user_id: p.authed.user_id, client_id: p.clientId, actor_id: null, created_at: t });
           await audit(tx, root.session_id, "hosted.child_registered", { child: childId, ownership: root.ownership_id, source_session_id: child, via }, p);
           return { message: "registered", child: childId, root: root.session_id, session: handle };
         })); } catch (e) { await later.flushQueued(); throw e; }

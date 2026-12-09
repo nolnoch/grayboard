@@ -71,6 +71,7 @@ export type AuditAction =
   | "hosted.stream_closed"
   | "hosted.write"
   | "hosted.write_refused"
+  | "oauth.actor_created"
   | "oauth.authorize"
   | "oauth.authorize_refused"
   | "oauth.builtin_client_grant_revoked"

@@ -35,6 +35,15 @@ export const secretLookup = (secretId: number, now: number) => time(now) && Numb
 // A user's grants (#930): listed by user id, one revoked by user id and grant id.
 export const userLookup = (userId: number, now: number) => time(now) && Number.isSafeInteger(userId);
 export const userGrantLookup = (userId: number, grantId: string, now: number) => userLookup(userId, now) && typeof grantId === "string" && grantId !== "";
+// An actor's label (#1691 §2): 1-64 of [A-Za-z0-9._:-]; no @ or /, so a label can't pass for an address in audit.
+export const actorLabel = (label: unknown): label is string => typeof label === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(label);
+export const actorId = (id: unknown): id is string => typeof id === "string" && /^act_[0-9a-f]{16}$/.test(id);
+// An actor named by (user, client, label), and one created: its ID's shape and a positive cap.
+export const actorLookup = (userId: number, clientId: string, label: string) =>
+  Number.isSafeInteger(userId) && typeof clientId === "string" && clientId !== "" && actorLabel(label);
+export const actorInput = (input: { id: string; userId: number; clientId: string; label: string; limits: { cap: number; activeSince: number } }, now: number) =>
+  time(now) && actorId(input.id) && actorLookup(input.userId, input.clientId, input.label) &&
+  Number.isSafeInteger(input.limits.cap) && input.limits.cap > 0 && Number.isSafeInteger(input.limits.activeSince);
 // A listed grant: what its stored record and the list's joins say, and nothing else of the record (scopes and
 // resource stay server-side).
 export const grantSummary = (g: OAuthGrant, credential: boolean, lastUsed: number | null): GrantSummary =>

@@ -89,6 +89,9 @@ export interface HostedStore {
   mintHandle(tx: Tx, hash: string, handle: Omit<HostedHandle, "presented_at" | "ended_at" | "end_reason">): Promise<void>;
   handle(r: Read, hash: string): Promise<HandleLookup | undefined>;
   presentHandle(tx: Tx, hash: string, now: number): Promise<boolean>;
+  // An actor's root (#1691 §4): its live root's handle and row through the one-root index, else the handle of its
+  // latest ended root while retained (pruneHandles), else undefined. One indexed query.
+  actorRoot(r: Read, actorId: string): Promise<HandleLookup | undefined>;
   pruneHandles(tx: Tx, endedBefore: number): Promise<number>;
   // The authContext of the root whose idle end last released `address` (#1690 §7, hosted_idle_rebind_total): when the
   // name's latest bound, moved or released binding event is a release with reason idle at or after `since`, and that
