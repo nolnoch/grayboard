@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { isTx, type Tx } from "./store/tx.ts";
 import { callGapTotals, gateCount, idleRebindCount, refusalCount } from "./metrics.ts";
 import { until } from "../../tests/support/until.ts";
@@ -903,6 +904,29 @@ test("registration rejects invalid ownership graphs without moving an existing c
   expect(await hosted.whoami(principal, root)).toHaveProperty("primary", "you@example.com/fe");
   const wrongClient = { ...principal, clientId: "https://other.example/client.json" };
   await expect(hosted.resolve(wrongClient, root.session, "whoami")).rejects.toHaveProperty("code", "session_unknown");
+});
+
+// #1690 §14 test 16 (principle 13): validating a presented live handle is one indexed read, a root's or a child's,
+// however many sessions the grant drives; only a handle's first presentation adds its one write.
+test("#1690 §2: a call's handle validation is one query", async () => {
+  await roomy();
+  const root = await mint(hosted, principal, "fe");
+  const kid = await child(hosted, principal, root, "kid");
+  // One grant driving 200 sessions: the lookup is by the handle's hash, so the fleet's size doesn't enter it.
+  const fleet: Minted[] = [];
+  for (let i = 0; i < 200; i++) fleet.push(await mint(hosted, principal, `fleet-${i}`));
+  const sample = [root, kid, fleet[0]!, fleet[199]!];
+  for (const s of sample) await hosted.resolve(principal, s.session, "whoami");
+  const sql: string[] = [];
+  const query = Database.prototype.query;
+  const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: InstanceType<typeof Database>, text: string) { sql.push(text); return query.call(this, text); } as typeof query);
+  try {
+    for (const s of sample) {
+      sql.length = 0;
+      expect(await hosted.resolve(principal, s.session, "whoami")).toMatchObject({ id: s.id });
+      expect(sql).toHaveLength(1);
+    }
+  } finally { spy.mockRestore(); }
 });
 
 test("#1690 §2: any call under another writable grant attaches the ownership, audited once per grant pair per window", async () => {
