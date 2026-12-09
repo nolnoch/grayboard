@@ -9,7 +9,7 @@
 import { expect } from "bun:test";
 import { randomBytes } from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/client";
-import { LeaseUnavailable, NativeWire, Wire, type WireOptions } from "../../adapters/hosted-core/src/wire.ts";
+import { LeaseUnavailable, NativeWire, SubscriberError, Wire, type WireOptions } from "../../adapters/hosted-core/src/wire.ts";
 import type { DeliveryEvent } from "../../src/server/application.ts";
 import type { PendingDelivery } from "../../src/server/delivery.ts";
 import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
@@ -342,8 +342,8 @@ export class HostedSession {
   close(): Promise<void> {
     this.closing ??= (async () => {
       try {
-        // A lease the server already closed (a rebind, an end) has nothing to release.
-        if (this.lease) await this.subscriberCall("delivery_release").catch((e) => { if (!(e instanceof LeaseUnavailable)) throw e; });
+        // A lease the server already closed (a rebind, an end) has nothing to release, nor has an ended session.
+        if (this.lease) await this.subscriberCall("delivery_release").catch((e) => { if (!(e instanceof LeaseUnavailable) && !(e instanceof SubscriberError && (e.code === "session_ended" || e.code === "session_unknown"))) throw e; });
       } finally {
         this.lease = undefined;
         await Promise.all([this.native.close(), this.subscriber.close()]);
