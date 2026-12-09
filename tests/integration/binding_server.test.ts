@@ -987,7 +987,7 @@ test("a bind adding a name closes the delivery lease rebound, audited by public 
   await s.call("bind", { name: "be-2", create: true });
   await drained(srv);
   const closed = await accessAudits(srv, "hosted.lease_closed");
-  expect(closed.map(a => [a.target, a.detail])).toEqual([[s.id, { reason: "rebound", client_id: HOSTED_CLIENT }]]);
+  expect(closed.map(a => [a.target, a.detail])).toEqual([[s.id!, { reason: "rebound", client_id: HOSTED_CLIENT }]]);
   expect(JSON.stringify(closed)).not.toContain(s.handle!);
   s.subscriber.capability = old;
   await expect(s.subscriber.read("grayboard://inbox")).rejects.toThrow("not_found");
