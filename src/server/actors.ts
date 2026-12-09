@@ -16,6 +16,9 @@ import type { AuthedUser } from "./auth.ts";
 export const ACTOR_HEADER = "x-grayboard-actor";
 // The actor a request names: its public ID and its label.
 export type RequestActor = { id: string; label: string };
+// An audit row's actor fields (#1691 §4): the request's actor and its label, beside the principal the row names.
+export const actorDetail = (p: { actor: RequestActor | null }): { actor?: string; actor_label?: string } =>
+  p.actor ? { actor: p.actor.id, actor_label: p.actor.label } : {};
 // What resolve needs of the authenticated principal (OAuthPrincipal less the actor it is resolving).
 export type ActorCaller = { authed: AuthedUser; clientId: string; writable: boolean };
 export type ActorRefusal = "invalid" | "cli" | "read_only" | "revoked" | "unknown" | "rate" | "cap";

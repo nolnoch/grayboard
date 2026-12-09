@@ -918,10 +918,11 @@ function initSchema(db: Database): void {
  * NUL and lone surrogates in actor, target and detail's strings are stored as U+FFFD (#807 P3 C7 decision 3), as
  * the Postgres store's pg/audit_row.ts stores them.
  */
-export function insertAudit(db: Database, at: number, actor: string | null, action: string, target: string | null, detail: string | null): void {
+// `actorId`: the row's actor (#1691 §2) when the writer knows it (a hosted session's, from its handle), else the request's.
+export function insertAudit(db: Database, at: number, actor: string | null, action: string, target: string | null, detail: string | null, actorId?: string | null): void {
   const o = requestOrigin();
   db.run("INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id, actor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    [at, textSafeOrNull(actor), action, textSafeOrNull(target), detail === null ? null : jsonTextSafe(detail), o?.ip ?? null, o?.ua ?? null, o?.client_id ?? null, o?.actor_id ?? null]);
+    [at, textSafeOrNull(actor), action, textSafeOrNull(target), detail === null ? null : jsonTextSafe(detail), o?.ip ?? null, o?.ua ?? null, o?.client_id ?? null, actorId !== undefined ? actorId : o?.actor_id ?? null]);
 }
 
 // #284's seeds, inside the schema transaction. Principals follow users and
@@ -2815,6 +2816,9 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     },
     handle: async (r, hash) => handleOf(sqliteOf(r), hash),
     actorRoot: async (r, actorId) => handleWhere(sqliteOf(r), "h.actor_id = ? AND h.root_session_id IS NULL ORDER BY h.ended_at IS NOT NULL, h.ended_at DESC LIMIT 1", actorId),
+    actorsOf: async (r, sessions) => new Map(sessions.length ? sqliteOf(r).query<{ session_id: string; actor_id: string }, [string]>(
+      "SELECT session_id, actor_id FROM hosted_handles WHERE session_id IN (SELECT value FROM json_each(?)) AND actor_id IS NOT NULL")
+      .all(JSON.stringify(sessions)).map(h => [h.session_id, h.actor_id]) : []),
     presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
       "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
     pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
@@ -2852,12 +2856,14 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
 const HANDLE_COLUMNS = ["session_id", "root_session_id", "user_id", "client_id", "actor_id", "created_at", "presented_at", "ended_at", "end_reason"] as const satisfies readonly (keyof HostedHandle)[];
 const handleOf = (db: Database, hash: string) => handleWhere(db, "h.handle_hash = ?", hash);
 function handleWhere(db: Database, where: string, key: string): HandleLookup | undefined {
-  const row = db.query<Record<string, unknown>, [string]>(`SELECT ${HANDLE_COLUMNS.map(c => `h.${c} AS h_${c}`).join(", ")}, s.*
+  const row = db.query<Record<string, unknown>, [string]>(`SELECT h.handle_hash AS h_hash, ${HANDLE_COLUMNS.map(c => `h.${c} AS h_${c}`).join(", ")}, s.*
     FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE ${where}`).get(key);
   if (!row) return undefined;
   const handle = Object.fromEntries(HANDLE_COLUMNS.map(c => [c, row[`h_${c}`]])) as HostedHandle;
+  const hash = row.h_hash as string;
+  delete row.h_hash;
   for (const c of HANDLE_COLUMNS) delete row[`h_${c}`];
-  return { handle, session: row.session_id === null ? undefined : row as HostedSession };
+  return { hash, handle, session: row.session_id === null ? undefined : row as HostedSession };
 }
 // An end's handles (#1690 §2): the live ones of the sessions it ended, with its reason, in its transaction.
 const endHandles = (db: Database, sessions: readonly string[], reason: string, now: number) => db.query(
@@ -2880,10 +2886,15 @@ type HostedWriteName = "park" | "unpark" | "start" | "insert" | "update" | "touc
 // The hosted store's synchronous writes without their handle, bound to one connection.
 type HostedWrites = { [K in HostedWriteName]: HostedStore[K] extends (tx: Tx, ...a: infer A) => infer R ? (...a: A) => Awaited<R> : never };
 // db.ts hostedWrites' audit: the session's latest ownership names the actor and the client.
+// A hosted session's audit row: its owner and client, and the actor its handle was minted under (#1691 §4), with the
+// actor's label, whether or not a request of that actor wrote it (a sweep's end has none).
 function hostedAudit(db: Database, session: string, action: AuditAction, detail: Record<string, unknown>, now: number): void {
-  const owner = db.query<{ email: string; client_id: string }, [string]>(`SELECT u.email, o.client_id FROM hosted_ownerships o JOIN users u ON u.id = o.user_id
-    WHERE o.session_id = ? ORDER BY o.id DESC LIMIT 1`).get(session);
-  insertAudit(db, now, owner?.email ?? null, action, session, JSON.stringify({ ...detail, client_id: owner?.client_id ?? null }));
+  const owner = db.query<{ email: string; client_id: string; actor_id: string | null; actor_label: string | null }, [string, string]>(`SELECT u.email, o.client_id,
+    (SELECT h.actor_id FROM hosted_handles h WHERE h.session_id = ?) AS actor_id
+    FROM hosted_ownerships o JOIN users u ON u.id = o.user_id WHERE o.session_id = ? ORDER BY o.id DESC LIMIT 1`).get(session, session);
+  const label = owner?.actor_id ? db.query<{ label: string }, [string]>("SELECT label FROM oauth_actors WHERE id = ?").get(owner.actor_id)?.label ?? null : null;
+  insertAudit(db, now, owner?.email ?? null, action, session, JSON.stringify({ ...detail, client_id: owner?.client_id ?? null,
+    ...(owner?.actor_id ? { actor: owner.actor_id, actor_label: label } : {}) }), owner?.actor_id ?? null);
 }
 
 type HostedEnds = Pick<HostedStore, "childEnd" | "end">;

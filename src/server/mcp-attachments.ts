@@ -1,4 +1,5 @@
 import { ApplicationError } from "./application.ts";
+import { setRequestClient } from "./request_context.ts";
 import type { HostedSessions } from "./hosted.ts";
 import type { Repo } from "./db.ts";
 import type { Read } from "./store/tx.ts";
@@ -36,6 +37,7 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
       if (!permitsOrigin(req.headers.get("Origin"), origin)) return error("forbidden", "invalid origin", 403);
       const principal = await oauth.authenticate(req, ["grayboard:tools"]);
       if (principal instanceof Response) return principal;
+      setRequestClient(principal.clientId, principal.actor?.id ?? null);
       if (pending.size >= 128) { countRefusal("attachment_requests"); return error("unavailable", "too many attachment requests", 503); }
       if (url.hash || url.search.length > 2048 || /%(?![0-9a-f]{2})/i.test(url.search)) return error("bad_request", "invalid query", 400);
       const allowed = req.method === "POST" ? ["identity", "filename"] : ["identity"];
@@ -44,8 +46,8 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
         if (!allowed.includes(key) || seen.has(key) || /[\x00-\x1f\x7f\ufffd]/u.test(value)) return error("bad_request", "invalid query", 400);
         seen.add(key);
       }
-      // The session's handle (#1690 §2), validated as a tool call's `session` is; none acts as no session, which
-      // transfer refuses unbound.
+      // The session's handle (#1690 §2), validated as a tool call's `session` is; none acts as the actor's root under an
+      // actor (#1691 §4), else as no session, which transfer refuses unbound.
       const context = await opts.sessions.resolve(principal, req.headers.get("X-Grayboard-Session") ?? undefined, req.method === "POST" ? "attachment_upload" : "attachment_download");
       if (id !== undefined && (!/^[1-9]\d{0,14}$/.test(id) || !Number.isSafeInteger(Number(id)))) return error("bad_request", "invalid attachment id", 400);
       if (req.method === "POST") {

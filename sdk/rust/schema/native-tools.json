@@ -49,7 +49,6 @@
         }
       },
       "required": [
-        "session",
         "board"
       ],
       "additionalProperties": false
@@ -81,7 +80,6 @@
         }
       },
       "required": [
-        "session",
         "name",
         "purpose"
       ],
@@ -133,7 +131,6 @@
         }
       },
       "required": [
-        "session",
         "board",
         "body"
       ],
@@ -192,7 +189,6 @@
         }
       },
       "required": [
-        "session",
         "board",
         "mode"
       ],
@@ -230,7 +226,6 @@
         }
       },
       "required": [
-        "session",
         "key"
       ],
       "additionalProperties": false
@@ -264,7 +259,6 @@
         }
       },
       "required": [
-        "session",
         "key"
       ],
       "additionalProperties": false
@@ -286,7 +280,6 @@
         }
       },
       "required": [
-        "session",
         "key"
       ],
       "additionalProperties": false
@@ -317,7 +310,6 @@
         }
       },
       "required": [
-        "session",
         "persona",
         "task"
       ],
@@ -352,7 +344,6 @@
         }
       },
       "required": [
-        "session",
         "message_id"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -379,9 +370,6 @@
           "maximum": 9007199254740991
         }
       },
-      "required": [
-        "session"
-      ],
       "additionalProperties": false
     }
   },
@@ -399,9 +387,6 @@
           "maximum": 30
         }
       },
-      "required": [
-        "session"
-      ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false
     }
@@ -421,7 +406,6 @@
         }
       },
       "required": [
-        "session",
         "message_id"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -466,7 +450,6 @@
         }
       },
       "required": [
-        "session",
         "to",
         "body"
       ],
@@ -488,7 +471,6 @@
         }
       },
       "required": [
-        "session",
         "thread"
       ],
       "additionalProperties": false
@@ -535,7 +517,6 @@
         }
       },
       "required": [
-        "session",
         "text"
       ],
       "additionalProperties": false
@@ -555,7 +536,6 @@
         }
       },
       "required": [
-        "session",
         "name"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",

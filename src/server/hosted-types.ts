@@ -14,11 +14,16 @@ export type HostedSession = {
   // Null only on a row an older release inserted after the column's backfill.
   grant_expires_at: number | null;
 };
-// The key every per-caller rule uses (#1690 §2): today the user and the OAuth client. A session carries its own.
-export type AuthContext = { user_id: number; client_id: string };
-export const sameAuthContext = (a: AuthContext, b: AuthContext): boolean => a.user_id === b.user_id && a.client_id === b.client_id;
-// An authContext as a map key, for the in-memory caps (leases, listens) that count per caller.
-export const contextKey = (c: AuthContext): string => `${c.user_id}\u0000${c.client_id}`;
+// The key every per-caller rule uses (#1690 §2, #1691 §4): the user, the OAuth client and the request's actor (null
+// without one). A session's handle carries its own; handle validation compares all three, so a handle minted under one
+// actor is unknown under another or under none. A session row carries no actor, so it compares as actor-less.
+export type AuthContext = { user_id: number; client_id: string; actor_id: string | null };
+type ContextLike = Pick<AuthContext, "user_id" | "client_id"> & { actor_id?: string | null };
+export const sameAuthContext = (a: ContextLike, b: ContextLike): boolean =>
+  a.user_id === b.user_id && a.client_id === b.client_id && (a.actor_id ?? null) === (b.actor_id ?? null);
+// An authContext's (user, client) prefix as a map key, for the in-memory caps (leases, listens) that count per caller:
+// those key on the prefix, so a principal's actors share its caps (#1691 §5).
+export const contextKey = (c: Pick<AuthContext, "user_id" | "client_id">): string => `${c.user_id}\u0000${c.client_id}`;
 // The listener's idle timeout (app.ts `idleTimeout`): Bun closes a connection silent this long. A handler that hasn't
 // answered is silent, so the request deadline (mcp.ts) fires first and the cut is the server's, logged as such (#1591).
 export const IDLE_TIMEOUT_S = 75;
@@ -34,8 +39,8 @@ export type HostedHandle = {
   session_id: string; root_session_id: string | null; user_id: number; client_id: string; actor_id: string | null; created_at: number;
   presented_at: number | null; ended_at: number | null; end_reason: string | null;
 };
-// A handle's lookup (#1690 §2): its row and, while its session is live, that session's row, in one query.
-export type HandleLookup = { handle: HostedHandle; session: HostedSession | undefined };
+// A handle's lookup (#1690 §2): its hash, its row and, while its session is live, that session's row, in one query.
+export type HandleLookup = { hash: string; handle: HostedHandle; session: HostedSession | undefined };
 // Why a child row ended (#584): its own session_end, the parked ceiling evicting it, or its root registering the same
 // harness subagent again (#1690 §4).
 export type ChildEnd = "closed" | "evicted" | "replaced";

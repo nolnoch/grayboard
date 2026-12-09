@@ -12,6 +12,7 @@ import { GRAYBOARD_ALIAS_LOST_META } from "../shared/session_meta.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import { ApplicationError, UNBOUND_READS, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
+import { actorDetail } from "./actors.ts";
 import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
@@ -52,6 +53,8 @@ function takeSession(args: unknown): unknown {
   return handle;
 }
 // The `session` argument's schema in a writable grant's tools/list (#1690 §2).
+// Optional on every tool (#1691 §4): the server enforces need, and a call under an actor without it is the actor's root's.
+// A schema that said required would make schema-following clients send it, so the actor path would never run.
 const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call." };
 // Subscriber calls that end a session: their selection runs even after the request aborts (#1535).
 const ENDING_CALLS = new Set<unknown>(["session_end", "delivery_release"]);
@@ -114,7 +117,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context" : undefined;
     if (scope) {
       countRefusal(`mcp_${kind}`);
-      writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...detail });
+      writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...actorDetail(principal), ...detail });
       return undefined;
     }
     used[kind]++; counts.set(key, count + 1);
@@ -1000,7 +1003,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     }
     if (role !== "subscriber") registerNativeTools(server, application, hosted, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
     if (!context.principal.writable) server.gateTools(READ_ONLY_TOOLS[role], tool => writeRefused(context, tool));
-    else server.listSession(sessionRequired);
+    else server.listSession();
     return server;
   }
   const modernFactory = async () => {
@@ -1066,7 +1069,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   }
   function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.events_refused" | "hosted.write_refused", detail: Record<string, unknown>) {
     if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
-    else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId });
+    else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId, ...actorDetail(context.principal) });
   }
   // Legacy lifecycle transitions are audited with a per-session random ref, never the sid (#476).
   function legacyAudit(legacy: Legacy, action: "hosted.legacy_dormant" | "hosted.legacy_rehydrated" | "hosted.legacy_dropped", detail: Record<string, unknown>) {
@@ -1607,10 +1610,10 @@ export class HostedMcpServer extends McpServer {
       return call(request, ctx);
     });
   }
-  // A writable grant's tools/list gives each tool its `session` handle argument (#1690 §2), required where the tool
-  // needs a session (`required`). The registered validation schemas stay session-free: the exchange took the
-  // argument out of the call before the SDK validates it (takeSession).
-  listSession(required: (name: string) => boolean) {
+  // A writable grant's tools/list gives each tool its optional `session` handle argument (#1690 §2, #1691 §4). The
+  // registered validation schemas stay session-free: the exchange took the argument out of the call before the SDK
+  // validates it (takeSession).
+  listSession() {
     const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
     const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
     if (!(handlers instanceof Map) || typeof list !== "function") throw new Error(`@modelcontextprotocol/server ${pkg.dependencies["@modelcontextprotocol/server"]} stores no tools/list handler in Server._requestHandlers: the #1690 session argument in src/server/mcp.ts needs updating for this SDK`);
@@ -1621,7 +1624,6 @@ export class HostedMcpServer extends McpServer {
         inputSchema: {
           ...tool.inputSchema,
           properties: { session: SESSION_ARGUMENT, ...tool.inputSchema.properties },
-          ...(required(tool.name) ? { required: ["session", ...(tool.inputSchema.required ?? [])] } : {}),
         },
       })) };
     });

@@ -270,5 +270,13 @@ async function who(
     principalScope,
   });
   // A board's roster lists its unbound subscribers by ID among its peers.
-  return finishWho(peers, unboundFrom(unbound, (id) => facts.get(id), opts.match), viewers.has(actor) ? undefined : actor, opts.include_offline);
+  const result = finishWho(peers, unboundFrom(unbound, (id) => facts.get(id), opts.match), viewers.has(actor) ? undefined : actor, opts.include_offline);
+  // Each listed session's actor (#1691 §4), beside the ID it's shown with: one read for the page.
+  const ids = [...result.peers.flatMap((p) => (p.id ? [p.id] : [])), ...(result.unbound_sessions ?? []).map((u) => u.session_id)];
+  const actors = await repo.hosted.actorsOf(tx, ids);
+  if (actors.size) {
+    for (const p of result.peers) { const a = p.id && actors.get(p.id); if (a) p.actor = a; }
+    for (const u of result.unbound_sessions ?? []) { const a = actors.get(u.session_id); if (a) u.actor = a; }
+  }
+  return result;
 }

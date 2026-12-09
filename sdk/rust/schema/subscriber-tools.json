@@ -46,10 +46,7 @@
           "type": "boolean"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "session"
-      ]
+      "additionalProperties": false
     }
   },
   {
@@ -72,7 +69,6 @@
         }
       },
       "required": [
-        "session",
         "ids"
       ],
       "additionalProperties": false
@@ -88,10 +84,7 @@
           "type": "string"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "session"
-      ]
+      "additionalProperties": false
     }
   },
   {
@@ -104,10 +97,7 @@
           "type": "string"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "session"
-      ]
+      "additionalProperties": false
     }
   },
   {
@@ -124,10 +114,7 @@
           "pattern": "^id:[0123456789abcdefghjkmnpqrstvwxyz]{13}$"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "session"
-      ]
+      "additionalProperties": false
     }
   },
   {
@@ -155,7 +142,6 @@
         }
       },
       "required": [
-        "session",
         "child"
       ],
       "additionalProperties": false
@@ -203,10 +189,7 @@
           "additionalProperties": false
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "session"
-      ]
+      "additionalProperties": false
     }
   },
   {
@@ -224,7 +207,6 @@
         }
       },
       "required": [
-        "session",
         "name"
       ],
       "additionalProperties": false

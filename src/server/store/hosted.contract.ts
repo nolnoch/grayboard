@@ -585,6 +585,17 @@ function handles(it: It): void {
     expect(await actorRoot(A)).toBeUndefined();
     expect((await actorRoot(B))?.session).toEqual(other);
   });
+
+  it("actorsOf names the actor each listed session's handle was minted under; an actor-less or unknown session is absent", async h => {
+    const A = "act_00000000000000aa", B = "act_00000000000000bb";
+    const u = await h.seedUser(ME);
+    const [ra, rb, bare] = [await root(h, "ra", u), await root(h, "rb", u), await root(h, "bare", u)];
+    await mint(h, "ha", ra, A);
+    await mint(h, "hb", rb, B);
+    await mint(h, "hn", bare);
+    expect(await h.hosted.actorsOf(h.read, [])).toEqual(new Map());
+    expect(await h.hosted.actorsOf(h.read, ["ra", "rb", "bare", "missing"])).toEqual(new Map([["ra", A], ["rb", B]]));
+  });
 }
 
 function lostHolds(it: It): void {

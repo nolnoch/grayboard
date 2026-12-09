@@ -180,11 +180,14 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
   // The lease for `capability`, without the token check: only for a caller that checked p's token this turn, with no
   // await since (#853), so synchronous. `row`: context's row, read by the caller (on its Tx inside a body); none
   // refuses.
+  // Whether `p` is the lease's opener: its user, client and grant, and its actor (#1691 §4), so a lease opened under one
+  // actor is stale to another or to none.
+  const opener = (p: DeliveryPrincipal, lease: Lease) => p.authed.user_id === lease.principal.authed.user_id && p.clientId === lease.principal.clientId
+    && p.grantId === lease.principal.grantId && (p.actor?.id ?? null) === (lease.principal.actor?.id ?? null);
   function getChecked(p: DeliveryPrincipal, context: SessionContext, capability: string, row: HostedSession | undefined) {
     const lease = leases.get(capability);
     if (stopped || !lease || !("id" in context) || context.id !== lease.sessionId ||
-      p.authed.user_id !== lease.principal.authed.user_id || p.clientId !== lease.principal.clientId || p.grantId !== lease.principal.grantId ||
-      !matches(lease, row)) return stale(p, context, capability);
+      !opener(p, lease) || !matches(lease, row)) return stale(p, context, capability);
     return lease;
   }
   // getChecked, then p's token checked on `r` (#807 P3 A7d2b). A lease finished while the check awaited (a commit's
@@ -201,7 +204,7 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
     // if `p` opened it; the methods that use it check it again (getChecked).
     sessionOf(p: DeliveryPrincipal, capability: string | null): string | undefined {
       const lease = capability === null ? undefined : leases.get(capability);
-      if (!lease || p.authed.user_id !== lease.principal.authed.user_id || p.clientId !== lease.principal.clientId || p.grantId !== lease.principal.grantId) return undefined;
+      if (!lease || !opener(p, lease)) return undefined;
       return lease.sessionId;
     },
     // `checked`: the caller's row for context.id, read after it authorized p with no await since (#853). Required: a
