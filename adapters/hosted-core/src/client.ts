@@ -108,7 +108,7 @@ export class HostedClient {
 
   proxy(mode: "push" | "poll", o: { sessions: SessionSource; hooks?: CallHooks; onTools(tools: NativeTool[]): void; onAfterFailure?(): void }): ToolProxy {
     const proxy = new ToolProxy({
-      wire: this.wireOptions(), sessions: o.sessions, harness: this.options.harness, loginAction: this.options.loginAction, auth: this.auth,
+      wire: this.wireOptions(), sessions: o.sessions, ...(this.options.suggested ? { suggested: this.options.suggested } : {}), harness: this.options.harness, loginAction: this.options.loginAction, auth: this.auth,
       ...(this.options.roots ? { roots: this.options.roots } : {}),
       ...(this.options.env ? { env: this.options.env } : {}),
       ...(o.hooks ? { hooks: o.hooks } : {}),

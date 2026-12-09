@@ -8,13 +8,13 @@ import type { HostPort, SessionFacts } from "./core/port.js";
 import { AccessExpired, Refusal, render } from "./core/model.js";
 import { resolveRoot, type SessionPath } from "./core/sessions.js";
 import { sessionIdentity } from "./core/naming.js";
-import { NativeWire, subscriberError, unreachable, type Wire } from "./core/wire.js";
-import { sessionInstructions } from "./core/handles.js";
+import { NativeWire, subscriberError, unreachable, Wire } from "./core/wire.js";
+import { principalInstructions, sessionInstructions } from "./core/handles.js";
 import { observeEvents } from "./core/events.js";
 import { Approval, type OpenCodeEnrollment } from "./approval.js";
 import { Binding, NEW_RUN, SIGN_IN, timedOut, type StaticMode } from "./binding.js";
 import { Grayboard } from "./rpc.js";
-import { RootInstructions, rewrite, type Fetcher, type Plan } from "./instructions.js";
+import { RootInstructions, rewrite, unenrolled, type Fetcher, type Plan } from "./instructions.js";
 import { nativeTools } from "./native-tools.js";
 import { issuerEndpoint } from "./core/endpoint.js";
 
@@ -353,7 +353,16 @@ export function nativeFetcher(controller: OpenCodeController): Fetcher {
       token: async () => (current = await controller.binding.token(enrollment)),
       onUnauthorized: async () => controller.binding.unauthorized(enrollment, current ?? ""),
     }, signal);
-    try { await wire.connect(); return await sessionInstructions(wire, handle); }
+    // An unminted root's text comes from a subscriber whoami of its own, the only one that takes `suggested` (row 17).
+    const principal = async () => {
+      const subscriber = new Wire({ url: enrollment.configuration.url, client: controller.port.client }, {
+        token: async () => (current = await controller.binding.token(enrollment)),
+        onUnauthorized: async () => controller.binding.unauthorized(enrollment, current ?? ""),
+      }, signal);
+      try { await subscriber.connect(); return await principalInstructions(subscriber, controller.port.suggested?.(root)); }
+      finally { void subscriber.close().catch(error => controller.fetchCloseFailure(error)); }
+    };
+    try { await wire.connect(); return await sessionInstructions(wire, handle, principal); }
     finally { void wire.close().catch(error => controller.fetchCloseFailure(error)); }
   };
 }
@@ -429,14 +438,14 @@ export async function setup(ctx: Context, sink: DiagnosticSink, debug: Debug = (
   controller.sessionEnded = id => { instructions?.forget(id); watched.forget(id); };
   controller.childCreated = path => { void instructions?.current(path.sessionID, path.root); };
   // Every primary request of an enrolled root, or of a subagent under one, carries
-  // its current instructions; other sessions' go as built.
+  // its current instructions; other sessions' go as built, but for the PASS_SESSION sentence (`unenrolled`).
   // A rejected hook fails OpenCode's step, so it never rejects.
   const context = await ctx.session.hook("context", async request => {
     try {
       controller.noteModel(request.sessionID, request.model);
       const enrolled = !!controller.enrollment(request.sessionID);
       const root = enrolled ? undefined : (await controller.childRoot(request.sessionID))?.root;
-      if (!enrolled && !root) { instructions?.forget(request.sessionID); return; }
+      if (!enrolled && !root) { instructions?.forget(request.sessionID); unenrolled(request, options.mcpName); return; }
       const plan: Plan = await rewrite(request, options.mcpName, id => instructions!.current(id, root));
       debug("Grayboard instructions", { [root ? "child" : "root"]: request.sessionID, ...(root ? { root } : {}), plan, text: instructions!.state(request.sessionID) });
     } catch {}

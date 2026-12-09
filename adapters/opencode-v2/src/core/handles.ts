@@ -89,13 +89,21 @@ export function redacted(result: CallToolResult): CallToolResult {
   };
 }
 // A session's server instructions (#1690 §3) over a connection that names no session: whoami's under its handle; with
-// none, the connect's principal text, whose PASS_SESSION sentence becomes BIND_SENTENCE (the adapter passes the
-// session, so the model never hears to). Undefined when whoami refuses.
+// none, the principal's text, whose PASS_SESSION sentence becomes BIND_SENTENCE (the adapter passes the session, so
+// the model never hears to). Undefined when whoami refuses.
 export const BIND_SENTENCE = "Call bind with a task name to send and receive.";
-export async function sessionInstructions(wire: NativeWire, handle: string | undefined): Promise<string | undefined> {
-  if (!handle) return wire.instructions()?.replace(PASS_SESSION, BIND_SENTENCE);
+// `principal`: an unminted session's text, a subscriber wire naming no session (`principalInstructions`), since the
+// native connect's text can't carry the harness's suggested name (parity row 17).
+export async function sessionInstructions(wire: NativeWire, handle: string | undefined, principal: () => Promise<string | undefined>): Promise<string | undefined> {
+  if (!handle) return (await principal())?.replace(PASS_SESSION, BIND_SENTENCE);
   const result = await wire.callTool("whoami", {}, handle);
   const instructions = result.isError ? undefined : (outputOf(result) as { instructions?: unknown } | undefined)?.instructions;
+  return typeof instructions === "string" ? instructions : undefined;
+}
+// The subscriber's principal whoami on `wire` (connected, naming no session): the connect text with `suggested`
+// offered first among the candidates.
+export async function principalInstructions(wire: Wire, suggested: string | undefined): Promise<string | undefined> {
+  const instructions = (await wire.call("whoami", suggested ? { suggested } : {}) as { instructions?: unknown }).instructions;
   return typeof instructions === "string" ? instructions : undefined;
 }
 // A tool's input schema without the `session` argument: the adapter names the session, never the model (§3).

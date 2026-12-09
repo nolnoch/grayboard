@@ -6,7 +6,7 @@ import { OpenCodeController, nativeFetcher, setup, suggestion, watchRoots } from
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { NativeWire, ServerUnreachable, type Wire } from "../src/core/wire.js";
+import { NativeWire, ServerUnreachable, Wire } from "../src/core/wire.js";
 import { BIND_SENTENCE } from "../src/core/handles.js";
 import { PASS_SESSION } from "../src/core/session-meta.js";
 import { AccessExpired, Refusal } from "../src/core/model.js";
@@ -231,7 +231,7 @@ function nativeWhoami(seen: unknown[], text: (handle: string | undefined) => str
     return { content: [], structuredContent: { instructions: text(handle) } };
   });
 }
-test("the native fetcher asks whoami under the root's handle on a sessionless native connection, the principal's text before one, and the controller reports bind and unbind", async () => {
+test("the native fetcher asks whoami under the root's handle on a sessionless native connection, before one the subscriber principal whoami with the suggested name (row 17), and the controller reports bind and unbind", async () => {
   const f = fixture(), metadata = new Map<string, Record<string, unknown>>();
   const ctx = {
     ...f.ctx, location: { directory: "/worktree" },
@@ -243,7 +243,10 @@ test("the native fetcher asks whoami under the root's handle on a sessionless na
   const seen: unknown[] = [];
   const connect = spyOn(Client.prototype, "connect").mockResolvedValue(undefined);
   const close = spyOn(Client.prototype, "close").mockResolvedValue(undefined);
-  const instructions = spyOn(NativeWire.prototype, "instructions").mockReturnValue(`You are signed in to grayboard. ${PASS_SESSION}`);
+  const principalCalls: unknown[] = [];
+  const instructions = spyOn(Wire.prototype, "call").mockImplementation(async function(this: Wire, name: string, args?: Record<string, unknown>) {
+    principalCalls.push({ name, args, handle: this.handle }); return { held: [], unbound: true, instructions: `You are signed in to grayboard. ${PASS_SESSION}` };
+  });
   const whoami = nativeWhoami(seen, () => bound);
   try {
     const fetch = nativeFetcher(controller);
@@ -252,6 +255,8 @@ test("the native fetcher asks whoami under the root's handle on a sessionless na
     // No handle yet: the connect's principal text, which tells the model to bind, never to pass a session (#1690 §3).
     expect(await fetch("R", new AbortController().signal)).toBe(`You are signed in to grayboard. ${BIND_SENTENCE}`);
     expect(seen).toEqual([]);
+    const suggested = controller.port.suggested?.("R");
+    expect(principalCalls).toEqual([{ name: "whoami", args: suggested ? { suggested } : {}, handle: undefined }]);
     // A bind minted R's handle: whoami under it, on a native connection with no subscriber header.
     await f.ctx.storage.set("handle:R", HANDLE_R);
     expect(await fetch("R", new AbortController().signal)).toBe(bound);
@@ -317,7 +322,7 @@ test("the suggested name is local mode's for the plugin's directory", () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("setup's context hook leaves unenrolled sessions as built, never rejects, and shuts down before the controller", async () => {
+test("setup's context hook leaves unenrolled sessions as built but for PASS_SESSION (#1690 §3), never rejects, and shuts down before the controller", async () => {
   const f = fixture();
   let hook: ((request: unknown) => Promise<void>) | undefined;
   const order: string[] = [];
@@ -342,6 +347,15 @@ test("setup's context hook leaves unenrolled sessions as built, never rejects, a
   expect(noted.mock.calls).toEqual([["ses_unenrolled", model]]);
   noted.mockRestore();
   expect(system[1]!.text).toBe(render(unbound));
+  // The connect's principal text: the plugin's tools inject the handle, so the model is told only to bind, in the
+  // system prompt and in a persisted instructions-changed message; the agent prompt and other parts stay as built.
+  const principal = `${PASS_SESSION} Don't bind if the task doesn't need the bus.`, told = `${BIND_SENTENCE} Don't bind if the task doesn't need the bus.`;
+  const agent = { type: "text", text: `agent quotes ${PASS_SESSION}` }, persisted = { type: "text", text: `changed:\n${render(principal)}` }, other = { type: "text", text: PASS_SESSION };
+  const connectSystem = [agent, { type: "text", text: render(principal) }];
+  await hook!({ sessionID: "ses_unenrolled", system: connectSystem, messages: [{ role: "system", content: [persisted] }, { role: "user", content: [other] }] });
+  expect(connectSystem.map(p => p.text)).toEqual([`agent quotes ${PASS_SESSION}`, render(told)]);
+  expect(persisted.text).toBe(`changed:\n${render(told)}`);
+  expect(other.text).toBe(PASS_SESSION);
   await expect(hook!({ sessionID: "R", system: null, messages: null })).resolves.toBeUndefined();
   // An enrolled root's request goes through rewrite (#538): rebuilt, and a malformed one still never rejects.
   const enrolled = spyOn(OpenCodeController.prototype, "enrollment").mockImplementation(id => id === "R" ? {} as never : undefined);

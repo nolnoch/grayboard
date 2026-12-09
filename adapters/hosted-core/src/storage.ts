@@ -110,7 +110,7 @@ export class FileStorage implements KeyValueStorage {
 }
 
 // The root's delivery lock, held while a Controller runs that root: two
-// processes on one raw id would otherwise share one lease (delivery_open
+// processes on one harness session ID would otherwise share one lease (delivery_open
 // returns the live capability for the same session and ownership) and both
 // admit every item. Undefined when another process holds it; that process
 // runs tools-only (DeliveryHeldElsewhere) and waits with waitDelivery.

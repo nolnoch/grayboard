@@ -31559,11 +31559,10 @@ var StreamableHTTPClientTransport = class {
 // adapters/hosted-core/src/wire.ts
 import { setTimeout as sleep3 } from "timers/promises";
 import { connect as tcpConnect } from "net";
-var DELIVERY_META = "io.github.nolnoch.grayboard/delivery";
-var LAUNCHER_META = "io.github.nolnoch.grayboard/launcher";
-var MODEL_META = "io.github.nolnoch.grayboard/model";
-var EFFORT_META = "io.github.nolnoch.grayboard/effort";
-var SUGGESTED_META = "io.github.nolnoch.grayboard/suggested";
+function withHandle(args, handle) {
+  const { session: _, ...rest } = args;
+  return handle === undefined ? rest : { ...rest, session: handle };
+}
 
 class SubscriberError extends Error {
   code;
@@ -31586,19 +31585,37 @@ function capServerText(error) {
   }
 }
 
+class SessionEnded extends SubscriberError {
+  ended;
+  constructor(code, ended) {
+    super(code);
+    this.ended = ended;
+  }
+}
+
 class LeaseUnavailable extends SubscriberError {
   constructor(code = "not_found") {
     super(code);
   }
 }
-var domainCodes = new Set(["identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "child_bound", "child_registered_elsewhere", "has_children", "root_is_child", "invalid_registration"]);
+var domainCodes = new Set(["identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown"]);
 function subscriberError(value, leaseOperation) {
   const code = value?.code;
   const domain = typeof code === "string" && domainCodes.has(code) ? code : "invalid_response";
   const suggestions = value?.known;
   const known = domain === "identity_unknown" && Array.isArray(suggestions) && suggestions.length <= 256 && suggestions.every((name) => typeof name === "string" && /^[a-z0-9_-]{1,32}$/.test(name)) ? [...new Set(suggestions)] : undefined;
   const holder = value?.holder;
+  if (domain === "session_ended" || domain === "session_unknown")
+    return new SessionEnded(domain, endedOf(value?.session));
   return leaseOperation && (domain === "not_found" || domain === "unbound") ? new LeaseUnavailable(domain) : new SubscriberError(domain, known, domain === "alias_held" && shownText(holder) ? holder : undefined);
+}
+function endedOf(value) {
+  const v = value;
+  if (!v || typeof v.id !== "string" || !/^[\x21-\x7e]{1,64}$/.test(v.id) || !Number.isSafeInteger(v.ended_at) || v.ended_at < 0)
+    return;
+  if (v.reason !== null && (typeof v.reason !== "string" || !/^[a-z_]{1,32}$/.test(v.reason)))
+    return;
+  return { id: v.id, reason: v.reason, ended_at: v.ended_at };
 }
 
 class ConnectRefused extends SubscriberError {
@@ -31826,41 +31843,12 @@ class Connection {
         }
       }
     });
-    const send = transport.send.bind(transport);
-    transport.send = (message, sendOptions) => {
-      if ("method" in message)
-        message = { ...message, params: { ...message.params, _meta: { ...this.meta(), ...message.params?._meta } } };
-      return send(message, sendOptions);
-    };
     this.connect = async () => {
       try {
         await this.reachable(this.client.connect(transport, { signal, timeout: 1e4 }));
       } catch (error) {
         throw this.refusal ?? (!this.signal.aborted || this.signal.reason?.name === "TimeoutError" ? this.busy : undefined) ?? error;
       }
-    };
-  }
-  declaration() {
-    return { ...this.wireOptions.delivery ? { [DELIVERY_META]: this.wireOptions.delivery } : {}, ...this.wireOptions.launcher ? { [LAUNCHER_META]: true } : {} };
-  }
-  facts(sessionID) {
-    let f, suggested;
-    try {
-      f = this.wireOptions.facts?.(sessionID);
-    } catch {
-      f = undefined;
-    }
-    try {
-      suggested = this.wireOptions.suggested?.(sessionID);
-    } catch {
-      suggested = undefined;
-    }
-    const wire = (v) => v === null ? "" : typeof v === "string" && v ? v : undefined;
-    const model = wire(f?.model), effort = wire(f?.effort);
-    return {
-      ...model === undefined ? {} : { [MODEL_META]: model },
-      ...effort === undefined ? {} : { [EFFORT_META]: effort },
-      ...typeof suggested === "string" && suggested ? { [SUGGESTED_META]: suggested } : {}
     };
   }
   async reachable(pending) {
@@ -31873,8 +31861,8 @@ class Connection {
       throw !this.signal.aborted && !(error instanceof ServerUnreachable) && unreachable(error) ? new ServerUnreachable(error) : error;
     }
   }
-  options(signal) {
-    return { signal: signal ? AbortSignal.any([this.signal, signal]) : this.signal, timeout: 1e4 };
+  options(signal, timeout = 1e4) {
+    return { signal: signal ? AbortSignal.any([this.signal, signal]) : this.signal, timeout };
   }
   async close() {
     await this.client.close();
@@ -31882,25 +31870,19 @@ class Connection {
 }
 
 class Wire extends Connection {
-  sessionID;
+  handle;
   capability;
-  constructor(options, authProvider, signal, sessionID, beforeRetry) {
+  constructor(options, authProvider, signal, handle, beforeRetry) {
     super(options, authProvider, signal, beforeRetry);
-    this.sessionID = sessionID;
+    this.handle = handle;
   }
   decorate(headers) {
     headers.set("X-Grayboard-Client", "subscriber");
     if (this.capability)
       headers.set("X-Grayboard-Lease", this.capability);
   }
-  meta() {
-    return this.wireOptions.ending ? {} : this.named();
-  }
-  named() {
-    return this.wireOptions.ending ? { [this.wireOptions.sessionKey]: this.sessionID } : { [this.wireOptions.sessionKey]: this.sessionID, ...this.declaration(), ...this.facts(this.sessionID) };
-  }
   async read(uri) {
-    const value = await this.reachable(this.client.readResource({ uri, _meta: this.named() }, this.options())).catch((error) => {
+    const value = await this.reachable(this.client.readResource({ uri }, this.options())).catch((error) => {
       if (error?.code === -32602 || error?.code === -32603)
         throw subscriberError(error.data, uri === "grayboard://inbox");
       throw error;
@@ -31910,12 +31892,16 @@ class Wire extends Connection {
     return JSON.parse(value.contents[0].text);
   }
   async call(name, args = {}) {
-    const value = await this.reachable(this.client.callTool({ name, arguments: args, _meta: this.named() }, this.options()));
+    const value = await this.reachable(this.client.callTool({ name, arguments: withHandle(args, this.handle) }, this.options()));
     if (value.isError) {
       throw subscriberError(value.structuredContent, name.startsWith("delivery_"));
     }
-    if (value.structuredContent)
+    if (value.structuredContent) {
+      const minted = value.structuredContent.session;
+      if (name === "bind" && typeof minted === "string")
+        this.handle = minted;
       return value.structuredContent;
+    }
     const content = value.content;
     if (!Array.isArray(content) || content.length !== 1 || content[0]?.type !== "text")
       throw new Error("Invalid delivery response");
@@ -31943,16 +31929,11 @@ class Wire extends Connection {
 }
 
 class NativeWire extends Connection {
-  sessionID;
-  constructor(options, authProvider, signal, sessionID, beforeRetry) {
+  constructor(options, authProvider, signal, beforeRetry) {
     super(options, authProvider, signal, beforeRetry);
-    this.sessionID = sessionID;
     this.probes = true;
   }
   decorate() {}
-  meta() {
-    return { ...this.sessionID === undefined ? {} : { [this.wireOptions.sessionKey]: this.sessionID, ...this.facts(this.sessionID) }, ...this.declaration() };
-  }
   instructions() {
     return this.client.getInstructions();
   }
@@ -31966,8 +31947,8 @@ class NativeWire extends Connection {
     } while (cursor);
     return tools;
   }
-  async callTool(name, args, sessionID, signal) {
-    const call = this.client.callTool({ name, arguments: args, _meta: { [this.wireOptions.sessionKey]: sessionID, ...this.declaration(), ...this.facts(sessionID) } }, this.options(signal));
+  async callTool(name, args, handle, signal, timeout) {
+    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, this.options(signal, timeout));
     return this.reachable(call.catch((error) => {
       throw this.signal.aborted ? error : outcome(error);
     }));
@@ -32190,6 +32171,7 @@ ${clientId}
 ${rawRootId}`);
 var sessionPath = (stateDir, resource, clientId, rawRootId) => join(stateDir, "sessions", `${rootKey(resource, clientId, rawRootId)}.json`);
 var deliveryPath = (stateDir, resource, clientId, rawRootId) => join(stateDir, "delivery", `${rootKey(resource, clientId, rawRootId)}.lock`);
+var STORAGE_LOCK_MS = 5000;
 var SessionState = record(string2(), unknown());
 
 class FileStorage {
@@ -32204,12 +32186,18 @@ class FileStorage {
   }
   set(key, value) {
     const write = this.writes.catch(() => {}).then(async () => {
-      const next = await this.read();
-      if (value === undefined)
-        delete next[key];
-      else
-        next[key] = value;
-      await writeJsonAtomic(this.path, next);
+      await mkdir(dirname(this.path), { recursive: true, mode: 448 });
+      const lock = await acquire(`${this.path}.lock`, { deadlineMs: STORAGE_LOCK_MS });
+      try {
+        const next = await this.read();
+        if (value === undefined)
+          delete next[key];
+        else
+          next[key] = value;
+        await writeJsonAtomic(this.path, next);
+      } finally {
+        lock.release();
+      }
     });
     this.writes = write;
     return write;
@@ -35190,9 +35178,9 @@ class DeliveryStopped extends Error {
 var key = "diagnostics:v1";
 var fields = ["state", "message", "sessionID", "time", "held", "ownership", "operation", "code", "failure"];
 var states = new Set(["approved", "active", "paused", "unbound", "unenrolled", "retrying", "rebinding", "degraded"]);
-var OPERATIONS = ["diagnostic_save", "diagnostic_emit", "pause", "configured_bind", "delivery", "enroll", "prepare", "subscriber", "reopen", "restore", "event", "stream", "before_bind", "after", "hook_dispose", "rpc_dispose", "latch_save", "wire_close", "subscription_close", "delivery_release", "release_upload", "session_end", "pause_save", "child_end", "watch_dispose", "login", "logout", "refresh", "child_register", "receipt_hook", "instructions", "login_link", "recover"];
+var OPERATIONS = ["diagnostic_save", "diagnostic_emit", "pause", "configured_bind", "delivery", "enroll", "prepare", "subscriber", "reopen", "restore", "event", "stream", "before_bind", "after", "hook_dispose", "rpc_dispose", "latch_save", "wire_close", "subscription_close", "delivery_release", "release_upload", "session_end", "pause_save", "child_end", "watch_dispose", "login", "logout", "refresh", "child_register", "receipt_hook", "instructions", "login_link", "recover", "session_update"];
 var operations = new Set(OPERATIONS);
-var codes = new Set(["retry_exhausted", "operation_failed", "identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "child_bound", "child_registered_elsewhere", "has_children", "root_is_child", "invalid_registration", "invalid_response", "server_unreachable", "server_busy", "subscription_closed", "native_access_expired", "login_required", "refresh_outcome_unknown", "server_outdated", "delivery_held_elsewhere", "refresh_in_progress", "revoke_queued"]);
+var codes = new Set(["retry_exhausted", "operation_failed", "identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown", "invalid_response", "server_unreachable", "server_busy", "subscription_closed", "native_access_expired", "login_required", "refresh_outcome_unknown", "server_outdated", "delivery_held_elsewhere", "refresh_in_progress", "revoke_queued"]);
 function failureCode(error) {
   if (error instanceof DeliveryStopped)
     return "retry_exhausted";
@@ -35391,7 +35379,12 @@ var native_tools_default = [
     description: "whoami(): your session ID, the names you hold (held; you send as primary) and, while unbound, names you can bind.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        }
+      },
       $schema: "https://json-schema.org/draft/2020-12/schema",
       additionalProperties: false
     }
@@ -35402,6 +35395,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         name: {
           type: "string",
           maxLength: 160,
@@ -35441,6 +35438,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         name: {
           type: "string",
           maxLength: 160,
@@ -35448,6 +35449,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "name"
       ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -35459,7 +35461,12 @@ var native_tools_default = [
     description: "board_list(): boards with their purpose, your subscription mode, and your unread count.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        }
+      },
       additionalProperties: false
     }
   },
@@ -35469,6 +35476,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         name: {
           type: "string",
           description: 'Board name, e.g. "e2e" or "#e2e". [a-z0-9_-], max 32.'
@@ -35491,6 +35502,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "name",
         "purpose"
       ],
@@ -35503,6 +35515,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         board: {
           type: "string",
           description: 'Board name, with or without the "#": "e2e" or "#e2e".'
@@ -35513,6 +35529,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "board"
       ],
       additionalProperties: false
@@ -35524,6 +35541,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         board: {
           type: "string",
           description: 'Board name, with or without the "#": "e2e" or "#e2e".'
@@ -35555,6 +35576,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "board",
         "body"
       ],
@@ -35570,6 +35592,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         board: {
           type: "string",
           description: 'Board name, with or without the "#": "e2e" or "#e2e".'
@@ -35599,6 +35625,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         board: {
           type: "string",
           description: 'Board name, with or without the "#": "e2e" or "#e2e".'
@@ -35618,6 +35648,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "board",
         "mode"
       ],
@@ -35630,6 +35661,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         board: {
           type: "string",
           description: "Optional. Only this board's subscribers."
@@ -35652,6 +35687,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         text: {
           type: "string",
           description: "At most 200 chars. Empty clears."
@@ -35666,6 +35705,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "text"
       ],
       additionalProperties: false
@@ -35680,6 +35720,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         key: {
           type: "string"
         },
@@ -35705,6 +35749,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "key"
       ],
       additionalProperties: false
@@ -35716,6 +35761,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         key: {
           type: "string"
         },
@@ -35725,6 +35774,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "key"
       ],
       additionalProperties: false
@@ -35736,6 +35786,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         key: {
           type: "string"
         },
@@ -35745,6 +35799,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "key"
       ],
       additionalProperties: false
@@ -35756,6 +35811,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         prefix: {
           type: "string",
           description: 'Optional. Only keys starting with this, e.g. "ticket:".'
@@ -35773,6 +35832,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         to: {
           type: "string",
           description: "A handle as peer_list shows it (scope/name), a bare name in your own scope, or a session ID (id:\u2026)."
@@ -35810,6 +35873,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "to",
         "body"
       ],
@@ -35825,6 +35889,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         persona: {
           type: "string",
           description: 'The role needed, e.g. "a researcher". One line, at most 80 chars.'
@@ -35847,6 +35915,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "persona",
         "task"
       ],
@@ -35859,6 +35928,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         peer: {
           type: "string",
           description: "Optional. Only return messages between you and this peer identity."
@@ -35874,6 +35947,9 @@ var native_tools_default = [
           description: "Return messages with id strictly less than this; use for pagination."
         }
       },
+      required: [
+        "session"
+      ],
       additionalProperties: false
     }
   },
@@ -35883,6 +35959,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         thread: {
           type: "integer",
           exclusiveMinimum: 0,
@@ -35891,6 +35971,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "thread"
       ],
       additionalProperties: false
@@ -35905,12 +35986,19 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         days: {
           type: "number",
           exclusiveMinimum: 0,
           maximum: 30
         }
       },
+      required: [
+        "session"
+      ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
       additionalProperties: false
     },
@@ -35924,6 +36012,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         message_id: {
           anyOf: [
             {
@@ -35944,6 +36036,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "message_id"
       ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -35959,6 +36052,10 @@ var native_tools_default = [
     inputSchema: {
       type: "object",
       properties: {
+        session: {
+          type: "string",
+          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+        },
         message_id: {
           type: "integer",
           exclusiveMinimum: 0,
@@ -35966,6 +36063,7 @@ var native_tools_default = [
         }
       },
       required: [
+        "session",
         "message_id"
       ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -35999,20 +36097,20 @@ class HostedAttachments {
   constructor(options) {
     this.options = options;
   }
-  async send(paths, sessionID, send, signal) {
+  async send(paths, handle, send, signal) {
     const files = await readAttachmentFiles(paths, this.options.roots, { limits: await this.options.limits(signal), cwd: this.options.cwd });
-    return sendWithUploads(files, this.transport(sessionID, signal), send);
+    return sendWithUploads(files, this.transport(handle, signal), send);
   }
-  async get(args, sessionID, signal) {
+  async get(args, handle, signal) {
     const id = checkAttachmentId(args.id);
     const target = await saveTarget(args.dir, this.options.roots, serverBusDir(this.options.resource.href), this.options.env, this.options.cwd);
-    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(sessionID, signal));
+    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(handle, signal));
   }
-  transport(sessionID, signal) {
+  transport(handle, signal) {
     const base = `${this.options.resource.href.replace(/\/$/, "")}/attachments`;
     return {
       upload: async (file) => {
-        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, sessionID, transferTimeoutMs(file.data.length), file.data, signal);
+        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, handle, transferTimeoutMs(file.data.length), file.data, signal);
         const stored = object({ id: number2().int().positive() }).safeParse(await response.json().catch(() => {
           return;
         }));
@@ -36022,7 +36120,7 @@ class HostedAttachments {
       },
       release: async (id) => {
         try {
-          const response = await this.http("DELETE", `${base}/${id}`, sessionID, HTTP_TIMEOUT_MS);
+          const response = await this.http("DELETE", `${base}/${id}`, handle, HTTP_TIMEOUT_MS);
           await response.body?.cancel();
           return true;
         } catch (error) {
@@ -36033,7 +36131,7 @@ class HostedAttachments {
       },
       download: async (id, maxBytes) => {
         const ms = transferTimeoutMs(maxBytes);
-        const response = await this.http("GET", `${base}/${id}`, sessionID, ms, undefined, signal);
+        const response = await this.http("GET", `${base}/${id}`, handle, ms, undefined, signal);
         const reader = response.body?.getReader();
         if (!reader)
           throw new Error(`attachment ${id}: empty download`);
@@ -36066,13 +36164,13 @@ class HostedAttachments {
       unreleased: this.options.unreleased
     };
   }
-  async http(method, url, sessionID, ms, body, call) {
+  async http(method, url, handle, ms, body, call) {
     const signal = AbortSignal.any([AbortSignal.timeout(ms), this.options.signal, ...call ? [call] : []]);
     for (let attempt = 0;; attempt++) {
       const token = await this.options.auth.token();
       if (!token)
         throw new AccessExpired(this.options.harness, this.options.loginAction, "login_required");
-      const headers = new Headers({ Authorization: `Bearer ${token}`, "X-Grayboard-Session": encodeURIComponent(sessionID) });
+      const headers = new Headers({ Authorization: `Bearer ${token}`, ...handle ? { "X-Grayboard-Session": handle } : {} });
       if (body) {
         headers.set("Content-Type", "application/octet-stream");
         headers.set("Content-Length", String(body.length));
@@ -36142,10 +36240,154 @@ function isJson(text) {
 }
 
 // src/shared/session_meta.ts
-var GRAYBOARD_SESSION_META = "io.github.nolnoch.grayboard/sessionID";
 var GRAYBOARD_ALIAS_LOST_META = "io.github.nolnoch.grayboard/alias_lost";
+var PASS_SESSION = "Call bind with a task name; pass the returned session to every tool.";
 function validSourceId(raw) {
   return typeof raw === "string" && raw.length > 0 && raw.length <= 1024 && !/[\x00-\x1f\x7f]/.test(raw);
+}
+
+// adapters/hosted-core/src/handles.ts
+var HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
+
+class Handles {
+  storage;
+  constructor(storage) {
+    this.storage = storage;
+  }
+  async get(id) {
+    const value = await this.storage.get(`handle:${id}`);
+    return typeof value === "string" && HANDLE.test(value) ? value : undefined;
+  }
+  async set(id, handle) {
+    await this.storage.set(`handle:${id}`, handle);
+  }
+  async drop(id, handle) {
+    if (await this.get(id) === handle)
+      await this.storage.set(`handle:${id}`, undefined);
+  }
+  async child(id) {
+    const value = await this.storage.get(`child:${id}`);
+    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && HANDLE.test(value.root) ? { handle: value.handle, id: value.id, root: value.root } : undefined;
+  }
+  async setChild(id, child) {
+    await this.storage.set(`child:${id}`, child);
+  }
+  async dropChild(id, handle) {
+    if ((await this.child(id))?.handle === handle)
+      await this.storage.set(`child:${id}`, undefined);
+  }
+}
+function sessionCall(sessions, sessionID, tool, dispatch, stopped = () => false) {
+  if (tool !== "bind")
+    return forward(sessions, sessionID, tool, dispatch, stopped);
+  let queues = binding.get(sessions);
+  if (!queues)
+    binding.set(sessions, queues = new Map);
+  const prior = queues.get(sessionID) ?? Promise.resolve();
+  const run = prior.then(() => forward(sessions, sessionID, tool, dispatch, stopped));
+  const settled = run.then(() => {}, () => {});
+  queues.set(sessionID, settled);
+  settled.then(() => {
+    if (queues.get(sessionID) === settled)
+      queues.delete(sessionID);
+  });
+  return run;
+}
+var binding = new WeakMap;
+async function forward(sessions, sessionID, tool, dispatch, stopped) {
+  let handle = await sessions.handle(sessionID, tool);
+  let result = await dispatch(handle);
+  const code = result.isError ? result.structuredContent?.code : undefined;
+  if (handle && (code === "session_ended" || code === "session_unknown") && !stopped()) {
+    const next = await sessions.recover(sessionID, handle);
+    if (next) {
+      handle = next;
+      result = await dispatch(handle);
+    } else if (tool === "bind") {
+      handle = await sessions.handle(sessionID, tool);
+      result = await dispatch(handle);
+    }
+  }
+  const minted = (tool === "bind" || tool === "session_register") && !result.isError ? result.structuredContent?.session : undefined;
+  if (typeof minted !== "string")
+    return result;
+  await sessions.minted(sessionID, minted);
+  return redacted(result);
+}
+var HANDLE_LINE = /\s*Your session handle is gbs_[A-Za-z0-9_-]{43}; pass it as "session" to every tool\./g;
+function redacted(result) {
+  const structured = result.structuredContent;
+  const { session: _, ...kept } = structured ?? {};
+  return {
+    ...result,
+    content: result.content.map((c) => c.type === "text" ? { ...c, text: c.text.replace(HANDLE_LINE, "") } : c),
+    ...structured ? { structuredContent: kept } : {}
+  };
+}
+var BIND_SENTENCE = "Call bind with a task name to send and receive.";
+async function sessionInstructions(wire, handle, principal) {
+  if (!handle)
+    return (await principal())?.replace(PASS_SESSION, BIND_SENTENCE);
+  const result = await wire.callTool("whoami", {}, handle);
+  const instructions = result.isError ? undefined : outputOf(result)?.instructions;
+  return typeof instructions === "string" ? instructions : undefined;
+}
+async function principalInstructions(wire, suggested) {
+  const instructions = (await wire.call("whoami", suggested ? { suggested } : {})).instructions;
+  return typeof instructions === "string" ? instructions : undefined;
+}
+function withoutSession(schema) {
+  if (!schema.properties || !("session" in schema.properties))
+    return schema;
+  const { session: _, ...properties } = schema.properties;
+  const required = schema.required?.filter((name) => name !== "session");
+  return { ...schema, properties, ...required ? { required } : {} };
+}
+var SENT = 1024;
+
+class FactsSync {
+  source;
+  failed;
+  sent = new Map;
+  constructor(source, failed) {
+    this.source = source;
+    this.failed = failed;
+  }
+  async sync(sessionID, wire, root) {
+    const handle = wire.handle;
+    if (!handle)
+      return;
+    const update = this.update(sessionID, root);
+    if (!this.due(handle, update))
+      return;
+    try {
+      await wire.call("session_update", update);
+    } catch (error) {
+      if (error instanceof SessionEnded)
+        throw error;
+      this.failed(error);
+      return;
+    }
+    this.sent.set(handle, JSON.stringify(update));
+    if (this.sent.size > SENT)
+      this.sent.delete(this.sent.keys().next().value);
+  }
+  pending(sessionID, handle, root) {
+    return this.due(handle, this.update(sessionID, root));
+  }
+  update(sessionID, root) {
+    const facts = this.source.facts?.(sessionID);
+    return {
+      ...facts?.model !== undefined ? { model: facts.model ?? "" } : {},
+      ...facts?.effort !== undefined ? { effort: facts.effort ?? "" } : {},
+      ...root && this.source.launcher ? { launcher: true } : {},
+      ...root && this.source.delivery ? { delivery: this.source.delivery } : {}
+    };
+  }
+  due(handle, update) {
+    const key = JSON.stringify(update);
+    return key !== "{}" && this.sent.get(handle) !== key;
+  }
 }
 
 // adapters/hosted-core/src/proxy.ts
@@ -36161,7 +36403,11 @@ function nativeTool(tool) {
 var snapshotTools = () => array(NativeToolSchema).parse(native_tools_default);
 var ATTACHMENT_GET = NativeToolSchema.parse(ATTACHMENT_GET_TOOL);
 function hostTools(native) {
-  return [...native.map((tool) => tool.name === "dm_send" || tool.name === "board_post" ? withPaths(tool) : tool), ATTACHMENT_GET];
+  return [...native.map(withoutSessionArg).map((tool) => tool.name === "dm_send" || tool.name === "board_post" ? withPaths(tool) : tool), ATTACHMENT_GET];
+}
+function withoutSessionArg(tool) {
+  const inputSchema = withoutSession(tool.inputSchema);
+  return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
 }
 function withPaths(tool) {
   const properties = Object.fromEntries(Object.entries(tool.inputSchema.properties ?? {}).map(([key, value]) => key === "attachment_ids" ? ["attachments", ATTACHMENTS_PARAM] : [key, value]));
@@ -36307,7 +36553,7 @@ class ToolProxy {
     try {
       if (signal?.aborted)
         throw new CallAborted;
-      const result = await this.dispatch(name, args, sessionID, signal);
+      const result = await sessionCall(this.options.sessions, sessionID, name, (handle) => this.dispatch(name, args, handle, signal), () => !!signal?.aborted);
       lost = result._meta?.[GRAYBOARD_ALIAS_LOST_META] === true;
       if (!result.isError)
         outcome = { status: "completed", output: outputOf(result) };
@@ -36335,24 +36581,38 @@ class ToolProxy {
     const signedOut = await this.signedOut();
     if (signedOut)
       throw signedOut;
-    const wire = new NativeWire(this.options.wire, this.options.auth, this.closing.signal, sessionID);
     try {
-      await wire.connect();
-      return wire.instructions();
+      const handle = await this.options.sessions.handle(sessionID, "whoami");
+      const native = this.native ?? this.open();
+      native.users++;
+      try {
+        const wire = await native.ready;
+        return await sessionInstructions(wire, handle, () => this.principalInstructions(sessionID));
+      } finally {
+        if (--native.users === 0 && native.retired)
+          this.shut(native);
+      }
     } catch (error) {
       throw this.loginNeeded(error) ?? error;
-    } finally {
-      await wire.close();
     }
   }
-  async dispatch(name, args, sessionID, signal) {
-    if (name === ATTACHMENT_GET_TOOL.name)
-      return this.attachmentGet(args, sessionID, signal);
-    if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined)
-      return this.withUploads(name, args, sessionID, signal);
-    return this.forward(name, args, sessionID, signal);
+  async principalInstructions(sessionID) {
+    const wire = new Wire(this.options.wire, this.options.auth, this.closing.signal);
+    try {
+      await wire.connect();
+      return await principalInstructions(wire, this.options.suggested?.(sessionID));
+    } finally {
+      await wire.close().catch(() => {});
+    }
   }
-  async forward(name, args, sessionID, signal) {
+  async dispatch(name, args, handle, signal) {
+    if (name === ATTACHMENT_GET_TOOL.name)
+      return this.attachmentGet(args, handle, signal);
+    if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined)
+      return this.withUploads(name, args, handle, signal);
+    return this.forward(name, args, handle, signal);
+  }
+  async forward(name, args, handle, signal) {
     if (signal?.aborted)
       throw new CallAborted;
     const native = this.native ?? this.open();
@@ -36360,7 +36620,7 @@ class ToolProxy {
     try {
       const wire = await unlessAborted(native.ready, signal);
       try {
-        return await wire.callTool(name, args, sessionID, signal);
+        return await wire.callTool(name, args, handle, signal);
       } catch (error) {
         if (!signal?.aborted && broken(error))
           this.drop(native);
@@ -36377,11 +36637,11 @@ class ToolProxy {
     const wire = await unlessAborted((this.native ?? this.open()).ready, signal);
     return publishedLimits(wire.client.getServerCapabilities()?.experimental) ?? DEFAULT_ATTACHMENT_LIMITS;
   }
-  async withUploads(name, args, sessionID, signal) {
+  async withUploads(name, args, handle, signal) {
     const { attachments, ...rest } = args;
     try {
-      return await this.attachments.send(attachments, sessionID, async (ids) => {
-        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, sessionID, signal);
+      return await this.attachments.send(attachments, handle, async (ids) => {
+        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, handle, signal);
         if (result.isError)
           throw new Refused(result);
         return result;
@@ -36396,9 +36656,9 @@ class ToolProxy {
       return failure2(error.message);
     }
   }
-  async attachmentGet(args, sessionID, signal) {
+  async attachmentGet(args, handle, signal) {
     try {
-      return text(await this.attachments.get(args, sessionID, signal));
+      return text(await this.attachments.get(args, handle, signal));
     } catch (error) {
       if (this.transportFailure(error))
         throw error;
@@ -36507,11 +36767,13 @@ class HostedClient {
   get login() {
     return this.options.login;
   }
-  wireOptions(mode) {
-    return { url: this.login.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: this.options.clientId, version: this.options.version }, delivery: { mode, source: this.options.source }, ...this.options.launcher ? { launcher: true } : {}, ...this.options.facts ? { facts: this.facts } : {}, ...this.options.suggested ? { suggested: this.options.suggested } : {} };
+  wireOptions() {
+    return { url: this.login.resource, client: { name: this.options.clientId, version: this.options.version } };
   }
   factsFailed = new Set;
   facts = (sessionID) => {
+    if (!this.options.facts)
+      return;
     try {
       return this.options.facts(sessionID);
     } catch (error) {
@@ -36522,8 +36784,8 @@ class HostedClient {
       return;
     }
   };
-  temporary = async (sessionID, run, ending) => {
-    const wire = new Wire({ ...this.wireOptions("poll"), ...ending ? { ending: true } : {} }, this.auth, AbortSignal.timeout(1e4), sessionID);
+  temporary = async (handle, run) => {
+    const wire = new Wire(this.wireOptions(), this.auth, AbortSignal.timeout(1e4), handle);
     try {
       await wire.connect();
       return await run(wire);
@@ -36531,16 +36793,20 @@ class HostedClient {
       await wire.close().catch(() => {});
     }
   };
-  async endSession(id) {
+  async endSession(handle, label) {
+    if (handle === undefined)
+      return;
     try {
-      await this.temporary(id, (wire) => wire.call("session_end"), true);
+      await this.temporary(handle, (wire) => wire.call("session_end"));
     } catch (error) {
-      this.options.log(endFailedText(id, error), "warning");
+      this.options.log(endFailedText(label, error), "warning");
     }
   }
   proxy(mode, o) {
     const proxy = new ToolProxy({
-      wire: this.wireOptions(mode),
+      wire: this.wireOptions(),
+      sessions: o.sessions,
+      ...this.options.suggested ? { suggested: this.options.suggested } : {},
       harness: this.options.harness,
       loginAction: this.options.loginAction,
       auth: this.auth,
@@ -36775,11 +37041,14 @@ class SessionRoutes {
 }
 
 // adapters/hosted-core/src/children.ts
-async function register2(temporary, path) {
-  await temporary(path.root, (wire) => wire.call("session_register", { child: path.child, ...path.via.length ? { via: path.via } : {} }));
+async function register2(temporary, rootHandle, path) {
+  const result = await temporary(rootHandle, (wire) => wire.call("session_register", { child: path.child, ...path.via.length ? { via: path.via } : {} }));
+  if (typeof result?.child !== "string" || typeof result.session !== "string")
+    throw new Error("Invalid session_register response");
+  return { handle: result.session, id: result.child, ...typeof result.instructions === "string" ? { instructions: result.instructions } : {} };
 }
-async function end(temporary, path) {
-  await temporary(path.child, (wire) => wire.call("session_end"), true);
+async function end(temporary, rootHandle, childId) {
+  await temporary(rootHandle, (wire) => wire.call("session_end", { child: childId }));
 }
 
 // adapters/hosted-core/src/controller.ts
@@ -36839,12 +37108,15 @@ function fingerprint(e) {
   return createHash6("sha256").update(JSON.stringify([e.version, e.sessionID, c.type, c.url, c.issuer, c.clientID, c.scope, c.configHash, e.held ?? []])).digest("hex");
 }
 var display = (address) => shortOf(address.slice(0, address.lastIndexOf("/")), address);
+var UNMINTED = { held: [], primary: null, ownership: null };
 
 class Controller {
   port;
   routes = new SessionRoutes;
   lookups = new Map;
-  registered = new Map;
+  handles;
+  registering = new Map;
+  factsSync;
   Transport;
   roots = new Map;
   watches = new Map;
@@ -36884,6 +37156,8 @@ class Controller {
     if (options.context === false)
       this.context = false;
     this.place = port.place();
+    this.handles = new Handles(port.storage);
+    this.factsSync = new FactsSync(port, (error) => this.failure("session_update", error));
     const idle = port.approval ? "Approve an active root; approval does not bind a name" : "No active root";
     this.state = { state: "unenrolled", message: idle, roots: [] };
     this.diagnostics = new Diagnostics(port.storage, options.sink, { idle, ...options.knownRoot ? { knownRoot: options.knownRoot } : {} });
@@ -36963,62 +37237,150 @@ class Controller {
     return path.root !== sessionID && r && !r.paused ? path : undefined;
   }
   async enlist(path, fetch2 = false) {
-    const r = this.roots.get(path.root), live = !!r && !r.paused, releases = r?.released ?? 0, epoch = r?.epoch;
+    const r = this.roots.get(path.root);
     const e = r?.e ?? await this.port.credential.capture(path.root);
-    const call = (sessionID, c, ending) => this.temporary(e, c, sessionID, undefined, ending);
-    const shared = () => {
-      const known = r && this.registered.get(path.sessionID);
-      return known && known.r === r && known.epoch === r.epoch && (!known.settled || known.ownership !== undefined && known.ownership === r.lease?.ownership) ? known.done : undefined;
-    };
-    const start = () => {
-      const started = register2(call, { root: path.root, via: path.via, child: path.sessionID });
-      if (r) {
-        const entry = { r, epoch: r.epoch, ...r.lease ? { ownership: r.lease.ownership } : {}, settled: false, done: started };
-        this.registered.set(path.sessionID, entry);
-        if (this.registered.size > LOOKUPS)
-          this.registered.delete(this.registered.keys().next().value);
-        started.then(() => {
-          entry.settled = true;
-        }, () => {});
-      }
-      started.catch(() => {
-        if (this.registered.get(path.sessionID)?.done === started)
-          this.registered.delete(path.sessionID);
+    const call = (handle, c) => this.temporary(e, c, handle);
+    let rootHandle = await this.handles.get(path.root);
+    if (!rootHandle)
+      return;
+    const stored = await this.handles.child(path.sessionID);
+    if (stored && stored.root === rootHandle) {
+      this.routes.remember(path);
+      return stored;
+    }
+    const start = (under) => {
+      const done = register2(call, under, { via: path.via, child: path.sessionID }).then(async (registered) => {
+        const child = { handle: registered.handle, id: registered.id, root: under };
+        await this.handles.setChild(path.sessionID, child);
+        return child;
       });
-      return started;
+      const entry = { root: under, done };
+      this.registering.set(path.sessionID, entry);
+      if (this.registering.size > LOOKUPS)
+        this.registering.delete(this.registering.keys().next().value);
+      const settled = () => {
+        if (this.registering.get(path.sessionID) === entry)
+          this.registering.delete(path.sessionID);
+      };
+      done.then(settled, settled);
+      return done;
     };
-    const unmoved = () => !this.stopped && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && this.roots.get(path.root) === r && !!r && !r.paused && r.epoch === epoch;
-    let done = shared(), joined = !!done;
+    const shared = this.registering.get(path.sessionID);
+    const join = (under) => {
+      const s = this.registering.get(path.sessionID);
+      return s?.root === under ? s.done : start(under);
+    };
+    let done = shared?.root === rootHandle ? shared.done : start(rootHandle), joined = done === shared?.done, recovered = false;
+    let child;
     for (;; ) {
-      done ??= start();
-      const error = await done.then(() => {
-        return;
-      }, (error) => ({ error }));
-      if (!error)
+      const outcome = await done.then((value) => ({ value }), (error) => ({ error }));
+      if ("value" in outcome) {
+        child = outcome.value;
         break;
-      if (joined && transient(error.error) && unmoved()) {
+      }
+      const error = outcome.error;
+      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.get(path.root) === rootHandle) {
         joined = false;
-        done = shared();
+        done = join(rootHandle);
         continue;
       }
+      if (error instanceof SessionEnded && !recovered) {
+        recovered = true;
+        const next = await this.recoverRoot(path.root, rootHandle);
+        if (next) {
+          rootHandle = next;
+          joined = false;
+          done = start(next);
+          continue;
+        }
+      }
       if (!fetch2)
-        this.failure("child_register", error.error, r);
-      throw error.error;
+        this.failure("child_register", error, r);
+      throw error;
     }
     if (this.routes.isEnded(path.sessionID) || this.routes.isEnded(path.root)) {
-      await end(call, { child: path.sessionID }).catch((error) => this.failure("child_end", error, r));
+      await end(call, child.root, child.id).catch((error) => this.failure("child_end", error, r));
+      await this.handles.dropChild(path.sessionID, child.handle);
       throw new AncestryError("Grayboard session ended during registration");
     }
-    if (fetch2 && live && (this.roots.get(path.root) !== r || (r.released ?? 0) !== releases)) {
-      if (this.registered.get(path.sessionID)?.done === done)
-        this.registered.delete(path.sessionID);
-      if (this.roots.get(path.root) === r && r.paused) {
-        await end(call, { child: path.sessionID }).catch((error) => this.failure("child_end", error, r));
-        await end(call, { child: path.root }).catch((error) => this.failure("session_end", error, r));
-      }
-      throw new AncestryError("Grayboard root paused during registration");
+    const current = await this.handles.get(path.root);
+    if (current !== child.root) {
+      await this.handles.dropChild(path.sessionID, child.handle);
+      if (!current)
+        throw new AncestryError("Grayboard root session ended during registration");
+      return this.enlist(path, fetch2);
     }
     this.routes.remember(path);
+    await this.temporary(e, (wire) => this.syncFacts(path.sessionID, wire, false), child.handle).catch((error) => this.failure("session_update", error));
+    return child;
+  }
+  async handle(sessionID, tool, fetch2 = false) {
+    const path = await this.path(sessionID);
+    if (path.root === sessionID) {
+      const handle = await this.handles.get(sessionID);
+      if (handle)
+        await this.factsDue(sessionID, handle, true);
+      return handle;
+    }
+    const child = await this.enlist(path, fetch2);
+    if (!child && (tool === "bind" || tool === "unbind"))
+      throw new Refusal("root", "A subagent acts under its root's names; bind in the root session");
+    if (child)
+      await this.factsDue(sessionID, child.handle, false);
+    return child?.handle;
+  }
+  async factsDue(sessionID, handle, root) {
+    if (!this.factsSync.pending(sessionID, handle, root))
+      return;
+    const path = await this.path(sessionID);
+    const e = this.roots.get(path.root)?.e ?? await this.port.credential.capture(path.root);
+    await this.temporary(e, (wire) => this.syncFacts(sessionID, wire, root), handle).catch((error) => {
+      if (!(error instanceof SessionEnded))
+        this.failure("session_update", error);
+    });
+  }
+  async minted(sessionID, handle) {
+    const path = await this.path(sessionID);
+    if (path.root !== sessionID)
+      return;
+    await this.handles.set(sessionID, handle);
+    const e = this.roots.get(sessionID)?.e ?? await this.port.credential.capture(sessionID);
+    await this.temporary(e, (wire) => this.syncFacts(sessionID, wire, true), handle).catch((error) => this.failure("session_update", error));
+  }
+  async recover(sessionID, handle) {
+    const path = await this.path(sessionID);
+    if (path.root === sessionID)
+      return this.recoverRoot(sessionID, handle);
+    await this.handles.dropChild(sessionID, handle);
+    const child = await this.enlist(path);
+    return child && child.handle !== handle ? child.handle : undefined;
+  }
+  recoverRoot(sessionID, handle) {
+    return this.serial(async () => {
+      const stored = await this.handles.get(sessionID);
+      if (stored !== handle)
+        return stored;
+      await this.handles.drop(sessionID, handle);
+      const r = this.roots.get(sessionID);
+      if (!r || r.paused || this.stopped || this.ending.has(sessionID) || !r.e.held?.length)
+        return;
+      await this.stop(r);
+      r.lease = undefined;
+      await this.rotated({ spent: 0 }, () => this.prepare(r, true));
+      return this.handles.get(sessionID);
+    });
+  }
+  syncFacts(sessionID, wire, root) {
+    return this.factsSync.sync(sessionID, wire, root);
+  }
+  async bind(e, wire, args) {
+    const before = wire.handle;
+    const result = await wire.call("bind", args);
+    if (wire.handle && wire.handle !== before) {
+      await this.handles.set(e.sessionID, wire.handle);
+      await this.syncFacts(e.sessionID, wire, true);
+    }
+    return result;
   }
   async activeRoot(sessionID) {
     const path = await this.path(sessionID);
@@ -37075,25 +37437,39 @@ class Controller {
     }
     check();
   }
-  wireOptions(e) {
-    return { url: e.configuration.url, sessionKey: this.port.sessionKey, client: this.port.client, ...this.port.delivery ? { delivery: this.port.delivery } : {}, ...this.port.launcher ? { launcher: true } : {}, ...this.port.facts ? { facts: (id) => this.port.facts(id) } : {}, ...this.port.suggested ? { suggested: (id) => this.port.suggested(id) } : {} };
-  }
-  async wire(e, sessionID = e.sessionID, signal = AbortSignal.timeout(1e4), beforeRetry, ending = false) {
+  async wire(e, handle, signal = AbortSignal.timeout(1e4), beforeRetry) {
     let current;
-    const wire = new this.Transport({ ...this.wireOptions(e), ...ending ? { ending: true } : {} }, {
+    const wire = new this.Transport({ url: e.configuration.url, client: this.port.client }, {
       token: async () => current = await this.port.credential.token(e),
       onUnauthorized: async () => this.port.credential.unauthorized(e, current ?? "")
-    }, signal, sessionID, beforeRetry);
+    }, signal, handle, beforeRetry);
     await wire.connect();
     return wire;
   }
-  async temporary(e, call, sessionID = e.sessionID, stop, ending = false) {
-    const wire = await this.wire(e, sessionID, stop && AbortSignal.any([AbortSignal.timeout(1e4), stop]), undefined, ending);
+  async temporary(e, call, handle, stop) {
+    const wire = await this.wire(e, handle, stop && AbortSignal.any([AbortSignal.timeout(1e4), stop]));
     try {
       return await call(wire);
     } finally {
       await wire.close().catch((error) => this.failure("wire_close", error));
     }
+  }
+  async rooted(e, call, stop) {
+    const handle = await this.handles.get(e.sessionID);
+    try {
+      return await this.temporary(e, (wire) => call(wire, false), handle, stop);
+    } catch (error) {
+      if (!(error instanceof SessionEnded) || !handle)
+        throw error;
+      await this.handles.drop(e.sessionID, handle);
+      return this.temporary(e, (wire) => call(wire, true), undefined, stop);
+    }
+  }
+  async whoami(wire, sessionID) {
+    if (!wire.handle)
+      return UNMINTED;
+    const suggested = this.port.suggested?.(sessionID);
+    return bindingOf(await wire.call("whoami", suggested ? { suggested } : {}));
   }
   signedOut(error) {
     const e = this.expired(error);
@@ -37143,12 +37519,12 @@ class Controller {
       try {
         if (names.length) {
           const epoch = r.epoch, signal = new AbortController().signal;
-          await this.temporary(e, async (w) => {
+          await this.rooted(e, async (w) => {
             await this.guard(r, epoch, signal);
             for (const name of names)
-              await w.call("bind", { name, create, where: this.port.place() });
+              await this.bind(e, w, { name, create, where: this.port.place() });
             await this.guard(r, epoch, signal);
-          }, sessionID, this.startStop(sessionID));
+          }, this.startStop(sessionID));
           bound = true;
         }
         await this.rotated({ spent: 0 }, () => this.prepare(r, !!previous?.paused && !names.length));
@@ -37249,7 +37625,7 @@ class Controller {
       if (have.includes(address))
         continue;
       try {
-        await wire.call("bind", { name: address, create: false, where: this.port.place() });
+        await this.bind(r.e, wire, { name: address, create: false, where: this.port.place() });
       } catch (error) {
         if (!(tolerant && error instanceof SubscriberError && ["alias_held", "identity_unknown", "forbidden", "not_found"].includes(error.code)))
           throw error;
@@ -37262,16 +37638,16 @@ class Controller {
     const epoch = r.epoch, signal = new AbortController().signal;
     if (this.stopped || this.ending.has(r.e.sessionID))
       throw new Refusal("paused", "Grayboard is stopping");
-    await this.temporary(r.e, async (wire) => {
+    await this.rooted(r.e, async (wire, fresh) => {
       await this.guard(r, epoch, signal);
-      let current = bindingOf(await wire.call("whoami"));
+      let current = await this.whoami(wire, r.e.sessionID);
       await this.guard(r, epoch, signal);
       if (await this.dropLost(r, current))
         await this.guard(r, epoch, signal);
-      if (r.e.held?.some((address) => !current.held.includes(address)) && resume) {
+      if (r.e.held?.some((address) => !current.held.includes(address)) && (resume || fresh)) {
         const refused = await this.bindAll(r, wire, r.e.held, current.held, true);
         await this.guard(r, epoch, signal);
-        current = bindingOf(await wire.call("whoami"));
+        current = await this.whoami(wire, r.e.sessionID);
         await this.guard(r, epoch, signal);
         if (refused[0] && !current.held.length)
           throw refused[0];
@@ -37284,6 +37660,7 @@ class Controller {
         this.set(r, "unbound", `Root approved, unbound${this.lostNote(current)}; bind(name) to take one`);
         return;
       }
+      await this.syncFacts(r.e.sessionID, wire, true);
       await this.guard(r, epoch, signal);
       r.e = { ...r.e, held: current.held };
       await this.port.storage.set(`rememberedHeld:${r.e.sessionID}`, { approval: this.approvalKey(r.approval), held: current.held });
@@ -37294,7 +37671,7 @@ class Controller {
         if (waitForStart)
           await started;
       }
-    }, r.e.sessionID, this.startStop(r.e.sessionID));
+    }, this.startStop(r.e.sessionID));
   }
   start(r) {
     if (r.task || r.paused || this.stopped || this.ending.has(r.e.sessionID))
@@ -37328,9 +37705,9 @@ class Controller {
       const began = performance.now(), attempt = grace;
       try {
         await this.guard(r, epoch, signal);
-        wire = await this.wire(e, e.sessionID, signal, () => this.guard(r, epoch, signal));
+        wire = await this.wire(e, await this.handles.get(e.sessionID), signal, () => this.guard(r, epoch, signal));
         await this.guard(r, epoch, signal);
-        const current = bindingOf(await wire.call("whoami"));
+        const current = await this.whoami(wire, e.sessionID);
         outage = false;
         grace = { spent: 0, lease: () => r.lease };
         await this.guard(r, epoch, signal);
@@ -37349,6 +37726,7 @@ class Controller {
           await this.guard(r, epoch, signal);
         } else if (!sameHeld(current.held, e.held))
           throw new Refusal("identity", `Root holds changed without a native completion; ${this.hint}`);
+        await this.syncFacts(e.sessionID, wire, true);
         let lease;
         try {
           lease = leaseOf(await wire.call("delivery_open", this.context === false && await wire.takes("delivery_open", "context") ? { context: false } : {}), e);
@@ -37464,6 +37842,7 @@ class Controller {
             if (Date.now() >= renewal) {
               await this.guard(r, epoch, signal);
               renewed(lease, await wire.call("delivery_renew"));
+              await this.syncFacts(e.sessionID, wire, true);
               renewal = Date.now() + RENEW_MS;
               dirty = true;
               recoveries = 0;
@@ -37505,7 +37884,9 @@ class Controller {
         }
         if (error instanceof Refusal || error instanceof DeliveryStopped)
           throw error;
-        if (error instanceof LeaseUnavailable) {
+        if (error instanceof LeaseUnavailable || error instanceof SessionEnded) {
+          if (error instanceof SessionEnded && wire?.handle)
+            await this.handles.drop(e.sessionID, wire.handle);
           r.lease = undefined;
           if (!inItem && ++recoveries > 3)
             throw new Refusal("paused", `Lease recovery limit reached; ${this.hint}`);
@@ -37548,14 +37929,20 @@ class Controller {
   async release(r) {
     const lease = r.lease;
     r.lease = undefined;
-    r.released = (r.released ?? 0) + 1;
+    const handle = await this.handles.get(r.e.sessionID);
+    if (!handle)
+      return;
     await this.temporary(r.e, async (wire) => {
       if (lease) {
         wire.capability = lease.capability;
         await wire.call("delivery_release").catch((error) => this.failure("delivery_release", error, r));
       }
       await wire.call("session_end");
-    }, r.e.sessionID, undefined, true);
+    }, handle).catch((error) => {
+      if (!(error instanceof SessionEnded))
+        throw error;
+    });
+    await this.handles.drop(r.e.sessionID, handle);
   }
   async pause(message = `Ownership ended; ${this.hint}`) {
     return this.serial(async () => {
@@ -37598,8 +37985,17 @@ class Controller {
   }
   async endUnowned(sessionID) {
     try {
+      const handle = await this.handles.get(sessionID).catch(() => {
+        return;
+      });
+      if (!handle)
+        return;
       const e = await this.port.credential.capture(sessionID);
-      await this.temporary(e, (wire) => wire.call("session_end"), e.sessionID, undefined, true);
+      await this.temporary(e, (wire) => wire.call("session_end"), handle).catch((error) => {
+        if (!(error instanceof SessionEnded))
+          throw error;
+      });
+      await this.handles.drop(sessionID, handle);
     } catch (error) {
       this.diagnostics.record({ state: "degraded", message: `session_end failed (${failureCode(error)})`, operation: "session_end", sessionID, code: failureCode(error) });
     }
@@ -37827,8 +38223,6 @@ class Controller {
   }
   async beforeCall(event) {
     const path = await this.path(event.sessionID);
-    if (path.root !== event.sessionID)
-      await this.enlist(path);
     if ((event.tool === "bind" || event.tool === "unbind") && path.root === event.sessionID)
       await this.serial(async () => {
         const current = this.roots.get(path.root);
@@ -37841,8 +38235,6 @@ class Controller {
       });
   }
   async afterCall(event) {
-    if (!this.roots.has(event.sessionID) && event.result.status === "completed" && event.result.output?.unbound === true)
-      this.registered.delete(event.sessionID);
     return this.serial(async () => {
       const r = this.roots.get(event.sessionID);
       const own = event.tool === "bind" || event.tool === "unbind";
@@ -37904,7 +38296,7 @@ class Controller {
       return;
     try {
       const e = await this.port.credential.capture(sessionID);
-      await this.temporary(e, (w) => w.call("bind", { name: this.configured.name, create: this.configured.create, where: this.port.place() }));
+      await this.rooted(e, (w) => this.bind(e, w, { name: this.configured.name, create: this.configured.create, where: this.port.place() }));
       this.diagnostics.record({ state: "unenrolled", sessionID, message: this.port.approval ? "Configured binding completed; receiving still requires human approval" : "Configured binding completed", operation: "configured_bind" });
     } catch (error) {
       this.diagnostics.record({ state: "unbound", sessionID, message: failureMessage(this.expired(error), this.hint), operation: "configured_bind", code: failureCode(this.expired(error)) });
@@ -37914,7 +38306,6 @@ class Controller {
     if (this.stopped)
       return;
     this.lookups.delete(sessionID);
-    this.registered.delete(sessionID);
     const path = this.routes.end(sessionID);
     if (!path)
       return;
@@ -37931,8 +38322,14 @@ class Controller {
         this.set(r, "paused", "Root ended; ownership released", "session_end");
       });
     } else {
-      const e = r?.e ?? await this.port.credential.capture(path.root);
-      await end((id, call, ending) => this.temporary(e, call, id, undefined, ending), { child: sessionID }).catch((error) => this.failure("child_end", error, r));
+      const child = await this.handles.child(sessionID);
+      if (!child)
+        return;
+      if (child.root === await this.handles.get(path.root)) {
+        const e = r?.e ?? await this.port.credential.capture(path.root);
+        await end((handle, call) => this.temporary(e, call, handle), child.root, child.id).catch((error) => this.failure("child_end", error, r));
+      }
+      await this.handles.dropChild(sessionID, child.handle);
     }
   }
   backgroundFailure(operation) {
@@ -37952,6 +38349,121 @@ class Controller {
       await watch.dispose().catch((error) => this.failure("watch_dispose", error));
     this.watches.clear();
     await this.diagnostics.flush();
+  }
+}
+
+// adapters/hosted-core/src/stored.ts
+class StoredSessions {
+  client;
+  place;
+  handles;
+  declares;
+  registering = new Map;
+  ended = new Set;
+  facts;
+  said;
+  constructor(client, place, handles, source, declares) {
+    this.client = client;
+    this.place = place;
+    this.handles = handles;
+    this.declares = declares;
+    this.facts = new FactsSync(source, (error) => this.warn(`couldn't send this session's facts to the server: ${message(error)}`));
+  }
+  async handle(sessionID, tool) {
+    const at = this.place(), root = await this.handles(at.root).get(at.root);
+    if (sessionID === at.root) {
+      if (root && this.declares())
+        await this.sync(sessionID, root, true);
+      return root;
+    }
+    if (!root) {
+      if (tool === "bind" || tool === "unbind")
+        throw new Refusal("root", "A subagent acts under its root's names; bind in the root session");
+      return;
+    }
+    const child = await this.child(sessionID, at, root);
+    await this.sync(sessionID, child.handle, false);
+    return child.handle;
+  }
+  async minted(sessionID, handle) {
+    const at = this.place();
+    if (sessionID !== at.root)
+      return;
+    await this.handles(at.root).set(sessionID, handle);
+    if (this.declares())
+      await this.sync(sessionID, handle, true);
+  }
+  async recover(sessionID, handle) {
+    const at = this.place(), handles = this.handles(at.root);
+    if (sessionID === at.root) {
+      await handles.drop(sessionID, handle);
+      return handles.get(sessionID);
+    }
+    await handles.dropChild(sessionID, handle);
+    const root = await handles.get(at.root);
+    if (!root || this.ended.has(sessionID))
+      return;
+    const child = await this.child(sessionID, at, root).catch(() => {
+      return;
+    });
+    return child && child.handle !== handle ? child.handle : undefined;
+  }
+  async end(sessionID, final = false) {
+    const at = this.place(), handles = this.handles(at.root);
+    if (final && sessionID !== at.root)
+      this.ended.add(sessionID);
+    try {
+      if (sessionID === at.root) {
+        const handle = await handles.get(sessionID);
+        await this.client.endSession(handle, sessionID);
+        if (handle)
+          await handles.drop(sessionID, handle);
+        return;
+      }
+      await this.registering.get(sessionID)?.done.catch(() => {});
+      const [child, root] = [await handles.child(sessionID), await handles.get(at.root)];
+      if (!child)
+        return;
+      if (child.root === root)
+        await end(this.client.temporary, root, child.id);
+      await handles.dropChild(sessionID, child.handle);
+    } catch (error) {
+      this.client.options.log(endFailedText(sessionID, error), "warning");
+    }
+  }
+  async child(sessionID, at, root) {
+    const handles = this.handles(at.root), stored = await handles.child(sessionID);
+    if (stored?.root === root)
+      return stored;
+    if (this.ended.has(sessionID))
+      throw new Refusal("paused", "this session has ended");
+    let pending = this.registering.get(sessionID);
+    if (pending?.root !== root) {
+      const done = register2(this.client.temporary, root, { via: at.via, child: sessionID }).then(async (registered) => {
+        const child = { handle: registered.handle, id: registered.id, root };
+        await handles.setChild(sessionID, child);
+        return child;
+      }).finally(() => {
+        if (this.registering.get(sessionID)?.done === done)
+          this.registering.delete(sessionID);
+      });
+      this.registering.set(sessionID, pending = { root, done });
+    }
+    return pending.done;
+  }
+  async sync(sessionID, handle, root) {
+    if (!this.facts.pending(sessionID, handle, root))
+      return;
+    await this.client.temporary(handle, (wire) => this.facts.sync(sessionID, wire, root)).catch((error) => {
+      if (!(error instanceof SessionEnded) && !accessExpiry(error))
+        this.warn(`couldn't send this session's facts to the server: ${message(error)}`);
+    });
+  }
+  warn(text) {
+    if (text === this.said)
+      return;
+    this.said = text;
+    this.client.options.log(text, "warning");
   }
 }
 
@@ -37991,6 +38503,8 @@ class RootDelivery {
   storeUnreadable = false;
   hooked;
   children = new Set;
+  sessionStorage;
+  storedSessions;
   constructor(client, o) {
     this.client = client;
     this.o = o;
@@ -38000,6 +38514,17 @@ class RootDelivery {
   log(text, level) {
     if (!this.done)
       this.client.options.log(text, level);
+  }
+  storage() {
+    return this.sessionStorage ??= new FileStorage(sessionPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, this.o.sessionID));
+  }
+  handles() {
+    return new Handles(this.storage());
+  }
+  stored() {
+    const c = this.client.options;
+    const facts = { ...c.facts ? { facts: this.client.facts } : {}, ...c.launcher ? { launcher: true } : {}, delivery: { mode: "poll", source: c.source } };
+    return this.storedSessions ??= new StoredSessions(this.client, () => ({ root: this.o.sessionID, via: [] }), () => this.handles(), facts, () => !this.held);
   }
   path() {
     return deliveryPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, this.o.sessionID);
@@ -38076,7 +38601,7 @@ class RootDelivery {
   toolsOnly() {
     if (this.proxy)
       return;
-    this.proxy = this.client.proxy("poll", { onTools: (tools) => this.listed(tools) });
+    this.proxy = this.client.proxy("poll", { sessions: this.stored(), onTools: (tools) => this.listed(tools) });
     this.client.connect(this.proxy);
   }
   listed(tools) {
@@ -38144,7 +38669,7 @@ class RootDelivery {
       await controller.restore();
       if (this.closed)
         return;
-      const proxy = this.client.proxy("push", { hooks: controller, onTools: (tools) => this.listed(tools), onAfterFailure: () => controller.backgroundFailure("after") });
+      const proxy = this.client.proxy("push", { sessions: controller, hooks: controller, onTools: (tools) => this.listed(tools), onAfterFailure: () => controller.backgroundFailure("after") });
       const old = this.proxy;
       this.proxy = this.hooked = proxy;
       if (old)
@@ -38158,18 +38683,17 @@ class RootDelivery {
     }
   }
   port() {
-    const c = this.client.options, id = this.o.sessionID, wire = this.client.wireOptions("push");
+    const c = this.client.options, id = this.o.sessionID;
     return {
       harness: c.harness,
       resumeHint: c.resumeHint,
       loginAction: c.loginAction,
-      sessionKey: wire.sessionKey,
-      client: wire.client,
-      delivery: wire.delivery,
-      ...wire.launcher ? { launcher: true } : {},
-      ...wire.facts ? { facts: wire.facts } : {},
-      ...wire.suggested ? { suggested: wire.suggested } : {},
-      storage: new FileStorage(sessionPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, id)),
+      client: this.client.wireOptions().client,
+      delivery: { mode: "push", source: c.source },
+      ...c.launcher ? { launcher: true } : {},
+      ...c.facts ? { facts: this.client.facts } : {},
+      ...c.suggested ? { suggested: c.suggested } : {},
+      storage: this.storage(),
       place: this.o.place,
       ancestry: async (sessionID) => {
         if (sessionID === id)
@@ -38333,8 +38857,10 @@ ${record.message}`;
     this.used = true;
     if (proxy !== this.hooked) {
       try {
-        await register2(this.client.temporary, { root: this.o.sessionID, via: [], child });
+        await this.stored().handle(child, tool);
       } catch (error) {
+        if (error instanceof Refusal || accessExpiry(error))
+          throw error;
         return failure2(`couldn't register this subagent's grayboard session ${child} under its root, so the call didn't run: ${message(error)}; ${this.client.options.retryHint}`);
       }
     }
@@ -38344,11 +38870,7 @@ ${record.message}`;
   async endChild(child, called = false) {
     if (!this.children.delete(child) && !called)
       return;
-    try {
-      await end(this.client.temporary, { child });
-    } catch (error) {
-      this.log(`couldn't end subagent session ${child} on the server: ${message(error)}`, "warning");
-    }
+    await this.stored().end(child);
   }
   tools() {
     return this.proxy?.tools() ?? hostTools(snapshotTools());
@@ -38394,7 +38916,7 @@ ${record.message}`;
         return;
       });
     } else if (mode === "release" && (this.lock || this.used && !this.held))
-      await this.client.endSession(id);
+      await this.stored().end(id);
     await this.controller?.close().catch((error) => this.log(`couldn't stop delivery: ${message(error)}`, "warning"));
     this.lock?.release();
     await this.starting;
@@ -38595,7 +39117,7 @@ class StaticLogin {
   }
   async whoami() {
     const token = this.#token;
-    const wire = new NativeWire({ url: this.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: this.#config.clientId, version: this.#config.version } }, {
+    const wire = new NativeWire({ url: this.resource, client: { name: this.#config.clientId, version: this.#config.version } }, {
       token: async () => token,
       onUnauthorized: async () => this.unauthorized(token)
     }, AbortSignal.timeout(1e4));

@@ -330,7 +330,10 @@ test("unbound instructions bind without the pass-session sentence; a resumed pro
   expect(unbound).toContain(BIND_SENTENCE);
   expect(unbound).not.toContain(PASS_SESSION);
   expect(unbound).not.toMatch(/pass (it|the returned session)/);
-  await first.call("bind", { name: "proxy-resume", create: true }, "pi-root");
+  // The server's bind text carries the minted handle; the model sees it nowhere (§7).
+  const bindResult = await first.call("bind", { name: "proxy-resume", create: true }, "pi-root");
+  expect(textOf(bindResult)).toContain("proxy-resume");
+  expect(JSON.stringify(bindResult)).not.toMatch(/gbs_/);
   await first.close();
   // The resumed process: a new proxy over the same persisted handles, no bind.
   const resumed = proxy({ token: async () => token }, { sessions });
@@ -339,6 +342,21 @@ test("unbound instructions bind without the pass-session sentence; a resumed pro
   expect(bound).not.toContain(BIND_SENTENCE);
   expect(bound).not.toContain(PASS_SESSION);
   expect(bound).not.toMatch(/gbs_/);
+});
+
+// Parity row 17 after `_meta` left the wire (#1690 §3): the harness's suggested name reaches an unminted session's
+// text through the subscriber's principal whoami, so the model still sees it among the candidates.
+test("an unminted session's instructions offer the harness's suggested name (#1690 §3, parity row 17)", async () => {
+  const { token } = await issue();
+  const plain = await proxy({ token: async () => token }).instructions("pi-root");
+  expect(plain).not.toContain("proxy-suggested");
+  const suggested: string[] = [];
+  const p = proxy({ token: async () => token }, { suggested: sessionID => { suggested.push(sessionID); return "proxy-suggested"; } });
+  const text = await p.instructions("pi-root");
+  expect(suggested).toEqual(["pi-root"]);
+  expect(text).toContain("proxy-suggested");
+  expect(text).toContain(BIND_SENTENCE);
+  expect(text).not.toContain(PASS_SESSION);
 });
 
 test("dm_send with a local file uploads and attaches it; attachment_get saves it after checking the digest", async () => {

@@ -439,7 +439,7 @@ export function createGrayboard(h: Harness): Grayboard {
       // at 2 s (omp 18.14.0 extensibility/extensions/runner.ts:151-160).
       await releasing;
       // Calls already sent land before the end, as an idle end's do: one the
-      // server saw after it would start the ID again as a root (#1160). Bounded,
+      // server saw after it would be refused session_ended (#1160). Bounded,
       // so a stalled call can't hold the end past omp's handler cap.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = new Promise<void>(resolve => { timer = setTimeout(resolve, SHUTDOWN_CALLS_WAIT_MS); });

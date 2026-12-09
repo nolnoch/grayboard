@@ -10,7 +10,7 @@ import snapshot from "./native-tools.json" with { type: "json" };
 import type { CallOutcome, Controller } from "./controller.js";
 import type { Operation } from "./diagnostics.js";
 import { AccessExpired, accessExpiry, same } from "./model.js";
-import { ConnectProbeFailed, InsufficientScope, NativeWire, ServerUnreachable, type WireOptions } from "./wire.js";
+import { ConnectProbeFailed, InsufficientScope, NativeWire, ServerUnreachable, Wire, type WireOptions } from "./wire.js";
 import { HostedAttachments } from "./attachments.js";
 import { outputOf } from "./results.js";
 import {
@@ -19,7 +19,7 @@ import {
 } from "../../../src/shared/attachments.ts";
 import { canonicalEndpoint } from "../../../src/shared/endpoint.ts";
 import { GRAYBOARD_ALIAS_LOST_META } from "../../../src/shared/session_meta.ts";
-import { sessionCall, sessionInstructions, withoutSession, type SessionSource } from "./handles.js";
+import { principalInstructions, sessionCall, sessionInstructions, withoutSession, type SessionSource } from "./handles.js";
 
 const NativeToolSchema = z.strictObject({
   name: z.string().min(1),
@@ -37,6 +37,8 @@ export type ProxyOptions = {
   wire: WireOptions;
   // Each session's handle, the one a bind minted, and a refused handle's replacement (#1690 §9).
   sessions: SessionSource;
+  // The name the harness suggests for a session, listed first in an unminted session's text (parity row 17).
+  suggested?: (sessionID: string) => string | undefined;
   harness: string;      // "pi" | "omp" | "Claude Code", for the login error
   loginAction: string;  // how this harness signs in, e.g. "run /grayboard login"
   // The adapter's credential: token() is undefined (or throws AccessExpired)
@@ -267,13 +269,22 @@ export class ToolProxy {
       native.users++;
       try {
         const wire = await native.ready;
-        return await sessionInstructions(wire, handle);
+        return await sessionInstructions(wire, handle, () => this.principalInstructions(sessionID));
       } finally {
         if (--native.users === 0 && native.retired) this.shut(native);
       }
     } catch (error) {
       throw this.loginNeeded(error) ?? error;
     }
+  }
+
+  // An unminted session's text, on a subscriber connection of its own: only the subscriber whoami takes `suggested`.
+  private async principalInstructions(sessionID: string): Promise<string | undefined> {
+    const wire = new Wire(this.options.wire, this.options.auth, this.closing.signal);
+    try {
+      await wire.connect();
+      return await principalInstructions(wire, this.options.suggested?.(sessionID));
+    } finally { await wire.close().catch(() => {}); }
   }
 
   private async dispatch(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
