@@ -2128,9 +2128,10 @@ const cutLines = () => {
 // client_aborted), answered 503, and its write never runs. Mutation: report() without the deadline arm logs client_aborted.
 for (const version of ["2026-07-28", "2025-11-25"]) test(`${version}: a call past its request deadline in the write queue logs server_cut with cut deadline and answers 503 (#1591)`, async () => {
   await deadlined(1000);
-  const statuses: string[] = [];
+  const statuses: string[] = [], gets: number[] = [];
   let target = false;
-  const client = await connect(version, async (response, request) => { if (target) statuses.push(`${request.method} ${response.status}`); });
+  // GETs are recorded for the whole run: the legacy client opens its stream on its own schedule, before or during the hold.
+  const client = await connect(version, async (response, request) => { if (request.method === "GET") gets.push(response.status); else if (target) statuses.push(`${request.method} ${response.status}`); });
   const log = cutLines();
   const hold = holdWrites(store.repo);
   try {
@@ -2143,10 +2144,10 @@ for (const version of ["2026-07-28", "2025-11-25"]) test(`${version}: a call pas
     await hold.done;
     log.restore();
   }
-  // The legacy client's GET stream, opened as the hold began, names no session (#1690 §5): it writes nothing, so it
-  // opens without waiting behind the hold.
-  expect(statuses.filter(s => s.startsWith("POST"))).toEqual(["POST 503"]);
-  expect(statuses.filter(s => s.startsWith("GET"))).toEqual(version === "2026-07-28" ? [] : ["GET 200"]);
+  expect(statuses).toEqual(["POST 503"]);
+  // The legacy client's GET stream names no session (#1690 §5): it writes nothing, so it is never the deadline's cut.
+  await until(() => gets.length === (version === "2026-07-28" ? 0 : 1), 5_000, "the legacy GET is answered");
+  expect(gets).toEqual(version === "2026-07-28" ? [] : [200]);
   expect(log.lines.filter(l => l.includes("hosted MCP failed") || l.includes("hosted MCP client aborted"))).toEqual([]);
   const cut = log.lines.filter(l => l.includes("hosted MCP request cut by server"));
   expect(cut).toHaveLength(1);
