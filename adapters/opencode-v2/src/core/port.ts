@@ -14,6 +14,7 @@ export type Delivery = { mode: "push" | "poll"; source: string };
 // clears the server's), and absent is "unknown" (sent as nothing, which keeps it).
 export type SessionFacts = { model?: string | null; effort?: string | null };
 
+// A root's key-value store. `set(key, undefined)` deletes the key: Handles drops a dead session handle that way.
 export interface KeyValueStorage { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> }
 
 export interface HostPort<E extends Enrollment = Enrollment> {

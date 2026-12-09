@@ -52,3 +52,29 @@ test("an aborted call is never sent again", async () => {
   expect(sent).toEqual([DEAD]);
   expect(result).toBe(ended);
 });
+
+test("two binds sent at once from an unbound session mint one session; the second goes under its handle", async () => {
+  let current: string | undefined;
+  const minted: string[] = [];
+  const sessions = {
+    handle: async () => current,
+    recover: async () => undefined,
+    minted: async (_id: string, handle: string) => { minted.push(handle); current = handle; },
+  } as unknown as SessionSource;
+  const sent: (string | undefined)[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const bind = (name: string) => sessionCall(sessions, "R", "bind", async handle => {
+    sent.push(handle);
+    if (!handle) await gate;
+    return ok(handle ? { name } : { name, session: MINTED });
+  });
+  const first = bind("first"), second = bind("second");
+  await Bun.sleep(0);
+  // The second waits for the first's mint rather than sending a bind of its own with no session.
+  expect(sent).toEqual([undefined]);
+  release();
+  await Promise.all([first, second]);
+  expect(sent).toEqual([undefined, MINTED]);
+  expect(minted).toEqual([MINTED]);
+});

@@ -40,6 +40,8 @@ const CALL_STALE_MS = 10 * 60_000;
 const RECONNECT_WAIT_MS = 30_000;
 // OpenCode's catalog timeout when the entry sets none (`core/dist/mcp/client.js`).
 const CATALOG_TIMEOUT_MS = 30_000;
+// OpenCode's tool-call (execution) timeout when the entry sets none (`core/dist/mcp/client.js`).
+const EXECUTION_TIMEOUT_MS = 12 * 60 * 60 * 1000;
 // OpenCode's native MCP grant as the Controller's credential: the plugin reads
 // the host's current access token and never refreshes it itself; past expiry
 // it can only make OpenCode reconnect the entry (`refresh`). `drift` latches
@@ -167,6 +169,12 @@ export class Binding implements CredentialPort<OpenCodeEnrollment> {
     if (!response.ok || metadata?.resource !== url || !Array.isArray(metadata.authorization_servers) || !metadata.authorization_servers.includes(issuer)) throw new Refusal("identity", "Native issuer does not match the pinned issuer");
     this.vouched.add(url);
     return issuer;
+  }
+  // The limit OpenCode's own client puts on a native tool call: the entry's, else its default. The plugin's
+  // replacement tools (#1690 §9) keep it, so moving a call onto the plugin's wire never shortens it.
+  async executionTimeout(): Promise<number> {
+    const c = await this.entry();
+    return (c?.type === "remote" ? c.timeout?.execution : undefined) ?? EXECUTION_TIMEOUT_MS;
   }
   private async entry() {
     let config: ReturnType<MCPEditor["get"]>;

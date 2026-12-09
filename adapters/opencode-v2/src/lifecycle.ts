@@ -77,6 +77,13 @@ export function suggestion(directory: () => string): () => string | undefined {
   };
 }
 
+// The port's storage over OpenCode's plugin storage. The port reads `set(key, undefined)` as a delete (FileStorage's
+// contract, which Handles' drops rely on); OpenCode's upsert leaves an existing row in place for an undefined value,
+// so a dropped session handle would survive and be sent again after its session ended (#1690).
+export function portStorage(storage: Context["storage"]): HostPort["storage"] {
+  return { get: key => storage.get(key), set: (key, value) => value === undefined ? storage.remove(key) : storage.set(key, value as Parameters<typeof storage.set>[1]) };
+}
+
 // The OpenCode host behind the HostPort: its location, plugin storage,
 // session tree, native MCP grant, metadata approval and synthetic admission.
 function hostPort(ctx: Context, options: Options, binding: Binding, facts: Map<string, SessionFacts>): HostPort<OpenCodeEnrollment> {
@@ -85,7 +92,7 @@ function hostPort(ctx: Context, options: Options, binding: Binding, facts: Map<s
     client: { name: "grayboard-opencode", version: VERSION },
     // Plugin option `launcher: true`, OpenCode's BUS_LAUNCHER=1 (#520): the Controller declares it by session_update.
     ...(options.launcher ? { launcher: true as const } : {}),
-    storage: ctx.storage,
+    storage: portStorage(ctx.storage),
     facts: sessionID => facts.get(sessionID),
     // Local mode's name for this directory (repo or pin, worktree suffix), offered first to an unbound root (#696).
     suggested: suggestion(() => ctx.location.directory),

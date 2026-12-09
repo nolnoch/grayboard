@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
 import type { Context } from "@opencode/plugin/promise/plugin";
-import { OpenCodeController as Controller } from "../src/lifecycle.js";
+import { OpenCodeController as Controller, portStorage } from "../src/lifecycle.js";
+import { Handles } from "../src/core/handles.js";
 import { Wire, SubscriberError, LeaseUnavailable, ServerUnreachable, subscriberError, unreachable } from "../src/core/wire.js";
 import { failureMessage as failureMessageWith } from "../src/core/diagnostics.js";
 import { METADATA, enrollmentHash, type OpenCodeEnrollment as Enrollment } from "../src/approval.js";
@@ -14,7 +15,7 @@ import { NativeWire } from "../src/core/wire.js";
 import type { ToolContext } from "@opencode/plugin/promise/tool";
 const nativeDescriptions = JSON.parse(readFileSync(new URL("../../hosted-core/src/native-tools.json", import.meta.url), "utf8")) as { name: string; description: string }[];
 const failureMessage = (error: unknown) => failureMessageWith(error, "explicitly enroll again");
-const wireOptions = (url: string) => ({ url, sessionKey: "ai.opencode/sessionID", client: { name: "grayboard-opencode", version: "1.10.0" } });
+const wireOptions = (url: string) => ({ url, client: { name: "grayboard-opencode", version: "1.10.0" } });
 test("attachment tools extend only the configured native namespace and declare saved output", async () => {
   const invoke = async () => ({ content: "native result" });
   const tools = ["bus", "other"].flatMap(namespace => ["dm_send", "board_post"].map(name => ({
@@ -52,17 +53,20 @@ test("attachment tools extend only the configured native namespace and declare s
 
 test("V2 transfers reuse the native connection and published limits, check permission once and retain each caller's source", async () => {
   let connected = 0, permissionChecks = 0, originalExecutions = 0;
-  const calls: { name: string; args: Record<string, unknown>; handle: string }[] = [];
+  const calls: { name: string; args: Record<string, unknown>; handle: string; timeout?: number }[] = [];
   const tools = [{ id: "grayboard_dm_send", name: "dm_send", description: nativeDescriptions.find(t => t.name === "dm_send")!.description,
     options: { namespace: "grayboard" }, input: { type: "object", properties: {} }, output: {},
     execute: async () => { originalExecutions++; return { content: "native execute" }; },
   }] as (Info & { id: string })[];
   class Connection {
     client = { getServerCapabilities: () => ({ experimental: { "io.github.nolnoch.grayboard/attachments": { file: 16, total: 32 } } }) };
-    async connect() { connected++; }
+    // Like the MCP client, a call before connect settles is refused.
+    open = false;
+    async connect() { connected++; await Bun.sleep(1); this.open = true; }
     async close() {}
-    async callTool(name: string, args: Record<string, unknown>, handle: string) {
-      calls.push({ name, args, handle });
+    async callTool(name: string, args: Record<string, unknown>, handle: string, _signal: AbortSignal, timeout?: number) {
+      if (!this.open) throw new Error("Not connected");
+      calls.push({ name, args, handle, timeout });
       return { content: [{ type: "text", text: JSON.stringify({ message_id: calls.length }) }] };
     }
   }
@@ -72,20 +76,22 @@ test("V2 transfers reuse the native connection and published limits, check permi
       return { dispose: async () => {} };
     } },
   } as unknown as Context;
-  const controller = { options: { mcpName: "grayboard" }, port: { sessionKey: "ai.opencode/sessionID", client: { name: "test", version: "1" } },
-    childRoot: async () => undefined, enrollment: () => enrollment, handle: async (sessionID: string) => `handle-${sessionID}`, binding: { token: async () => "access" }, backgroundFailure: () => {},
+  const controller = { options: { mcpName: "grayboard" }, port: { client: { name: "test", version: "1" } },
+    childRoot: async () => undefined, enrollment: () => enrollment, handle: async (sessionID: string) => `handle-${sessionID}`, binding: { token: async () => "access", executionTimeout: async () => 90_000 }, backgroundFailure: () => {},
   } as unknown as Controller;
   const registration = await nativeTools(ctx, controller, Connection as unknown as typeof NativeWire);
   try {
     for (const sessionID of ["root-a", "root-b"]) {
-      const result = await tools[0]!.execute({ to: "fe", body: sessionID, attachments: [] }, { sessionID, signal: new AbortController().signal } as ToolContext);
+      // The first call takes no attachments: it waits for the new connection's connect itself.
+      const result = await tools[0]!.execute({ to: "fe", body: sessionID, ...(sessionID === "root-b" ? { attachments: [] } : {}) }, { sessionID, signal: new AbortController().signal } as ToolContext);
       expect(result.output).toEqual({ message_id: calls.length });
     }
     expect(connected).toBe(1);
     expect(permissionChecks).toBe(2);
     expect(originalExecutions).toBe(0);
-    // Each call carries its own session's handle, never the OpenCode session ID.
-    expect(calls).toEqual(["root-a", "root-b"].map(sessionID => ({ name: "dm_send", args: { to: "fe", body: sessionID }, handle: `handle-${sessionID}` })));
+    // Each call carries its own session's handle, never the OpenCode session ID, under the entry's execution timeout,
+    // not the wire's 10 s: a native call that outlived it would end early and stop holding off a reconnect (#661).
+    expect(calls).toEqual(["root-a", "root-b"].map(sessionID => ({ name: "dm_send", args: { to: "fe", body: sessionID }, handle: `handle-${sessionID}`, timeout: 90_000 })));
   } finally { await registration.dispose(); }
 });
 test("typed unknown-name suggestions are bounded validated account names, not arbitrary error data", () => {
@@ -290,4 +296,26 @@ test("JSON admission caps serialized code units before escaping and envelope ove
 test("the package's until helper matches the repo's", () => {
   const body = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").split("\n").filter(line => !line.startsWith("//")).join("\n");
   expect(body("./until.ts")).toBe(body("../../../tests/support/until.ts"));
+});
+
+// OpenCode's plugin storage upserts: a set with an undefined value leaves an existing row as it was (KV.set's
+// onConflictDoUpdate drops the undefined column). The port's storage maps it to remove, so a dropped handle is gone
+// and a paused root's enroll mints a new session instead of resending the ended one (#1690).
+test("a dropped session handle is removed from OpenCode's plugin storage", async () => {
+  const rows = new Map<string, unknown>();
+  const storage = {
+    get: async (key: string) => rows.get(key) as never,
+    set: async (key: string, value: unknown) => { if (value !== undefined || !rows.has(key)) rows.set(key, value); },
+    remove: async (key: string) => { rows.delete(key); },
+    scan: async () => ({ entries: [] }),
+  } as unknown as Context["storage"];
+  const handles = new Handles(portStorage(storage)), handle = "gbs_" + "a".repeat(43);
+  await handles.set("ses_root", handle);
+  expect(await handles.get("ses_root")).toBe(handle);
+  await handles.drop("ses_root", handle);
+  expect(rows.has("handle:ses_root")).toBe(false);
+  expect(await handles.get("ses_root")).toBeUndefined();
+  await handles.setChild("ses_child", { handle, id: "id:c", root: handle });
+  await handles.dropChild("ses_child", handle);
+  expect(rows.has("child:ses_child")).toBe(false);
 });

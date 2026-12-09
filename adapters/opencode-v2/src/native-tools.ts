@@ -62,6 +62,8 @@ export async function nativeTools(ctx: Context, controller: OpenCodeController, 
     const native = current;
     native.users++;
     try {
+      // A new connection's first call waits for its connect: the MCP client refuses a call before it ("Not connected").
+      await native.ready;
       const attachments = new HostedAttachments({
         resource: new URL(enrollment.configuration.url), auth: native.auth, harness: "OpenCode", loginAction: SIGN_IN,
         signal: AbortSignal.any([signal, closing.signal]), roots: attachRoots(process.env, ctx.location.directory), cwd: ctx.location.directory,
@@ -79,7 +81,8 @@ export async function nativeTools(ctx: Context, controller: OpenCodeController, 
   // One server tool call for the OpenCode session, under its handle; a refused handle is recovered once (sessionCall).
   const call = (name: string, args: Record<string, unknown>, context: ToolContext) => transfer(context.sessionID, context.signal, (transfers, wire) =>
     sessionCall(controller, context.sessionID, name, async handle => {
-      const forward = (forwarded: Record<string, unknown>) => wire.callTool(name, forwarded, handle, context.signal).catch(error => {
+      const timeout = await controller.binding.executionTimeout();
+      const forward = (forwarded: Record<string, unknown>) => wire.callTool(name, forwarded, handle, context.signal, timeout).catch(error => {
         // sendWithUploads may turn a lost answer into SendLanded, so retire a
         // broken wire before that recovery hides its cause.
         if (unreachable(error) && current?.wire === wire) { retire(current); current = undefined; }

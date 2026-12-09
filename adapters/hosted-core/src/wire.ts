@@ -300,8 +300,9 @@ abstract class Connection {
       throw !this.signal.aborted && !(error instanceof ServerUnreachable) && unreachable(error) ? new ServerUnreachable(error) : error;
     }
   }
-  // `signal`: a caller's own abort (one tool call), on top of this wire's.
-  options(signal?: AbortSignal) { return { signal: signal ? AbortSignal.any([this.signal, signal]) : this.signal, timeout: 10_000 }; }
+  // `signal`: a caller's own abort (one tool call), on top of this wire's. `timeout`: the request's own, for a call
+  // that carries a host's limit rather than this wire's.
+  options(signal?: AbortSignal, timeout = 10_000) { return { signal: signal ? AbortSignal.any([this.signal, signal]) : this.signal, timeout }; }
   async close() { await this.client.close(); }
 }
 
@@ -384,8 +385,9 @@ export class NativeWire extends Connection {
   // The server's result untouched: content, structuredContent, isError, _meta.
   // Called on a connected wire, so an outage here may have come after the
   // request left: OutcomeUnknown unless the socket never opened (or the connect probe failed, so it never tried).
-  async callTool(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
-    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, this.options(signal));
+  // `timeout`: an agent's call forwarded for a host runs under the host's execution limit, not this wire's 10 s.
+  async callTool(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal, timeout?: number): Promise<CallToolResult> {
+    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, this.options(signal, timeout));
     return this.reachable(call.catch(error => { throw this.signal.aborted ? error : outcome(error); }));
   }
 }

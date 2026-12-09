@@ -45,7 +45,22 @@ export interface SessionSource {
 // source names; a handle the server ended or doesn't know is recovered once and the call sent again (a second
 // refusal is the call's answer; a bind with nothing to recover is sent again as the session resolves now); a bind or session_register that minted one hands it to the source, and the result
 // is redacted so the model never sees it (§7). `stopped`: the caller's abort, after which nothing is retried.
-export async function sessionCall(sessions: SessionSource, sessionID: string, tool: string, dispatch: (handle: string | undefined) => Promise<CallToolResult>, stopped: () => boolean = () => false): Promise<CallToolResult> {
+// A session's binds run one at a time: two sent at once from an unbound session would each mint a server session,
+// and the first, overwritten in the store, would hold its name with no harness behind it. The later bind goes under
+// the handle the earlier one minted.
+export function sessionCall(sessions: SessionSource, sessionID: string, tool: string, dispatch: (handle: string | undefined) => Promise<CallToolResult>, stopped: () => boolean = () => false): Promise<CallToolResult> {
+  if (tool !== "bind") return forward(sessions, sessionID, tool, dispatch, stopped);
+  let queues = binding.get(sessions);
+  if (!queues) binding.set(sessions, queues = new Map());
+  const prior = queues.get(sessionID) ?? Promise.resolve();
+  const run = prior.then(() => forward(sessions, sessionID, tool, dispatch, stopped));
+  const settled = run.then(() => {}, () => {});
+  queues.set(sessionID, settled);
+  void settled.then(() => { if (queues.get(sessionID) === settled) queues.delete(sessionID); });
+  return run;
+}
+const binding = new WeakMap<SessionSource, Map<string, Promise<void>>>();
+async function forward(sessions: SessionSource, sessionID: string, tool: string, dispatch: (handle: string | undefined) => Promise<CallToolResult>, stopped: () => boolean): Promise<CallToolResult> {
   let handle = await sessions.handle(sessionID, tool);
   let result = await dispatch(handle);
   const code = result.isError ? (result.structuredContent as { code?: unknown } | undefined)?.code : undefined;

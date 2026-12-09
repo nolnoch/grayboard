@@ -3,7 +3,7 @@ import { Binding } from "../src/binding.js";
 
 // A native OpenCode MCP grant and its storage, shared by the binding and instructions tests.
 export function fixture() {
-  const config: { type: "remote"; url: string; headers: Record<string, string>; oauth?: false | { client_id?: string; scope?: string }; timeout?: { startup?: number; catalog?: number } } = { type: "remote", url: "https://grayboard.example.com/mcp", headers: {} };
+  const config: { type: "remote"; url: string; headers: Record<string, string>; oauth?: false | { client_id?: string; scope?: string }; timeout?: { startup?: number; catalog?: number; execution?: number } } = { type: "remote", url: "https://grayboard.example.com/mcp", headers: {} };
   let id = "credential-one", access = "fake-access-one", expires = Date.now() + 60_000, resolutions = 0, drifts = 0;
   let status: string | undefined;
   const metadata = { serverUrl: config.url, issuer: "https://grayboard.example.com", scope: "grayboard:tools grayboard:delivery", client: { client_id: "https://opencode.ai/oauth/opencode/client.json", get client_secret(): never { throw new Error("Client secret must never be read"); } } };
