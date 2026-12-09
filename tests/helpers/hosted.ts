@@ -30,6 +30,14 @@ export async function withSession(request: Request, session: ClientSession): Pro
   });
 }
 
+// Presents the client's minted handle with one `whoami {session}` (#1690 §2): the first call carrying a handle writes
+// `presented_at` through the write queue, so a test that holds the queue for a later call presents first, or that
+// write, not the call's own, is what waits.
+export async function presentFixture(client: Client): Promise<void> {
+  const r = await client.callTool({ name: "whoami", arguments: {} });
+  if (r.isError) throw new Error(JSON.stringify(r));
+}
+
 // Binds `name` (created) on the client's session, minting it on its first bind and keeping the handle and ID it
 // returned; a session already minted binds nothing. A name another session holds (alias_held) leaves it unminted.
 export async function bindFixture(client: Client, session: ClientSession, name: string): Promise<void> {

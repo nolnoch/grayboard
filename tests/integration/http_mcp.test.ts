@@ -9,7 +9,7 @@ import { ATTACHMENT_LIMITS_CAPABILITY, DEFAULT_ATTACHMENT_LIMITS } from "../../s
 import { type AppSession, type AppSessionOptions, signedIn } from "../support/app_session.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
-import { bindFixture, type ClientSession, withSession } from "../helpers/hosted.ts";
+import { bindFixture, type ClientSession, presentFixture, withSession } from "../helpers/hosted.ts";
 import { seed } from "../support/seed.ts";
 import { drained, row, rows } from "../support/repo_sql.ts";
 import { stubAuthRead } from "../support/auth_stub.ts";
@@ -653,6 +653,7 @@ for (const stage of ["selection", "tool body"] as const) test(`HTTP native: a cl
     },
   }));
   await bindFixture(client, session, identity);
+  await presentFixture(client);
   const q = writeQueue();
   const site = stage === "selection" ? "gate" : "tool";
   const skipped = queueSkippedCount(site);
@@ -726,6 +727,7 @@ for (const ending of ["session_end", "delivery_release"] as const) test(`HTTP su
     try { return JSON.parse(first.text); } catch { return first.text; }
   };
   await bindFixture(client, session, identity);
+  await presentFixture(client);
   const address = `carol@example.com/${identity}`;
   expect(await app.application.aliasHolderId(app.repo.read, address)).not.toBeNull();
   if (ending === "delivery_release") {
@@ -860,6 +862,7 @@ test("HTTP native: a request the shutdown cuts while it waits in the write queue
     },
   }));
   await bindFixture(client, session, "stop-cut");
+  await presentFixture(client);
   const q = writeQueue();
   const lines: string[] = [];
   const said = spyOn(console, "error").mockImplementation((...args: unknown[]) => { lines.push(args.join(" ")); });
