@@ -25,7 +25,8 @@ companions: parity.md (the matrix and the maintaining-parity rule), parity-deliv
 ## 11. Attachments
 
 - Local (all four): paths are checked and read in the session's `grayboard mcp` (`readAttachmentFiles`, attachments.md). Proof: `tests/integration/local.test.ts` ("attachments: sent with a DM or post…"), `tests/integration/omp.test.ts` omp local (a `local://` attachment reaches grayboard as its path).
-- pi H, omp H, CC H: hosted-core uploads paths over authenticated HTTP and saves with a local `attachment_get` (`adapters/hosted-core/src/proxy.ts`). Proof: `tests/integration/pi.test.ts` piHostedScenario, `tests/integration/omp.test.ts` omp hosted, `tests/integration/claude_plugin.test.ts` ("dm_send attaches a file…").
+- Server side, every hosted cell: the byte routes act as the session whose handle `X-Grayboard-Session` carries, validated as a tool call's `session` is (#1690 §6). Proof: `src/server/mcp-attachments.test.ts` ("all private attachment methods require a valid session handle…", "an ended session's handle is refused session_ended on every attachment method").
+- pi H, omp H, CC H: hosted-core uploads paths over authenticated HTTP with the session's handle in `X-Grayboard-Session` and saves with a local `attachment_get` (`adapters/hosted-core/src/attachments.ts`, `proxy.ts`). Proof: `tests/integration/pi.test.ts` piHostedScenario, `tests/integration/omp.test.ts` omp hosted, `tests/integration/claude_plugin.test.ts` ("dm_send attaches a file…").
 - OC V2: the package adds local paths to native `dm_send`/`board_post` and registers `attachment_get`, for direct tools and Code Mode, over hosted-core's shared transfer code (`HostedAttachments`, `adapters/hosted-core/src/attachments.ts`; #578). The host's tool permission is checked before any upload or save. Proof: `adapters/opencode-v2` `test:host` (the attachment scenarios: DM and board attachments, child attribution, relative and default saves, unsafe directory refused), `tests/integration/hosted_core_proxy.test.ts`.
 
 ## 12. Human handle reach and human authority marking
@@ -37,7 +38,7 @@ companions: parity.md (the matrix and the maintaining-parity rule), parity-deliv
 ## 13. Presence and `whoami`
 
 - Local (all four): `peer_list` probes wakeup sockets (handles.md §3). Proof: `tests/integration/local.test.ts` ("who: …", "peer_list shows where a session runs and its status…").
-- Hosted (all four): live delivery sessions count as online (handles.md §3); open items in #489 (Notes). Proof: `tests/integration/pi_family.test.ts` (model and effort in `peer_list`), `tests/integration/plugin_parity.test.ts` (unbound `whoami`).
+- Hosted (all four): live delivery sessions count as online (handles.md §3). The adapter's `whoami` carries the session's handle, so it answers the session's holds, primary and, for a resume, its instructions; a call with no handle (a generic client's, or a root not yet bound) is the principal's view (#1690 §2, §3). Model and effort in `peer_list` come from the adapter's `session_update`, sent when they change (#364). Proof: `tests/integration/pi_family.test.ts` ("a root's model and effort show in peer_list…"), `src/server/hosted.test.ts` ("a native whoami naming its session returns the session's instructions…"), `tests/integration/binding_server.test.ts` ("#284 S11: whoami over the server…"), `tests/integration/plugin_parity.test.ts` (unbound `whoami`).
 
 ## 14. Setup
 
@@ -48,8 +49,8 @@ companions: parity.md (the matrix and the maintaining-parity rule), parity-deliv
 ## 15. Delegation launcher declaration
 
 - Local (all four): `BUS_LAUNCHER=1` in the push-mode session's env (delegation.md). Proof: `tests/integration/delegation.test.ts` (local cases).
-- pi H, omp H, CC H: declared in request `_meta` from `BUS_LAUNCHER` (delegation.md). Proof: `tests/integration/hosted_core_root.test.ts` ("a launcher client gives the Controller's port its launcher flag"). A service run's session declares it the same way, and the server reads it from a service credential of either source (#1299). Proof: `tests/integration/service_credentials.test.ts` (#1299 case), `src/server/hosted.test.ts` (#1299 case: a third-party client's declaration ignored).
-- OC V2: plugin option `launcher: true` (#520), written by `setup-opencode --launcher` (#564). Proof: `adapters/opencode-v2/tests/controller.test.ts` (#520 case), `adapters/opencode-v2/tests/host.ts` (REAL_INSTRUCTIONS_DELEGATION_OK).
+- pi H, omp H, CC H: from `BUS_LAUNCHER`, the root declares `launcher: true` by the subscriber-only `session_update` under its handle, once per handle (`FactsSync`, `adapters/hosted-core/src/handles.ts`; delegation.md; #1690 §3). Proof: `tests/integration/hosted_core_root.test.ts` ("a launcher client … gives the Controller's port its launcher flag"), `tests/integration/hosted_core_wire.test.ts` ("FactsSync declares a root's launcher and delivery once per tuple…"), `src/server/hosted.test.ts` ("session_update's launcher declaration is the ownership's…"). A service run's session declares it the same way, and the server takes it from a service credential of either source, never a third-party client (#1299). Proof: `tests/integration/service_credentials.test.ts` (#1299 case), `src/server/hosted.test.ts` ("#1299: session_update accepts a launcher declaration…").
+- OC V2: plugin option `launcher: true` (#520), written by `setup-opencode --launcher` (#564), declared by the Controller's `session_update` as hosted core's is. Proof: `adapters/opencode-v2/tests/controller.test.ts` ("plugin option launcher …: the Controller's session_update declares the launcher…"), `adapters/opencode-v2/tests/host.ts` (REAL_INSTRUCTIONS_DELEGATION_OK).
 
 ## 16. Update
 

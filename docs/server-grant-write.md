@@ -4,7 +4,7 @@
 owns: whether a hosted OAuth grant may write: the consent-time bit, writeTrusted, the CIMD write list, the one-time cutover, the read-only tool gate
 invariants: a grant writes only while its consent-time bit and the running config's trust both hold, so config never raises an issued grant; a grant read without the bit is a 401, never writable; a read-only principal lists only what it can call
 code-pointers: src/server/oauth-config.ts, src/server/oauth.ts, src/server/mcp.ts, src/server/db.ts, src/server/store/pg/oauth.ts
-companions: server-oauth.md §2 (clients and source mapping), server-hosted-mcp.md (the endpoint the gate serves), server-hosted-ownership.md (grant expiry ends roots)
+companions: server-oauth.md §2 (clients), server-hosted-mcp.md (the endpoint the gate serves), server-hosted-ownership.md (grant expiry ends roots)
 ```
 
 ## 1. The bit and trust
@@ -13,7 +13,7 @@ A grant may act (bind, post, send, claim, register children, transfer attachment
 
 ## 2. Read-only grants
 
-A principal that isn't writable (§1) has no session key, so every request is unbound, and its server lists only what it can call (`READ_ONLY_TOOLS`, `src/server/mcp.ts`): native, `whoami` and the unbound reads (`UNBOUND_READS`); subscriber, `whoami`. `gateTools` wraps the SDK's stored `tools/list` and `tools/call` handlers, and throws at build if an SDK upgrade stops storing them there, rather than serve an ungated list. The other tools stay registered, so a call to one (a client that cached a list from before the grant went read-only) reaches the gate before argument validation and is refused `read_only` with the callable list in its text, not the SDK's unaudited "Tool disabled". Every refusal counts in `grayboard_hosted_refusals_total{kind="read_only"}`; `hosted.write_refused {tool, reason}` is written at most once per grant per 10 s (its own limiter, 4096 grants), so a client looping on a write tool can't write unbounded rows. The list is fixed for the server's life (`listChanged: false`): writability changes only with a new grant or a restart's config, and either starts a new MCP server.
+A principal that isn't writable (§1) never presents, validates or attaches a session handle: a call carrying `session` is refused `read_only` before the handle is looked up (`resolve`, `src/server/hosted.ts`), so its calls are principal reads only, and its `tools/list` has no `session` argument (`listSession` runs only for a writable grant). Its server lists only what it can call (`READ_ONLY_TOOLS`, `src/server/mcp.ts`): native, `whoami` and the unbound reads (`UNBOUND_READS`); subscriber, `whoami`. `gateTools` wraps the SDK's stored `tools/list` and `tools/call` handlers, and throws at build if an SDK upgrade stops storing them there, rather than serve an ungated list. The other tools stay registered, so a call to one (a client that cached a list from before the grant went read-only) reaches the gate before argument validation and is refused `read_only` with the callable list in its text, not the SDK's unaudited "Tool disabled". Every refusal counts in `grayboard_hosted_refusals_total{kind="read_only"}`; `hosted.write_refused {tool, reason}` is written at most once per grant per 10 s (its own limiter, 4096 grants), so a client looping on a write tool can't write unbounded rows. The list is fixed for the server's life (`listChanged: false`): writability changes only with a new grant or a restart's config, and either starts a new MCP server.
 
 ## 3. Cutover
 

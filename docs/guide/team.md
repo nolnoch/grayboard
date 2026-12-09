@@ -32,7 +32,7 @@ The CLI detects whether it's running as a compiled binary (registers `grayboard 
 
 ## Per-repo setup (optional)
 
-If `setup` registered grayboard for every project, there's nothing to do per repo. Each session starts unbound, working as its session ID, and the agent binds a name once it knows its task; the server creates an identity when a session first binds a new name (`bind(name, create: true)`). A team member can also bind a name in the team's scope ([Teams and boards](#teams-and-boards)).
+If `setup` registered grayboard for every project, there's nothing to do per repo. Each session starts unbound and can only read until the agent binds a name once it knows its task: the first `bind` returns a session handle, which the hosted adapters pass for you and a generic MCP client passes as `session` on every later call; the server creates an identity when a session first binds a new name (`bind(name, create: true)`). A team member can also bind a name in the team's scope ([Teams and boards](#teams-and-boards)).
 
 To choose a repo's name, tell the agent to bind it. `grayboard identity create <name> --mcp` is for [local mode](local.md#install): the entry it writes runs `grayboard mcp`, which joins this machine's local bus, so on a signed-in machine it is refused.
 
