@@ -42,6 +42,15 @@ const hostedRefusals = new Map<typeof HOSTED_REFUSALS[number], number>(HOSTED_RE
 export function countHostedRefusal(kind: typeof HOSTED_REFUSALS[number]) { hostedRefusals.set(kind, hostedRefusals.get(kind)! + 1); }
 export function hostedRefusalCount(kind: typeof HOSTED_REFUSALS[number]): number { return hostedRefusals.get(kind)!; }
 
+// Refusals at the per-actor tier (#1691 §5), by what refused: a hosted bucket (native, subscriber, lease), the bind bucket, or
+// a concurrency cap. No user, client or actor label: the audit row names them, once per actor per window. A per-actor
+// bucket past its key cap charges a new actor nothing, counted as actor_limiter_full.
+export const ACTOR_REFUSALS = ["native", "subscriber", "lease", "bind", "mcp_listen", "mcp_legacy", "mcp_post", "actor_limiter_full"] as const;
+export type ActorTierRefusal = typeof ACTOR_REFUSALS[number];
+const actorRefusals = new Map<ActorTierRefusal, number>(ACTOR_REFUSALS.map(k => [k, 0]));
+export function countActorRefusal(kind: ActorTierRefusal, n = 1) { actorRefusals.set(kind, actorRefusals.get(kind)! + n); }
+export function actorRefusalCount(kind: ActorTierRefusal): number { return actorRefusals.get(kind)!; }
+
 // The Events view (#1683, docs/server-events.md §6): requests by method, events sent by delivery, refusals by the
 // extension's error name; streams refused at the listen cap count as `mcp_listen` refusals above.
 export const EVENT_METHODS = ["list", "poll", "stream"] as const;
@@ -322,6 +331,9 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
   for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_hosted_actor_refused_total", "counter", "Hosted requests refused at the per-actor tier (one agent's share of its client's), by kind; actor_limiter_full counts new actors a full per-actor bucket table left uncharged.");
+  for (const [kind, n] of actorRefusals) out.push(`grayboard_hosted_actor_refused_total${labelText({ kind })} ${n}`);
 
   family("grayboard_hosted_call_gap_seconds", "histogram", "Seconds since a hosted root was last seen, at each call that renews it; gaps under the touch interval aren't seen, and one past the idle window ended the root instead.");
   histogram(out, "grayboard_hosted_call_gap_seconds", {}, CALL_GAP_BUCKETS, callGap);

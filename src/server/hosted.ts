@@ -1360,6 +1360,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         const idleRebind = releaser !== undefined && releaser.user_id === p.authed.user_id && releaser.client_id === p.clientId;
         const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row, quietSink);
         selected.session.afterRollback = defer;
+        selected.session.actorId = p.actor?.id ?? null;
         try {
           const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) });
           const added = ok.held.length !== before.length;

@@ -18,7 +18,8 @@ const boards = async (srv: TestServer) => { await drained(srv); return rows(srv,
 // application sessions'.
 test("hosted traffic at 5 requests/s cannot starve same-user binds; exhaustion is isolated", async () => {
   let now = 0;
-  const srv = await TestServer.open({}, { now: () => now });
+  // The burst this exhausts is pinned (#1691 §5 raised the default): 121 calls refuse.
+  const srv = await TestServer.open({}, { now: () => now, hostedRequestLimit: { burst: 120, perSec: 20 } });
   const client = new Client({ name: "load", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   try {
     const token = await srv.login("alice@example.com");
@@ -90,8 +91,8 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: hosted admission 
     expect(last!.body).not.toContain(user.email);
     expect(srv.app.mcp.activeContexts).toBe(srv.app.mcp.activeGetStreams);
     // The bucket is the authContext's (#1690 §2): the same user and client is throttled; another client of the user is not.
-    expect(() => srv.app.application.admitHosted(authed, "test-native", null, "native")).toThrow(expect.objectContaining({ code: "rate_limited" }));
-    expect(() => srv.app.application.admitHosted(authed, OPENCODE_CLIENT, null, "native")).not.toThrow();
+    expect(() => srv.app.application.admitHosted({ authed, clientId: "test-native", actor: null }, null, "native")).toThrow(expect.objectContaining({ code: "rate_limited" }));
+    expect(() => srv.app.application.admitHosted({ authed, clientId: OPENCODE_CLIENT, actor: null }, null, "native")).not.toThrow();
     expect(await hostedRowCount(srv)).toBe(0);
     const before = await boards(srv);
     await expect(client.callTool({ name: "board_create", arguments: { name: "refused", purpose: "must not dispatch" } })).rejects.toThrow();

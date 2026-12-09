@@ -21,19 +21,39 @@ import { oktaOrgUrl, parseOktaDirectoryKey, type OktaDirectoryConfig } from "./i
 import { describeCredentials, type AwsCredentialSpec } from "./aws_credentials.ts";
 import type { RecheckConfig } from "./idp_recheck.ts";
 
+// The rate's floor caps one token's refill at 10s, so a limited caller is
+// never told to wait longer than that. The burst's ceiling keeps a typo from
+// switching the limit off.
+const MIN_PER_SEC = 0.1;
+const MAX_BURST = 10_000;
 // perContext (#1690 §2): one authContext's share, a user's client; a user's ceiling is that times its write-capable clients.
-export type McpLimits = Record<"listen" | "legacy" | "post", { global: number; perContext: number }>;
-export const DEFAULT_MCP_LIMITS: McpLimits = { listen: { global: 128, perContext: 32 }, legacy: { global: 256, perContext: 32 }, post: { global: 256, perContext: 64 } };
+// perActor (#1691 §5): one actor's share of its authContext's, clamped under it; absent, the default's.
+export type McpLimits = Record<"listen" | "legacy" | "post", { global: number; perContext: number; perActor?: number }>;
+export const DEFAULT_MCP_LIMITS: McpLimits = { listen: { global: 128, perContext: 32, perActor: 8 }, legacy: { global: 256, perContext: 32, perActor: 8 }, post: { global: 256, perContext: 64, perActor: 16 } };
 // Hosted session rows, delivery leases and resource watches (#805, F-06); docs/guide/server.md §Sizing the caps.
 // perContext (#1690 §2): one authContext's (a person's client's) sessions and leases. perService (#270 D4): the tier a
 // service principal's authContext counts against in place of perContext, clamped under global like it; absent (a
 // caller's own caps), a service gets perContext.
+// An actor (#1691 §5) needs no session or lease cap of its own: it holds one root (§4), and only a root holds a lease.
 export type HostedCaps = { sessions: { global: number; perContext: number; perService?: number }; leases: { global: number; perContext: number; perService?: number }; watches: { global: number; perSession: number } };
 export const DEFAULT_HOSTED_CAPS: HostedCaps = { sessions: { global: 4096, perContext: 256, perService: 1024 }, leases: { global: 256, perContext: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } };
+// A share the per-actor tier allows (#1691 §5): the configured one, clamped under the aggregate it is a share of.
+export const actorShare = (perActor: number | undefined, fallback: number, aggregate: number): number => Math.min(perActor ?? fallback, aggregate);
 // A service principal's buckets (#270 D4), in place of the per-user ones: hosted tool calls and delivery upkeep, and
 // binds. Keyed by the service's name as the user buckets are by email.
 export type ServiceLimits = { hostedRequest: RateLimit; hostedSubscriber: RateLimit; bind: RateLimit };
-export const DEFAULT_SERVICE_LIMITS: ServiceLimits = { hostedRequest: { burst: 480, perSec: 80 }, hostedSubscriber: { burst: 960, perSec: 160 }, bind: { burst: 240, perSec: 4 } };
+// A person's aggregate takes the same defaults (#1691 §5): rate_limit.ts says why.
+export const DEFAULT_SERVICE_LIMITS: ServiceLimits = { hostedRequest: DEFAULT_HOSTED_REQUEST_LIMIT, hostedSubscriber: DEFAULT_HOSTED_SUBSCRIBER_LIMIT, bind: DEFAULT_HELLO_LIMIT };
+// One actor's buckets (#1691 §5), checked before its (user, client) aggregate's or its service's and clamped under
+// them. An actor's children run under it (§7), so its request and subscriber buckets carry a burst of child starts and
+// ends (a start's ~8.5 tool calls, its 4 subscriber requests: discover twice, register, end); its held lease's upkeep
+// has a bucket of its own, sized from #1690 test 16's per-session measurement (about 7x its steady 0.54/s), so child
+// churn never expires its root's lease. Binds a quarter of the aggregate's.
+export type ActorLimits = ServiceLimits & { hostedLease: RateLimit };
+export const DEFAULT_ACTOR_LIMITS: ActorLimits = {
+  hostedRequest: { burst: 120, perSec: 8 }, hostedSubscriber: { burst: 64, perSec: 8 }, hostedLease: { burst: 24, perSec: 4 }, bind: quarter(DEFAULT_HELLO_LIMIT),
+};
+function quarter(l: RateLimit): RateLimit { return { burst: Math.max(1, Math.floor(l.burst / 4)), perSec: Math.max(MIN_PER_SEC, l.perSec / 4) }; }
 // Every cap may be raised to this: a guard against a typo, not a tested size.
 const CAP_CEILING = 1_000_000;
 
@@ -132,6 +152,9 @@ export type Config = {
   mcpLimits?: McpLimits;
   hostedCaps?: HostedCaps;
   serviceLimits?: ServiceLimits;
+  // One actor's buckets (#1691 §5): GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_*, GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR_* and
+  // GRAYBOARD_HELLO_PER_ACTOR_* (_BURST, _PER_SEC), each at most its person and service aggregates'.
+  actorLimits?: ActorLimits;
   // A service credential's run tokens (#270 D2): GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS (the lifetime ceiling),
   // GRAYBOARD_SERVICE_TOKEN_MINTS_PER_MINUTE and GRAYBOARD_SERVICE_TOKENS_UNEXPIRED (per credential).
   serviceTokens?: ServiceTokenLimits;
@@ -220,6 +243,16 @@ export function loadConfig(): Config {
   checkIdpConfig(identity);
   const oauthClients = parseOAuthClients(process.env.GRAYBOARD_OAUTH_CLIENTS);
   const oauthCimdClients = parseCimdClients(process.env.GRAYBOARD_OAUTH_CIMD_CLIENTS);
+  const person = {
+    hostedRequest: parseRateLimit(process.env, "GRAYBOARD_HOSTED_REQUEST", DEFAULT_HOSTED_REQUEST_LIMIT, "requests"),
+    hostedSubscriber: parseRateLimit(process.env, "GRAYBOARD_HOSTED_SUBSCRIBER", DEFAULT_HOSTED_SUBSCRIBER_LIMIT, "requests"),
+    bind: parseRateLimit(process.env, "GRAYBOARD_HELLO", DEFAULT_HELLO_LIMIT, "hellos"),
+  };
+  const serviceLimits: ServiceLimits = {
+    hostedRequest: parseRateLimit(process.env, "GRAYBOARD_HOSTED_REQUEST_SERVICE", DEFAULT_SERVICE_LIMITS.hostedRequest, "requests"),
+    hostedSubscriber: parseRateLimit(process.env, "GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE", DEFAULT_SERVICE_LIMITS.hostedSubscriber, "requests"),
+    bind: parseRateLimit(process.env, "GRAYBOARD_HELLO_SERVICE", DEFAULT_SERVICE_LIMITS.bind, "hellos"),
+  };
 
   return {
     store,
@@ -251,9 +284,9 @@ export function loadConfig(): Config {
     oauthCimdWriteClients: parseCimdWriteClients(process.env.GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS, oauthCimdClients, oauthClients),
     humanReach: parseReach(process.env.GRAYBOARD_SLACK_REACH),
     ...parseAttachmentLimits(process.env),
-    helloLimit: parseRateLimit(process.env, "GRAYBOARD_HELLO", DEFAULT_HELLO_LIMIT, "hellos"),
-    hostedRequestLimit: parseRateLimit(process.env, "GRAYBOARD_HOSTED_REQUEST", DEFAULT_HOSTED_REQUEST_LIMIT, "requests"),
-    hostedSubscriberLimit: parseRateLimit(process.env, "GRAYBOARD_HOSTED_SUBSCRIBER", DEFAULT_HOSTED_SUBSCRIBER_LIMIT, "requests"),
+    helloLimit: person.bind,
+    hostedRequestLimit: person.hostedRequest,
+    hostedSubscriberLimit: person.hostedSubscriber,
     authFailLimit: parseRateLimit(process.env, "GRAYBOARD_AUTH_FAIL", DEFAULT_AUTH_FAIL_LIMIT, "failures"),
     oauthLimit: parseRateLimit(process.env, "GRAYBOARD_OAUTH", { burst: 60, perSec: 1 }, "requests"),
     oauthGlobalLimit: parseRateLimit(process.env, "GRAYBOARD_OAUTH_GLOBAL", { burst: 600, perSec: 10 }, "requests"),
@@ -262,11 +295,8 @@ export function loadConfig(): Config {
     aliasScopeCap: positiveInt(process.env, "GRAYBOARD_ALIAS_SCOPE_CAP", ALIAS_SCOPE_CAP, CAP_CEILING, "names"),
     mcpLimits: parseMcpLimits(process.env),
     hostedCaps: parseHostedCaps(process.env),
-    serviceLimits: {
-      hostedRequest: parseRateLimit(process.env, "GRAYBOARD_HOSTED_REQUEST_SERVICE", DEFAULT_SERVICE_LIMITS.hostedRequest, "requests"),
-      hostedSubscriber: parseRateLimit(process.env, "GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE", DEFAULT_SERVICE_LIMITS.hostedSubscriber, "requests"),
-      bind: parseRateLimit(process.env, "GRAYBOARD_HELLO_SERVICE", DEFAULT_SERVICE_LIMITS.bind, "hellos"),
-    },
+    serviceLimits,
+    actorLimits: parseActorLimits(process.env, person, serviceLimits),
     serviceTokens: {
       maxSeconds: serviceTokenCeiling(process.env),
       mintsPerMinute: positiveInt(process.env, "GRAYBOARD_SERVICE_TOKEN_MINTS_PER_MINUTE", DEFAULT_SERVICE_TOKEN_LIMITS.mintsPerMinute, CAP_CEILING, "tokens"),
@@ -296,7 +326,7 @@ function parseMcpLimits(env: Record<string, string | undefined>): McpLimits {
     const prefix = `GRAYBOARD_MCP_${kind.toUpperCase()}`;
     const defaults = DEFAULT_MCP_LIMITS[kind];
     const { global, scoped } = globalAndScoped(env, prefix, "PER_CONTEXT", defaults.global, defaults.perContext, "requests");
-    limits[kind] = { global, perContext: scoped };
+    limits[kind] = { global, perContext: scoped, perActor: under(env, `${prefix}_PER_ACTOR`, defaults.perActor!, scoped, "requests") };
   }
   return limits;
 }
@@ -326,8 +356,25 @@ function globalAndScoped(env: Record<string, string | undefined>, prefix: string
   // 4.0.0 (#1690 §2) counts these per authContext, not per user: a value set under the old name is refused, not ignored.
   if (scope === "PER_CONTEXT" && env[`${prefix}_PER_USER`] !== undefined) throw new Error(`${prefix}_PER_USER was renamed ${prefix}_PER_CONTEXT in 4.0.0: it now caps one user's client (an authContext), not the user`);
   const global = positiveInt(env, `${prefix}_GLOBAL`, global0, CAP_CEILING, unit);
-  const scoped = positiveInt(env, `${prefix}_${scope}`, Math.min(scoped0, global), global, unit);
-  return { global, scoped };
+  return { global, scoped: under(env, `${prefix}_${scope}`, scoped0, global, unit) };
+}
+
+// A cap under a wider one: an unset value keeps its default lowered to the wider cap, and a set one may not exceed it.
+function under(env: Record<string, string | undefined>, name: string, fallback: number, ceiling: number, unit: string): number {
+  return positiveInt(env, name, Math.min(fallback, ceiling), ceiling, unit);
+}
+
+// One actor's buckets (#1691 §5), each under the person and service aggregates it is a share of: an actor of either
+// kind takes the same values. The bind default is a quarter of the person aggregate's, which a lowered aggregate lowers.
+function parseActorLimits(env: Record<string, string | undefined>, person: ServiceLimits, service: ServiceLimits): ActorLimits {
+  const ceiling = (k: keyof ServiceLimits): RateLimit => ({ burst: Math.min(person[k].burst, service[k].burst), perSec: Math.min(person[k].perSec, service[k].perSec) });
+  return {
+    hostedRequest: parseRateLimit(env, "GRAYBOARD_HOSTED_REQUEST_PER_ACTOR", DEFAULT_ACTOR_LIMITS.hostedRequest, "requests", ceiling("hostedRequest")),
+    hostedSubscriber: parseRateLimit(env, "GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR", DEFAULT_ACTOR_LIMITS.hostedSubscriber, "requests", ceiling("hostedSubscriber")),
+    // A lease's upkeep is subscriber traffic: the same aggregate bounds it.
+    hostedLease: parseRateLimit(env, "GRAYBOARD_HOSTED_LEASE_PER_ACTOR", DEFAULT_ACTOR_LIMITS.hostedLease, "requests", ceiling("hostedSubscriber")),
+    bind: parseRateLimit(env, "GRAYBOARD_HELLO_PER_ACTOR", quarter(person.bind), "hellos", ceiling("bind")),
+  };
 }
 
 // GRAYBOARD_IDPS: provider IDs, comma-separated, in the chooser's order; unset is Google alone, so an existing
@@ -460,22 +507,20 @@ function parseAttachmentLimits(env: Record<string, string | undefined>): { attac
   return { attachmentLimits: { file, total }, attachmentUserQuota: quota };
 }
 
-// The rate's floor caps one token's refill at 10s, so a limited caller is
-// never told to wait longer than that. The burst's ceiling keeps a typo from
-// switching the limit off.
-const MIN_PER_SEC = 0.1;
-const MAX_BURST = 10_000;
 
 // `${prefix}_BURST` and `${prefix}_PER_SEC`.
-function parseRateLimit(env: Record<string, string | undefined>, prefix: string, fallback: RateLimit, unit: string): RateLimit {
+// `ceiling`: a wider limit this one is a share of (#1691 §5); an unset value keeps its default lowered to it, and a set
+// one may not exceed it.
+function parseRateLimit(env: Record<string, string | undefined>, prefix: string, fallback: RateLimit, unit: string, ceiling: RateLimit = { burst: MAX_BURST, perSec: Infinity }): RateLimit {
   const name = `${prefix}_PER_SEC`;
   const perSec = env[name];
   if (perSec !== undefined && perSec !== "" && !(/^[0-9]*\.?[0-9]+$/.test(perSec) && Number(perSec) >= MIN_PER_SEC)) {
     throw new Error(`${name} must be a number of at least ${MIN_PER_SEC}, not "${perSec}"`);
   }
+  if (perSec && Number(perSec) > ceiling.perSec) throw new Error(`${name} can be at most ${ceiling.perSec}, its aggregate's rate`);
   return {
-    burst: positiveInt(env, `${prefix}_BURST`, fallback.burst, MAX_BURST, unit),
-    perSec: perSec ? Number(perSec) : fallback.perSec,
+    burst: under(env, `${prefix}_BURST`, fallback.burst, Math.min(ceiling.burst, MAX_BURST), unit),
+    perSec: perSec ? Number(perSec) : Math.min(fallback.perSec, ceiling.perSec),
   };
 }
 

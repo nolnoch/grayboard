@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { RateLimiter } from "./rate_limit.ts";
+import { callerKey, callerOf, RateLimiter, takeTiers } from "./rate_limit.ts";
 
 function limiter(burst = 2, perSec = 1) {
   const clock = { t: 0 };
@@ -157,4 +157,42 @@ test("a sweep whose end hook throws for one key still sweeps the others, and ret
   l.sweep();
   expect(ends).toEqual(["b 1", "a 1"]);
   expect(l.size).toBe(0);
+});
+
+test("an actor's key splits back to its email, client and actor; a client's and a bridge's too", () => {
+  expect(callerOf(callerKey("a@x", "https://c", "act_1"))).toEqual({ email: "a@x", client: "https://c", actor: "act_1" });
+  expect(callerOf(callerKey("a@x", "https://c"))).toEqual({ email: "a@x", client: "https://c", actor: null });
+  expect(callerOf(callerKey("a@x", null, "act_1"))).toEqual({ email: "a@x", client: null, actor: null });
+});
+
+test("takeTiers: an actor its own tier refuses spends no aggregate token, and its siblings keep the aggregate", () => {
+  const actor = limiter(2, 1);
+  const agg = limiter(3, 1);
+  const tiers = (a: string) => [
+    { scope: "actor" as const, limiter: actor.l, key: a },
+    { scope: "aggregate" as const, limiter: agg.l, key: "a@x" },
+  ];
+  expect(takeTiers(tiers("loop"))).toEqual({ ok: true });
+  expect(takeTiers(tiers("loop"))).toEqual({ ok: true });
+  for (let i = 0; i < 10; i++) expect(takeTiers(tiers("loop"))).toEqual({ ok: false, scope: "actor", retryAfterMs: 1000 });
+  // The looper's refusals left the aggregate's last token for a sibling; the aggregate's streak never started.
+  expect(takeTiers(tiers("sib"))).toEqual({ ok: true });
+  expect(agg.events).toEqual([]);
+  expect(takeTiers(tiers("sib2"))).toEqual({ ok: false, scope: "aggregate", retryAfterMs: 1000 });
+  expect(actor.events).toEqual(["start loop"]);
+  expect(agg.events).toEqual(["start a@x"]);
+});
+
+test("takeTiers: a wider tier's refusal spends the narrower tier nothing either", () => {
+  const actor = limiter(5, 1);
+  const agg = limiter(1, 1);
+  const tiers = [
+    { scope: "actor" as const, limiter: actor.l, key: "act" },
+    { scope: "aggregate" as const, limiter: agg.l, key: "a@x" },
+  ];
+  expect(takeTiers(tiers)).toEqual({ ok: true });
+  for (let i = 0; i < 4; i++) expect(takeTiers(tiers).ok).toBe(false);
+  agg.clock.t = 1000;
+  // Four refused calls cost the actor's bucket nothing: one spent of five, so four more fit as the aggregate refills.
+  for (let i = 0; i < 4; i++) { expect(takeTiers(tiers)).toEqual({ ok: true }); agg.clock.t += 1000; }
 });

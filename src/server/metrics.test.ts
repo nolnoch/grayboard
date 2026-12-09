@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { countGate, countRefusal, forgetToolSeries, gateCount, lagSamplerUsers, PRIOR_METHODS, lagWindow, LATENCY_BUCKETS, observeTool, queueStatementsBody, render, startLagSampler, statementTotals } from "./metrics.ts";
+import { ACTOR_REFUSALS, actorRefusalCount, countActorRefusal, countGate, countRefusal, forgetToolSeries, gateCount, lagSamplerUsers, PRIOR_METHODS, lagWindow, LATENCY_BUCKETS, observeTool, queueStatementsBody, render, startLagSampler, statementTotals } from "./metrics.ts";
 import { DEFAULT_MCP_LIMITS, parseMetricsAddr } from "./config.ts";
 import { TestServer } from "../../tests/support/server.ts";
 import { until } from "../../tests/support/until.ts";
@@ -73,6 +73,16 @@ test("the prior counter carries its method: a tool call's, and the subscriber's 
   const text = render();
   for (const m of PRIOR_METHODS) expect(sample(text, `grayboard_hosted_gate_bodies_total{site="prior",method="${m}",outcome="keyed"}`)).toBe(at[m]! + 1);
   expect(sample(text, 'grayboard_hosted_gate_bodies_total{site="prior",method="bind",outcome="skipped"}')).toBeGreaterThanOrEqual(0);
+});
+
+// #1691 §5: the actor tier's refusals, one series per kind, with no user, client or actor label.
+test("actor-tier refusals render one series per kind and carry no caller labels", () => {
+  const at = Object.fromEntries(ACTOR_REFUSALS.map(k => [k, actorRefusalCount(k)]));
+  countActorRefusal("native"); countActorRefusal("actor_limiter_full", 3);
+  const text = render();
+  expect(text).toContain("# TYPE grayboard_hosted_actor_refused_total counter");
+  for (const k of ACTOR_REFUSALS) expect(sample(text, `grayboard_hosted_actor_refused_total{kind="${k}"}`)).toBe(at[k]! + (k === "native" ? 1 : k === "actor_limiter_full" ? 3 : 0));
+  expect(text.split("\n").filter(l => l.startsWith("grayboard_hosted_actor_refused_total{"))).toHaveLength(ACTOR_REFUSALS.length);
 });
 
 // A capacity refusal that doesn't count itself reads zero on the dashboard while clients are refused.

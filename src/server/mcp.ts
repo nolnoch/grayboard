@@ -27,10 +27,10 @@ import { diagnosticOrigin, failureDiagnostic, type FailureSource } from "./diagn
 import { atSite, RequestAbortedError } from "./store/queue.ts";
 import { permitsOrigin } from "./origin.ts";
 import { rateLimitedResponse, rowBudget } from "./rate_limit.ts";
-import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
+import { actorShare, DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
-import { countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
+import { countActorRefusal, countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
 
@@ -107,26 +107,38 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const limits = opts.limits ?? DEFAULT_MCP_LIMITS, caps = opts.caps ?? DEFAULT_HOSTED_CAPS;
   // Dormant legacy sessions hold no admission; their own bound reuses the legacy limits (#476).
   type CapacityKind = keyof McpLimits | "dormant";
-  // Counted per authContext (#1690 §2), under each kind's global count.
+  // Counted per authContext (#1690 §2), under each kind's global count, and per actor (#1691 §5) under that.
   const capacity: Record<CapacityKind, Map<string, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
+  const actorCapacity: Record<CapacityKind, Map<string, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
   const used: Record<CapacityKind, number> = { listen: 0, legacy: 0, post: 0, dormant: 0 };
-  // `detail` adds to the refusal row; a dormant session's rehydration names its `ref` (#494).
+  // An actor's refusal row is written once per actor and kind per window: its loop would otherwise write one per call.
+  const actorRefusalRow = rowBudget(now);
+  // `detail` adds to the refusal row; a dormant session's rehydration names its `ref` (#494). All three tiers are
+  // checked before any is counted, so a refused call holds nothing.
   function reserve(kind: CapacityKind, principal: OAuthPrincipal, detail: Record<string, unknown> = {}): (() => void) | undefined {
     const counts = capacity[kind], key = contextKey(authContext(principal)), limit = limits[kind === "dormant" ? "legacy" : kind];
     const count = counts.get(key) ?? 0;
-    const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context" : undefined;
+    const actor = principal.actor?.id, actorCounts = actorCapacity[kind], actorCount = actor === undefined ? 0 : actorCounts.get(actor) ?? 0;
+    const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context"
+      : actor !== undefined && actorCount >= actorShare(limit.perActor, DEFAULT_MCP_LIMITS[kind === "dormant" ? "legacy" : kind].perActor!, limit.perContext) ? "actor" : undefined;
     if (scope) {
       countRefusal(`mcp_${kind}`);
-      writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...actorDetail(principal), ...detail });
+      if (scope === "actor" && kind !== "dormant") countActorRefusal(`mcp_${kind}`);
+      if (scope !== "actor" || actorRefusalRow(`${actor}\n${kind}`))
+        writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...actorDetail(principal), ...detail });
       return undefined;
     }
     used[kind]++; counts.set(key, count + 1);
+    if (actor !== undefined) actorCounts.set(actor, actorCount + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true; used[kind]--;
       const remaining = counts.get(key)! - 1;
       if (remaining) counts.set(key, remaining); else counts.delete(key);
+      if (actor === undefined) return;
+      const left = actorCounts.get(actor)! - 1;
+      if (left) actorCounts.set(actor, left); else actorCounts.delete(actor);
     };
   }
   function isolatedBus(): ServerEventBus {
@@ -363,7 +375,9 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const routing = await route(request, principal, role, requestFacts(principal, exchanges.getStore()?.meta));
     let selected: Awaited<ReturnType<typeof hosted.snapshot>>;
     try {
-      if (admit) application.admitHosted(principal.authed, principal.clientId, "id" in routing ? routing.id : null, role);
+      // A request carrying a lease it opened is that lease's upkeep, in its own per-actor bucket (#1691 §5).
+      const leased = role === "subscriber" && delivery.sessionOf(principal, request.headers.get("X-Grayboard-Lease")) !== undefined;
+      if (admit) application.admitHosted(principal, "id" in routing ? routing.id : null, role, leased);
       // A native tool call's end is touched by its tool's gate, which also reuses this selection's verdict (#907). A
       // subscriber's ending call admits no unknown ID (#1097): ending must never start a session.
       const exchange = exchanges.getStore();

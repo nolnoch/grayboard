@@ -6,6 +6,8 @@ import { generateKeyPairSync } from "node:crypto";
 import { checkIdpConfig, describeBlobs, describeReauth, describeStore, FILE_SECRETS, loadConfig } from "./config.ts";
 
 const KEYS = [
+  "GRAYBOARD_MCP_LISTEN_PER_ACTOR", "GRAYBOARD_MCP_LEGACY_PER_ACTOR", "GRAYBOARD_MCP_POST_PER_ACTOR", "GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE_BURST",
+  ...["HOSTED_REQUEST", "HOSTED_SUBSCRIBER", "HELLO"].flatMap(k => [`GRAYBOARD_${k}_PER_ACTOR_BURST`, `GRAYBOARD_${k}_PER_ACTOR_PER_SEC`]),
   "GRAYBOARD_DEV_AUTH", "GRAYBOARD_DB_PATH", "GRAYBOARD_DATABASE_URL", "GRAYBOARD_PUBLIC_URL", "GRAYBOARD_ORG_DOMAIN",
   "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GRAYBOARD_ADMINS", "GRAYBOARD_TEAM_CREATE",
   "GRAYBOARD_MCP_GOOGLE_CLIENT_ID", "GRAYBOARD_MCP_GOOGLE_CLIENT_SECRET",
@@ -90,7 +92,7 @@ describe("loadConfig", () => {
   test("capacity caps are configurable upward, with each narrower cap beneath its server-wide one", () => {
     primary();
     const config = loadConfig();
-    expect(config.mcpLimits).toEqual({ listen: { global: 128, perContext: 32 }, legacy: { global: 256, perContext: 32 }, post: { global: 256, perContext: 64 } });
+    expect(config.mcpLimits).toEqual({ listen: { global: 128, perContext: 32, perActor: 8 }, legacy: { global: 256, perContext: 32, perActor: 8 }, post: { global: 256, perContext: 64, perActor: 16 } });
     expect(config.hostedCaps).toEqual({ sessions: { global: 4096, perContext: 256, perService: 1024 }, leases: { global: 256, perContext: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } });
     const families: [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }][] = [
       ...(["listen", "legacy", "post"] as const).map(kind => [`GRAYBOARD_MCP_${kind.toUpperCase()}`, "PER_CONTEXT", (c: ReturnType<typeof loadConfig>) => ({ global: c.mcpLimits![kind].global, scoped: c.mcpLimits![kind].perContext })] as [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }]),
@@ -121,6 +123,40 @@ describe("loadConfig", () => {
       }
       delete process.env[`${prefix}_GLOBAL`];
     }
+  });
+
+  // #1691 §5: an actor's share defaults from the spec, follows a lowered aggregate down, and may not be set above it.
+  // Mutation: parseActorLimits without its ceiling (an actor bucket above its aggregate starts), or MCP perActor read
+  // with no clamp under perContext.
+  test("an actor's buckets and caps default to its share, clamped under the aggregate they are a share of", () => {
+    primary();
+    expect(loadConfig().actorLimits).toEqual({ hostedRequest: { burst: 120, perSec: 8 }, hostedSubscriber: { burst: 64, perSec: 8 }, hostedLease: { burst: 24, perSec: 4 }, bind: { burst: 60, perSec: 1 } });
+    // A lowered aggregate lowers the default share; the bind default is a quarter of the person aggregate's.
+    process.env.GRAYBOARD_HOSTED_REQUEST_BURST = "10"; process.env.GRAYBOARD_HOSTED_REQUEST_PER_SEC = "1";
+    process.env.GRAYBOARD_HELLO_BURST = "8"; process.env.GRAYBOARD_HELLO_PER_SEC = "2";
+    process.env.GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE_BURST = "12";
+    expect(loadConfig().actorLimits).toEqual({ hostedRequest: { burst: 10, perSec: 1 }, hostedSubscriber: { burst: 12, perSec: 8 }, hostedLease: { burst: 12, perSec: 4 }, bind: { burst: 2, perSec: 0.5 } });
+    // Set, it takes the value, up to the aggregate's and the service aggregate's, never above.
+    process.env.GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_BURST = "10"; process.env.GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_PER_SEC = "0.5";
+    expect(loadConfig().actorLimits!.hostedRequest).toEqual({ burst: 10, perSec: 0.5 });
+    process.env.GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_BURST = "11";
+    expect(() => loadConfig()).toThrow("GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_BURST can be at most 10");
+    process.env.GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_BURST = "10"; process.env.GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_PER_SEC = "1.5";
+    expect(() => loadConfig()).toThrow("GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_PER_SEC can be at most 1");
+    process.env.GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR_BURST = "13";
+    delete process.env.GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_PER_SEC;
+    expect(() => loadConfig()).toThrow("GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR_BURST can be at most 12");
+    // The lease bucket sits under the subscriber aggregate too.
+    delete process.env.GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR_BURST; process.env.GRAYBOARD_HOSTED_LEASE_PER_ACTOR_BURST = "13";
+    expect(() => loadConfig()).toThrow("GRAYBOARD_HOSTED_LEASE_PER_ACTOR_BURST can be at most 12");
+    for (const k of ["HOSTED_REQUEST", "HELLO", "HOSTED_SUBSCRIBER_SERVICE", "HOSTED_REQUEST_PER_ACTOR", "HOSTED_SUBSCRIBER_PER_ACTOR", "HOSTED_LEASE_PER_ACTOR"]) { delete process.env[`GRAYBOARD_${k}_BURST`]; delete process.env[`GRAYBOARD_${k}_PER_SEC`]; }
+    // Concurrency: each kind's share sits under its per-context cap.
+    process.env.GRAYBOARD_MCP_POST_PER_CONTEXT = "4";
+    expect(loadConfig().mcpLimits!.post.perActor).toBe(4);
+    process.env.GRAYBOARD_MCP_LISTEN_PER_ACTOR = "20";
+    expect(loadConfig().mcpLimits!.listen.perActor).toBe(20);
+    process.env.GRAYBOARD_MCP_POST_PER_ACTOR = "5";
+    expect(() => loadConfig()).toThrow("GRAYBOARD_MCP_POST_PER_ACTOR can be at most 4");
   });
 
   // #1690 §2: the per-authContext caps' old per-user names are refused at start, never silently ignored.
@@ -520,11 +556,11 @@ describe("loadConfig", () => {
 
   test("hosted request limits are independently configured and validated", () => {
     process.env.GRAYBOARD_DEV_AUTH = "1";
-    expect(loadConfig().hostedRequestLimit).toEqual({ burst: 120, perSec: 20 });
+    expect(loadConfig().hostedRequestLimit).toEqual({ burst: 480, perSec: 80 });
     process.env.GRAYBOARD_HOSTED_REQUEST_BURST = "240";
     process.env.GRAYBOARD_HOSTED_REQUEST_PER_SEC = "40";
     expect(loadConfig().hostedRequestLimit).toEqual({ burst: 240, perSec: 40 });
-    expect(loadConfig().helloLimit).toEqual({ burst: 60, perSec: 1 });
+    expect(loadConfig().helloLimit).toEqual({ burst: 240, perSec: 4 });
     process.env.GRAYBOARD_HOSTED_REQUEST_BURST = "10001";
     expect(() => loadConfig()).toThrow(/GRAYBOARD_HOSTED_REQUEST_BURST/);
     process.env.GRAYBOARD_HOSTED_REQUEST_BURST = "120";
@@ -543,7 +579,7 @@ describe("loadConfig", () => {
     process.env.GRAYBOARD_SERVICE_TOKENS_UNEXPIRED = "7";
     const c = loadConfig();
     expect(c.serviceLimits).toMatchObject({ hostedRequest: { burst: 900, perSec: 80 }, bind: { burst: 240, perSec: 8 } });
-    expect(c.hostedRequestLimit).toEqual({ burst: 120, perSec: 20 });
+    expect(c.hostedRequestLimit).toEqual({ burst: 480, perSec: 80 });
     expect(c.serviceTokens).toEqual({ maxSeconds: 600, mintsPerMinute: 5, unexpired: 7 });
     // Below the mint bucket's minute the window could undercount; above a year is a typo.
     for (const v of ["59", "31622401", "0"]) {
@@ -554,11 +590,11 @@ describe("loadConfig", () => {
 
   test("the subscriber request bucket is configured apart from the tool-call one (#845)", () => {
     process.env.GRAYBOARD_DEV_AUTH = "1";
-    expect(loadConfig().hostedSubscriberLimit).toEqual({ burst: 240, perSec: 40 });
+    expect(loadConfig().hostedSubscriberLimit).toEqual({ burst: 960, perSec: 160 });
     process.env.GRAYBOARD_HOSTED_SUBSCRIBER_BURST = "480";
     process.env.GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC = "80";
     expect(loadConfig().hostedSubscriberLimit).toEqual({ burst: 480, perSec: 80 });
-    expect(loadConfig().hostedRequestLimit).toEqual({ burst: 120, perSec: 20 });
+    expect(loadConfig().hostedRequestLimit).toEqual({ burst: 480, perSec: 80 });
     process.env.GRAYBOARD_HOSTED_SUBSCRIBER_BURST = "10001";
     expect(() => loadConfig()).toThrow(/GRAYBOARD_HOSTED_SUBSCRIBER_BURST/);
     process.env.GRAYBOARD_HOSTED_SUBSCRIBER_BURST = "240";
@@ -977,15 +1013,15 @@ describe("loadConfig", () => {
     expect(message()).toMatch(/set but GRAYBOARD_IDPS doesn't list okta$/);
   });
 
-  test("the hello limit defaults to 60 and 1/s; set, the burst is a whole number up to 10000 and the rate at least 0.1/s", () => {
+  test("the hello limit defaults to 240 and 4/s, a service's (#1691 §5); set, the burst is a whole number up to 10000 and the rate at least 0.1/s", () => {
     process.env.GRAYBOARD_DEV_AUTH = "1";
-    expect(loadConfig().helloLimit).toEqual({ burst: 60, perSec: 1 });
+    expect(loadConfig().helloLimit).toEqual({ burst: 240, perSec: 4 });
     process.env.GRAYBOARD_HELLO_BURST = "10";
     process.env.GRAYBOARD_HELLO_PER_SEC = "0.5";
     expect(loadConfig().helloLimit).toEqual({ burst: 10, perSec: 0.5 });
     process.env.GRAYBOARD_HELLO_BURST = "";
     process.env.GRAYBOARD_HELLO_PER_SEC = "";
-    expect(loadConfig().helloLimit).toEqual({ burst: 60, perSec: 1 });
+    expect(loadConfig().helloLimit).toEqual({ burst: 240, perSec: 4 });
     for (const bad of ["0", "1.5", "-3", "ten"]) {
       process.env.GRAYBOARD_HELLO_BURST = bad;
       expect(() => loadConfig()).toThrow(/GRAYBOARD_HELLO_BURST must be a positive whole number/);
@@ -999,7 +1035,7 @@ describe("loadConfig", () => {
       expect(() => loadConfig()).toThrow(/GRAYBOARD_HELLO_PER_SEC must be a number of at least 0.1/);
     }
     process.env.GRAYBOARD_HELLO_PER_SEC = "0.1";
-    expect(loadConfig().helloLimit).toEqual({ burst: 60, perSec: 0.1 });
+    expect(loadConfig().helloLimit).toEqual({ burst: 240, perSec: 0.1 });
   });
 
   test("the per-scope name cap defaults to 500; set, it parses as a positive whole number (#347)", () => {
@@ -1022,7 +1058,7 @@ describe("loadConfig", () => {
     process.env.GRAYBOARD_DELEGATE_OPEN_CAP = "50";
     expect(loadConfig().delegateLimit).toEqual({ burst: 200, perSec: 0.5 });
     expect(loadConfig().delegateOpenCap).toBe(50);
-    expect(loadConfig().helloLimit).toEqual({ burst: 60, perSec: 1 });
+    expect(loadConfig().helloLimit).toEqual({ burst: 240, perSec: 4 });
     process.env.GRAYBOARD_DELEGATE_BURST = "";
     process.env.GRAYBOARD_DELEGATE_PER_SEC = "";
     process.env.GRAYBOARD_DELEGATE_OPEN_CAP = "";
@@ -1054,7 +1090,7 @@ describe("loadConfig", () => {
     process.env.GRAYBOARD_AUTH_FAIL_BURST = "20";
     process.env.GRAYBOARD_AUTH_FAIL_PER_SEC = "0.25";
     expect(loadConfig().authFailLimit).toEqual({ burst: 20, perSec: 0.25 });
-    expect(loadConfig().helloLimit).toEqual({ burst: 60, perSec: 1 });
+    expect(loadConfig().helloLimit).toEqual({ burst: 240, perSec: 4 });
     process.env.GRAYBOARD_AUTH_FAIL_BURST = "0";
     expect(() => loadConfig()).toThrow(/GRAYBOARD_AUTH_FAIL_BURST must be a positive whole number of failures/);
     process.env.GRAYBOARD_AUTH_FAIL_BURST = "10001";
