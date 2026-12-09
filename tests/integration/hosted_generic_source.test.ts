@@ -213,6 +213,7 @@ test("the same client without sessionSource, and a non-OpenCode CIMD client, get
   const holds = await Promise.all(rows.map(r => app.application.hostedHolds(app.application.repo.read, r.session_id)));
   expect(rows.filter((_, i) => holds[i]!.some(a => a.endsWith("/owner"))).map(r => r.client_id)).toEqual([BROKER]);
   const ownerId = rows[0]!.session_id;
+  const attachedTo = rows[0]!.grant_id;
   const tokens = { kept, fresh: await grant(BROKER), cimd: await grant(CIMD_CLIENT) };
   for (const [label, token] of Object.entries(tokens)) {
     const native = await connect(token, []), sub = await connect(token, [], { role: "subscriber" });
@@ -242,7 +243,8 @@ test("the same client without sessionSource, and a non-OpenCode CIMD client, get
     }
   }
   expect(await app.repo.aliases.find(app.repo.read, "alice@example.com/intruder")).toBeUndefined();
-  expect((await app.repo.hosted.all(app.repo.read)).map(r => r.session_id)).toEqual([ownerId]);
+  // No refused call attached the owner's ownership to its grant (#1690 test 6): a read-only grant attaches nothing.
+  expect((await app.repo.hosted.all(app.repo.read)).map(r => [r.session_id, r.grant_id])).toEqual([[ownerId, attachedTo]]);
 });
 
 test("a handle is its client's alone: another client of the same user presenting it is session_unknown", async () => {

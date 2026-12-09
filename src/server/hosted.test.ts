@@ -930,9 +930,6 @@ test("#1690 §2: any call under another writable grant attaches the ownership, a
   // The gate attaches with its touch, before the tool runs: a refused tool leaves the attach in place.
   await expect(hosted.bind(principal, root, { name: "missing" })).rejects.toHaveProperty("code", "identity_unknown");
   expect(await grants()).toEqual(["G1", "G1"]);
-  // A read-only grant attaches nothing.
-  await hosted.run({ ...principal, grantId: "G3", writable: false }, root, "whoami", () => true).catch(() => {});
-  expect(await grants()).toEqual(["G1", "G1"]);
 });
 
 test("durable lease deadline expires once without a contender", async () => {
