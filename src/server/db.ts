@@ -580,7 +580,7 @@ function initSchema(db: Database): void {
     -- A hosted session's handle (#1690 §2): the secret a call names its session by, stored only as its SHA-256, bound to
     -- the authContext (user_id, client_id) that minted it. Its own table because an end deletes the hosted_sessions
     -- row (and a child has none of its own past its release), so only this row can answer session_ended after it. An end
-    -- sets ended_at/end_reason in its transaction; ended rows are pruned after handleRetentionMs. presented_at: the
+    -- sets ended_at/end_reason in its transaction; ended rows are pruned nightly past GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS (retention.ts). presented_at: the
     -- first call that carried it, which tells a held session from one whose bind answer may have been lost.
     CREATE TABLE IF NOT EXISTS hosted_handles (
       handle_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, root_session_id TEXT,

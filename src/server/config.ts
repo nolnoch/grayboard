@@ -137,6 +137,9 @@ export type Config = {
   serviceTokens?: ServiceTokenLimits;
   // How long an unbound, or bound but never-delivering, hosted session may idle (src/server/hosted.ts); default 900.
   hostedIdleSeconds?: number;
+  // GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS (#1690 §2): how long an ended session's handle row is kept, so a late
+  // presentation answers session_ended rather than session_unknown; default DEFAULT_HANDLE_RETENTION_SECONDS (retention.ts).
+  hostedHandleRetentionSeconds?: number;
   // GRAYBOARD_EVENTS_POLL_MS (#1683): events/poll's `nextPollMs` hint (docs/server-events.md §4); default 5000.
   eventsPollMs?: number;
   // GRAYBOARD_METRICS_ADDR (#805): where the metrics listener binds; unset, there is none.
@@ -267,6 +270,7 @@ export function loadConfig(): Config {
       unexpired: positiveInt(process.env, "GRAYBOARD_SERVICE_TOKENS_UNEXPIRED", DEFAULT_SERVICE_TOKEN_LIMITS.unexpired, CAP_CEILING, "tokens"),
     },
     ...(process.env.GRAYBOARD_HOSTED_IDLE_SECONDS ? { hostedIdleSeconds: positiveInt(process.env, "GRAYBOARD_HOSTED_IDLE_SECONDS", 0, Math.floor(Number.MAX_SAFE_INTEGER / 1000), "seconds") } : {}),
+    ...(process.env.GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS ? { hostedHandleRetentionSeconds: positiveInt(process.env, "GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS", 0, 366 * 24 * 60 * 60, "seconds") } : {}),
     ...(process.env.GRAYBOARD_EVENTS_POLL_MS ? { eventsPollMs: positiveInt(process.env, "GRAYBOARD_EVENTS_POLL_MS", 0, 3_600_000, "milliseconds") } : {}),
     trustedProxies: parseTrustedProxies(process.env.GRAYBOARD_TRUSTED_PROXIES),
     healthzLag: {
