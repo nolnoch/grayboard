@@ -89,7 +89,7 @@ describePg("hosted delivery across two instances (Postgres)", () => {
       await b.hosted.unbind(principal, root, { name: "fe" });
       const after = (await b.repo.hosted.get(b.repo.read, rootId))!;
       expect(after.bind_gen).toBeGreaterThan(lease.bind_gen);
-      expect((await db.sql`SELECT address FROM alias_holds ORDER BY address`).map((r: { address: string }) => r.address)).toEqual([`${ME}/be`]);
+      expect((await db.sql`SELECT address FROM alias_holds ORDER BY address`).map((r: { address: string }) => r.address)).toEqual([`${ME}/be`, `${ME}/sender`]);
 
       await expect(a.delivery.pending(principal, root, lease.capability)).rejects.toHaveProperty("code", "not_found");
       await expect(a.delivery.receipt(principal, root, lease.capability, issued.map(item => item.id))).rejects.toHaveProperty("code", "not_found");
@@ -218,8 +218,9 @@ function ctx(source: string): Minted {
   return m;
 }
 const idOf = (source: string) => ctx(source).id;
-// Session IDs and handles are random: a row compared across two databases names each opened session by its source.
-const labelled = (text: string) => [...opened].reduce((t, [source, m]) => t.split(m.id).join(`<${source}>`).split(m.handle!).join(`<${source} handle>`), text);
+// Session IDs and handles are random: a row compared across two databases names each opened session by its source. A
+// write receipt's dedup fingerprint hashes the session ID (write_dedup.ts), so it is masked too.
+const labelled = (text: string) => [...opened].reduce((t, [source, m]) => t.split(m.id).join(`<${source}>`).split(m.handle!).join(`<${source} handle>`), text).replace(/"fp":"[0-9a-f]{64}"/g, '"fp":"<fp>"');
 
 // A whoami tool call (no name needed) on `source` whose clock moves past the touch window during the call, so its end
 // touches the row and its root (touchAfter).
@@ -590,13 +591,14 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     await open(x, p, "root-a");
     // Warm: the cache serves the gate's check outside the body.
     await whoami(x, p, "root-a");
-    const d = delta();
+    const d = delta(), before = x.state.exclusive.length;
     const call = hostedPause("hosted:gate:checked", () => whoami(x, p, "root-a"), async () => {
       await x.repo.write(tx => op === "disable" ? x.repo.users.setDisabled(tx, p.authed.user_id, true) : x.repo.oauth.revokeToken(tx, hashToken(op === "revoke" ? token : access), OPENCODE_CLIENT, x.clock));
     });
     await expect(call).rejects.toThrow("unauthenticated");
     expect(d()).toEqual({ keyed: 0, miss: 0, skipped: 0 });
-    expect(x.state.exclusive.filter(b => b.site === "gate")).toHaveLength(1);
+    // Nor does an exclusive gate body run.
+    expect(x.state.exclusive.slice(before).filter(b => b.site === "gate")).toEqual([]);
   });
 
   // An end, a park and an idle sweep that would happen (or happened) first: the keyed attempt misses before its first
@@ -1540,7 +1542,7 @@ async function verdictRun(op: VerdictOp, stale: VerdictStale, window: VerdictWin
       case "bind": return x.hosted.bind(p, c, { name: "qa", create: true }, undefined, prior);
     }
   };
-  const answer = (pr: Promise<unknown>) => pr.then(() => "ok", (e: { code?: string; message?: string }) => `${e.code ?? "error"}: ${e.message}`);
+  const answer = (pr: Promise<unknown>) => pr.then(() => "ok", (e: { code?: string; message?: string }) => labelled(`${e.code ?? "error"}: ${e.message}`));
   const method = op;
   const at = { gate: ["keyed", "miss", "skipped"].map(o => gateCount("gate", o as "keyed", method)), prior: ["keyed", "miss", "skipped"].map(o => gateCount("prior", o as "keyed", method)) };
   let outcome: string;
@@ -1559,7 +1561,17 @@ async function verdictRun(op: VerdictOp, stale: VerdictStale, window: VerdictWin
   const rows: Record<string, string[]> = {};
   const tables = (await db.sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`).map((r: { tablename: string }) => r.tablename).filter((t: string) => !OAUTH_TABLES.test(t));
   for (const table of tables) {
-    const found: Array<Record<string, unknown>> = await db.sql.unsafe(`SELECT * FROM ${table}`);
+    let found: Array<Record<string, unknown>> = await db.sql.unsafe(`SELECT * FROM ${table}`);
+    // A disable or revoke ends a user's roots in session-ID order (their lock order), and session IDs are random: a
+    // binding event's id is compared as its place among its own session's events.
+    if (table === "binding_events") {
+      const seen = new Map<unknown, number>();
+      found = found.sort((a, b) => Number(a.id) - Number(b.id)).map(r => {
+        const n = (seen.get(r.session_id) ?? 0) + 1;
+        seen.set(r.session_id, n);
+        return { ...r, id: n };
+      });
+    }
     rows[table] = found.map(r => {
       // A column the application stamps with its wall clock (application.ts now: a hold's bound_at, a write receipt's
       // at, a message's delivered_at), not the injected one: only that it was set is compared.
@@ -2245,6 +2257,8 @@ describePg("keyed board_post (Postgres)", () => {
     await serviceBoard(db.sql, "svc-ok", "svc-ok");
     await serviceBoard(db.sql, "svc-b", "svc", false);
     await db.sql`UPDATE aliases SET human = true WHERE name = 'hum'`;
+    // The application sessions below bind the same names: the hosted roots let them go first.
+    await x.hosted.unbind(p, ctx("root-s1"), { name: "s1" }); await x.hosted.unbind(p, ctx("root-h"), { name: "hum" });
     const { session: human } = await x.application.attachHuman(p.authed, { deliver() {}, closed() {} });
     const agent = new AppSession(x.application, x.repo, p.authed, "s1", { push: false });
     await agent.connect();
