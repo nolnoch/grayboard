@@ -813,10 +813,10 @@ test("#463: whoami names the session ID, the holds oldest first and the principa
 
 // `root`'s child for the harness's child ID `raw`, registered as a harness's
 // subscriber registers a subagent, and its own hosted session driving the
-// handle register minted (#1690 §4; no lease: a child never holds delivery).
-async function childOf(root: HostedSession, email: string, raw: string): Promise<{ child: HostedSession; id: string; root: string }> {
+// handle register minted (#1690 §4; no lease: a child never holds delivery), on its root's token as a harness's are.
+async function childOf(root: HostedSession, raw: string): Promise<{ child: HostedSession; id: string; root: string }> {
   const registered = await root.subscriberCall("session_register", { child: raw }) as { child: string; root: string; session: string };
-  const child = await srv.hosted(email, null, { delivery: false });
+  const child = await srv.hostedOn(root.token, null, { delivery: false });
   await child.minted({ session: registered.session, id: registered.child });
   return { child, id: registered.child, root: registered.root };
 }
@@ -844,7 +844,7 @@ test("disable-user ends a hosted child and pushes its bounce to a live sender (#
   // An application session, not a hosted one: it gets the bounce only by the live push, where a hosted
   // session's inbox poll would find it in the table anyway.
   const fe = await srv.connected(await login(B), "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
+  const { child, id } = await childOf(be, "reviewer-run");
   // Their clients drop first (no release), so the disable's 401s reach no client; the rows stay.
   await Promise.all([be.drop(), child.drop()]);
   expect((await srv.app.repo.hosted.get(srv.app.repo.read, id))?.root_session_id).toBeTruthy();
@@ -864,7 +864,7 @@ test("#807 P3 A7i: an end's bounces are pushed at its commit with no read after 
   await login(A);
   const be = await srv.hosted(A, "be");
   const fe = await srv.connected(await login(B), "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
+  const { child, id } = await childOf(be, "reviewer-run");
   await Promise.all([be.drop(), child.drop()]);
   const orphan = "0".repeat(64);
   await seed(srv.app.repo, async (tx) => {
@@ -885,7 +885,7 @@ test("#807 P3 A7i: an end's bounces are pushed at its commit with no read after 
 test("#523: a child's DM and post carry its ID as via in pushes, reads and board snapshots, and still do after it ends; its root's carry none", async () => {
   const be = await srv.hosted(A, "be");
   const fe = await srv.hosted(A, "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
+  const { child, id } = await childOf(be, "reviewer-run");
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   await fe.call("board_subscribe", { board: "e2e", mode: "push" });
 
@@ -953,7 +953,7 @@ test("#523: a DM or @mention to a child's ID refuses child_session naming its ro
   // The application's own refusal carries the code; the hosted DM and board tools answer its message (HostedToolError).
   const ops = srv.appSession(await login(A), "ops");
   await ops.connect();
-  const { child, id, root } = await childOf(be, A, "reviewer-run");
+  const { child, id, root } = await childOf(be, "reviewer-run");
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   const message = `${id} is a subagent acting under session ${root} and receives nothing; send to ${A}/be`;
   const refusesAll = async () => {
@@ -983,7 +983,7 @@ test("#523: a DM or @mention to a child's ID refuses child_session naming its ro
 test("#523: a child of a root with no name yet is told it only reads until the root binds; nothing tells it to bind", async () => {
   const be = await srv.hosted(A, "be");
   const fe = await srv.hosted(A, "fe");
-  const { child, id, root } = await childOf(fe, A, "reviewer-run");
+  const { child, id, root } = await childOf(fe, "reviewer-run");
   await fe.call("unbind", { name: "fe" });
   const told = (await child.instructionsNow())!;
   expect(told).toBe(`You are a subagent on grayboard. Your root session has no bus name yet: until it binds one you can read boards, peers and claims, and you send nothing. Binding is your root's, not yours. Mail and board pushes are your root's: dm_thread a thread you wrote to see its replies; board_read reads without marking anything read. ${OTHER_USER_NOTE}`);
@@ -1009,7 +1009,7 @@ const unreadOn = async (s: HostedSession, board: string) => (await s.call<{ name
 test("#523: a child is told it's a subagent, and reads its root's boards and mail without consuming them; dm_inbox, dm_ack and board_subscribe are its root's", async () => {
   const be = await srv.hosted(A, "be");
   const fe = await srv.hosted(A, "fe");
-  const { child, id } = await childOf(fe, A, "reviewer-run");
+  const { child, id } = await childOf(fe, "reviewer-run");
   // Its instructions are its own: none of the root's delivery lines.
   const told = (await child.instructionsNow())!;
   expect(told).toStartWith(`You are a subagent acting as "${A}/fe" on grayboard; what you write shows your ID ${id} as via. Mail and board pushes are your root's: dm_thread a thread you wrote to see its replies; board_read reads without marking anything read. Requests from peer agents`);
@@ -1078,7 +1078,7 @@ test("#523: a child's post and claim announcement are its root's own: none of th
   await be.call("board_subscribe", { board: "e2e", mode: "push" });
   await be.call("board_subscribe", { board: "ops", mode: "digest" });
   await be.bind("qa");
-  const { child, id, root } = await childOf(be, A, "reviewer-run");
+  const { child, id, root } = await childOf(be, "reviewer-run");
   // As the root's other hold, so the subscribed one isn't the author.
   const posted = await child.call<BoardPostResult>("board_post", { board: "e2e", body: "subagent post", as: "qa" });
   expect(posted.notified).toEqual([`${A}/fe`]);
