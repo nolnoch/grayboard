@@ -8,6 +8,7 @@ import { Plugin, Provider, Model } from "@opencode/plugin";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import { assertStable, barrier, bounded, drainSessions, workerBootstrap, heldInput, committedRoots } from "./reload-state.ts";
 import { afterProducers } from "./causal.ts";
+import { handleOwners } from "./handle-owners.ts";
 
 const root = process.env.GRAYBOARD_GIT_TEST_ROOT!, port = process.env.GRAYBOARD_REAL_BACKEND_PORT!;
 assert(root && port); assert.equal(Bun.version, "1.4.4");
@@ -34,12 +35,13 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const req = new Request(input, init), u = new URL(req.url);
   if (u.origin === "https://grayboard.example.com") {
     assert(!u.pathname.endsWith("/oauth/token"), "Reload must reuse current native access, not exchange or refresh");
-    const request = req.method === "POST" && u.pathname.endsWith("/mcp") ? await req.clone().json() as { method?: string; params?: { name?: string; arguments?: { ids?: unknown }; _meta?: Record<string, unknown> } } : undefined;
+    const request = req.method === "POST" && u.pathname.endsWith("/mcp") ? await req.clone().json() as { method?: string; params?: { name?: string; arguments?: { ids?: unknown; session?: unknown }; _meta?: Record<string, unknown> } } : undefined;
     const response = await originalFetch(new Request(`http://127.0.0.1:${port}` + u.pathname + u.search, req));
     if (req.headers.get("X-Grayboard-Client") === "subscriber" && request?.method === "tools/call" && request.params?.name === "delivery_receipt" && response.ok) {
       const text = await response.clone().text();
       const envelope = JSON.parse(text.startsWith("data:") ? text.slice(5) : text) as { result?: { isError?: boolean } };
-      const session = request.params._meta?.["ai.opencode/sessionID"];
+      // A receipt names its root by the session handle the plugin holds for it (#1690 §2).
+      const session = await handleOwners(join(root, "host.sqlite")).owner(request.params.arguments?.session as string | undefined);
       const ids = request.params.arguments?.ids;
       if (envelope.result && !envelope.result.isError && typeof session === "string" && Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === "string")) {
         receiptCommits.add(session);

@@ -13,7 +13,6 @@ import type { DeliveryEvent } from "../../../src/server/application.ts";
 import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, DEFAULT_AUTH_FAIL_LIMIT } from "../../../src/server/rate_limit.ts";
 import { DEFAULT_TRUSTED_PROXIES } from "../../../src/server/client_addr.ts";
 import { OPENCODE_CLIENT } from "../../../src/server/oauth-config.ts";
-import { sessionContext } from "../../../src/server/hosted.ts";
 import { SESSION_ID } from "../../../src/core/session_id.ts";
 import { createBoard, openAccess, post, setAccess, subscribe } from "../../../src/core/boards.ts";
 import { channelInstructions, DEFAULT_CHANNEL_SOURCE } from "../../../src/core/tools.ts";
@@ -27,6 +26,7 @@ import { savedClientMetadata } from "./cimd-fixture.js";
 import { rootRetrying, rootStatus, SubscriberAdmission } from "./causal.ts";
 import { assertStable, barrier, bounded, drainSessions, sessionStates, savedInput } from "./reload-state.ts";
 import { assertWrote, audits, hostedRow } from "./server-db.ts";
+import { handleOwners } from "./handle-owners.ts";
 import { stubProvider } from "../../../tests/support/stub_provider.ts";
 
 const codeMode = process.env.GRAYBOARD_TEST_CODEMODE === "1";
@@ -70,7 +70,7 @@ let pendingAdmissions = 0;
 const modelRequests: { sessionID: string; body: string }[] = [];
 let pluginOptions: Record<string, unknown> = {};
 const raceGate: AdmissionGate ={ holding: false, boundary: process.env.GRAYBOARD_TEST_RACE_BOUNDARY === "after" ? "after" : "before", inputs: [], accepted: [], models: [], entered() {}, released: Promise.resolve() };
-const calls: { name: string; session: string; subscriber: boolean; args: Record<string, unknown>; cap: string | null; accessHash: string }[] = [];
+const calls: { name: string; session: string | null; subscriber: boolean; args: Record<string, unknown>; cap: string | null; accessHash: string }[] = [];
 const opens: { capability: string; ownership: number; bind_gen: number }[] = [];
 const nativeCompleted: string[] = [], wrappers: string[] = [];
 let subscriberThrottles = 0;
@@ -93,21 +93,24 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   assert(!url.pathname.endsWith("/register"), "CIMD must not use DCR");
   if (url.pathname.endsWith("/oauth/token")) { const form = new URLSearchParams(await req.clone().text()); if (form.get("grant_type") === "authorization_code") codes++; else refreshes++; assert.equal(form.get("client_id"), OPENCODE_CLIENT); }
   const b = req.method === "POST" && url.pathname.endsWith("/mcp") ? await req.clone().json() as any : undefined;
-  if (url.pathname.startsWith(new URL(resource).pathname + "/attachments")) byteRequests.push({ method: req.method, path: url.pathname, session: req.headers.get("X-Grayboard-Session") });
+  let callEntry: (typeof calls)[number] | undefined;
+  // A request names its session by handle (#1690 §2): a tool call's `session` argument, a byte request's header. The
+  // fixture attributes it to the OpenCode session whose handle it is, as the plugin's storage holds them now.
+  const owner = (handle: unknown) => typeof handle === "string" && ctx ? handleOwners(hostDatabase).owner(handle) : Promise.resolve(null);
+  if (url.pathname.startsWith(new URL(resource).pathname + "/attachments")) byteRequests.push({ method: req.method, path: url.pathname, session: await owner(req.headers.get("X-Grayboard-Session")) });
   if (subscriberOutage && req.headers.get("X-Grayboard-Client") === "subscriber") {
     const fail = async () => { throw new Error("Real backend subscriber network deliberately unavailable"); };
     if (b?.method === "tools/call" && ["delivery_renew", "delivery_receipt"].includes(b.params?.name)) return expiryContinuation.observe(fail);
     return fail();
   }
   if (b?.method === "tools/call") {
-    const session = b.params?._meta?.["ai.opencode/sessionID"]; assert.equal(typeof session, "string");
-    calls.push({ name: b.params.name, session, subscriber: req.headers.get("X-Grayboard-Client") === "subscriber", args: b.params.arguments ?? {}, cap: req.headers.get("X-Grayboard-Lease"), accessHash: new Bun.CryptoHasher("sha256").update(req.headers.get("Authorization") ?? "").digest("hex") });
+    const session = await owner(b.params?.arguments?.session);
+    calls.push(callEntry = { name: b.params.name, session, subscriber: req.headers.get("X-Grayboard-Client") === "subscriber", args: b.params.arguments ?? {}, cap: req.headers.get("X-Grayboard-Lease"), accessHash: new Bun.CryptoHasher("sha256").update(req.headers.get("Authorization") ?? "").digest("hex") });
     assert(!req.headers.has("X-Grayboard-Identity"));
     console.log("SUBCALL", b.params.name, session);
     if (b.params.name === "delivery_receipt") { receiptAttempts++; if (dropReceipt) throw new Error("Receipt transport deliberately lost before commit"); }
   }
-  const named = b?.params?._meta?.["ai.opencode/sessionID"];
-  methods.push({ method: typeof b?.method === "string" ? b.method : req.method, subscriber: req.headers.get("X-Grayboard-Client") === "subscriber", session: typeof named === "string" ? named : null });
+  methods.push({ method: typeof b?.method === "string" ? b.method : req.method, subscriber: req.headers.get("X-Grayboard-Client") === "subscriber", session: b?.method === "tools/call" ? await owner(b.params?.arguments?.session) : null });
   const read: SeenRead | undefined = b?.method === "resources/read" ? { uri: String(b.params?.uri), lease: req.headers.get("X-Grayboard-Lease") } : undefined;
   if (read) reads.push(read);
   const forward = () => fetch0(new Request(`http://127.0.0.1:${realServer?.port ?? app.server.port}` + url.pathname + url.search, req));
@@ -119,6 +122,13 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (read) void res.clone().text().then(text => { read.text = text; });
   if (res.status === 429 && req.headers.get("X-Grayboard-Client") === "subscriber") subscriberThrottles++;
   if (b?.method === "tools/call" && req.headers.get("X-Grayboard-Client") === "subscriber") { const text = await res.clone().text(); if (text.includes('"isError":true')) console.log("SUBSCRIBER_ERROR", b.params.name, text); }
+  // A minting bind names no session: it belongs to the root the plugin stores the minted handle for, which happens
+  // after this answer, so its owner is filled in once the plugin's storage holds it.
+  if (callEntry && callEntry.session === null && b.params.name === "bind" && b.params.arguments?.session === undefined && res.ok) {
+    const body = await res.clone().text(), entry = callEntry;
+    const minted = (body.startsWith("data:") ? JSON.parse(body.slice(5)) : JSON.parse(body)).result?.structuredContent?.session;
+    if (typeof minted === "string") void (async () => { for (let i = 0; i < 200 && entry.session === null; i++) { entry.session = await owner(minted); if (entry.session === null) await Bun.sleep(25); } })();
+  }
   if (b?.params?.name === "delivery_open" && res.ok) {
     const body = await res.clone().text();
     const match = body.startsWith("data:") ? JSON.parse(body.slice(5)) : JSON.parse(body);
@@ -152,7 +162,9 @@ const instrumented = instrument(plugin, async (input, forward) => {
     if (process.env.GRAYBOARD_TEST_REAL_RACE === "expiry") expiryContinuation.returned();
     return value;
 }, () => pluginOptions);
-const createHost = () => createFixtureHost({ plugins: [fromPromise(fixture), instrumented], database: { path: join(root, "host.sqlite") }, models: { fetch: false }, config: { directory: join(root, "real-home/config"), project: false, claude: false }, fs: { filewatcher: false } });
+// The host database the plugin's storage lives in: handles are read from it (handle-owners.ts).
+const hostDatabase = join(root, "host.sqlite");
+const createHost = () => createFixtureHost({ plugins: [fromPromise(fixture), instrumented], database: { path: hostDatabase }, models: { fetch: false }, config: { directory: join(root, "real-home/config"), project: false, claude: false }, fs: { filewatcher: false } });
 let host: Awaited<ReturnType<typeof createHost>> | undefined;
 const location = { directory: join(root, "project") };
 async function wait<T>(read: () => Promise<T> | T, predicate: (v: T) => boolean, label: string, timeout = 20_000) {
@@ -190,8 +202,9 @@ async function invoke(sessionID: string, tool: string, args: Record<string, unkn
   await host!.session.switchModel({ sessionID, model: { providerID: "fixture", id: "fixture" } });
   await host!.session.prompt({ sessionID, text: `Invoke ${tool} ${nonce}` }); await host!.session.wait({ sessionID }); target = undefined;
 }
-const row = (raw: string) => hostedRow(app.db, raw);
-const wrote = (tool: string, sessionID: string, rootID: string) => assertWrote(app.db, tool, row(sessionID)!, row(rootID)!, OPENCODE_CLIENT);
+// A session's row, through the handle the plugin holds for it (#1690 §2): the server never sees OpenCode's root IDs.
+const row = async (sessionID: string) => hostedRow(app.db, await handleOwners(hostDatabase).handle(sessionID));
+const wrote = async (tool: string, sessionID: string, rootID: string) => assertWrote(app.db, tool, (await row(sessionID))!, (await row(rootID))!, OPENCODE_CLIENT);
 const makeRoot = (title: string) => host!.session.create({ location, title, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
 try {
   if (transactionCase) realServer = await spawnRealServer(config, join(root, "pauses"));
@@ -302,14 +315,14 @@ try {
     const child = await host.session.create({ location, parentID: sender.id, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
     const childBytesBefore = byteRequests.length;
     await invoke(child.id, "dm_send", { to: "fe", body: "Child path attachment", attachments: ["roundtrip.png"] });
-    assert.equal(row(child.id)?.root_session_id, row(sender.id)?.session_id);
+    assert.equal((await row(child.id))?.root_session_id, (await row(sender.id))?.session_id);
     const childFile = app.db.query<{ id: number }, []>("SELECT a.id FROM attachments a JOIN messages m ON a.message_id = m.id WHERE m.body = 'Child path attachment'").get();
     assert(childFile, "Child upload is attributed to its registered source");
-    assert.deepEqual(byteRequests.slice(childBytesBefore).filter(r => r.method === "POST").map(r => r.session), [encodeURIComponent(child.id)], "The child upload carries the child's own raw source header, not its root's");
+    assert.deepEqual(byteRequests.slice(childBytesBefore).filter(r => r.method === "POST").map(r => r.session), [child.id], "The child upload carries the child's own handle, not its root's");
     await host.session.wait({ sessionID: receiver.id });
     await invoke(child.id, "attachment_get", { id: childFile.id, dir: "received" });
     assert.deepEqual(readFileSync(join(location.directory, "received", `${childFile.id}-roundtrip.png`)), bytes);
-    assert(byteRequests.some(r => r.method === "GET" && r.path.endsWith(`/${childFile.id}`) && r.session === encodeURIComponent(child.id)), "The child download carries the child's raw source header");
+    assert(byteRequests.some(r => r.method === "GET" && r.path.endsWith(`/${childFile.id}`) && r.session === child.id), "The child download carries the child's handle");
     const blockedUploadsBefore = byteRequests.filter(r => r.method === "POST").length;
     const blockedModelsBefore = modelRequests.length;
     writeFileSync(join(location.directory, "private-report.txt"), "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----\n");
@@ -323,7 +336,7 @@ try {
     const beforeRefusal = sequence();
     await invoke(sender.id, "dm_send", { to: "missing@example.com/absent", body: "Refused attachment send", attachments: ["roundtrip.png"] });
     assert.equal(sequence(), beforeRefusal + 1, "The native refusal follows an actual upload");
-    assert(byteRequests.some(r => r.method === "DELETE" && r.path.endsWith(`/${beforeRefusal + 1}`) && r.session === encodeURIComponent(sender.id)), "The refused native send releases its upload as the same source");
+    assert(byteRequests.some(r => r.method === "DELETE" && r.path.endsWith(`/${beforeRefusal + 1}`) && r.session === sender.id), "The refused native send releases its upload as the same session");
     assert.equal(app.db.query<{ n: number }, []>("SELECT count(*) AS n FROM attachments WHERE message_id IS NULL AND post_id IS NULL").get()!.n, 0);
     await invoke(sender.id, "dm_send", { to: "fe", body: "Lost attachment answer", attachments: ["roundtrip.png"] });
     await host.session.wait({ sessionID: receiver.id });
@@ -360,7 +373,7 @@ try {
     const drain = new Client({ name: "default-admission-test", version: "1" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
     let last: Response | undefined;
     admissionNow = Date.now();
-    const gate = admissionGate = new SubscriberAdmission(s.id, () => admissionNow!);
+    const gate = admissionGate = new SubscriberAdmission(s.id, () => admissionNow!, handle => handleOwners(hostDatabase).owner(handle));
     const message = await app.repo.write(tx => app.repo.messages.insert(tx, "you@example.com/sim", "user", "you@example.com/admission", "Actionable delivery recovers after actual HTTP429", null, false)); app.application.wake(["you@example.com/admission"]);
     try {
       await bounded(gate.entered.promise, 20_000, "Exact-root subscriber request held before actual backend admission");
@@ -376,12 +389,12 @@ try {
         const body = await response.json() as { id: number; error: { data: { code: string; retry_after_ms: number } } };
         assert.equal(typeof body.id, "number"); assert.equal(body.error.data.code, "rate_limited"); assert(body.error.data.retry_after_ms > 0);
         assert.equal(response.headers.get("Retry-After"), String(Math.ceil(body.error.data.retry_after_ms / 1000)));
-        // With the bucket spent, a refused request that names a fresh source session must leave no row for it.
-        const raw = "refused-admission-" + id;
+        // With the bucket spent, a refused bind, the one call that mints a session (#1690 §2), must leave no row.
+        const name = "refused-admission-" + id;
         last = undefined as Response | undefined; // widened: the fetch closure reassigns it
-        await assert.rejects(drain.callTool({ name: "whoami", arguments: {}, _meta: { "ai.opencode/sessionID": raw } }));
-        assert.equal(last?.status, 429, "A session-naming request is refused at admission too");
-        assert.equal(row(raw), null, "Refused admission creates no hosted source row");
+        await assert.rejects(drain.callTool({ name: "bind", arguments: { name, create: true } }));
+        assert.equal(last?.status, 429, "A minting bind is refused at admission too");
+        assert.equal((await app.repo.aliases.listForScope(app.repo.read, "person", "you@example.com")).some(i => i.name === name), false, "Refused admission binds nothing");
         assert.equal(app.db.query<{ n: number }, []>("SELECT count(*) AS n FROM hosted_sessions").get()!.n, rowsBefore, "Refused admission creates no hosted row at all"); refused = true; break;
       }
       assert(refused, "Unmodified production default burst is enforced");
@@ -526,7 +539,7 @@ try {
     pluginOptions = { launcher: true, name: "lead", create: true };
     await restart();
     const lead = await makeRoot("Configured launcher");
-    await wait(() => row(lead.id)?.name, n => n === "lead", "configured bind at creation");
+    await wait(async () => (await row(lead.id))?.name, n => n === "lead", "configured bind at creation");
     await rpc.enroll({ sessionID: lead.id }, { location }); await active(lead.id, "configured root active");
     await invoke(lead.id, "whoami", {});
     text = said(lead.id);
@@ -541,7 +554,7 @@ try {
     const subText = (() => { const strings: string[] = [], walk = (v: unknown): void => { if (typeof v === "string") strings.push(v); else if (v && typeof v === "object") Object.values(v).forEach(walk); }; walk(JSON.parse(first.body)); return strings.join("\n"); })();
     assert(subText.includes(`You are a subagent acting as "you@example.com/lead" on grayboard`), "The subagent's first request carries the server's child text");
     assert(!subText.includes(unbound) && !subText.includes(launcher) && !subText.includes(boundAs("lead")), "A subagent's request carries neither the unbound, the launcher nor the root's text");
-    assert.equal(row(sub.id)?.root_session_id, row(lead.id)?.session_id, "The subagent registered under its root");
+    assert.equal((await row(sub.id))?.root_session_id, (await row(lead.id))?.session_id, "The subagent registered under its root");
     console.log("REAL_INSTRUCTIONS_SUBAGENT_OK");
     // No launcher option: bound and pushed, no launcher lines.
     pluginOptions = {};
@@ -591,7 +604,7 @@ try {
   } else if (realServer) {
     const db = new Database(config.dbPath); db.run("PRAGMA busy_timeout = 5000");
     try {
-      await transactionRace({ scenario: process.env.GRAYBOARD_TEST_REAL_RACE!, boundary: raceGate.boundary, host, location, server: realServer, db, dbPath: config.dbPath, blobDir: config.blobDir, pauses: join(root, "pauses"), resource, calls, methods, reads, admissions, opens,
+      await transactionRace({ scenario: process.env.GRAYBOARD_TEST_REAL_RACE!, owners: handleOwners(hostDatabase), boundary: raceGate.boundary, host, location, server: realServer, db, dbPath: config.dbPath, blobDir: config.blobDir, pauses: join(root, "pauses"), resource, calls, methods, reads, admissions, opens,
         access: async () => { const grant = await ctx.integration.connection.resolve(selected); assert(grant?.type === "oauth"); return grant.access; },
         invoke, enroll: (sessionID, name) => rpc.enroll({ sessionID, name, create: true }, { location }),
         rootState: async sessionID => rootStatus(await rpc.status({}, { location }), sessionID)?.state,
@@ -608,65 +621,67 @@ try {
     console.log("REAL_BACKEND_RACE_OK");
   } else {
   const a = await makeRoot("Root A"), b = await makeRoot("Root B");
-  const approval = await rpc.enroll({ sessionID: a.id }, { location }); console.log("APPROVAL", approval); assert.equal(approval.state, "unbound"); assert.equal(app.mcp.activeLeases, 0); assert.equal(row(a.id)?.name ?? null, null);
+  const approval = await rpc.enroll({ sessionID: a.id }, { location }); console.log("APPROVAL", approval); assert.equal(approval.state, "unbound"); assert.equal(app.mcp.activeLeases, 0); assert.equal((await row(a.id))?.name ?? null, null);
   await invoke(a.id, "bind", { name: "be", create: true });
   await wait(() => rpc.status({}, { location }), s => s.state === "active", "native bind completion opens real lease");
   await invoke(b.id, "bind", { name: "fe", create: true }); assert.equal(app.mcp.activeLeases, 1, "Binding before approval is not receiving approval");
   await rpc.enroll({ sessionID: b.id }, { location });
   await wait(() => app.mcp.activeLeases, n => n === 2, "two root leases");
-  assert.notEqual(row(a.id)?.ownership_id, row(b.id)?.ownership_id);
+  assert.notEqual((await row(a.id))?.ownership_id, (await row(b.id))?.ownership_id);
   await invoke(a.id, "dm_send", { to: "fe", body: "Native sender isolation A" });
   await wait(() => app.repo.cursors.directFor(app.repo.read, "you@example.com/fe"), n => n > 0, "real receipt cursor B");
   await invoke(b.id, "dm_send", { to: "be", body: "Native sender isolation B" });
   await wait(() => app.repo.cursors.directFor(app.repo.read, "you@example.com/be"), n => n > 0, "real receipt cursor A");
   const sent = app.db.prepare("SELECT sender, recipient FROM messages WHERE body LIKE 'Native sender isolation%'").all();
   assert.deepEqual(sent, [{ sender: "you@example.com/be", recipient: "you@example.com/fe" }, { sender: "you@example.com/fe", recipient: "you@example.com/be" }]);
-  wrote("dm_send", a.id, a.id); wrote("dm_send", b.id, b.id);
+  await wrote("dm_send", a.id, a.id); await wrote("dm_send", b.id, b.id);
   console.log("REAL_ROOT_ISOLATION_OK", { opens: opens.length, cimd, codes, writes: audits(app.db, "hosted.write").length });
   const child = await host.session.create({ location, parentID: a.id, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
   const grandchild = await host.session.create({ location, parentID: child.id, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
   await invoke(grandchild.id, "dm_send", { to: "fe", body: "Nested child inherits A" });
-  assert.equal(row(grandchild.id)?.root_session_id, row(a.id)?.session_id); 
+  assert.equal((await row(grandchild.id))?.root_session_id, (await row(a.id))?.session_id); 
   // #535: the intermediate registers on its own, for its own instructions, through its own session_register; via never
   // registers it (the server suite's "via ancestry is not registration or attachment mapping authority").
-  await wait(() => row(child.id)?.root_session_id, id => id === row(a.id)?.session_id, "subagent registered for its instructions");
+  const aSession = (await row(a.id))?.session_id; await wait(async () => (await row(child.id))?.root_session_id, id => id === aSession, "subagent registered for its instructions");
   assert(calls.some(c => c.name === "session_register" && c.args.child === child.id), "the intermediate registered through its own session_register");
-  assert.match(row(a.id)!.session_id, SESSION_ID); assert.match(row(grandchild.id)!.session_id, SESSION_ID);
-  assert.equal((app.db.prepare("SELECT sender_id FROM messages WHERE body = ?").get("Nested child inherits A") as { sender_id: string }).sender_id, row(grandchild.id)!.session_id);
+  assert.match((await row(a.id))!.session_id, SESSION_ID); assert.match((await row(grandchild.id))!.session_id, SESSION_ID);
+  assert.equal((app.db.prepare("SELECT sender_id FROM messages WHERE body = ?").get("Nested child inherits A") as { sender_id: string }).sender_id, (await row(grandchild.id))!.session_id);
   const registration = calls.find(c => c.name === "session_register" && c.args.child === grandchild.id); assert.deepEqual(registration?.args.via, [child.id]);
-  wrote("dm_send", grandchild.id, a.id);
-  await invoke(grandchild.id, "bind", { name: "child-control", create: true }); assert.equal(row(grandchild.id)?.name, null); assert.equal(app.mcp.activeLeases, 2);
+  await wrote("dm_send", grandchild.id, a.id);
+  await invoke(grandchild.id, "bind", { name: "child-control", create: true }); assert.equal((await row(grandchild.id))?.name, null); assert.equal(app.mcp.activeLeases, 2);
   const attachmentGrant = await ctx.integration.connection.resolve(selected); assert(attachmentGrant?.type === "oauth");
-  const attachment = (method: string, path: string, raw?: string) => fetch(resource + "/attachments" + path, { method, headers: { Authorization: "Bearer " + attachmentGrant.access, ...(raw ? { "X-Grayboard-Session": encodeURIComponent(raw) } : {}), ...(method === "POST" ? { "Content-Length": String(new TextEncoder().encode("Native child attachment fixture").length) } : {}) }, ...(method === "POST" ? { body: "Native child attachment fixture" } : {}) });
+  // A byte request names its session by handle (#1690 §2); the grandchild's is kept to prove it dead once the child ends.
+  const grandHandle = await handleOwners(hostDatabase).handle(grandchild.id); assert(grandHandle);
+  const attachment = (method: string, path: string, handle?: string) => fetch(resource + "/attachments" + path, { method, headers: { Authorization: "Bearer " + attachmentGrant.access, ...(handle ? { "X-Grayboard-Session": handle } : {}), ...(method === "POST" ? { "Content-Length": String(new TextEncoder().encode("Native child attachment fixture").length) } : {}) }, ...(method === "POST" ? { body: "Native child attachment fixture" } : {}) });
   assert.equal((await attachment("POST", "?filename=fixture.txt")).status, 403);
-  assert.equal((await attachment("POST", "?filename=fixture.txt&identity=fe", grandchild.id)).status, 403);
-  const upload = await attachment("POST", "?filename=fixture.txt", grandchild.id); assert.equal(upload.status, 201);
+  assert.equal((await attachment("POST", "?filename=fixture.txt&identity=fe", grandHandle)).status, 403);
+  const upload = await attachment("POST", "?filename=fixture.txt", grandHandle); assert.equal(upload.status, 201);
   const file = await upload.json() as { id: number };
   assert.equal((app.db.prepare("SELECT uploader FROM attachments WHERE id = ?").get(file.id) as { uploader: string }).uploader, "you@example.com/be");
-  const download = await attachment("GET", "/" + file.id, grandchild.id); assert.equal(download.status, 200); assert.equal(await download.text(), "Native child attachment fixture");
-  assert((await attachment("DELETE", "/" + file.id, grandchild.id)).ok);
-  console.log("REAL_NATIVE_GRANT_CHILD_ATTACHMENTS_OK", { id: file.id, mappedRoot: row(a.id)?.session_id });
+  const download = await attachment("GET", "/" + file.id, grandHandle); assert.equal(download.status, 200); assert.equal(await download.text(), "Native child attachment fixture");
+  assert((await attachment("DELETE", "/" + file.id, grandHandle)).ok);
+  console.log("REAL_NATIVE_GRANT_CHILD_ATTACHMENTS_OK", { id: file.id, mappedRoot: (await row(a.id))?.session_id });
   await host.session.update({ sessionID: grandchild.id, archived: true });
-  await wait(() => row(grandchild.id), r => !r, "raw child self-close"); assert.equal(row(a.id)?.name, "be");
-  assert.equal((await attachment("POST", "?filename=ended.txt", grandchild.id)).status, 403, "Ended child cannot reuse attachment mapping");
-  await invoke(child.id, "whoami", {}); assert.equal(row(child.id)?.root_session_id, row(a.id)?.session_id);
+  await wait(() => row(grandchild.id), r => !r, "raw child self-close"); assert.equal((await row(a.id))?.name, "be");
+  assert.equal((await attachment("POST", "?filename=ended.txt", grandHandle)).status, 403, "Ended child cannot reuse attachment mapping");
+  await invoke(child.id, "whoami", {}); assert.equal((await row(child.id))?.root_session_id, (await row(a.id))?.session_id);
   assert(nativeCompleted.includes(a.id));
   if (codeMode) { assert(wrappers.includes(a.id)); assert(wrappers.includes(grandchild.id)); }
   console.log("REAL_CHILD_META_AND_SELF_CLOSE_OK", { codeMode, rootNativeBindCompleted: nativeCompleted.includes(a.id), outerExecute: wrappers.length });
   await invoke(a.id, "claim_take", { key: "ticket:ENG-142", note: "Native root claim" });
   const claimHolder = () => (app.db.prepare("SELECT holder FROM claims WHERE key = ?").get("ticket:ENG-142") as { holder: string } | null)?.holder;
   assert.equal(claimHolder(), "you@example.com/be");
-  const ownership = row(a.id)!.ownership_id;
-  for (const name of ["r1", "r2", "r3", "r4"]) { const before = opens.length; await invoke(a.id, "bind", { name, create: true }); await wait(() => opens.length, n => n === before + 1, "one rebind lease " + name); assert.equal(row(a.id)!.ownership_id, ownership); assert.equal(app.mcp.activeLeases, 2); }
-  assert.equal(row(a.id)!.bind_gen, 5); assert.deepEqual(row(a.id)!.held, ["be", "r1", "r2", "r3", "r4"], "A bind adds a hold (#451)"); assert.equal(claimHolder(), "you@example.com/be", "A claim stays with its alias");
-  assert.equal(row(child.id)?.root_session_id, row(a.id)?.session_id, "Registered child survives native rebind ownership generations");
+  const ownership = (await row(a.id))!.ownership_id;
+  for (const name of ["r1", "r2", "r3", "r4"]) { const before = opens.length; await invoke(a.id, "bind", { name, create: true }); await wait(() => opens.length, n => n === before + 1, "one rebind lease " + name); assert.equal((await row(a.id))!.ownership_id, ownership); assert.equal(app.mcp.activeLeases, 2); }
+  assert.equal((await row(a.id))!.bind_gen, 5); assert.deepEqual((await row(a.id))!.held, ["be", "r1", "r2", "r3", "r4"], "A bind adds a hold (#451)"); assert.equal(claimHolder(), "you@example.com/be", "A claim stays with its alias");
+  assert.equal((await row(child.id))?.root_session_id, (await row(a.id))?.session_id, "Registered child survives native rebind ownership generations");
   await invoke(b.id, "claim_release", { key: "ticket:ENG-142" }); assert.equal(claimHolder(), "you@example.com/be", "A root that doesn't hold the claim's alias cannot release it");
   await invoke(a.id, "claim_release", { key: "ticket:ENG-142" }); assert.equal(claimHolder(), undefined);
   assert.equal(new Set(calls.map(c => c.accessHash)).size, 1, "Native and subscriber share exactly the current single native access token");
   assert(calls.some(c => c.subscriber)); assert(calls.some(c => !c.subscriber));
   console.log("REAL_NATIVE_CLAIM_MOVEMENT_AND_FOREIGN_REFUSAL_OK");
   console.log("REAL_FOUR_REBINDS_OK", { ownership, opens: opens.length, streams: app.mcp.activeInboxListeners });
-  await rpc.pause({}, { location }); assert.equal(app.mcp.activeLeases, 0); assert.equal(row(a.id), null); assert.equal(row(child.id), null, "Explicit root pause ends registered descendants");
+  await rpc.pause({}, { location }); assert.equal(app.mcp.activeLeases, 0); assert.equal((await row(a.id)), null); assert.equal((await row(child.id)), null, "Explicit root pause ends registered descendants");
   await rpc.enroll({ sessionID: a.id }, { location });
   const assertBPaused = async () => {
     assert.equal(rootStatus(await rpc.status({}, { location }), b.id)?.state, "paused", "B remains deliberately paused");
@@ -750,18 +765,18 @@ try {
   console.log("REAL_SUSPENDED_RESUME_BEFORE_REPLAY_OK");
   host = await createHost(); await host.agent.list({ location }); rpc = host.rpc(Grayboard);
   await drainSessions(join(root, "host.sqlite"), sessionID => host!.session.wait({ sessionID }));
-  const timelyOwnership = row(a.id)!.ownership_id;
+  const timelyOwnership = (await row(a.id))!.ownership_id;
   await host.close(); host = undefined; await app.stop(); app = start();
   host = await createHost(); await host.agent.list({ location }); rpc = host.rpc(Grayboard);
-  await wait(() => app.mcp.activeLeases, n => n === 1, "server restart before sticky deadline"); assert.equal(row(a.id)!.ownership_id, timelyOwnership);
+  await wait(() => app.mcp.activeLeases, n => n === 1, "server restart before sticky deadline"); assert.equal((await row(a.id))!.ownership_id, timelyOwnership);
   // A restart longer than the TTL keeps the ownership: the server credits its downtime (#423). Expiry while the server runs is real-races.ts's expiry case.
   await host.close(); host = undefined; await app.stop(); await Bun.sleep(31_000); app = start();
   host = await createHost(); await host.agent.list({ location }); rpc = host.rpc(Grayboard);
-  await wait(() => app.mcp.activeLeases, n => n === 1, "server restart past the TTL"); assert.equal(row(a.id)!.ownership_id, timelyOwnership);
+  await wait(() => app.mcp.activeLeases, n => n === 1, "server restart past the TTL"); assert.equal((await row(a.id))!.ownership_id, timelyOwnership);
   const credits = app.db.query<{ detail: string }, []>("SELECT detail FROM access_log WHERE action = 'hosted.lease_restart_credit' ORDER BY id").all().map(r => JSON.parse(r.detail));
   assert.ok(credits.some(c => c.ownership === timelyOwnership && c.field === "lease_deadline" && c.downtime_ms >= 31_000), "restart credited the lease");
   console.log("REAL_SERVER_RESTART_DEADLINES_OK", { ownership: timelyOwnership, credits: credits.length });
-  await rpc.pause({}, { location }); await rpc.enroll({ sessionID: a.id, name: "does-not-exist" }, { location }); assert.equal(app.mcp.activeLeases, 0); assert.equal(row(a.id)?.name ?? null, null);
+  await rpc.pause({}, { location }); await rpc.enroll({ sessionID: a.id, name: "does-not-exist" }, { location }); assert.equal(app.mcp.activeLeases, 0); assert.equal((await row(a.id))?.name ?? null, null);
   assert.equal((await app.repo.aliases.listForScope(app.repo.read, "person", "you@example.com")).some(i => i.name === "does-not-exist"), false);
   await rpc.enroll({ sessionID: a.id, name: "r4" }, { location }); await wait(() => app.mcp.activeLeases, n => n === 1, "explicit reapproval existing name");
   const drift = await ctx.mcp.transform(e => { const old = e.get("grayboard"); assert(old?.type === "remote"); e.set("grayboard", { ...old, headers: { "X-Fixture-Drift": "away" } }); }); await ctx.mcp.reload();
@@ -773,7 +788,9 @@ try {
   await staleEntered; const oldAdmission = admissions.at(-1)!, staleReceipts = receiptAttempts;
   const grant = await ctx.integration.connection.resolve(selected); assert(grant?.type === "oauth");
   const principal = await app.oauth.authenticate(new Request(resource, { headers: { Authorization: "Bearer " + grant.access } })); assert(!(principal instanceof Response));
-  await app.mcp.sessions.bind(principal, sessionContext(principal, { "ai.opencode/sessionID": a.id }), { name: "final", create: true });
+  // The session a's handle names, bound out of band (#1690 §2): the handle is the plugin's, read from its storage.
+  const aHandle = await handleOwners(hostDatabase).handle(a.id); assert(aHandle);
+  await app.mcp.sessions.bind(principal, await app.mcp.sessions.resolve(principal, aHandle, "bind"), { name: "final", create: true });
   held = false; release?.();
   await wait(() => rpc.status({}, { location }), s => rootStatus(s, a.id)?.state === "paused", "out-of-band real service rebind observed after old host admission");
   assert(receiptAttempts - staleReceipts <= 1, "at most the one stale receipt the server refuses (#845)"); assert((await app.repo.cursors.directFor(app.repo.read, "you@example.com/r4")) < stale.id); assert.equal(oldAdmission.sessionID, a.id);
@@ -784,20 +801,20 @@ try {
     const token = app.db.prepare("SELECT hash FROM oauth_tokens WHERE grant_id = ? AND kind = 'refresh' LIMIT 1").get(grantID) as { hash: string }; assert(token);
     await app.repo.write(tx => app.repo.oauth.revokeToken(tx, token.hash, OPENCODE_CLIENT, Date.now()));
   };
-  const g1 = row(a.id)!.grant_id, second = await signIn(native.integrationID); assert(second?.type === "credential");
+  const g1 = (await row(a.id))!.grant_id, second = await signIn(native.integrationID); assert(second?.type === "credential");
   await wait(() => rpc.status({}, { location }), s => rootStatus(s, a.id)?.state === "paused", "native new grant latches receiving approval"); await host.mcp.connect({ server: "grayboard", location });
-  await invoke(a.id, "peer_list", {}); assert.equal(row(a.id)!.grant_id, g1, "Ordinary G2 tools cannot attach ownership");
+  await invoke(a.id, "peer_list", {}); assert.equal((await row(a.id))!.grant_id, g1, "Ordinary G2 tools cannot attach ownership");
   assert.equal(app.mcp.activeLeases, 1, "G1's lease is still live before the owning G2 call");
-  await invoke(a.id, "bind", { name: "final" }); assert.notEqual(row(a.id)!.grant_id, g1, "Only owning G2 success attaches grant");
-  const attached = row(a.id)!;
+  await invoke(a.id, "bind", { name: "final" }); assert.notEqual((await row(a.id))!.grant_id, g1, "Only owning G2 success attaches grant");
+  const attached = (await row(a.id))!;
   assert.deepEqual(audits(app.db, "hosted.grant_attached").map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: attached.session_id, detail: { from: g1, to: attached.grant_id, ownership: attached.ownership_id, client_id: OPENCODE_CLIENT } }], "The owning G2 call writes one hosted.grant_attached row");
   assert.equal(audits(app.db, "hosted.lease_closed").filter(r => r.target === attached.session_id && r.detail.reason === "reattached").length, 1, "The attachment records closing G1's lease");
   await wait(() => app.mcp.activeLeases, n => n === 0, "Attaching closes G1's lease");
   await rpc.enroll({ sessionID: a.id }, { location }); await wait(() => app.mcp.activeLeases, n => n === 1, "G2 attached lease");
   await revokeFixtureGrant(g1);
-  assert.ok(row(a.id)?.held.includes("final"), "Revoking old G1 does not release G2 owner");
-  await revokeFixtureGrant(row(a.id)!.grant_id);
-  await wait(() => app.mcp.activeLeases, n => n === 0, "G2 revoke ends actual lease"); assert.equal(row(a.id), null);
+  assert.ok((await row(a.id))?.held.includes("final"), "Revoking old G1 does not release G2 owner");
+  await revokeFixtureGrant((await row(a.id))!.grant_id);
+  await wait(() => app.mcp.activeLeases, n => n === 0, "G2 revoke ends actual lease"); assert.equal((await row(a.id)), null);
   await wait(() => rpc.status({}, { location }), s => ["auth", "paused"].includes(rootStatus(s, a.id)?.state ?? ""), "revoked token fail closed");
   console.log("REAL_G1_G2_ATTACH_REVOKE_OK");
   email = "other@example.com"; await signIn(native.integrationID); await host.mcp.connect({ server: "grayboard", location });
@@ -806,7 +823,7 @@ try {
   await rpc.enroll({ sessionID: a.id, name: "final", create: true }, { location }); await wait(() => app.mcp.activeLeases, n => n === 1, "explicit new account approval");
   const lastOpen = await host.session.get({ sessionID: a.id }); assert(lastOpen.metadata);
   const pendingBeforeDisable = admissions.length; await app.repo.write(async tx => app.repo.users.setDisabled(tx, (await app.repo.users.findByEmail(tx, email))!.id, true));
-  await wait(() => app.mcp.activeLeases, n => n === 0, "actual user disable ends ownership"); assert.equal(row(a.id), null);
+  await wait(() => app.mcp.activeLeases, n => n === 0, "actual user disable ends ownership"); assert.equal((await row(a.id)), null);
   assert((await app.repo.cursors.directFor(app.repo.read, "you@example.com/final")) < oldPending.id); assert.equal(admissions.length, pendingBeforeDisable);
   console.log("REAL_ACCOUNT_DRIFT_AND_DISABLE_OK");
   assert(!calls.some(c => c.name === "dm_ack"), "Delivery receipts are never dm_ack");

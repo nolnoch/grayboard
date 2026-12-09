@@ -17,7 +17,7 @@ export function rootRetrying(status: { roots: readonly { sessionID?: string; sta
   return root?.state === "retrying" && root.operation === "reopen" && root.code === "operation_failed";
 }
 
-type AdmissionRequest = { id?: unknown; method?: string; params?: { name?: string; _meta?: Record<string, unknown> } };
+type AdmissionRequest = { id?: unknown; method?: string; params?: { name?: string; arguments?: { session?: unknown } } };
 type Refusal = { root: string; role: "subscriber"; operation: "delivery_renew"; id: string | number; at: number; status: 429; retryAfterMs: number };
 
 // Only an actual selected-root response can establish this fixture's throttle precondition.
@@ -33,7 +33,8 @@ export class SubscriberAdmission {
   private id?: string | number;
   private refusal?: Readonly<Refusal>;
   readonly frozenAt: number;
-  constructor(readonly root: string, private readonly now: () => number) { this.frozenAt = now(); }
+  // `owner`: the OpenCode session a session handle belongs to (#1690 §2): a renew names its root only by handle.
+  constructor(readonly root: string, private readonly now: () => number, private readonly owner: (handle: string | undefined) => Promise<string | null>) { this.frozenAt = now(); }
   private async hold(pending: Promise<void>, signal: AbortSignal) {
     signal.throwIfAborted();
     let abort!: () => void;
@@ -59,7 +60,8 @@ export class SubscriberAdmission {
   close() { this.closed = true; this.initialRelease.release(); this.retryRelease.release(); }
   async forward(request: Request, body: AdmissionRequest | undefined, forward: () => Promise<Response>): Promise<Response> {
     const selected = request.method === "POST" && request.headers.get("X-Grayboard-Client") === "subscriber" &&
-      body?.method === "tools/call" && body.params?.name === "delivery_renew" && body.params._meta?.["ai.opencode/sessionID"] === this.root;
+      body?.method === "tools/call" && body.params?.name === "delivery_renew" &&
+      await this.owner(typeof body.params.arguments?.session === "string" ? body.params.arguments.session : undefined) === this.root;
     if (!selected || this.completed) return forward();
     if (this.selected) {
       assert.equal(body!.id, this.id, "expected the original subscriber retry continuation");

@@ -31,15 +31,6 @@ test("hosted traffic at 5 requests/s cannot starve same-user binds; exhaustion i
     });
     await client.connect(new StreamableHTTPClientTransport(new URL(`${srv.base}/mcp`), {
       requestInit: { headers: { Authorization: `Bearer ${hostedToken}` } },
-      fetch: async (input, init) => {
-        let request = new Request(input, init);
-        if (request.method === "POST" && request.body) {
-          const body = await request.json();
-          body.params = { ...body.params, _meta: { ...body.params?._meta, "ai.opencode/sessionID": "throttle-root" } };
-          request = new Request(request, { body: JSON.stringify(body) });
-        }
-        return fetch(request);
-      },
     }));
     expect((await client.callTool({ name: "bind", arguments: { name: "be" } })).isError).not.toBe(true);
     // Real HTTP dispatches; virtual admission time makes the >1/s drain deterministic.
