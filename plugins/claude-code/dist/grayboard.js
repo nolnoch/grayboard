@@ -36242,6 +36242,8 @@ function isJson(text) {
 // src/shared/session_meta.ts
 var GRAYBOARD_ALIAS_LOST_META = "io.github.nolnoch.grayboard/alias_lost";
 var PASS_SESSION = "Call bind with a task name; pass the returned session to every tool.";
+var handleLine = (handle) => `Your session handle is ${handle}; pass it as "session" to every tool.`;
+var HANDLE_LINE = new RegExp(`\\s*${handleLine("HANDLE").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace("HANDLE", "gbs_[A-Za-z0-9_-]{43}")}`, "g");
 function validSourceId(raw) {
   return typeof raw === "string" && raw.length > 0 && raw.length <= 1024 && !/[\x00-\x1f\x7f]/.test(raw);
 }
@@ -36314,7 +36316,6 @@ async function forward(sessions, sessionID, tool, dispatch, stopped) {
   await sessions.minted(sessionID, minted);
   return redacted(result);
 }
-var HANDLE_LINE = /\s*Your session handle is gbs_[A-Za-z0-9_-]{43}; pass it as "session" to every tool\./g;
 function redacted(result) {
   const structured = result.structuredContent;
   const { session: _, ...kept } = structured ?? {};
@@ -37358,7 +37359,7 @@ class Controller {
   recoverRoot(sessionID, handle) {
     return this.serial(async () => {
       const stored = await this.handles.get(sessionID);
-      if (stored !== handle)
+      if (stored !== undefined && stored !== handle)
         return stored;
       await this.handles.drop(sessionID, handle);
       const r = this.roots.get(sessionID);

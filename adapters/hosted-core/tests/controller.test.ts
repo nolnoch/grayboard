@@ -1054,6 +1054,27 @@ test.each(modes)("a child registers again after its root's session ends and rebi
   } finally { await r.controller.close(); }
 });
 
+// #1690 change note 8: a call refused session_ended after the run loop already dropped that handle (it saw the end
+// first) still gets its one retry: recovery rebinds the root's holds under one new handle instead of answering nothing.
+test.each(modes)("a root handle the run loop already dropped is recovered once, under one new session (#1690) (%s)", async mode => {
+  const r = runtime(mode);
+  try {
+    await r.controller.enroll("R", ["be"], true);
+    await until(() => r.root(r.controller)?.state === "active");
+    const before = r.storage.get("handle:R") as string;
+    const binds = r.named("bind").length;
+    r.endHandle(before);
+    r.storage.delete("handle:R");
+    const next = await r.controller.recover("R", before);
+    expect(next).toBeDefined();
+    expect(next).not.toBe(before);
+    expect(r.storage.get("handle:R")).toBe(next);
+    expect(r.named("bind").slice(binds).map(c => c.args)).toEqual([expect.objectContaining({ name: "you@example.com/be", create: false })]);
+    await until(() => r.root(r.controller)?.state === "active");
+    expect(r.storage.get("handle:R")).toBe(next);
+  } finally { await r.controller.close(); }
+});
+
 // #567 under handles: a pause whose release ends the root's session while a fetch registers: the server ends the
 // child with its root, so the fetch drops the child's handle, sends nothing more and gives up.
 test.each(modes)("an instructions fetch whose root pauses while it registers ends the rows it made (#567) (%s)", async mode => {

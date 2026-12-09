@@ -367,11 +367,13 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
   }
   // A root handle the server ended or doesn't know: dropped, and the root's recorded holds rebound under a new one
   // (create:false), delivery reopening under it. One recovery at a time: a caller whose handle another already
-  // replaced gets the replacement. Undefined when there is nothing to rebind (no live root, or no holds).
+  // replaced gets the replacement. A handle the run loop already dropped (stored is none) recovers here too: the stop
+  // below ends the run loop's own rebind, so the root mints once and the caller's one retry goes out under it.
+  // Undefined when there is nothing to rebind (no live root, or no holds).
   private recoverRoot(sessionID: string, handle: string): Promise<string | undefined> {
     return this.serial(async () => {
       const stored = await this.handles.get(sessionID);
-      if (stored !== handle) return stored;
+      if (stored !== undefined && stored !== handle) return stored;
       await this.handles.drop(sessionID, handle);
       const r = this.roots.get(sessionID);
       if (!r || r.paused || this.stopped || this.ending.has(sessionID) || !r.e.held?.length) return undefined;
