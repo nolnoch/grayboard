@@ -4,12 +4,11 @@ import { TestServer } from "../support/server.ts";
 import { seed } from "../support/seed.ts";
 import { MCP_PROTOCOL_VERSIONS } from "../../src/server/mcp.ts";
 import { issueOAuth, type IssuedOAuth } from "../helpers/oauth.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
-import { bindFixture, withMeta } from "../helpers/hosted.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
 import { hashToken } from "../../src/server/auth.ts";
 import { OAUTH_TTL } from "../../src/server/oauth-types.ts";
 import { randomBytes } from "node:crypto";
-import { sessionContext } from "../../src/server/hosted.ts";
+import { mint } from "../support/hosted_mint.ts";
 import { stubAuthRead } from "../support/auth_stub.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,8 +19,11 @@ import { inboxAddressUri } from "../../src/shared/source_uri.ts";
 
 let srv: TestServer, app: TestServer["app"], base: string, clock: number;
 const clients: Client[] = [];
+// The handle each user's name was minted under this test: connections of one user and identity share its session.
+let handles: Map<string, string>;
 beforeEach(async () => {
   clock = Date.now();
+  handles = new Map();
   srv = await TestServer.open({ publicUrl: "https://grayboard.example.com" }, { hostname: "127.0.0.1", oauth: { now: () => clock } });
   app = srv.app;
   base = `http://127.0.0.1:${app.server.port}`;
@@ -46,14 +48,15 @@ async function until(predicate: () => boolean) {
   while (!predicate() && Date.now() < end) await Bun.sleep(5);
   expect(predicate()).toBe(true);
 }
-// `unbound`: the session sends its key and never binds ("keyed"), or sends none ("keyless", a generic stateless client).
-async function connect(token: string, version: string, role?: string, identity = "be", unbound?: "keyed" | "keyless") {
+// A connection whose tool calls pass the session `identity` was minted under for its user (#1690 §2), minted on the
+// user's first connect with it. `unbound`: no session (a principal's reads, as a generic client's before bind).
+async function connect(token: string, version: string, role?: string, identity = "be", unbound?: true) {
   const headers = new Headers({ Authorization: `Bearer ${token}` });
   const principal = await app.oauth.authenticate(new Request(base + "/mcp", { headers }));
   if (principal instanceof Response) throw new Error("fixture authentication failed");
-  const routing = sessionContext(principal, { "ai.opencode/sessionID": identity });
-  const current = unbound ? undefined : await app.mcp.sessions.whoami(principal, routing);
-  if (current && !current.held.length) await app.mcp.sessions.bind(principal, routing, { name: identity, create: true });
+  const key = `${principal.authed.user_email}/${identity}`;
+  if (!unbound && !handles.has(key)) handles.set(key, (await mint(app.mcp.sessions, principal, identity)).session);
+  let session = unbound ? undefined : handles.get(key);
   if (role) headers.set("X-Grayboard-Client", role);
   const hints: string[] = [], getHeaders: Headers[] = [];
   let getGate: Promise<void> | undefined;
@@ -69,15 +72,23 @@ async function connect(token: string, version: string, role?: string, identity =
       const request = new Request(input, { ...init, ...(signal ? { signal } : {}) });
       headers.forEach((v, k) => request.headers.set(k, v));
       if (request.method === "GET") { getHeaders.push(new Headers(request.headers)); await getGate; }
-      const response = await fetch(unbound === "keyless" ? request : await withMeta(request, OPENCODE_SESSION_META, identity));
+      const response = await fetch(request);
       if (typeof init?.body === "string" && JSON.parse(init.body).method === "notifications/cancelled") cancelled();
       return response;
     },
     reconnectionOptions: { initialReconnectionDelay: 30, maxReconnectionDelay: 30, reconnectionDelayGrowFactor: 1, maxRetries: 1 },
   });
   await client.connect(transport);
-  if (!unbound) await bindFixture(client, identity);
   return { client, transport, headers, hints, getHeaders, cancellationSent,
+    get session() { return session; },
+    // A new session for the identity, as an agent binds again once its session ended; this connection passes it.
+    async rebind() {
+      session = (await mint(app.mcp.sessions, principal, identity)).session;
+      handles.set(key, session);
+      return session;
+    },
+    // Another connection's session for the same identity.
+    adopt(handle: string | undefined) { session = handle; },
     pauseGets() {
       let release!: () => void;
       getGate = new Promise<void>(resolve => { release = resolve; });
@@ -93,7 +104,7 @@ function value(result: Awaited<ReturnType<Client["callTool"]>>) {
   if (first?.type !== "text") throw new Error("expected text");
   return JSON.parse(first.text);
 }
-const call = async (c: Connection, name: string, args: Record<string, unknown> = {}) => value(await c.client.callTool({ name, arguments: args }));
+const call = async (c: Connection, name: string, args: Record<string, unknown> = {}) => value(await c.client.callTool({ name, arguments: c.session === undefined ? args : { session: c.session, ...args } }));
 async function pending(c: Connection) {
   const result = await c.client.readResource({ uri: "grayboard://inbox" });
   return JSON.parse((result.contents[0] as { text: string }).text).items;
@@ -154,9 +165,10 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: inbox hints are l
   expect(await pending(subscriber)).toEqual(batch);
   expect(await app.repo.cursors.directFor(app.repo.read, "alice@example.com/be")).toBe(0);
   const oldHints = subscriber.hints.length;
+  // Releasing the lease ends the session; the name's mail stays with the name, which a new session binds.
   await call(subscriber, "delivery_release");
   await until(() => app.mcp.activeInboxListeners === 0);
-  await bindFixture(subscriber.client, "be");
+  native.adopt(await subscriber.rebind());
   const replacement = await call(subscriber, "delivery_open");
   expect(replacement.capability).not.toBe(lease.capability);
   subscriber.headers.set("X-Grayboard-Lease", replacement.capability);
@@ -186,11 +198,12 @@ for (const version of MCP_PROTOCOL_VERSIONS) for (const action of ["access", "ex
   await expect(connection.client.readResource({ uri: boardUri })).rejects.toThrow();
 });
 
-for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: inbox listen requires the current user, grant, identity and capability`, async () => {
+// A subscriber's non-tool request reaches a session only through its lease (#1690 §5): the lease is the capability, so
+// another name's connection under the same grant presenting it is the lease's holder, not a separate identity.
+for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: inbox listen requires the current user, grant and capability`, async () => {
   const grant = await issue(), owner = await connect(grant.token, version, "subscriber");
   const lease = await call(owner, "delivery_open");
   const others = [
-    await connect(grant.token, version, "subscriber", "fe"),
     await connect((await issue("bob@example.com")).token, version, "subscriber"),
     await connect((await issue()).token, version, "subscriber"),
   ];
@@ -207,9 +220,9 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: inbox listen requ
 
 for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: malformed/read-only/private resources cannot be watched`, async () => {
   const c = await connect((await issue()).token, version);
-  // A modern native session's own inbox is a source (docs/server-events.md §1); a legacy session watches boards alone.
-  const legacyOnly = version === "2026-07-28" ? [] : ["grayboard://inbox", "grayboard://claims", inboxAddressUri("alice@example.com/be")];
-  for (const uri of ["grayboard://identity", ...legacyOnly, "grayboard://boards/missing", "grayboard://boards/e2e?limit=20", "grayboard://boards/%65%32e"]) {
+  // The native role has no session to read grayboard://inbox for (#1690 §5); a legacy session watches boards alone.
+  const legacyOnly = version === "2026-07-28" ? [] : ["grayboard://claims", inboxAddressUri("alice@example.com/be")];
+  for (const uri of ["grayboard://identity", "grayboard://inbox", ...legacyOnly, "grayboard://boards/missing", "grayboard://boards/e2e?limit=20", "grayboard://boards/%65%32e"]) {
     await expect(watch(c, uri)).rejects.toThrow();
   }
   expect(app.mcp.activeListens).toBe(0);
@@ -231,7 +244,7 @@ for (const version of MCP_PROTOCOL_VERSIONS) for (const kind of ["http", "sdk"] 
     return lease;
   };
   try {
-    const pending = c.client.callTool({ name: "delivery_open", arguments: {} }, kind === "sdk" ? { signal: abort.signal, timeout: 350 } : {}).catch(error => error);
+    const pending = c.client.callTool({ name: "delivery_open", arguments: { session: c.session } }, kind === "sdk" ? { signal: abort.signal, timeout: 350 } : {}).catch(error => error);
     await acquired;
     expect(app.mcp.activeLeases).toBe(1);
     abort.abort();
@@ -245,7 +258,9 @@ for (const version of MCP_PROTOCOL_VERSIONS) for (const kind of ["http", "sdk"] 
     await until(() => app.mcp.activeLeases === 0);
     await pending;
     app.mcp.delivery.open = original;
+    // The cancelled open ended its session: the replacement binds a new one.
     const replacement = await connect(grant.token, version, "subscriber");
+    await replacement.rebind();
     await call(replacement, "delivery_open");
   } finally { resume(); app.mcp.delivery.open = original; }
 });
@@ -479,18 +494,18 @@ test("modern cancellation removes isolated listener; re-listen has no automatic 
 });
 
 // docs/server-events.md §5 (#1683 §8 test 7): hints run on the record-appended signal, for any §1 source, bound or not.
-test("an unbound principal listens to a board, claims and peers, keyed or keyless", async () => {
+// A native listen is the principal's (#1690 §5): no session names it, so no bind closes it.
+test("an unbound principal listens to a board, claims and peers", async () => {
   const grant = await issue();
   const writer = await connect(grant.token, "2026-07-28");
   await call(writer, "board_create", { name: "e2e", purpose: "fixtures" });
   const sources = [boardUri, "grayboard://claims", "grayboard://peers"];
-  const listeners = [await connect(grant.token, "2026-07-28", undefined, "reader", "keyed"), await connect(grant.token, "2026-07-28", undefined, "be", "keyless")];
+  const listeners = [await connect(grant.token, "2026-07-28", undefined, "reader", true)];
   const stops = await Promise.all(listeners.map(async l => {
     const subscription = await l.client.listen({ resourceSubscriptions: sources });
     expect(subscription.honoredFilter.resourceSubscriptions).toEqual(sources);
     return () => subscription.close();
   }));
-  expect(await call(listeners[0]!, "whoami")).toMatchObject({ held: [] });
   await call(writer, "board_post", { board: "e2e", body: "to an unbound reader" });
   await until(() => listeners.every(l => l.hints.includes(boardUri)));
   await call(writer, "claim_take", { key: "ticket:ENG-142" });
@@ -499,31 +514,33 @@ test("an unbound principal listens to a board, claims and peers, keyed or keyles
   await until(() => listeners.every(l => l.hints.includes("grayboard://peers")));
   for (const l of listeners) expect(new Set(l.hints)).toEqual(new Set(sources));
   expect(app.mcp.activeLeases).toBe(0);
-  // A bind moves the keyed session's binding: its unbound listen stops, and it listens again under the name.
-  expect(app.mcp.activeListens).toBe(2);
-  await bindFixture(listeners[0]!.client, "reader");
-  await until(() => app.mcp.activeListens === 1);
+  // A bind under the same principal leaves its listen open.
+  await connect(grant.token, "2026-07-28", undefined, "reader");
+  expect(app.mcp.activeListens).toBe(1);
   await Promise.all(stops.map(stop => stop()));
 });
 
-test("inbox hints need no lease: a bound session's inbox and an unbound principal's held address", async () => {
+// A native watcher names the address (#1690 §5): the holder's own connection and an unbound one of its principal alike.
+test("inbox hints need no lease: a bound session's address and an unbound principal's address in its scope", async () => {
   const grant = await issue();
   const owner = await connect(grant.token, "2026-07-28");
   const addressUri = inboxAddressUri("alice@example.com/be");
-  const keyless = await connect(grant.token, "2026-07-28", undefined, "be", "keyless");
-  const own = await owner.client.listen({ resourceSubscriptions: ["grayboard://inbox"] });
+  const keyless = await connect(grant.token, "2026-07-28", undefined, "be", true);
+  const own = await owner.client.listen({ resourceSubscriptions: [addressUri] });
   const byAddress = await keyless.client.listen({ resourceSubscriptions: [addressUri] });
   expect(byAddress.honoredFilter.resourceSubscriptions).toEqual([addressUri]);
   const sender = await connect((await issue("bob@example.com")).token, "2026-07-28");
   await call(sender, "dm_send", { to: "alice@example.com/be", body: "no lease" });
-  await until(() => owner.hints.includes("grayboard://inbox") && keyless.hints.includes(addressUri));
+  await until(() => owner.hints.includes(addressUri) && keyless.hints.includes(addressUri));
   expect(app.mcp.activeLeases).toBe(0);
   // A hint consumes nothing: the message is still unanswered.
   expect(JSON.stringify(await call(owner, "dm_inbox"))).toContain("no lease");
-  // The principal's own unheld address, another principal's and the reserved human address are refused, as is the
-  // calling session's inbox when it holds no name.
-  for (const uri of [inboxAddressUri("alice@example.com/fe"), inboxAddressUri("bob@example.com/be"), inboxAddressUri("alice@example.com/human"), "grayboard://inbox"]) {
+  // The principal's own unheld address is in its scope, so it's accepted (#1690 §5). Another principal's and the
+  // reserved human address are refused, as is grayboard://inbox, which the native role has no session for.
+  const unheld = await keyless.client.listen({ resourceSubscriptions: [inboxAddressUri("alice@example.com/fe")] });
+  expect(unheld.honoredFilter.resourceSubscriptions).toEqual([inboxAddressUri("alice@example.com/fe")]);
+  for (const uri of [inboxAddressUri("bob@example.com/be"), inboxAddressUri("alice@example.com/human"), "grayboard://inbox"]) {
     await expect(keyless.client.listen({ resourceSubscriptions: [uri] })).rejects.toThrow();
   }
-  await own.close(); await byAddress.close();
+  await own.close(); await byAddress.close(); await unheld.close();
 });

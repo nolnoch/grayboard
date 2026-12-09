@@ -185,22 +185,34 @@ test("an inbox: a bound session's DMs per address, never consumed; unbound is Fo
   expect(await refusal(() => page(unbound.session, "grayboard://inbox", null))).toBe(EVENT_ERRORS.Forbidden);
 });
 
-test("an inbox address: the principal reads it unbound while its own session holds it; another's, unheld or human is Forbidden", async () => {
+test("an inbox address (#1690 §5) is visible by its scope: the reader's own, held or not, never-bound empty; a team's while a member; another user's or human Forbidden", async () => {
   await collaborate();
   const a = await open(alice, "be");
   const b = await open(bob, "fe");
   const reader = await open(alice, null);
   const uri = inboxAddressUri("alice@example.com/be");
+  const bodies = async (s: ApplicationSession, u: string, cursor: string) => (await page(s, u, cursor)).events.map(e => (e.event.data.record as { body: string }).body);
   const start = await page(reader.session, uri, null);
   await b.send("alice@example.com/be", "for be");
-  expect((await page(reader.session, uri, start.cursor)).events.map(e => (e.event.data.record as { body: string }).body)).toEqual(["for be"]);
+  expect(await bodies(reader.session, uri, start.cursor)).toEqual(["for be"]);
   const bobs = await open(bob, null);
   expect(await refusal(() => page(bobs.session, uri, null))).toBe(EVENT_ERRORS.Forbidden);
-  expect(await refusal(() => page(reader.session, inboxAddressUri("alice@example.com/nobody"), null))).toBe(EVENT_ERRORS.Forbidden);
+  expect((await page(reader.session, inboxAddressUri("alice@example.com/nobody"), null)).events).toEqual([]);
   expect(await refusal(() => page(reader.session, inboxAddressUri("alice@example.com/human"), null))).toBe(EVENT_ERRORS.Forbidden);
-  // Released: refused on the next read.
+  // Released by its holder, then its holder ended: still in the reader's scope, and the next DM shows.
   await a.unbind("be");
-  expect(await refusal(() => page(reader.session, uri, start.cursor))).toBe(EVENT_ERRORS.Forbidden);
+  await a.close();
+  await b.send("alice@example.com/be", "after the end");
+  expect(await bodies(reader.session, uri, start.cursor)).toEqual(["for be", "after the end"]);
+  // A team's address is every member's, whoever binds it, until the member leaves the team.
+  const team = inboxAddressUri("eng/deploy");
+  await open(bob, "eng/deploy");
+  const head = await page(reader.session, team, null);
+  await b.send("eng/deploy", "for deploy");
+  expect(await bodies(reader.session, team, head.cursor)).toEqual(["for deploy"]);
+  expect(await bodies(bobs.session, team, head.cursor)).toEqual(["for deploy"]);
+  await seed(store.repo, async tx => { await store.repo.teams.removeMember(tx, (await store.repo.teams.findByName(tx, "eng"))!.id, alice.user_id, NO_MEMBER_AUTHORITY); });
+  expect(await refusal(() => page(reader.session, team, head.cursor))).toBe(EVENT_ERRORS.Forbidden);
 });
 
 test("claims and peers: any principal reads them, queue keys and refusals left out", async () => {

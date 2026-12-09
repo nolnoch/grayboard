@@ -63,6 +63,9 @@ export type ErrorCode =
   // Hosted MCP only (src/server/hosted.ts): a hosted
   // call that needs a bound name, and the hosted child-session registration refusals.
   | "unbound"
+  // Hosted MCP only (#1690 §2): a `session` handle no session of the caller's authContext was minted, or one whose
+  // session ended (the agent binds again)
+  | "session_unknown" | "session_ended"
   // a write tool called under a grant that isn't writable (#1683 B): the grant lists only the reads it can call
   | "read_only"
   | "invalid_registration"

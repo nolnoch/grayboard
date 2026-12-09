@@ -31,29 +31,29 @@ export class HostedAttachments {
   constructor(readonly options: HostedAttachmentOptions) {}
   // `signal` (one tool call's abort) stops the uploads and the download; it
   // never stops a release, so an aborted send still frees what it uploaded.
-  async send<T>(paths: unknown, sessionID: string, send: (ids: number[]) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async send<T>(paths: unknown, handle: string | undefined, send: (ids: number[]) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const files = await readAttachmentFiles(paths, this.options.roots, { limits: await this.options.limits(signal), cwd: this.options.cwd });
-    return sendWithUploads(files, this.transport(sessionID, signal), send);
+    return sendWithUploads(files, this.transport(handle, signal), send);
   }
-  async get(args: { id?: unknown; dir?: unknown }, sessionID: string, signal?: AbortSignal): Promise<SavedAttachment> {
+  async get(args: { id?: unknown; dir?: unknown }, handle: string | undefined, signal?: AbortSignal): Promise<SavedAttachment> {
     const id = checkAttachmentId(args.id);
     const target = await saveTarget(args.dir, this.options.roots, serverBusDir(this.options.resource.href), this.options.env, this.options.cwd);
-    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(sessionID, signal));
+    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(handle, signal));
   }
-  // The hosted attachment routes act as the bound session whose raw source ID
-  // rides in X-Grayboard-Session (the canonical encodeURIComponent form).
-  private transport(sessionID: string, signal?: AbortSignal): AttachmentTransport {
+  // The hosted attachment routes act as the session whose handle rides in X-Grayboard-Session (#1690 §2); none acts
+  // as the principal.
+  private transport(handle: string | undefined, signal?: AbortSignal): AttachmentTransport {
     const base = `${this.options.resource.href.replace(/\/$/, "")}/attachments`;
     return {
       upload: async file => {
-        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, sessionID, transferTimeoutMs(file.data.length), file.data, signal);
+        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, handle, transferTimeoutMs(file.data.length), file.data, signal);
         const stored = z.object({ id: z.number().int().positive() }).safeParse(await response.json().catch(() => undefined));
         if (!stored.success) throw new Error("Invalid attachment upload response");
         return stored.data.id;
       },
       release: async id => {
         try {
-          const response = await this.http("DELETE", `${base}/${id}`, sessionID, HTTP_TIMEOUT_MS);
+          const response = await this.http("DELETE", `${base}/${id}`, handle, HTTP_TIMEOUT_MS);
           await response.body?.cancel();
           return true;
         } catch (error) {
@@ -63,7 +63,7 @@ export class HostedAttachments {
       },
       download: async (id, maxBytes) => {
         const ms = transferTimeoutMs(maxBytes);
-        const response = await this.http("GET", `${base}/${id}`, sessionID, ms, undefined, signal);
+        const response = await this.http("GET", `${base}/${id}`, handle, ms, undefined, signal);
         const reader = response.body?.getReader();
         if (!reader) throw new Error(`attachment ${id}: empty download`);
         const chunks: Uint8Array[] = [];
@@ -89,12 +89,12 @@ export class HostedAttachments {
   }
   // One authorized byte request, retried once after onUnauthorized as the
   // MCP transport does; the host remains the only credential refresher.
-  private async http(method: "POST" | "GET" | "DELETE", url: string, sessionID: string, ms: number, body?: Uint8Array, call?: AbortSignal): Promise<Response> {
+  private async http(method: "POST" | "GET" | "DELETE", url: string, handle: string | undefined, ms: number, body?: Uint8Array, call?: AbortSignal): Promise<Response> {
     const signal = AbortSignal.any([AbortSignal.timeout(ms), this.options.signal, ...(call ? [call] : [])]);
     for (let attempt = 0; ; attempt++) {
       const token = await this.options.auth.token();
       if (!token) throw new AccessExpired(this.options.harness, this.options.loginAction, "login_required");
-      const headers = new Headers({ Authorization: `Bearer ${token}`, "X-Grayboard-Session": encodeURIComponent(sessionID) });
+      const headers = new Headers({ Authorization: `Bearer ${token}`, ...(handle ? { "X-Grayboard-Session": handle } : {}) });
       if (body) { headers.set("Content-Type", "application/octet-stream"); headers.set("Content-Length", String(body.length)); }
       let response: Response;
       try { response = await fetch(url, { method, headers, body: body ? new Uint8Array(body) : undefined, redirect: "error", signal }); }

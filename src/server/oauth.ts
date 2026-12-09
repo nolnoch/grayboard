@@ -5,7 +5,7 @@ import { checkIdpConfig, recheckConfig, type Config } from "./config.ts";
 import { createIdpRecheck, type IdpRecheck } from "./idp_recheck.ts";
 import type { AuthPeek, Repo, User } from "./db.ts";
 import type { Read, Tx } from "./store/tx.ts";
-import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, sessionKeyFor, writeTrusted, type OAuthClient } from "./oauth-config.ts";
+import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, writeTrusted, type OAuthClient } from "./oauth-config.ts";
 import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
 import { isValidEmail } from "../shared/addressing.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
@@ -19,11 +19,10 @@ import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 
 // `writable` (#1683 B): the grant's consent-time bit AND writeTrusted under the startup config; a pure function of the
-// grant, the client ID and, for a service credential, its source (#270 D3), which the access read carries. `sourceKey`
-// is the `_meta` key that maps a writable grant's hosted session source, null when not writable (reads only); `source`
+// grant, the client ID and, for a service credential, its source (#270 D3), which the access read carries. `source`
 // is a service credential's source, null (or absent) for any other client.
 export type OAuthPrincipal = {
-  authed: AuthedUser; grantId: string; clientId: string; writable: boolean; sourceKey: string | null; scopes: string[]; accessHash: string; accessExpiry: number;
+  authed: AuthedUser; grantId: string; clientId: string; writable: boolean; scopes: string[]; accessHash: string; accessExpiry: number;
   source?: CredentialSource | null;
 };
 export type OAuthOptions = {
@@ -791,7 +790,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     if (!requiredScopes.every(s => access.scopes.includes(s))) return bearerError(403, "insufficient_scope", requiredScopes);
     const writable = access.writeCapable && trusted(access.clientId, access.source);
     return { authed: { user_id: access.userId, user_email: email, kind, session_id: 0 }, grantId: access.grantId, clientId: access.clientId,
-      writable, sourceKey: writable ? sessionKeyFor(access.clientId, access.source) : null, source: access.source, scopes: [...access.scopes], accessHash, accessExpiry: access.expiresAt };
+      writable, source: access.source, scopes: [...access.scopes], accessHash, accessExpiry: access.expiresAt };
   }
   function authorizedBy(principal: OAuthPrincipal, a: OAuthAccess | undefined): boolean {
     return !!a && principal.scopes.every(s => a.scopes.includes(s)) && a.grantId === principal.grantId && a.userId === principal.authed.user_id && a.clientId === principal.clientId && a.expiresAt === principal.accessExpiry;

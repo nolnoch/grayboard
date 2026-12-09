@@ -19,12 +19,12 @@ import { DeliveryHeldElsewhere, Refusal, type Item } from "../../adapters/hosted
 import { failure, ToolProxy } from "../../adapters/hosted-core/src/proxy.ts";
 import { RootDelivery, type RootOptions } from "../../adapters/hosted-core/src/root.ts";
 import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
-import { hostedSessionId } from "../../src/server/hosted.ts";
 import { hostedServer, seedGrant, storeLogin as sharedStore, type HostedServer } from "../support/hosted_oauth.ts";
 import { until } from "../support/until.ts";
-import { hostedRowCount } from "../support/hosted_rows.ts";
+import { holderOf, hostedRowCount } from "../support/hosted_rows.ts";
 import { end, register } from "../../adapters/hosted-core/src/children.ts";
 import { row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
+import { memorySessions } from "../support/sessions.ts";
 
 const CLIENT = "grayboard-pi";
 const EMAIL = "alice@example.com";
@@ -86,9 +86,13 @@ async function live(id: string, name: string) {
 }
 
 type Row = { name: string | null; lease_deadline: number | null };
+// The row of the root holding the user's `name` (#1690 §2: found through the name, its ID being random).
+const row = async (name: string): Promise<Row | null> => {
+  const id = await holderOf(srv, `${EMAIL}/${name}`);
+  return id === null ? null : rowOf(id);
+};
 // A hosted root's holds are alias_holds rows (#451); `name` is its primary (oldest) hold.
-const row = async (raw: string): Promise<Row | null> => {
-  const id = hostedSessionId(user, CLIENT, raw);
+const rowOf = async (id: string): Promise<Row | null> => {
   const r = await sqlRow<{ lease_deadline: number | null }>(srv, "SELECT lease_deadline FROM hosted_sessions WHERE session_id = ?", id);
   // Oldest first, ties by address in byte order (SQLite's BINARY collation; sorted here so Postgres's text collation doesn't decide).
   const holds = await sqlRows<{ address: string; bound_at: number }>(srv, "SELECT address, bound_at FROM alias_holds WHERE id = ?", id);
@@ -137,7 +141,7 @@ test("a root whose delivery another holder has runs tools-only, refuses bind, an
   expect(b.root.status().held).toBeUndefined();
   const result = await b.root.call("whoami", {});
   expect(texts(result).filter(t => t.startsWith("grayboard: "))).toEqual([]);
-  expect(await row("wait-1")).toMatchObject({ name: "holder" });
+  expect(await row("holder")).toMatchObject({ name: "holder" });
 }, 30_000);
 
 test("a root in lock error whose resume finds delivery held elsewhere is held, not in error: the error's unseen notice is dropped for the held one", async () => {
@@ -167,7 +171,7 @@ test("a bind whose `before` retries a lock error and finds delivery held elsewhe
   // The plugin's before(): unpause retries the lock error.
   const result = await b.root.call("bind", { name: "intruder", create: true }, async () => { await b.root.resume(); return undefined; });
   expect(texts(result)).toEqual([`error: ${HELD}; bind and unbind work from the process that holds delivery`]);
-  expect(await row("bindrace-1")).toMatchObject({ name: "holder" });
+  expect(await row("holder")).toMatchObject({ name: "holder" });
 }, 30_000);
 
 test("a held root shut down while its tools-only connect is in flight doesn't say it couldn't reach the server, and a sign-in racing a shutdown never reopens the closed connection", async () => {
@@ -180,7 +184,7 @@ test("a held root shut down while its tools-only connect is in flight doesn't sa
   await a.root.shutdown("release");
   await changing;
   expect([...a.logs, ...b.logs].filter(l => l.message.startsWith("couldn't reach the server"))).toEqual([]);
-  expect(await row("earlyquit-1")).toBeNull();
+  expect(await row("holder")).toBeNull();
 }, 30_000);
 
 test("a carried name a start takes is said nowhere; one the server refuses is said once and in the next tool result only", async () => {
@@ -192,7 +196,7 @@ test("a carried name a start takes is said nowhere; one the server refuses is sa
   await active(taker, "carrier");
   expect(taker.logs).toEqual([]);
   expect(texts(await taker.root.call("whoami", {})).filter(t => t.startsWith("grayboard: "))).toEqual([]);
-  expect(await row("carry-2")).toMatchObject({ name: "carrier" });
+  expect(await row("carrier")).toMatchObject({ name: "carrier" });
 
   await live("taken-1", "taken");
   const refused = rig("taken-2", { carried: [`${EMAIL}/taken`] });
@@ -211,7 +215,7 @@ test("a configured name binds at a fresh root's first start, created and said no
   await active(fresh, "conf-new");
   expect(fresh.logs).toEqual([]);
   expect(texts(await fresh.root.call("whoami", {})).filter(t => t.startsWith("grayboard: "))).toEqual([]);
-  expect(await row("conf-1")).toMatchObject({ name: "conf-new" });
+  expect(await row("conf-new")).toMatchObject({ name: "conf-new" });
 
   // A resumed session takes back what it held, not the configured name.
   const before = await live("conf-2", "remembered");
@@ -219,7 +223,7 @@ test("a configured name binds at a fresh root's first start, created and said no
   const resumed = rig("conf-2", { configured: "conf-other" });
   await resumed.root.start();
   await active(resumed, "remembered");
-  expect(await row("conf-2")).toMatchObject({ name: "remembered" });
+  expect(await row("remembered")).toMatchObject({ name: "remembered" });
 
   // A /new's carried name, likewise.
   const carrier = await live("conf-3", "carried-name");
@@ -240,7 +244,7 @@ test("a resumed session whose remembered names can't be read skips the configure
     await resumed.root.start();
     await active(resumed, "kept");
   } finally { remembered.mockRestore(); }
-  expect(await row("conf-unread-1")).toMatchObject({ name: "kept" });
+  expect(await row("kept")).toMatchObject({ name: "kept" });
   expect(await sqlRow(srv, "SELECT 1 FROM alias_holds WHERE address = ?", `${EMAIL}/conf-unread-other`)).toBeNull();
 });
 
@@ -248,7 +252,7 @@ test("a configured bind that lands but whose prepare fails says the session is b
   const prepare = spyOn(Controller.prototype as unknown as { prepare: () => Promise<void> }, "prepare").mockRejectedValueOnce(new Error("whoami unreachable"));
   const r = rig("conf-prep-1", { configured: "conf-prep" });
   try { await r.root.start(); } finally { prepare.mockRestore(); }
-  expect(await row("conf-prep-1")).toMatchObject({ name: "conf-prep" });
+  expect(await row("conf-prep")).toMatchObject({ name: "conf-prep" });
   expect(r.logs).toEqual([{ level: "warning", message: expect.stringMatching(/^this session is bound as conf-prep, but delivery couldn't start \(Root enrolled; .+\)$/) }]);
   expect(r.logs[0]!.message).not.toContain("couldn't bind");
   // Bound for good: a later start takes it back instead of binding it again.
@@ -266,7 +270,9 @@ test("a configured name another session holds is said once and in the next tool 
   expect(texts(await r.root.call("whoami", {}))[0]).toMatch(new RegExp(`^grayboard: ${said.source.slice(1)}`));
   await r.root.resume();
   expect(r.logs).toHaveLength(1);
-  expect(await row("conf-held-2")).toMatchObject({ name: null });
+  // The refused bind minted nothing: the first session still holds the name, and is the user's only session.
+  expect(await row("conf-held")).toMatchObject({ name: "conf-held" });
+  expect(await sqlRow(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE user_id = ?", user)).toEqual({ n: 1 });
 });
 
 test("a tools-only root (push off) binds its configured name through its own connection; one another session holds is said once", async () => {
@@ -293,11 +299,11 @@ test("a tools-only configured bind the server couldn't be reached for is said on
   await r.root.start();
   await until(() => r.logs.length > 0, 10_000, "the unreachable try said");
   expect(r.logs).toEqual([{ level: "warning", message: `BUS_IDENTITY asked for "conf-retry", but this session couldn't bind it (couldn't reach the grayboard server); it is unbound until a later try binds it` }]);
-  expect((await row("conf-tools-retry"))?.name ?? null).toBeNull();
+  expect((await row("conf-retry"))?.name ?? null).toBeNull();
 
   down = false;
   await r.root.call("bind", { name: "conf-own", create: true });
-  const held = await sqlRows<{ address: string }>(srv, "SELECT address FROM alias_holds WHERE id = ? ORDER BY bound_at", hostedSessionId(user, CLIENT, "conf-tools-retry"));
+  const held = await sqlRows<{ address: string }>(srv, "SELECT address FROM alias_holds WHERE id = ? ORDER BY bound_at", await holderOf(srv, `${EMAIL}/conf-own`));
   expect(held.map(h => h.address)).toEqual([`${EMAIL}/conf-retry`, `${EMAIL}/conf-own`]);
   expect(r.logs).toHaveLength(1);
 });
@@ -305,13 +311,13 @@ test("a tools-only configured bind the server couldn't be reached for is said on
 test("detach keeps the lease and name for the next runtime; release ends the session", async () => {
   const a = await live("detach-1", "keeper");
   await a.root.shutdown("detach");
-  expect(await row("detach-1")).toMatchObject({ name: "keeper" });
-  expect((await row("detach-1"))!.lease_deadline).not.toBeNull();
+  expect(await row("keeper")).toMatchObject({ name: "keeper" });
+  expect((await row("keeper"))!.lease_deadline).not.toBeNull();
   const b = rig("detach-1");
   await b.root.start();
   await active(b, "keeper");
   await b.root.shutdown("release");
-  expect(await row("detach-1")).toBeNull();
+  expect(await row("keeper")).toBeNull();
   expect([...a.logs, ...b.logs]).toEqual([]);
 });
 
@@ -338,7 +344,7 @@ test("a release while a start's prepare is still connecting ends it at once and 
     const began = performance.now();
     await b.root.shutdown("release");
     expect(performance.now() - began).toBeLessThan(5000);
-    expect(await row("hung-1")).toBeNull();
+    expect(await row("hung")).toBeNull();
     await started;
   } finally { fetchSpy.mockRestore(); }
 }, 30_000);
@@ -395,11 +401,11 @@ test("notices are keyed slots shown with the next tool result: held, then the ho
 test("a child's calls go through HostedClient.call: a refused register and a JSON-RPC error come back as error results with the retry hint and their message", async () => {
   const logs: { message: string; level: Level }[] = [];
   const c = client(logs);
-  const proxy = c.proxy("poll", { hooks: { beforeCall: async () => { throw new Error("registration refused"); }, afterCall: async () => {} }, onTools: () => {} });
+  const proxy = c.proxy("poll", { sessions: memorySessions(), hooks: { beforeCall: async () => { throw new Error("registration refused"); }, afterCall: async () => {} }, onTools: () => {} });
   try {
     await c.connect(proxy);
     expect(await c.call(proxy, "whoami", {}, "child-1")).toEqual({ isError: true, content: [{ type: "text", text: "error: Operation failed; call the tool again (registration refused)" }] });
-    const plain = c.proxy("poll", { onTools: () => {} });
+    const plain = c.proxy("poll", { sessions: memorySessions(), onTools: () => {} });
     try {
       await c.connect(plain);
       const unknown = await c.call(plain, "no_such_tool", {}, "child-1");
@@ -433,7 +439,7 @@ test("a sign-in store the root can't read for its epoch is said once, however ma
 
 test("a shutdown while a start's push connection is still connecting releases the lease first, then closes the connection that start built", async () => {
   await (await live("first-1", "first")).root.shutdown("detach");
-  expect((await row("first-1"))!.lease_deadline).not.toBeNull();
+  expect((await row("first"))!.lease_deadline).not.toBeNull();
 
   const real = globalThis.fetch;
   let armed = true;
@@ -464,7 +470,7 @@ test("a shutdown while a start's push connection is still connecting releases th
     const started = b.root.start();
     await holding;
     down = b.root.shutdown("release");
-    await until(async () => (await row("first-1")) === null, 10_000, "the session ended while the connect is held");
+    await until(async () => (await row("first")) === null, 10_000, "the session ended while the connect is held");
     expect(made).toHaveLength(1);
     expect(closed).not.toContain(made[0]);
     open();
@@ -483,6 +489,7 @@ test("a shutdown while a start's push connection is still connecting releases th
 
 test("#542: unbinding the last name answers name null and says unbound; the Controller forgets the hold, so a resume stays unbound", async () => {
   const a = await live("unbind-last", "x");
+  const id = (await holderOf(srv, `${EMAIL}/x`))!;
   const result = await a.root.call("unbind", { name: "x" });
   expect(result.isError, texts(result).join("\n")).toBeUndefined();
   expect(result.structuredContent).toMatchObject({ name: null });
@@ -493,49 +500,51 @@ test("#542: unbinding the last name answers name null and says unbound; the Cont
   await a.root.resume();
   await until(() => record(a)!.time > before && record(a)?.state === "unbound", 10_000, "resumed unbound");
   expect(record(a)?.held ?? []).toEqual([]);
-  expect(await row("unbind-last")).toMatchObject({ name: null });
+  expect(await rowOf(id)).toMatchObject({ name: null });
 }, 30_000);
 
 // #1349: the server's session_register refusal reaches the root's diagnostic under its own code, not
-// invalid_response. A session already bound as its own root can't become another root's child (child_bound).
-test("a child already bound as its own root is refused registration, and the root's diagnostic names child_bound (#1349)", async () => {
+// invalid_response. A child source with a control character passes the input schema and is refused invalid_registration.
+test("a child source the server can't accept is refused registration, and the root's diagnostic names invalid_registration (#1349)", async () => {
   const a = await live("register-root", "be");
-  await live("register-bound", "fe");
-  const result = await a.root.call("whoami", {}, undefined, { child: "register-bound" });
+  const result = await a.root.call("whoami", {}, undefined, { child: "bad\u0001child" });
   expect(result.isError).toBe(true);
-  expect(texts(result).join("\n")).toContain("child_bound");
+  expect(texts(result).join("\n")).toContain("invalid_registration");
   const code = () => { const r = record(a); return r?.operation === "child_register" ? r.code : r?.failure?.operation === "child_register" ? r.failure.code : undefined; };
   await until(() => code() !== undefined, 10_000, "the root's child_register diagnostic");
-  expect(code()).toBe("child_bound");
+  expect(code()).toBe("invalid_registration");
 }, 30_000);
 
-// #1099: a wire that only ends a session (HostedClient.endSession, children's end, the Controller's release and a
-// child's end) connects naming no session, so the server admits nothing for it: an ID it never saw, or one it already
-// ended, gets no row and no audit (no id.registered, id.reopened or hosted.ownership_started), only a stale lease's own
-// refusal row. Its calls still name the session, so a live one ends; a registration still admits.
+// #1099, under minted sessions (#1690 §2): a wire that only ends a session connects naming none, and its calls name
+// the session by its handle. With no handle there is nothing to end and nothing is sent; a handle the server never
+// minted is refused session_unknown with no row and one rate-limited hosted.handle_refused audit (§7); an ended one ends nothing again. A live root and its
+// registered child end.
 const audits = async () => (await sqlRows<{ action: string }>(srv, "SELECT action FROM access_log ORDER BY id")).map(r => r.action);
-test("ending-only wires admit nothing for an unknown or ended session, and still end a live one; a registration still admits (#1099)", async () => {
+const BOGUS = "gbs_" + "A".repeat(43);
+test("ending-only wires admit nothing for no handle, an unknown one or an ended one, and still end a live root and child; a registration still admits (#1099)", async () => {
   const logs: { message: string; level: Level }[] = [];
   const c = client(logs);
   const start = await audits();
-  await c.endSession("never-seen");
-  await end(c.temporary, { child: "never-seen-child" });
+  await c.endSession(undefined, "never-seen");
+  await expect(end(c.temporary, BOGUS, "id:" + "0".repeat(13))).rejects.toMatchObject({ code: "session_unknown" });
   expect(await hostedRowCount(srv)).toBe(0);
-  expect(await audits()).toEqual(start);
+  expect(await audits()).toEqual([...start, "hosted.handle_refused"]);
 
-  await register(c.temporary, { root: "reg-root", via: [], child: "reg-child" });
+  const root = await c.temporary(undefined, wire => wire.call("bind", { name: "reg-root", create: true })) as { session: string };
+  const child = await register(c.temporary, root.session, { via: [], child: "reg-child" });
   expect(await hostedRowCount(srv)).toBe(2);
   expect((await audits()).slice(start.length)).toContain("id.registered");
-  await end(c.temporary, { child: "reg-child" });
+  await end(c.temporary, root.session, child.id);
   expect(await hostedRowCount(srv)).toBe(1);
-  await c.endSession("reg-root");
+  await c.endSession(root.session, "reg-root");
   expect(await hostedRowCount(srv)).toBe(0);
   const ended = await audits();
-  await c.endSession("reg-root");
-  await end(c.temporary, { child: "reg-child" });
+  await c.endSession(root.session, "reg-root");
+  await expect(end(c.temporary, root.session, child.id)).rejects.toMatchObject({ code: "session_ended" });
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual(ended);
-  expect(logs).toEqual([]);
+  // The second end of the ended root is said, as every failed end is.
+  expect(logs.map(l => l.level)).toEqual(["warning"]);
 }, 30_000);
 
 test("the Controller's release and child end under a session the server already ended admit nothing (#1099)", async () => {
@@ -544,15 +553,16 @@ test("the Controller's release and child end under a session the server already 
   // A child the root's call registered, which the server then ends (as its own session_end would).
   expect((await a.root.call("whoami", {}, undefined, { child: "release-child" })).isError).toBeUndefined();
   expect(await hostedRowCount(srv)).toBe(2);
-  await a.client.endSession("release-child");
+  const child = (await controller.handles.child("release-child"))!;
+  await a.client.endSession(child.handle, "release-child");
   expect(await hostedRowCount(srv)).toBe(1);
   const before = await audits();
   await controller.ended("release-child");
   expect(await hostedRowCount(srv)).toBe(1);
   expect(await audits()).toEqual(before);
-  // The first pause stops the run loop and releases the root; a second release (a stale lease on a root the
-  // server already ended) sends delivery_release then session_end under the ended ID. The live root's own
-  // delivery_release must succeed on the ending wire: release() records its failure and goes on.
+  // The first pause stops the run loop, releases the root's lease on its own wire, ends it and drops its handle.
+  // A second release (a stale lease on a root whose handle is gone) has no handle to name, so it sends nothing:
+  // no delivery_release, no session_end, no audit.
   const failed: string[] = [];
   const failure = (Reflect.get(controller, "failure") as (...a: unknown[]) => void).bind(controller);
   Reflect.set(controller, "failure", (...a: unknown[]) => { failed.push(String(a[0])); failure(...a); });
@@ -561,10 +571,11 @@ test("the Controller's release and child end under a session the server already 
   await controller.pause();
   expect(failed).toEqual([]);
   expect(await hostedRowCount(srv)).toBe(0);
+  expect(await controller.handles.get("release-1")).toBeUndefined();
   const released = await audits();
   root.lease = { capability: "a".repeat(43) } as never;
   await controller.pause();
-  expect(failed).toEqual(["delivery_release"]);
+  expect(failed).toEqual([]);
   expect(await hostedRowCount(srv)).toBe(0);
-  expect(await audits()).toEqual([...released, "hosted.stale_capability"]);
+  expect(await audits()).toEqual(released);
 }, 30_000);

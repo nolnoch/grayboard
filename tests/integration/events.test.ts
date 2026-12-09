@@ -5,10 +5,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { TestServer } from "../support/server.ts";
 import { seed } from "../support/seed.ts";
-import { exec, rows } from "../support/repo_sql.ts";
+import { drained, exec, rows } from "../support/repo_sql.ts";
 import { accessAudits } from "../support/audit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
+import { hashToken } from "../../src/server/auth.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
 import { OAUTH_TTL } from "../../src/server/oauth-types.ts";
 import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { EVENT_ERRORS, EVENT_TYPE, EVENTS_EXTENSION } from "../../src/server/events.ts";
@@ -20,7 +21,7 @@ const LISTENS = 3;
 let srv: TestServer, app: TestServer["app"], base: string;
 const streams: Stream[] = [];
 beforeEach(async () => {
-  srv = await TestServer.open({ publicUrl: "https://grayboard.example.com", mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perUser: LISTENS } } }, { hostname: "127.0.0.1", eventsHeartbeat: { min: 50, max: 60_000, default: 30_000 } });
+  srv = await TestServer.open({ publicUrl: "https://grayboard.example.com", mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: LISTENS } } }, { hostname: "127.0.0.1", eventsHeartbeat: { min: 50, max: 60_000, default: 30_000 } });
   app = srv.app;
   base = `http://127.0.0.1:${app.server.port}`;
 });
@@ -39,14 +40,18 @@ async function until(predicate: () => boolean, ms = 5000) {
   while (!predicate() && Date.now() < end) await Bun.sleep(5);
   expect(predicate()).toBe(true);
 }
-// A caller: a grant's token, with the session key it forwards ("keyed") or none (a generic stateless client).
-type Who = { token: string; key?: string; headers?: Record<string, string> };
-const grant = async (email = "alice@example.com", scopes = ["grayboard:tools", "grayboard:delivery"], now = Date.now()) => (await issueOAuth(app.repo, app.oauth.resource, email, scopes, now, OPENCODE_CLIENT)).token;
+// A caller: a grant's token (OpenCode's unless another client's) and, once its first bind minted one, the session
+// handle its tool calls pass as `session` (#1690 §2). Non-tool methods carry no session (§5): they read as the principal.
+type Who = { token: string; session?: string; headers?: Record<string, string> };
+const grant = async (email = "alice@example.com", scopes = ["grayboard:tools", "grayboard:delivery"], now = Date.now(), client = OPENCODE_CLIENT) => (await issueOAuth(app.repo, app.oauth.resource, email, scopes, now, client)).token;
+// The same user's grant under another client: another authContext, the same reader of an address (#1690 §5).
+const PI_CLIENT = "grayboard-pi";
+const piGrant = () => grant("alice@example.com", undefined, undefined, PI_CLIENT);
 type Frame = { jsonrpc: "2.0"; id?: number; method?: string; params?: Record<string, any>; result?: Record<string, any>; error?: { code: number; message: string; data?: unknown } };
 let ids = 0;
 function request(who: Who, method: string, params: Record<string, unknown>, opts: { name?: string | null; signal?: AbortSignal; id?: number } = {}) {
   const id = opts.id ?? ++ids;
-  const meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "events-test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {}, ...(who.key ? { [OPENCODE_SESSION_META]: who.key } : {}) };
+  const meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "events-test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {} };
   const name = opts.name === undefined ? (typeof params.name === "string" ? params.name : undefined) : opts.name ?? undefined;
   return fetch(base + "/mcp", {
     method: "POST", signal: opts.signal,
@@ -76,13 +81,24 @@ async function rpc(who: Who, method: string, params: Record<string, unknown> = {
   for await (const frame of sse(response)) if (frame.id !== undefined) return { ...frame, status: response.status };
   throw new Error(`${method}: the stream ended with no response`);
 }
-async function tool(who: Who, name: string, args: Record<string, unknown> = {}) {
-  const r = await rpc(who, "tools/call", { name, arguments: args });
+// A tool's result, the caller's handle passed as `session` when it has one.
+async function called(who: Who, name: string, args: Record<string, unknown> = {}) {
+  const r = await rpc(who, "tools/call", { name, arguments: { ...(who.session === undefined ? {} : { session: who.session }), ...args } });
   if (r.error || r.result?.isError) throw new Error(`${name}: ${JSON.stringify(r)}`);
-  const text: string = r.result!.content[0].text;
+  return r.result!;
+}
+async function tool(who: Who, name: string, args: Record<string, unknown> = {}) {
+  const text: string = (await called(who, name, args)).content[0].text;
   try { return JSON.parse(text); } catch { return text; }
 }
-const bind = (who: Who, name: string) => tool(who, "bind", { name, create: true });
+// A bind under the caller's session; its first mints the session, whose handle the caller keeps.
+async function bind(who: Who, name: string) {
+  const bound = (await called(who, "bind", { name, create: true })).structuredContent;
+  if (who.session === undefined) {
+    if (typeof bound?.session !== "string") throw new Error(`bind ${name} minted no session: ${JSON.stringify(bound)}`);
+    who.session = bound.session;
+  }
+}
 async function poll(who: Who, uri: string, cursor: string | null, extra: Record<string, unknown> = {}) {
   const r = await rpc(who, "events/poll", { name: "record", arguments: { uri }, cursor, ...extra });
   if (r.error) throw new Error(`poll ${uri}: ${JSON.stringify(r.error)}`);
@@ -125,12 +141,19 @@ const stream = (who: Who, uri: string, extra: Record<string, unknown> = {}) => o
 const listen = (who: Who, uris: string[]) => open(who, "subscriptions/listen", { notifications: { resourceSubscriptions: uris } });
 const boardUri = "grayboard://boards/e2e";
 const body = (e: { data: { record: any } }) => e.data.record.body;
+// Team eng, alice and bob its collaborative members: a team address either may bind.
+const collaborate = () => seed(app.repo, async tx => {
+  const alice = await app.repo.users.upsertByEmail(tx, "alice@example.com", null), bob = await app.repo.users.upsertByEmail(tx, "bob@example.com", null);
+  const eng = await app.repo.teams.create(tx, "eng", alice.id);
+  for (const user of [alice, bob]) await app.repo.teams.addMember(tx, eng.id, user.id, NO_MEMBER_AUTHORITY);
+  await app.repo.teams.setPolicy(tx, eng.id, "collaborative");
+});
 // An event frame's occurrence: what a poll returns for it, less the frame's cursor and _meta.
 const occurrence = (frame: Frame) => { const { cursor: _c, _meta: _m, ...rest } = frame.params!; return rest; };
 
 test("1: discover the extension, list the type, poll and stream a board and an inbox: active, event with cursor, heartbeat", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" };
+  const be: Who = { token }, fe: Who = { token };
   await bind(be, "be"); await bind(fe, "fe");
   const discovered = await rpc(fe, "server/discover");
   expect(discovered.result!.capabilities.extensions).toEqual({ [EVENTS_EXTENSION]: {} });
@@ -155,18 +178,20 @@ test("1: discover the extension, list the type, poll and stream a board and an i
   // A frame's cursor resumes just past its event.
   expect((await poll(fe, boardUri, event.params!.cursor)).events).toEqual([]);
 
-  const inbox = await poll(fe, "grayboard://inbox", null);
-  const i = stream(fe, "grayboard://inbox", { cursor: inbox.cursor });
+  // A native reader names the address (#1690 §5): grayboard://inbox is the subscriber's.
+  const address = inboxAddressUri("alice@example.com/fe");
+  const inbox = await poll(fe, address, null);
+  const i = stream(fe, address, { cursor: inbox.cursor });
   await i.next("notifications/events/active");
   await tool(be, "dm_send", { to: "fe", body: "hi" });
   const dm = await i.next("notifications/events/event");
-  expect(structuredClone(dm.params)).toMatchObject({ eventId: expect.stringMatching(/^dm:\d+$/), data: { kind: "dm", uri: "grayboard://inbox", record: { sender: "alice@example.com/be", body: "hi" } } });
-  expect((await poll(fe, "grayboard://inbox", inbox.cursor)).events.map(body)).toEqual(["hi"]);
+  expect(structuredClone(dm.params)).toMatchObject({ eventId: expect.stringMatching(/^dm:\d+$/), data: { kind: "dm", uri: address, record: { sender: "alice@example.com/be", body: "hi" } } });
+  expect((await poll(fe, address, inbox.cursor)).events.map(body)).toEqual(["hi"]);
 });
 
 test("2: a post made while disconnected comes back from the earlier cursor; a null cursor is the head, with nothing", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" }, reader: Who = { token };
+  const be: Who = { token }, reader: Who = { token };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   await tool(be, "board_post", { board: "e2e", body: "before" });
@@ -192,7 +217,7 @@ test("3: a hidden board and a missing one are the same Forbidden, polled or stre
     await app.repo.teams.addMember(tx, t.id, user.id, NO_MEMBER_AUTHORITY);
     return { team: t, user };
   });
-  const member: Who = { token: alice, key: "be" };
+  const member: Who = { token: alice };
   // A member's first bind provisions the team's board.
   await bind(member, "be");
   const hidden = "grayboard://boards/private", missing = "grayboard://boards/nowhere";
@@ -201,6 +226,11 @@ test("3: a hidden board and a missing one are the same Forbidden, polled or stre
     expect(await refusal(bob, "events/poll", { name: "record", arguments: { uri }, cursor: null })).toEqual(forbidden);
     expect(await refusal(bob, "events/stream", { name: "record", arguments: { uri } })).toEqual(forbidden);
   }
+  // Four Forbidden answers under one grant inside ten seconds: one hosted.events_refused row, the first (#1690 §7).
+  await drained(srv);
+  const refusedRows = await accessAudits(srv, "hosted.events_refused");
+  expect(refusedRows.map(a => a.detail)).toMatchObject([{ source: hidden, mode: "poll", reason: "Forbidden", client_id: OPENCODE_CLIENT }]);
+  expect(refusedRows[0]!.actor).toBe("bob@example.com");
   expect(structuredClone(await refusal(bob, "events/poll", { name: "nope", arguments: { uri: missing }, cursor: null }))).toMatchObject({ code: EVENT_ERRORS.NotFound });
   expect(structuredClone(await refusal(bob, "events/poll", { name: "record", arguments: { uri: "grayboard://boards/E2E" }, cursor: null }))).toMatchObject({ code: EVENT_ERRORS.InvalidParams });
   const s = stream({ token: alice }, hidden);
@@ -213,9 +243,10 @@ test("3: a hidden board and a missing one are the same Forbidden, polled or stre
   expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["not_found"]);
 });
 
-test("4: unbound, a principal polls a board, claims and peers; it is refused the inbox, another's address and human; a released address ends its stream", async () => {
+test("4: unbound, a principal polls a board, claims and peers; it is refused the inbox, another user's address and human", async () => {
+  await collaborate();
   const token = await grant();
-  const be: Who = { token, key: "be" }, reader: Who = { token };
+  const be: Who = { token }, reader: Who = { token };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   const claims = await poll(reader, "grayboard://claims", null), peers = await poll(reader, "grayboard://peers", null);
@@ -223,22 +254,78 @@ test("4: unbound, a principal polls a board, claims and peers; it is refused the
   await tool(be, "board_post", { board: "e2e", body: "seen unbound" });
   expect((await poll(reader, "grayboard://claims", claims.cursor)).events.map(e => e.data.record)).toEqual([expect.objectContaining({ key: "ticket:ENG-142", event: "take", holder: "alice@example.com/be", note: "mine", board: "e2e" })]);
   expect((await poll(reader, "grayboard://peers", peers.cursor)).events).toEqual([]);
-  const bob: Who = { token: await grant("bob@example.com"), key: "fe" };
+  const bob: Who = { token: await grant("bob@example.com") };
   await bind(bob, "fe");
   expect((await poll(reader, "grayboard://peers", peers.cursor)).events.map(e => e.data.record)).toEqual([expect.objectContaining({ name: "bob@example.com/fe", event: "bound" })]);
   const forbidden = { code: EVENT_ERRORS.Forbidden, message: "Forbidden" };
-  for (const uri of ["grayboard://inbox", inboxAddressUri("bob@example.com/fe"), inboxAddressUri("alice@example.com/human"), inboxAddressUri("alice@example.com/nobody")]) {
+  for (const uri of ["grayboard://inbox", inboxAddressUri("bob@example.com/fe"), inboxAddressUri("alice@example.com/human")]) {
     expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri }, cursor: null })).toEqual(forbidden);
   }
-  const own = inboxAddressUri("alice@example.com/be");
+  expect((await poll(reader, inboxAddressUri("alice@example.com/be"), null)).events).toEqual([]);
+});
+
+test("27 (#1690 §5): an inbox address is visible by its scope alone: own scope with no bind, a never-bound name empty, past its holder's end, to every client of the user; a team's to its members until removal; never another user's, another principal's or human", async () => {
+  await collaborate();
+  const token = await grant();
+  const holder: Who = { token }, fe: Who = { token }, reader: Who = { token };
+  const piReader: Who = { token: await piGrant() };
+  const forbidden = { code: EVENT_ERRORS.Forbidden, message: "Forbidden" };
+  const refused = async (who: Who, address: string) => expect(await refusal(who, "events/poll", { name: "record", arguments: { uri: inboxAddressUri(address) }, cursor: null })).toEqual(forbidden);
+  await bind(fe, "fe");
+  // A never-bound name in the reader's own scope is an empty stream, not Forbidden; nothing about it is required.
+  const never = await poll(reader, inboxAddressUri("alice@example.com/future"), null);
+  expect(never.events).toEqual([]);
+  // Own scope with no bind by the reader: the holder is another session, and the reader's grant has none.
+  const address = "alice@example.com/deploy", own = inboxAddressUri(address);
+  await bind(holder, "deploy");
   const head = await poll(reader, own, null);
+  expect((await poll(piReader, own, head.cursor)).events).toEqual([]);
   const s = stream(reader, own, { cursor: head.cursor });
   await s.next("notifications/events/active");
-  await tool(be, "unbind", { name: "be" });
-  const terminated = await s.next("notifications/events/terminated");
-  expect(terminated.params!.error).toEqual(forbidden);
-  expect(await refusal(reader, "events/poll", { name: "record", arguments: { uri: own }, cursor: head.cursor })).toEqual(forbidden);
-  await s.done;
+  // The holder goes idle and the sweep ends it (#1690 §2: one clock, whether or not it holds a name).
+  const held = (await app.repo.bindings.holderOf(app.repo.read, address))!;
+  await exec(srv, "UPDATE hosted_sessions SET last_seen_at = ? WHERE session_id = ?", Date.now() - 24 * 3600_000, held);
+  await app.mcp.sessions.sweep();
+  expect(await app.repo.bindings.holderOf(app.repo.read, address)).toBeNull();
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === held).map(a => a.detail.reason)).toEqual(["idle"]);
+  await tool(fe, "dm_send", { to: "deploy", body: "after the end" });
+  expect((await s.next("notifications/events/event")).params!.data.record.body).toBe("after the end");
+  // Another client of the same user reads it throughout, and a rebind from it changes nothing.
+  expect((await poll(piReader, own, head.cursor)).events.map(body)).toEqual(["after the end"]);
+  const pi: Who = { token: piReader.token };
+  await bind(pi, "deploy");
+  await tool(fe, "dm_send", { to: "deploy", body: "after the rebind" });
+  expect((await s.next("notifications/events/event", 1)).params!.data.record.body).toBe("after the rebind");
+  expect(s.of("notifications/events/terminated")).toEqual([]);
+  s.close();
+  // Another user's person address, and human in the reader's own scope, are Forbidden.
+  const bob: Who = { token: await grant("bob@example.com") };
+  await bind(bob, "fe");
+  await refused(reader, "bob@example.com/fe");
+  await refused(reader, "alice@example.com/human");
+  await refused(bob, address);
+  // A service reads its own scope and nothing else; no user reads the service's.
+  await seed(app.repo, tx => app.repo.services.create(tx, "ingest"));
+  const svc: Who = { token: await grant("ingest") };
+  expect((await poll(svc, inboxAddressUri("ingest/bot"), null)).events).toEqual([]);
+  await refused(svc, address);
+  await refused(reader, "ingest/bot");
+  // A team's address is any member's, whoever binds it; a member removed from the team is refused on the next read.
+  const team = "eng/deploy", teamUri = inboxAddressUri(team);
+  await bind(bob, "eng/deploy");
+  const teamHead = await poll(reader, teamUri, null), bobHead = await poll(bob, teamUri, null);
+  const t = stream(reader, teamUri, { cursor: teamHead.cursor });
+  await t.next("notifications/events/active");
+  await tool(fe, "dm_send", { to: team, body: "to the team" });
+  expect((await t.next("notifications/events/event")).params!.data.record.body).toBe("to the team");
+  expect((await poll(bob, teamUri, bobHead.cursor)).events.map(body)).toEqual(["to the team"]);
+  const [aliceRow] = await rows<{ id: number }>(srv, "SELECT id FROM users WHERE email = ?", "alice@example.com");
+  const eng = (await app.repo.teams.findByName(app.repo.read, "eng"))!;
+  await seed(app.repo, tx => app.repo.teams.removeMember(tx, eng.id, aliceRow!.id, NO_MEMBER_AUTHORITY));
+  expect((await t.next("notifications/events/terminated")).params!.error).toEqual(forbidden);
+  await t.done;
+  await refused(reader, team);
   // Closed with no session id: the row names the principal and grant.
   const [closed] = await accessAudits(srv, "hosted.stream_closed");
   expect(closed!.detail).toEqual(expect.objectContaining({ reason: "not_found", grant: expect.any(String), client_id: OPENCODE_CLIENT }));
@@ -246,16 +333,17 @@ test("4: unbound, a principal polls a board, claims and peers; it is refused the
 
 test("6: events never consume: after a poll and a stream, the delivery cursor, delivered_at and the outbox are unchanged and dm_inbox lists the message", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" };
+  const be: Who = { token }, fe: Who = { token };
   await bind(be, "be"); await bind(fe, "fe");
-  const head = await poll(fe, "grayboard://inbox", null);
+  const address = inboxAddressUri("alice@example.com/fe");
+  const head = await poll(fe, address, null);
   const outbox = async () => rows(srv, "SELECT handle, delivered_at FROM outbox ORDER BY handle");
   const before = await outbox();
   await tool(be, "dm_send", { to: "fe", body: "unread" });
   const afterSend = await outbox();
-  const s = stream(fe, "grayboard://inbox", { cursor: head.cursor });
+  const s = stream(fe, address, { cursor: head.cursor });
   await s.next("notifications/events/event");
-  expect((await poll(fe, "grayboard://inbox", head.cursor)).events.map(body)).toEqual(["unread"]);
+  expect((await poll(fe, address, head.cursor)).events.map(body)).toEqual(["unread"]);
   s.close();
   await until(() => app.mcp.activeListens === 0);
   expect(await app.repo.cursors.directFor(app.repo.read, "alice@example.com/fe")).toBe(0);
@@ -267,7 +355,7 @@ test("6: events never consume: after a poll and a stream, the delivery cursor, d
 
 test("7: a listen and an events stream on one source both fire from one post; an unbound principal listens, and an inbox hint needs no lease", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" }, reader: Who = { token };
+  const be: Who = { token }, fe: Who = { token }, reader: Who = { token };
   await bind(be, "be"); await bind(fe, "fe");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   const address = inboxAddressUri("alice@example.com/fe");
@@ -286,7 +374,7 @@ test("7: a listen and an events stream on one source both fire from one post; an
 
 test("8: a stream with no signal still delivers on its heartbeat", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" };
+  const be: Who = { token };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   const s = stream({ token }, boardUri, { heartbeatMs: 100 });
@@ -298,7 +386,7 @@ test("8: a stream with no signal still delivers on its heartbeat", async () => {
 
 test("9: maxAgeMs bounds a stream's replay, not its live reads: under maxAgeMs 0 a later post arrives, with no truncated active", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" };
+  const be: Who = { token };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   const { cursor } = await poll(be, boardUri, null);
@@ -315,8 +403,9 @@ test("9: maxAgeMs bounds a stream's replay, not its live reads: under maxAgeMs 0
 test("11: Mcp-Name must match; the stream cap; -32601 on the legacy and subscriber roles", async () => {
   const token = await grant();
   const who: Who = { token };
-  await bind({ token, key: "be" }, "be");
-  await tool({ token, key: "be" }, "board_create", { name: "e2e", purpose: "fixtures" });
+  const be: Who = { token };
+  await bind(be, "be");
+  await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   const params = { name: "record", arguments: { uri: boardUri }, cursor: null };
   for (const name of ["other", null]) {
     const r = await rpc(who, "events/poll", params, { name });
@@ -345,16 +434,17 @@ test("11: Mcp-Name must match; the stream cap; -32601 on the legacy and subscrib
   await fetch(base + "/mcp", { method: "DELETE", headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-11-25" } }).then(r => r.body?.cancel());
 });
 
-test("11: token expiry ends a stream with the empty result, not terminated; opens and closes are audited with and without a session id", async () => {
+test("11: token expiry ends a stream with the empty result, not terminated; opens and closes are audited as the principal and grant, bound or not", async () => {
   // Issued so its access token lapses about 1.5 s from now: the stream's expiry close runs a second before that.
   const token = await grant("alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now() - OAUTH_TTL.access + 1500);
-  const be: Who = { token, key: "be" };
+  const be: Who = { token };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
-  const keyless = stream({ token }, boardUri), keyed = stream(be, boardUri);
-  await keyless.next("notifications/events/active"); await keyed.next("notifications/events/active");
-  await keyless.done; await keyed.done;
-  for (const s of [keyless, keyed]) {
+  // A stream names no session (#1690 §5): one opened by a bound agent's grant audits as one opened by a bare principal.
+  const bare = stream({ token }, boardUri), bound = stream(be, boardUri);
+  await bare.next("notifications/events/active"); await bound.next("notifications/events/active");
+  await bare.done; await bound.done;
+  for (const s of [bare, bound]) {
     expect(s.of("notifications/events/terminated")).toEqual([]);
     expect(structuredClone(s.frames.at(-1))).toMatchObject({ id: s.id, result: { resultType: "complete", _meta: { [SUBSCRIPTION]: s.id } } });
   }
@@ -365,11 +455,11 @@ test("11: token expiry ends a stream with the empty result, not terminated; open
   expect(opened).toHaveLength(2);
   const closed = await accessAudits(srv, "hosted.stream_closed");
   expect(closed.map(a => a.detail.reason)).toEqual(["access_expired", "access_expired"]);
-  expect(closed.some(a => a.detail.grant !== undefined)).toBe(true);
+  expect(closed.every(a => a.detail.grant !== undefined && a.detail.client_id === OPENCODE_CLIENT)).toBe(true);
 });
 
 test("11: server shutdown ends a stream with the empty result, not terminated, audited shutdown", async () => {
-  const be: Who = { token: await grant(), key: "be" };
+  const be: Who = { token: await grant() };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
   const s = stream(be, boardUri);
@@ -383,31 +473,51 @@ test("11: server shutdown ends a stream with the empty result, not terminated, a
   expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["shutdown"]);
 });
 
-test("a bind on a stream's keyed session ends it with the empty result, not terminated, audited rebound: first bind and a rebind", async () => {
+test("14 (#1690 §5): a native stream on a board and on an inbox address stays open across its agent's bind and unbind", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" };
+  const be: Who = { token }, fe: Who = { token };
   await bind(be, "be");
   await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
-  // fe has never bound: its first bind writes the row the stream's stamp lacks. Then, bound, another name moves the generation.
-  for (const name of ["fe", "fe-2"]) {
-    const s = stream(fe, boardUri);
-    await s.next("notifications/events/active");
-    await bind(fe, name);
-    await s.done;
+  // The board stream opens before fe's first bind mints its session; the address's, once fe has bound it. A second
+  // name, an unbind and a rebind then move fe's generation. None of them is the streams' session.
+  const board = stream(fe, boardUri);
+  await board.next("notifications/events/active");
+  await bind(fe, "fe");
+  const inbox = stream(fe, inboxAddressUri("alice@example.com/fe"));
+  await inbox.next("notifications/events/active");
+  await bind(fe, "fe-2");
+  await tool(fe, "unbind", { name: "fe-2" });
+  await tool(fe, "unbind", { name: "fe" });
+  await bind(fe, "fe");
+  await tool(be, "board_post", { board: "e2e", body: "after the binds" });
+  await tool(be, "dm_send", { to: "fe", body: "to fe" });
+  expect(body((await board.next("notifications/events/event")).params! as Occurrence)).toBe("after the binds");
+  expect(body((await inbox.next("notifications/events/event")).params! as Occurrence)).toBe("to fe");
+  for (const s of [board, inbox]) {
+    expect(s.ended).toBe(false);
     expect(s.of("notifications/events/terminated")).toEqual([]);
-    expect(structuredClone(s.frames.at(-1))).toMatchObject({ id: s.id, result: { resultType: "complete", _meta: { [SUBSCRIPTION]: s.id } } });
   }
-  // Reconnected under the new binding, the stream reads on.
-  const again = stream(fe, boardUri);
-  await again.next("notifications/events/active");
-  await tool(be, "board_post", { board: "e2e", body: "after the rebind" });
-  expect(body((await again.next("notifications/events/event")).params! as Occurrence)).toBe("after the rebind");
-  expect((await accessAudits(srv, "hosted.stream_closed")).map(a => a.detail.reason)).toEqual(["rebound", "rebound"]);
+  expect(await accessAudits(srv, "hosted.stream_closed")).toEqual([]);
+});
+
+test("14 (#1690 §5): revoking the grant closes a native stream, audited as its principal and grant", async () => {
+  const issued = await issueOAuth(app.repo, app.oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
+  const be: Who = { token: issued.token };
+  await bind(be, "be");
+  await tool(be, "board_create", { name: "e2e", purpose: "fixtures" });
+  const board = stream({ token: issued.token }, boardUri);
+  await board.next("notifications/events/active");
+  await seed(app.repo, tx => app.repo.oauth.revokeToken(tx, hashToken(issued.refreshToken), issued.binding.clientId, Date.now()));
+  await board.done;
+  // Revocation, not a reconnect: terminated Forbidden, then the empty result.
+  expect(board.of("notifications/events/terminated").map(f => f.params?.error?.code)).toEqual([-32024]);
+  const closed = await accessAudits(srv, "hosted.stream_closed");
+  expect(closed.map(a => [a.actor, a.target, a.detail])).toEqual([["alice@example.com", null, { reason: "unauthenticated", role: "native", grant: issued.grantId, client_id: OPENCODE_CLIENT }]]);
 });
 
 test("resources/read: claims, peers and an inbox address, each what its read tool returns, unbound; another's address is not found", async () => {
   const token = await grant();
-  const be: Who = { token, key: "be" }, fe: Who = { token, key: "fe" }, reader: Who = { token };
+  const be: Who = { token }, fe: Who = { token }, reader: Who = { token };
   await bind(be, "be"); await bind(fe, "fe");
   await tool(be, "claim_take", { key: "ticket:ENG-142", note: "mine" });
   await tool(fe, "dm_send", { to: "be", body: "to be" });
@@ -427,7 +537,7 @@ test("resources/read: claims, peers and an inbox address, each what its read too
   expect((await read(reader, inboxAddressUri("alice@example.com/fe"))).unanswered).toEqual([]);
   // A read consumes nothing.
   expect((await tool(be, "dm_inbox")).unanswered).toHaveLength(1);
-  const bob: Who = { token: await grant("bob@example.com"), key: "qa" };
+  const bob: Who = { token: await grant("bob@example.com") };
   await bind(bob, "qa");
   for (const uri of [own, inboxAddressUri("alice@example.com/human"), inboxAddressUri("alice@example.com/nobody"), "grayboard://inbox/alice@example.com/be"]) {
     const r = await rpc({ token: bob.token }, "resources/read", { uri }, { name: uri });

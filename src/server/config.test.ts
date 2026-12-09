@@ -17,12 +17,12 @@ const KEYS = [
   "GRAYBOARD_HOSTED_REQUEST_BURST", "GRAYBOARD_HOSTED_REQUEST_PER_SEC", "GRAYBOARD_HOSTED_SUBSCRIBER_BURST", "GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC",
   "GRAYBOARD_OAUTH_CLIENTS", "GRAYBOARD_OAUTH_CIMD_CLIENTS", "GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS",
   "GRAYBOARD_OAUTH_BURST", "GRAYBOARD_OAUTH_PER_SEC", "GRAYBOARD_OAUTH_GLOBAL_BURST", "GRAYBOARD_OAUTH_GLOBAL_PER_SEC",
-  "GRAYBOARD_AUTH_FAIL_BURST", "GRAYBOARD_AUTH_FAIL_PER_SEC", "GRAYBOARD_TRUSTED_PROXIES", "GRAYBOARD_HOSTED_IDLE_SECONDS", "GRAYBOARD_CLI_TOKEN_IDLE_DAYS", "GRAYBOARD_IDP_REAUTH_DAYS", "GRAYBOARD_IDP_RECHECK_HOURS", "GRAYBOARD_IDP_RECHECK_MAX_STALE_HOURS", "GRAYBOARD_IDP_DISABLE_LIMIT", "GRAYBOARD_GOOGLE_DIRECTORY_KEY", "GRAYBOARD_GOOGLE_DIRECTORY_ADMIN",
+  "GRAYBOARD_AUTH_FAIL_BURST", "GRAYBOARD_AUTH_FAIL_PER_SEC", "GRAYBOARD_TRUSTED_PROXIES", "GRAYBOARD_HOSTED_IDLE_SECONDS", "GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS", "GRAYBOARD_CLI_TOKEN_IDLE_DAYS", "GRAYBOARD_IDP_REAUTH_DAYS", "GRAYBOARD_IDP_RECHECK_HOURS", "GRAYBOARD_IDP_RECHECK_MAX_STALE_HOURS", "GRAYBOARD_IDP_DISABLE_LIMIT", "GRAYBOARD_GOOGLE_DIRECTORY_KEY", "GRAYBOARD_GOOGLE_DIRECTORY_ADMIN",
   "GRAYBOARD_KEYCLOAK_DIRECTORY_CLIENT_ID", "GRAYBOARD_KEYCLOAK_DIRECTORY_CLIENT_SECRET", "GRAYBOARD_KEYCLOAK_DIRECTORY_URL",
   "GRAYBOARD_GOOGLE_DIRECTORY_SERVICE_ACCOUNT", "GRAYBOARD_OKTA_DIRECTORY_CLIENT_ID", "GRAYBOARD_OKTA_DIRECTORY_KEY", "GRAYBOARD_OKTA_DIRECTORY_KEY_ID", "GRAYBOARD_OKTA_DIRECTORY_URL",
   "GRAYBOARD_DELEGATE_BURST", "GRAYBOARD_DELEGATE_PER_SEC", "GRAYBOARD_DELEGATE_OPEN_CAP", "GRAYBOARD_ALIAS_SCOPE_CAP",
-  ...["LISTEN", "LEGACY", "POST"].flatMap(kind => [`GRAYBOARD_MCP_${kind}_GLOBAL`, `GRAYBOARD_MCP_${kind}_PER_USER`]),
-  "GRAYBOARD_HOSTED_SESSIONS_GLOBAL", "GRAYBOARD_HOSTED_SESSIONS_PER_USER", "GRAYBOARD_DELIVERY_LEASES_GLOBAL", "GRAYBOARD_DELIVERY_LEASES_PER_USER",
+  ...["LISTEN", "LEGACY", "POST"].flatMap(kind => [`GRAYBOARD_MCP_${kind}_GLOBAL`, `GRAYBOARD_MCP_${kind}_PER_CONTEXT`]),
+  "GRAYBOARD_HOSTED_SESSIONS_GLOBAL", "GRAYBOARD_HOSTED_SESSIONS_PER_CONTEXT", "GRAYBOARD_DELIVERY_LEASES_GLOBAL", "GRAYBOARD_DELIVERY_LEASES_PER_CONTEXT",
   "GRAYBOARD_RESOURCE_WATCHES_GLOBAL", "GRAYBOARD_RESOURCE_WATCHES_PER_SESSION",
   "GRAYBOARD_HEALTHZ_LAG_P99_MS", "GRAYBOARD_HEALTHZ_LAG_WINDOWS",
   "GRAYBOARD_HOSTED_SESSIONS_PER_SERVICE", "GRAYBOARD_DELIVERY_LEASES_PER_SERVICE",
@@ -90,12 +90,12 @@ describe("loadConfig", () => {
   test("capacity caps are configurable upward, with each narrower cap beneath its server-wide one", () => {
     primary();
     const config = loadConfig();
-    expect(config.mcpLimits).toEqual({ listen: { global: 128, perUser: 32 }, legacy: { global: 256, perUser: 32 }, post: { global: 256, perUser: 64 } });
-    expect(config.hostedCaps).toEqual({ sessions: { global: 4096, perUser: 256, perService: 1024 }, leases: { global: 256, perUser: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } });
+    expect(config.mcpLimits).toEqual({ listen: { global: 128, perContext: 32 }, legacy: { global: 256, perContext: 32 }, post: { global: 256, perContext: 64 } });
+    expect(config.hostedCaps).toEqual({ sessions: { global: 4096, perContext: 256, perService: 1024 }, leases: { global: 256, perContext: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } });
     const families: [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }][] = [
-      ...(["listen", "legacy", "post"] as const).map(kind => [`GRAYBOARD_MCP_${kind.toUpperCase()}`, "PER_USER", (c: ReturnType<typeof loadConfig>) => ({ global: c.mcpLimits![kind].global, scoped: c.mcpLimits![kind].perUser })] as [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }]),
-      ["GRAYBOARD_HOSTED_SESSIONS", "PER_USER", c => ({ global: c.hostedCaps!.sessions.global, scoped: c.hostedCaps!.sessions.perUser })],
-      ["GRAYBOARD_DELIVERY_LEASES", "PER_USER", c => ({ global: c.hostedCaps!.leases.global, scoped: c.hostedCaps!.leases.perUser })],
+      ...(["listen", "legacy", "post"] as const).map(kind => [`GRAYBOARD_MCP_${kind.toUpperCase()}`, "PER_CONTEXT", (c: ReturnType<typeof loadConfig>) => ({ global: c.mcpLimits![kind].global, scoped: c.mcpLimits![kind].perContext })] as [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }]),
+      ["GRAYBOARD_HOSTED_SESSIONS", "PER_CONTEXT", c => ({ global: c.hostedCaps!.sessions.global, scoped: c.hostedCaps!.sessions.perContext })],
+      ["GRAYBOARD_DELIVERY_LEASES", "PER_CONTEXT", c => ({ global: c.hostedCaps!.leases.global, scoped: c.hostedCaps!.leases.perContext })],
       // The service tier (#270 D4): clamped under the same global.
       ["GRAYBOARD_HOSTED_SESSIONS", "PER_SERVICE", c => ({ global: c.hostedCaps!.sessions.global, scoped: c.hostedCaps!.sessions.perService! })],
       ["GRAYBOARD_DELIVERY_LEASES", "PER_SERVICE", c => ({ global: c.hostedCaps!.leases.global, scoped: c.hostedCaps!.leases.perService! })],
@@ -121,6 +121,17 @@ describe("loadConfig", () => {
       }
       delete process.env[`${prefix}_GLOBAL`];
     }
+  });
+
+  // #1690 §2: the per-authContext caps' old per-user names are refused at start, never silently ignored.
+  test("a cap set under its pre-4.0.0 _PER_USER name refuses to start, naming the _PER_CONTEXT one", () => {
+    primary();
+    for (const prefix of ["GRAYBOARD_MCP_LISTEN", "GRAYBOARD_MCP_LEGACY", "GRAYBOARD_MCP_POST", "GRAYBOARD_HOSTED_SESSIONS", "GRAYBOARD_DELIVERY_LEASES"]) {
+      process.env[`${prefix}_PER_USER`] = "8";
+      expect(() => loadConfig()).toThrow(`${prefix}_PER_USER was renamed ${prefix}_PER_CONTEXT`);
+      delete process.env[`${prefix}_PER_USER`];
+    }
+    expect(loadConfig().hostedCaps!.sessions.perContext).toBe(256);
   });
 
   test("OAuth address and global rates use the shared configurable token-bucket bounds", () => {
@@ -686,6 +697,19 @@ describe("loadConfig", () => {
     expect(() => loadConfig()).toThrow(/GRAYBOARD_ATTACHMENT_MAX_BYTES must be a positive whole number of bytes/);
     process.env.GRAYBOARD_ATTACHMENT_MAX_BYTES = "4000";
     expect(() => loadConfig()).toThrow(/can't exceed GRAYBOARD_ATTACHMENT_MAX_TOTAL_BYTES/);
+  });
+
+  test("the handle retention window is unset by default; set, it is whole seconds up to a year (#1690 §2)", () => {
+    process.env.GRAYBOARD_DEV_AUTH = "1";
+    expect(loadConfig().hostedHandleRetentionSeconds).toBeUndefined();
+    process.env.GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS = "3600";
+    expect(loadConfig().hostedHandleRetentionSeconds).toBe(3600);
+    process.env.GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS = String(366 * 86_400 + 1);
+    expect(() => loadConfig()).toThrow(/GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS can be at most 31622400 seconds/);
+    for (const bad of ["0", "1.5", "-3", "1e3"]) {
+      process.env.GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS = bad;
+      expect(() => loadConfig()).toThrow(/GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS must be a positive whole number of seconds/);
+    }
   });
 
   test("the hosted idle window is unset by default; set, it must be plain digits (#387 item 10)", () => {

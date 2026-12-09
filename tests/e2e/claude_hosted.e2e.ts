@@ -32,8 +32,8 @@ import { NEW_RUN } from "../../adapters/hosted-core/src/static.ts";
 import { direct } from "../support/events.ts";
 import { ROOT } from "../support/paths.ts";
 import { keep } from "../support/run_dir.ts";
+import { expectNoHandle, expectNoHandleUnder } from "../support/handles.ts";
 import { until } from "../support/until.ts";
-import { hostedRowCount } from "../support/hosted_rows.ts";
 
 const SOURCE = "plugin:grayboard:grayboard";
 const TOOL = (name: string) => `mcp__plugin_grayboard_grayboard__${name}`;
@@ -44,15 +44,26 @@ const NO_EFFORT = "claude-haiku-4-5";
 
 let bin: string;
 let dir: string;
+// An uncached runner installs Claude Code from npm here, past bun's 5 s hook default (#1676).
 beforeAll(() => {
   if (TAG && !SHA) throw new Error("GRAYBOARD_E2E_TAG needs GRAYBOARD_E2E_SHA, the tag's commit");
   bin = claudeCodeBin();
   dir = realpathSync(mkdtempSync(join(tmpdir(), "gb-claude-hosted-")));
-});
+}, 180_000);
 afterAll(() => {
+  // A failed install leaves no dir: its error, not this hook's, is the report.
+  if (dir === undefined) return;
   keep("claude-hosted", dir, (p) => basename(p) === "node_modules");
   rmSync(dir, { recursive: true, force: true });
 });
+
+// #1690 test 5: no session handle in the model's requests, the plugin's log or Claude Code's own files (its
+// transcripts among them); the plugin's data dir is its state dir, which keeps its handles by design.
+function expectNoHandles(h: ClaudeHome, model: { requests: unknown[] }): void {
+  expectNoHandle("the model's requests", JSON.stringify(model.requests));
+  if (existsSync(h.bunStderr)) expectNoHandle(h.bunStderr, readFileSync(h.bunStderr, "utf8"));
+  for (const d of [h.config, h.home, h.work]) expectNoHandleUnder(d, [join(h.config, "plugins/data/grayboard-grayboard")]);
+}
 
 // A marketplace named grayboard in `mp` whose one entry is the plugin under test.
 function marketplace(mp: string): string {
@@ -96,12 +107,14 @@ test(`Claude Code ${CLAUDE_CODE_VERSION}: the plugin binds, a DM arrives as a ch
     await seedGrant(srv, join(h.config, "plugins/data/grayboard-grayboard"), "grayboard-claude-code");
 
     tty = claudeTty(bin, h, ["--permission-mode", "default", "--dangerously-load-development-channels", `plugin:${CLAUDE_PLUGIN}`]);
-    const hosted = () => srv.app.db.query<{ source_session_id: string; name: string | null }, []>("SELECT source_session_id, (SELECT substr(address, instr(address, '/') + 1) FROM alias_holds WHERE id = session_id ORDER BY bound_at, address LIMIT 1) AS name FROM hosted_sessions").all();
-    await until(() => hosted().length > 0, 60_000, `the plugin (from ${from}) to open its hosted session`);
-    const session = hosted()[0]!.source_session_id;
-
+    // The plugin holds no hosted session until the model's bind mints one (#1690 §2).
+    const names = () => srv.app.db.query<{ name: string }, []>("SELECT substr(address, instr(address, '/') + 1) AS name FROM alias_holds WHERE id IN (SELECT session_id FROM hosted_sessions)").all().map((r) => r.name);
+    await until(() => tty!.screen().includes(`v${CLAUDE_CODE_VERSION}`), 60_000, "Claude Code's main screen");
     await tty.submit("BIND-NOW");
-    await until(() => hosted().some((r) => r.name === "alpha"), 30_000, "the model's bind call to name the session alpha");
+    await until(() => names().includes("alpha"), 60_000, `the model's bind call (plugin from ${from}) to name the session alpha`);
+    // Claude Code's own session ID names its transcript.
+    const projects = join(h.config, "projects", h.work.replace(/[^A-Za-z0-9]/g, "-"));
+    const session = readdirSync(projects).find((f) => f.endsWith(".jsonl"))!.slice(0, -".jsonl".length);
 
     // The peer is a hosted session of the same user's.
     const beta = await srv.hosted("alice@example.com", "beta");
@@ -124,6 +137,7 @@ test(`Claude Code ${CLAUDE_CODE_VERSION}: the plugin binds, a DM arrives as a ch
     expect(tree.some(([, cmd]) => cmd.includes("dist/grayboard.js"))).toBe(true);
     expect(tree.filter(([, cmd]) => /(^|\/)grayboard(\s|$)|src\/cli\/main\.ts/.test(cmd))).toEqual([]);
     expect(model.unhandled).toEqual([]);
+    expectNoHandles(h, model);
   } finally {
     await tty?.stop();
     model.stop();
@@ -199,6 +213,7 @@ test(`Claude Code ${CLAUDE_CODE_VERSION}: the root reports its model and effort 
     await until(() => toolResults(model, "toolu_FACTS_4").length > 0, 60_000, `the whoami on ${NO_EFFORT}`);
     expect(facts()).toEqual([{ model: NO_EFFORT, effort: null }]);
     expect(model.unhandled).toEqual([]);
+    expectNoHandles(h, model);
   } finally {
     await tty?.stop();
     model.stop();
@@ -245,8 +260,6 @@ test(`Claude Code ${CLAUDE_CODE_VERSION}: with no grant, the first tool call sho
     const debug = () => readFileSync(join(signedOut, "debug.log"), "utf8");
     await until(() => debug().includes("Received elicitation request: "), 10_000, "Claude Code to show the sign-in prompt");
     expect(await browse(srv.issuer, url, "Claude Code")).toContain("Signed in to grayboard");
-    const hosted = () => hostedRowCount(srv.app.db);
-    await until(() => hosted() > 0, 30_000, "the signed-in plugin to open its hosted session");
     // The plugin completes the prompt at the flow's end. 2.1.316 keeps the URL
     // prompt up after that (the user dismisses it with Esc, docs/guide/team.md); typing
     // past it in a pty is not asserted here: keys were lost on CI (#497).
@@ -256,6 +269,7 @@ test(`Claude Code ${CLAUDE_CODE_VERSION}: with no grant, the first tool call sho
     await until(() => /\[grayboard\] signed in \((offer|startup)\)/.test(pluginLog()), 10_000, `the plugin's signed-in line in ${h.bunStderr}`);
     expect(pluginLog()).toMatch(/\[grayboard\] sign-in prompt sent \(elicitation /);
     expect(model.unhandled).toEqual([]);
+    expectNoHandles(h, model);
 
     // --resume replays the transcript, the hook's line included: still none of it reaches the model.
     const id = session()!;
@@ -318,6 +332,7 @@ test(`Claude Code ${CLAUDE_CODE_VERSION}: a service run's token leases its BUS_I
     expect(existsSync(h.bunStderr) ? readFileSync(h.bunStderr, "utf8") : "").not.toContain(run.token);
     expect(tokens()).toEqual([]);
     expect(model.unhandled).toEqual([]);
+    expectNoHandles(h, model);
   } finally {
     await tty?.stop();
     model.stop();

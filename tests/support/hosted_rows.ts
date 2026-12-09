@@ -16,3 +16,15 @@ export function hostedRowCount(on: SqliteDb | RepoLike): number | Promise<number
 export function isSqliteDb(on: object): on is { query: unknown } {
   return "query" in on && typeof (on as { query: unknown }).query === "function" && !("read" in on);
 }
+
+// The session holding `address`, or null: a session's ID is random (#1690 §2), so a test that drives a harness finds
+// the root through the name it bound.
+export async function holderOf(on: RepoLike, address: string): Promise<string | null> {
+  return (await row<{ id: string }>(on, "SELECT id FROM alias_holds WHERE address = ?", address))?.id ?? null;
+}
+
+// Root `root`'s child registered as the harness's `source`, or null (#1690 §4: its ID is random; its row keeps the
+// harness's child ID as source_session_id).
+export async function childOf(on: RepoLike, root: string, source: string): Promise<string | null> {
+  return (await row<{ session_id: string }>(on, "SELECT session_id FROM hosted_sessions WHERE root_session_id = ? AND source_session_id = ?", root, source))?.session_id ?? null;
+}

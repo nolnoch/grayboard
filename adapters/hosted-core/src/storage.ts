@@ -7,7 +7,7 @@ import { constants, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { tryAcquire, type Lock } from "./lock.js";
+import { acquire, tryAcquire, type Lock } from "./lock.js";
 import type { KeyValueStorage } from "./port.js";
 
 export const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -73,12 +73,16 @@ export const rootKey = (resource: string, clientId: string, rawRootId: string) =
 export const sessionPath = (stateDir: string, resource: string, clientId: string, rawRootId: string) => join(stateDir, "sessions", `${rootKey(resource, clientId, rawRootId)}.json`);
 export const deliveryPath = (stateDir: string, resource: string, clientId: string, rawRootId: string) => join(stateDir, "delivery", `${rootKey(resource, clientId, rawRootId)}.lock`);
 
+// How long a state write waits for another process's write of the same file.
+const STORAGE_LOCK_MS = 5_000;
 // A root's session state file: one JSON object of storage keys.
 const SessionState = z.record(z.string(), z.unknown());
 
-// The Controller's KeyValueStorage for one root: one JSON object per file.
-// Only that root's delivery-lock holder writes it; writes in this process
-// are serialized so a read-modify-write never loses a key.
+// A root's KeyValueStorage: one JSON object per file. The delivery holder's
+// Controller writes it, and so do other processes of the same root (a
+// tools-only process, pi/omp subagent runtimes; #1690 §9): each
+// read-modify-write runs under the file's own lock (`<path>.lock`), and
+// writes in this process are serialized, so no write loses another's key.
 export class FileStorage implements KeyValueStorage {
   private writes: Promise<void> = Promise.resolve();
   constructor(readonly path: string) {}
@@ -88,9 +92,13 @@ export class FileStorage implements KeyValueStorage {
   }
   set(key: string, value: unknown): Promise<void> {
     const write = this.writes.catch(() => {}).then(async () => {
-      const next = await this.read();
-      if (value === undefined) delete next[key]; else next[key] = value;
-      await writeJsonAtomic(this.path, next);
+      await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+      const lock = await acquire(`${this.path}.lock`, { deadlineMs: STORAGE_LOCK_MS });
+      try {
+        const next = await this.read();
+        if (value === undefined) delete next[key]; else next[key] = value;
+        await writeJsonAtomic(this.path, next);
+      } finally { lock.release(); }
     });
     this.writes = write;
     return write;
@@ -102,7 +110,7 @@ export class FileStorage implements KeyValueStorage {
 }
 
 // The root's delivery lock, held while a Controller runs that root: two
-// processes on one raw id would otherwise share one lease (delivery_open
+// processes on one harness session ID would otherwise share one lease (delivery_open
 // returns the live capability for the same session and ownership) and both
 // admit every item. Undefined when another process holds it; that process
 // runs tools-only (DeliveryHeldElsewhere) and waits with waitDelivery.

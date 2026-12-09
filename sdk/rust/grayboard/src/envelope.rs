@@ -1,12 +1,10 @@
-//! The request envelope the server enforces (#929; `docs/sdk-rust.md` §1): body `_meta` and the mirrored headers.
+//! The request envelope the server enforces (#929; `docs/sdk-rust.md` §1): body `_meta` and the mirrored headers. No request names its session there: a tool call passes the session's handle as its `session` argument (#1690 §2).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// The only protocol this crate speaks. The server serves older versions on its legacy sessionful transport only.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
-pub(crate) const SESSION_META: &str = "io.github.nolnoch.grayboard/sessionID";
-pub(crate) const DELIVERY_META: &str = "io.github.nolnoch.grayboard/delivery";
 /// A native result's `_meta` marker: the server took one of the session's holds (#453; `src/shared/session_meta.ts`).
 pub(crate) const ALIAS_LOST_META: &str = "io.github.nolnoch.grayboard/alias_lost";
 
@@ -26,8 +24,9 @@ impl ClientInfo {
     }
 }
 
-/// The delivery declaration native requests carry: push, with `source` naming the session's own subscriber. A push-mode `bind` depends on it.
+/// The session's delivery declaration: push, with `source` naming the session's own subscriber. Sent by `session_update` once a `bind` minted the session (#1690 §3); the server words the session's bind and instructions text from it.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DeliveryMode {
     mode: &'static str,
     source: String,
@@ -56,11 +55,7 @@ impl DeliveryMode {
 }
 
 /// The `_meta` every request carries, merged under any `_meta` the request names itself.
-pub(crate) fn request_meta(
-    session: &str,
-    delivery: Option<&DeliveryMode>,
-    info: &ClientInfo,
-) -> Map<String, Value> {
+pub(crate) fn request_meta(info: &ClientInfo) -> Map<String, Value> {
     let mut meta = Map::new();
     meta.insert(
         "io.modelcontextprotocol/protocolVersion".into(),
@@ -71,10 +66,6 @@ pub(crate) fn request_meta(
         "io.modelcontextprotocol/clientCapabilities".into(),
         json!({}),
     );
-    meta.insert(SESSION_META.into(), json!(session));
-    if let Some(d) = delivery {
-        meta.insert(DELIVERY_META.into(), json!(d));
-    }
     meta
 }
 

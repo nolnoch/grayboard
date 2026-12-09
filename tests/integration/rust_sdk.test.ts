@@ -17,11 +17,13 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { HostedSession } from "../support/hosted_session.ts";
 import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
+import { holderOf } from "../support/hosted_rows.ts";
 import { rows as repoRows } from "../support/repo_sql.ts";
 import { until } from "../support/until.ts";
 
 const example = process.env.GRAYBOARD_RUST_EXAMPLE;
 const EMAIL = "alice@example.com", ROOT = "root@example.com", SVC = "ingest";
+// The example's local label for its session (`stable_id`); the server mints the session's ID and handle.
 const SESSION = "rust-roundtrip-1";
 const RUST = `${SVC}/w-1`;
 
@@ -80,10 +82,12 @@ async function roundtrip(auth: "credentials" | "static") {
   const output = Promise.all([run.exited, new Response(run.stdout).text(), new Response(run.stderr).text()]);
 
   // Post only once the Rust session is subscribed and holds an open lease, so the item reaches it through its stream.
-  // Its session ID arrived under the generic key (the credential's source) and its grant is the example's credential.
+  // Its session is the one its bind minted (#1690 §2), found through the name it holds; its grant is the example's credential.
   // An example that exited early (a missing variable, a refused token) fails here with its exit code and stderr.
+  let id: string | null = null;
   await until(async () => run.exitCode !== null || (await rows(`SELECT 1 FROM subscriptions WHERE board = 'work' AND handle = ? AND mode = 'push'`, RUST)).length === 1
-    && (await rows(`SELECT 1 FROM hosted_sessions WHERE source_session_id = ? AND client_id = ? AND lease_deadline IS NOT NULL`, SESSION, rust.client_id)).length === 1, 30_000, "the Rust session subscribed with an open lease");
+    && (id = await holderOf(s, RUST)) !== null
+    && (await rows(`SELECT 1 FROM hosted_sessions WHERE session_id = ? AND client_id = ? AND lease_deadline IS NOT NULL`, id, rust.client_id)).length === 1, 30_000, "the Rust session subscribed with an open lease");
   if (run.exitCode !== null) { const [code, out, err] = await output; expect({ code, out, err }).toBeUndefined(); }
   const posted = await invoker.call<{ post_id: number }>("board_post", { board: "work", body: "work item" });
   const key = `queue:work:${posted.post_id}`;
@@ -104,7 +108,7 @@ async function roundtrip(auth: "credentials" | "static") {
   // The DM was acked by its reader.
   expect(await rows(`SELECT reader FROM dm_acks WHERE message_id = ?`, sent.message_id)).toEqual([{ reader: RUST }]);
   // The session ended: its hosted row is gone.
-  expect(await rows(`SELECT 1 FROM hosted_sessions WHERE source_session_id = ?`, SESSION)).toEqual([]);
+  expect(await rows(`SELECT 1 FROM hosted_sessions WHERE session_id = ?`, id!)).toEqual([]);
   // With its credential the example minted one run token and revoked it at the end; with a static token it revokes
   // nothing (the launcher holds the token). The other credential's token is untouched either way.
   const tokens = (clientId: string) => rows<{ revoked: number }>(`SELECT t.revoked_at IS NOT NULL AS revoked FROM oauth_tokens t JOIN service_credentials c ON c.grant_id = t.grant_id WHERE c.client_id = ?`, clientId);

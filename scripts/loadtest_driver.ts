@@ -224,7 +224,7 @@ async function drain(l: Live) {
         observe("post_e2e", (Date.now() - Number(m[5])) / 1000, false);
       }
     }
-    await leaseOp(l, "renew", () => l.s.subscriber.call("delivery_renew"));
+    await leaseOp(l, "renew", () => l.s.subscriberCall("delivery_renew"));
     let receipted = false;
     await leaseOp(l, "receipt", async () => { await l.s.receipt([item.id]); receipted = true; });
     if (receipted && answered !== undefined) l.doneThread = answered;
@@ -238,7 +238,7 @@ async function deliveryLoop(l: Live) {
   while (!l.stop) {
     if (l.dirty) { l.dirty = false; await drain(l); }
     if (Date.now() >= renewal) {
-      await leaseOp(l, "renew", () => l.s.subscriber.call("delivery_renew"));
+      await leaseOp(l, "renew", () => l.s.subscriberCall("delivery_renew"));
       renewal = Date.now() + RENEW_MS; l.dirty = true;
     }
     if (l.dirty || l.stop) continue;
@@ -266,7 +266,7 @@ async function openOnce(spec: DriverSession, url: string): Promise<Live> {
   const s = new HostedSession(url, spec.token, spec.name, { receipt: "manual" });
   try { return await opened(spec, s); }
   catch (e) {
-    await s.subscriber.call("session_end").catch(() => {});
+    await s.subscriberCall("session_end").catch(() => {});
     await s.close().catch(() => s.drop());
     throw e;
   }

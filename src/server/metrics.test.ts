@@ -143,7 +143,7 @@ test("the lag sampler records a blocked loop in its window, and stops by referen
 });
 
 test("the listener serves /metrics on its own address, refuses anything else, and stops with the app", async () => {
-  const srv = await TestServer.open({ metricsAddr: { hostname: "127.0.0.1", port: 0 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, post: { global: 0, perUser: 0 } } });
+  const srv = await TestServer.open({ metricsAddr: { hostname: "127.0.0.1", port: 0 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, post: { global: 0, perContext: 0 } } });
   try {
     const base = `http://127.0.0.1:${srv.app.metrics!.port}`;
     const before = sample(await (await fetch(`${base}/metrics`)).text(), 'grayboard_capacity_refusals_total{kind="mcp_post"}')!;

@@ -19,3 +19,22 @@ export class RateLimiter extends CoreRateLimiter {
     super(limit, { sweepFailed: (e) => hostedFailure("rate_limit.end", e), ...hooks }, now, maxKeys);
   }
 }
+
+// One row per key per ten seconds, for a row a client's loop could otherwise write per request (#1688's
+// writeRefusals): the returned check says whether `key`'s row may be written now. Past 4096 live keys it allows none,
+// so the budget's own memory is bounded too.
+export function rowBudget(now?: () => number): (key: string) => boolean {
+  const l = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
+  return (key) => { l.sweep(); return l.size < 4096 && l.take(key).ok; };
+}
+
+// A limiter key for a caller (#1690 §2): a hosted caller's authContext, its user's email and its OAuth client; a
+// caller with no client (a bridge session), the email alone. Emails hold no NUL, so the key splits back exactly
+// (callerOf) for the streak hooks' audit rows, whose actor is the email.
+export const callerKey = (email: string, client: string | null): string => client === null ? email : `${email}\u0000${client}`;
+export function callerOf(key: string): { email: string; client: string | null } {
+  const at = key.indexOf("\u0000");
+  return at < 0 ? { email: key, client: null } : { email: key.slice(0, at), client: key.slice(at + 1) };
+}
+// A streak row's client detail: `client_id`, as every hosted audit names it, when the key has one.
+export const clientDetail = (client: string | null): { client_id?: string } => client === null ? {} : { client_id: client };

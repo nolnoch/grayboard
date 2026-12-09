@@ -9,8 +9,8 @@ import { randomBytes } from "node:crypto";
 import { startServer } from "../../src/server/app.ts";
 import { MCP_PROTOCOL_VERSIONS } from "../../src/server/mcp.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
-import { bindFixture, withMeta } from "../helpers/hosted.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
+import { bindFixture, type ClientSession, withSession } from "../helpers/hosted.ts";
 import { hashToken } from "../../src/server/auth.ts";
 import { type AppSession, signedIn } from "../support/app_session.ts";
 import { ATTACHMENT_LIMITS_CAPABILITY, DEFAULT_ATTACHMENT_LIMITS } from "../../src/shared/attachments.ts";
@@ -42,7 +42,9 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 const issue = (email = "alice@example.com", scopes = ["grayboard:tools", "grayboard:delivery"]) => issueOAuth(app.repo, app.oauth.resource, email, scopes, clock, OPENCODE_CLIENT);
-async function connect(token: string, version = "2026-07-28", role?: string, identity = "be") {
+// A client of `role` bound to `identity` on `session`: a fresh session mints on its bind; a native and a subscriber
+// connection pass one session to act as one hosted session's two roles.
+async function connect(token: string, version = "2026-07-28", role?: string, identity = "be", session: ClientSession = {}) {
   const headers = new Headers({ Authorization: `Bearer ${token}` });
   if (role !== undefined) headers.set("X-Grayboard-Client", role);
   const client = new Client({ name: "resource-test", version: "1" }, {
@@ -51,13 +53,13 @@ async function connect(token: string, version = "2026-07-28", role?: string, ide
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
     fetch: async (input, init) => {
-      const request = await withMeta(new Request(input, init), OPENCODE_SESSION_META, identity);
+      const request = await withSession(new Request(input, init), session);
       headers.forEach((value, key) => request.headers.set(key, value));
       return fetch(request);
     },
   }));
-  await bindFixture(client, identity);
-  return { client, headers };
+  await bindFixture(client, session, identity);
+  return { client, headers, session };
 }
 function value(result: Awaited<ReturnType<Client["callTool"]>>) {
   if (result.isError) throw new Error(JSON.stringify(result));
@@ -107,10 +109,13 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: native and subscr
   expect(older.next_before_id).toBeNull();
   await expect(read(native.client, "grayboard://inbox")).rejects.toThrow();
   expect(app.mcp.activeLeases).toBe(0);
-  const sub = await connect(grant.token, version, "subscriber");
+  const sub = await connect(grant.token, version, "subscriber", "be", native.session);
   expect((await sub.client.listResources()).resources.map(r => r.uri)).toEqual(["grayboard://inbox"]);
-  expect(value(await call(sub.client, "whoami"))).toEqual(who);
-  expect((await sub.client.listTools()).tools.map(t => t.name)).toEqual(["whoami", "bind", "unbind", "session_register", "session_end", "delivery_open", "delivery_renew", "delivery_receipt", "delivery_release"]);
+  // The subscriber's whoami is the native one's less the session's own instructions, which are the agent's (#1690 §3).
+  const { instructions, ...shared } = who;
+  expect(instructions).toEqual(expect.any(String));
+  expect(value(await call(sub.client, "whoami"))).toEqual(shared);
+  expect((await sub.client.listTools()).tools.map(t => t.name)).toEqual(["whoami", "session_update", "bind", "unbind", "session_register", "session_end", "delivery_open", "delivery_renew", "delivery_receipt", "delivery_release"]);
   await expect(call(sub.client, "dm_send", { to: "be", body: "not exposed" })).rejects.toThrow("not found");
   await expect(read(sub.client, "grayboard://boards/e2e")).rejects.toThrow();
   await expect(read(sub.client, "grayboard://inbox")).rejects.toThrow();
@@ -137,20 +142,23 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: native and subscr
   expect(app.mcp.activeResourceContexts).toBe(app.mcp.activeGetStreams);
 });
 
-for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: lease header binds identity, user, grant and role on every read/control`, async () => {
+// A subscriber's reads reach a session only through its lease (#1690 §5): another session of the lease's grant reads
+// the lease's inbox with it, but controls the lease with its own session, which differs.
+for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: lease header binds user, grant and role on every read, and its session on every control`, async () => {
   const grant = await issue();
   const subscriber = await connect(grant.token, version, "subscriber");
   const lease = await open(subscriber.client, subscriber.headers);
   const otherGrant = await issue();
   const candidates = [
-    await connect(grant.token, version, "subscriber", "fe"),
-    await connect((await issue("bob@example.com")).token, version, "subscriber"),
-    await connect(otherGrant.token, version, "subscriber"),
-    await connect(grant.token, version),
+    { ...await connect(grant.token, version, "subscriber", "fe"), reads: true },
+    { ...await connect((await issue("bob@example.com")).token, version, "subscriber"), reads: false },
+    { ...await connect(otherGrant.token, version, "subscriber"), reads: false },
+    { ...await connect(grant.token, version, undefined, "be", subscriber.session), reads: false },
   ];
-  for (const { client, headers } of candidates) {
+  for (const { client, headers, reads } of candidates) {
     headers.set("X-Grayboard-Lease", lease.capability);
-    await expect(read(client, "grayboard://inbox")).rejects.toThrow();
+    if (reads) expect(await read(client, "grayboard://inbox")).toEqual(await read(subscriber.client, "grayboard://inbox"));
+    else await expect(read(client, "grayboard://inbox")).rejects.toThrow();
     for (const name of ["delivery_renew", "delivery_release", "delivery_receipt"]) {
       const refused = await call(client, name, name === "delivery_receipt" ? { ids: [] } : {}).then(r => r.isError, () => true);
       expect(refused).toBe(true);
@@ -184,7 +192,7 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: role scopes and s
   for (const suffix of ["%652e", "e2e/", "e2e#x", "e2e?", "e2e?limit=0", "e2e?limit=101", "e2e?limit=01", "e2e?limit=1&limit=2", "e2e?unknown=1", "e2e?limit=1?ignored=1", "e2e?before_id=2&limit=1", "e2e?before_id=9007199254740992"]) {
     await expect(read(native.client, `grayboard://boards/${suffix}`)).rejects.toThrow();
   }
-  const sub = await connect(delivery.token, version, "subscriber");
+  const sub = await connect(delivery.token, version, "subscriber", "be", native.session);
   for (const args of [{ capability: "x" }, { path: "/private/file" }]) expect((await call(sub.client, "delivery_open", args)).isError).toBe(true);
   expect(app.mcp.activeLeases).toBe(0);
   await open(sub.client, sub.headers);
@@ -236,7 +244,7 @@ test("board catalog pages are visible/bounded; private reads recheck membership 
 test("issued contiguous DM prefix receipts survive lost responses, but not out-of-order or unissued IDs", async () => {
   const grant = await issue();
   const native = await connect(grant.token);
-  const sub = await connect(grant.token, "2026-07-28", "subscriber");
+  const sub = await connect(grant.token, "2026-07-28", "subscriber", "be", native.session);
   await open(sub.client, sub.headers);
   const one = value(await call(native.client, "dm_send", { to: "be", body: "one" })).message_id;
   const two = value(await call(native.client, "dm_send", { to: "be", body: "two" })).message_id;
@@ -260,7 +268,7 @@ test("wire board receipts bind the issued snapshot and reject removed private-bo
   });
   const sender = await connect(alice.token);
   const reader = await connect(bob.token);
-  const sub = await connect(bob.token, "2026-07-28", "subscriber");
+  const sub = await connect(bob.token, "2026-07-28", "subscriber", "be", reader.session);
   await open(sub.client, sub.headers);
   value(await call(sender.client, "board_create", { name: "e2e", purpose: "fixtures" }));
   expect((await call(reader.client, "board_subscribe", { board: "e2e", mode: "digest" })).isError).not.toBe(true);
@@ -284,7 +292,7 @@ test("wire board receipts bind the issued snapshot and reject removed private-bo
   expect((await read(sub.client, "grayboard://inbox")).items.map((i: { id: string }) => i.id)).not.toContain(privateItem.id);
 });
 
-test("fresh access of the same grant continues a lease; revoked access and replacement grant cannot", async () => {
+test("fresh access of the same grant continues a lease; revoked access cannot; a replacement grant's call attaches and closes it", async () => {
   const grant = await issue();
   const sub = await connect(grant.token, "2026-07-28", "subscriber");
   const lease = await open(sub.client, sub.headers);
@@ -298,9 +306,13 @@ test("fresh access of the same grant continues a lease; revoked access and repla
   sub.headers.set("Authorization", `Bearer ${token}`);
   expect(value(await call(sub.client, "delivery_renew")).capability).toBe(lease.capability);
   expect(value(await call(sub.client, "whoami"))).toMatchObject({ primary: "alice@example.com/be" });
+  // Delivery upkeep under another writable grant of the same authContext attaches the ownership to it before the
+  // tool runs and closes the open lease (#1690 §2): the release is refused, and a move back can't revive the lease.
   sub.headers.set("Authorization", `Bearer ${(await issue()).token}`);
   expect((await call(sub.client, "delivery_release")).isError).toBe(true);
   sub.headers.set("Authorization", `Bearer ${token}`);
+  expect((await call(sub.client, "delivery_renew")).structuredContent).toMatchObject({ code: "not_found" });
+  expect((await open(sub.client, sub.headers)).capability).not.toBe(lease.capability);
   value(await call(sub.client, "delivery_release"));
 });
 
@@ -329,7 +341,8 @@ test("explicit open conflicts with an existing live push owner; native and subsc
   appSessions.push(owner);
   await owner.connect();
   const native = await connect(grant.token);
-  const sub = await connect(grant.token, "2026-07-28", "subscriber");
+  const sub = await connect(grant.token, "2026-07-28", "subscriber", "be", native.session);
+  expect(native.session.handle).toBeUndefined();
   expect(value(await call(native.client, "whoami"))).toHaveProperty("unbound", true);
   expect(value(await call(sub.client, "whoami"))).toHaveProperty("unbound", true);
   expect(app.mcp.activeLeases).toBe(0);
@@ -338,7 +351,8 @@ test("explicit open conflicts with an existing live push owner; native and subsc
   // A closed session no longer ends and keeps its holds (#282); the owner gives the name up with unbind.
   await owner.unbind("be");
   owner.close();
-  expect((await call(sub.client, "bind", { name: "be" })).isError).not.toBe(true);
+  await bindFixture(sub.client, sub.session, "be");
+  expect(sub.session.handle).toBeDefined();
   await open(sub.client, sub.headers);
   expect(app.mcp.activeLeases).toBe(1);
 });

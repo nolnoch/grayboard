@@ -11,10 +11,10 @@ import { openDatabase } from "./db.ts";
 import { createApplication } from "./application.ts";
 import { createHostedMcp } from "./mcp.ts";
 import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
-import { sessionContext } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { issueOAuth } from "../../tests/helpers/oauth.ts";
 import { afterCommit } from "../core/sqlite.ts";
+import { mint, type Minted } from "../../tests/support/hosted_mint.ts";
 import { seed } from "../../tests/support/seed.ts";
 import type { Tx } from "./store/tx.ts";
 import { boardResourceUri } from "./events.ts";
@@ -29,11 +29,7 @@ let principal: OAuthPrincipal;
 let token: string;
 let recipient: AppSession;
 let events: AppEvent[];
-function context() {
-  const routing = sessionContext(principal, { [OPENCODE_SESSION_META]: "root" });
-  if (!("id" in routing)) throw new Error("fixture source mapping");
-  return routing;
-}
+let root: Minted;
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "gb-postcommit-"));
@@ -47,7 +43,7 @@ beforeEach(async () => {
   const authenticated = await oauth.authenticate(new Request(`${origin}/mcp`, { headers: { Authorization: `Bearer ${token}` } }), ["grayboard:tools"]);
   if (authenticated instanceof Response) throw new Error("fixture authentication");
   principal = authenticated;
-  await mcp.sessions.bind(principal, context(), { name: "fe", create: true });
+  root = await mint(mcp.sessions, principal, "fe");
   recipient = new AppSession(application, database.repo, principal.authed, "launcher", { launcher: true });
   await recipient.connect();
   events = recipient.events;
@@ -64,7 +60,7 @@ const delegate = (session: Parameters<typeof application.delegate>[1], tx: Tx) =
 
 for (const tool of ["dm_send", "delegate"]) test(`${tool}: late hosted audit rollback discards live payload`, async () => {
   failAudit("hosted.write");
-  await expect(mcp.sessions.run(principal, context(), tool, (session, tx) => tool === "delegate" ? delegate(session, tx) : application.send(tx, session, "launcher", "no ghost"))).rejects.toThrow("forced late audit failure");
+  await expect(mcp.sessions.run(principal, root, tool, (session, tx) => tool === "delegate" ? delegate(session, tx) : application.send(tx, session, "launcher", "no ghost"))).rejects.toThrow("forced late audit failure");
   expect(await application.history(database.repo.read, recipient.session)).toEqual([]);
   expect(events).toEqual([]);
   expect(database.db.query("SELECT * FROM write_receipts").all()).toEqual([]);
@@ -76,8 +72,8 @@ test("actual HTTP delegation audit rollback cannot publish a launcher request", 
   const response = await mcp.fetch(new Request(`${origin}/mcp`, { method: "POST", headers: {
     Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
     "Mcp-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "delegate",
-  }, body: JSON.stringify({ jsonrpc: "2.0", id: "rollback", method: "tools/call", params: { name: "delegate", arguments: { persona: "researcher", task: "inspect commit boundary", to: "launcher" }, _meta: {
-    [OPENCODE_SESSION_META]: "root", "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {},
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: "rollback", method: "tools/call", params: { name: "delegate", arguments: { session: root.session, persona: "researcher", task: "inspect commit boundary", to: "launcher" }, _meta: {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {},
   } } }) }));
   const body = await response.text();
   expect(response.status).toBe(200);
@@ -99,7 +95,7 @@ test("live sink sees committed message and both delegation audits on a separate 
     visible = true; events.push(event);
   };
   try {
-    await mcp.sessions.run(principal, context(), "delegate", delegate);
+    await mcp.sessions.run(principal, root, "delegate", delegate);
     expect(visible).toBe(true); expect(events).toHaveLength(1);
   } finally { reader.close(); }
 });
@@ -108,7 +104,7 @@ test("postcommit sink failure cannot fail or roll back a committed native messag
   const log = spyOn(console, "error").mockImplementation(() => {});
   recipient.session.sink.deliver = () => { throw new Error("closed transport"); };
   try {
-    const sent = await mcp.sessions.run(principal, context(), "dm_send", (session, tx) => application.send(tx, session, "launcher", "durable despite sink"));
+    const sent = await mcp.sessions.run(principal, root, "dm_send", (session, tx) => application.send(tx, session, "launcher", "durable despite sink"));
     expect(sent.message_id).toBeGreaterThan(0);
     expect(await application.history(database.repo.read, recipient.session)).toHaveLength(1);
     expect(database.db.query("SELECT action FROM access_log WHERE action='hosted.write'").all()).toHaveLength(1);
@@ -119,14 +115,14 @@ test("postcommit sink failure cannot fail or roll back a committed native messag
 test("nested savepoint success waits for outer transaction commit; outer rollback discards payload and invalidation", async () => {
   let invalidations = 0;
   const unsubscribe = database.repo.hosted.subscribe(() => { invalidations++; });
-  const id = context().id!;
+  const id = root.id;
   // The hub's view of the session (its live holder) changes only after a commit: reconcile closes it then.
   const closed = spyOn(application, "close");
   try {
     await expect(seed(database.repo, async tx => {
       await tx.savepoint(async sp => {
         await application.send(sp, recipient.session, "launcher", "rolled back nested");
-        await database.repo.hosted.end(sp, context().id!, "closed", Date.now());
+        await database.repo.hosted.end(sp, id, "closed", Date.now());
       });
       expect(closed).not.toHaveBeenCalled();
       expect(events).toEqual([]); expect(invalidations).toBe(0);
@@ -134,7 +130,7 @@ test("nested savepoint success waits for outer transaction commit; outer rollbac
     })).rejects.toThrow("outer rollback");
     expect(events).toEqual([]); expect(invalidations).toBe(0);
     expect(closed).not.toHaveBeenCalled();
-    expect(await database.repo.hosted.get(database.repo.read, context().id!)).toBeDefined();
+    expect(await database.repo.hosted.get(database.repo.read, id)).toBeDefined();
     expect(await application.history(database.repo.read, recipient.session)).toEqual([]);
     // A touch alone tells nothing (#399); an ended row tells, after the outer commit.
     await seed(database.repo, async tx => {
@@ -176,10 +172,10 @@ test("rolled-back board post neither publishes payload nor invalidates observers
   application.observe(recipient.session, boardResourceUri("updates"), { changed: observer });
   events.length = 0;
   failAudit("hosted.write");
-  await expect(mcp.sessions.run(principal, context(), "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "no ghost post" }))).rejects.toThrow();
+  await expect(mcp.sessions.run(principal, root, "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "no ghost post" }))).rejects.toThrow();
   expect(events).toEqual([]); expect(observer).not.toHaveBeenCalled(); expect(recipient.session.inflight.size).toBe(0);
   database.db.exec("DROP TRIGGER fail_late_audit");
-  await mcp.sessions.run(principal, context(), "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "committed post" }));
+  await mcp.sessions.run(principal, root, "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "committed post" }));
   expect(events.some(event => event.kind === "board")).toBe(true); expect(observer).toHaveBeenCalled();
 });
 
@@ -211,7 +207,7 @@ test("a failing postcommit effect does not suppress later effects or retain boar
     // The board drain runs after the commit, off the post's call (#807 P3 B5a1): wait for its failed delivery.
     let failed = false;
     recipient.session.sink.deliver = () => { failed = true; throw new Error("board sink failed"); };
-    await mcp.sessions.run(principal, context(), "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "durable post" }));
+    await mcp.sessions.run(principal, root, "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "updates", body: "durable post" }));
     await until(() => failed);
     expect(recipient.session.inflight.size).toBe(0);
     recipient.session.sink.deliver = event => { events.push(event); };
@@ -223,7 +219,7 @@ test("a failing postcommit effect does not suppress later effects or retain boar
 
 // #452: a refusal thrown inside `hosted.run`'s transaction rolls its audit row back with the call, so the row is written after the unwind.
 const refusals = () => database.db.query("SELECT actor, target, detail FROM access_log WHERE action = 'delegation.refused'").all() as { actor: string; target: string; detail: string }[];
-const refused = (request: Parameters<typeof application.delegate>[2]) => mcp.sessions.run(principal, context(), "delegate", (session, tx) => application.delegate(tx, session, request));
+const refused = (request: Parameters<typeof application.delegate>[2]) => mcp.sessions.run(principal, root, "delegate", (session, tx) => application.delegate(tx, session, request));
 
 test("hosted delegate: an unresolvable `to` leaves its refusal audit row", async () => {
   await expect(refused({ persona: "researcher", task: "x", to: "nobody-here" })).rejects.toThrow();

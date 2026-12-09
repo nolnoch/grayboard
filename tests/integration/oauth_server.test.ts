@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer } from "../../src/server/app.ts";
 import { MCP_PROTOCOL_VERSIONS } from "../../src/server/mcp.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
-import { bindFixture, withMeta } from "../helpers/hosted.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
+import { bindFixture, type ClientSession, withSession } from "../helpers/hosted.ts";
 import { Browser, consentForm, submitConsent } from "../support/oauth_browser.ts";
 import { stubProvider } from "../support/stub_provider.ts";
 
@@ -121,11 +121,12 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: real SDK OAuth co
   expect(provider.saved!.refresh_token).toBeTruthy();
   const client = new Client({ name: "production-oauth-fixture", version: "1" }, { supportedProtocolVersions: [version], versionNegotiation: { mode: version === "2026-07-28" ? { pin: version } : "legacy" } });
   clients.push(client);
+  const session: ClientSession = {};
   await client.connect(new StreamableHTTPClientTransport(new URL(resource), {
     authProvider: provider,
-    fetch: async (input, init) => fetchFn(await withMeta(new Request(input, init), OPENCODE_SESSION_META, "oauth-root")),
+    fetch: async (input, init) => fetchFn(await withSession(new Request(input, init), session)),
   }));
-  await bindFixture(client, "be");
+  await bindFixture(client, session, "be");
   expect(client.getNegotiatedProtocolVersion()).toBe(version);
   expect((await client.listTools()).tools.map(t => t.name)).toContain("board_create");
   expect(client.getServerCapabilities()?.resources).toEqual({ subscribe: true });

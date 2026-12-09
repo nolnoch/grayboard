@@ -34,7 +34,7 @@ const hooks = () => {
 };
 // An upload is its user's (#284 #367): a send carries only uploads its principal made.
 const quotaOf = (user: AuthedUser) => ({ principal: user.user_email, unsent: 1 << 20, stored: 1 << 20 });
-// push: false is a tools-only session (it writes as the alias and holds nothing), push: true a holder that is delivered to.
+// push: false is a holder nothing is pushed to, push: true a holder that is delivered to.
 async function open(user: AuthedUser, name = "be", push = false) {
   const s = new AppSession(application, store.repo, user, name, { push });
   await s.connect();
@@ -99,7 +99,8 @@ test("separate multiwatcher fanout needs no attention subscriptions and preserve
   const owner = await open(alice, "be", true);
   const ownerEvents = owner.events;
   await owner.call("peer_status", { text: "working" });
-  const a = await select(alice);
+  // The watcher is another of alice's sessions, under its own name.
+  const a = await select(alice, "fe");
   const b = await select(bob);
   await call(a, "board_create", { name: "e2e", purpose: "tests" });
   await seed(store.repo, () => subscribe(store.db, a.identityFull, "e2e", "off"));
@@ -114,14 +115,14 @@ test("separate multiwatcher fanout needs no attention subscriptions and preserve
   expect((await resources.read(store.repo.read, a, boardResourceUri("e2e"))).posts[0]!.body).toBe("hello");
   expect(ownerEvents).toEqual([]);
   const peers = (await call(a, "peer_list", {})) as { peers: { handle: string; status?: string; online: boolean }[] };
-  expect(peers.peers.find(p => p.handle === a.identityFull)).toMatchObject({ status: "working", online: true });
+  expect(peers.peers.find(p => p.handle === owner.session.identityFull)).toMatchObject({ status: "working", online: true });
   // #284: a held alias refuses another session's bind as alias_held (was identity_in_use).
   await expect(select(alice, "be", true)).rejects.toMatchObject({ code: "alias_held" });
   resources.close();
   expect([h1.counts.closed, h2.counts.closed, h3.counts.closed]).toEqual([1, 1, 1]);
-  await seed(store.repo, tx => application.send(tx, b, a.identityFull, "direct"));
+  await seed(store.repo, tx => application.send(tx, b, owner.session.identityFull, "direct"));
   expect(ownerEvents).toHaveLength(1);
-  expect(await store.repo.cursors.directFor(store.repo.read, a.identityFull)).toBe(0);
+  expect(await store.repo.cursors.directFor(store.repo.read, owner.session.identityFull)).toBe(0);
 });
 
 test("only authorized same-board watchers receive hints; lost membership closes without private data", async () => {

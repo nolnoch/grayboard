@@ -8,8 +8,8 @@ import type { FixtureHost } from "./effect-host.js";
 import type { NativeInput, NativeAdmission } from "./effect-instrument.js";
 import type { startServer } from "../../../src/server/app.ts";
 import { OPENCODE_CLIENT } from "../../../src/server/oauth-config.ts";
-import { sessionContext } from "../../../src/server/hosted.ts";
 import { audits, hostedRow } from "./server-db.ts";
+import { handleOwners } from "./handle-owners.ts";
 import { until } from "./until.ts";
 
 type Input = NativeInput;
@@ -33,17 +33,18 @@ export async function realRace(f: {
   };
   const root = await create("Real race root"), other = await create("Untouched root"), child = await create("Untouched child", root);
   await f.enroll(root, "race"); await until(() => app.mcp.activeLeases === 1, 12_000, "approved lease");
+  // The root's row, through the handle the plugin holds for it now (#1690 §2).
+  const owners = handleOwners(join(process.env.GRAYBOARD_GIT_TEST_ROOT!, "host.sqlite")), rootRow = async () => hostedRow(app.db, await owners.handle(root));
   if (scenario === "outage") {
-    const owner = () => app.db.prepare("SELECT ownership_id FROM hosted_sessions WHERE source_session_id = ?").get(root) as { ownership_id: number } | null;
-    const old = owner()!.ownership_id; f.outage(true);
+    const old = (await rootRow())!.ownership_id; f.outage(true);
     const message = await app.repo.write(tx => app.repo.messages.insert(tx, "you@example.com/sim", "user", "you@example.com/race", "Real network outage recovery", null, false)); app.application.wake(["you@example.com/race"]);
     await Bun.sleep(31_000); await app.mcp.sessions.sweep();
-    assert.equal(owner(), null); assert.equal(await app.repo.cursors.directFor(app.repo.read, "you@example.com/race"), 0); assert.equal(g.inputs.length, 0);
+    assert.equal(await rootRow(), null); assert.equal(await app.repo.cursors.directFor(app.repo.read, "you@example.com/race"), 0); assert.equal(g.inputs.length, 0);
     f.outage(false);
     await until(async () => (await app.repo.cursors.directFor(app.repo.read, "you@example.com/race")) === message.id, 12_000, "automatic rightful ownership after actual expired outage");
-    assert.notEqual(owner()!.ownership_id, old); assert.equal(g.inputs.length, 1); assert.equal(g.inputs[0]!.sessionID, root);
+    assert.notEqual((await rootRow())!.ownership_id, old); assert.equal(g.inputs.length, 1); assert.equal(g.inputs[0]!.sessionID, root);
     await host.session.wait({ sessionID: root }); assert(g.models.includes(root)); assert(!g.models.includes(other)); assert(!g.models.includes(child));
-    console.log("REAL_NETWORK_OUTAGE_RECOVERY_OK", { oldOwnership: old, recoveredOwnership: owner()!.ownership_id, cursor: message.id }); return;
+    console.log("REAL_NETWORK_OUTAGE_RECOVERY_OK", { oldOwnership: old, recoveredOwnership: (await rootRow())!.ownership_id, cursor: message.id }); return;
   }
   let release!: () => void;
   const entered = new Promise<void>(r => { g.entered = r; });
@@ -57,7 +58,7 @@ export async function realRace(f: {
     assert.equal(await app.repo.cursors.directFor(app.repo.read, "you@example.com/race"), beforeCursor);
     if (g.boundary === "after") { await host.session.wait({ sessionID: root }); assert(g.models.includes(root)); }
     else assert.equal(g.accepted.length, 0);
-    const retiredSubscriber = f.subscriberWork.current(root);
+    const retiredSubscriber = f.subscriberWork.current(root), session = (await rootRow())!.session_id;
     let transition: Promise<unknown> = Promise.resolve();
     switch (scenario) {
       case "pause": transition = f.pause(); break;
@@ -81,17 +82,18 @@ export async function realRace(f: {
         const connection = await ctx.integration.connection.active(integrationID); assert(connection);
         const grant = await ctx.integration.connection.resolve(connection); assert(grant?.type === "oauth");
         const principal = await app.oauth.authenticate(new Request("https://grayboard.example.com/hosted/mcp", { headers: { Authorization: "Bearer " + grant.access } })); assert(!(principal instanceof Response));
-        await app.mcp.sessions.bind(principal, sessionContext(principal, { "ai.opencode/sessionID": root }), { name: "replacement", create: true });
+        const handle = await owners.handle(root); assert(handle);
+        await app.mcp.sessions.bind(principal, await app.mcp.sessions.resolve(principal, handle, "bind"), { name: "replacement", create: true });
         break;
       }
       case "expiry": {
         f.expiryContinuation.arm();
         f.outage(true); await Bun.sleep(31_000); await app.mcp.sessions.sweep();
-        assert.equal(app.db.prepare("SELECT 1 FROM hosted_sessions WHERE source_session_id = ?").get(root), null, "Real wall-clock sticky deadline releases ownership");
+        assert.equal(await rootRow(), null, "Real wall-clock sticky deadline releases ownership");
         break;
       }
       case "revocation": {
-        const row = app.db.prepare("SELECT grant_id FROM hosted_sessions WHERE source_session_id = ?").get(root) as { grant_id: string };
+        const row = (await rootRow())!;
         const token = app.db.prepare("SELECT hash FROM oauth_tokens WHERE grant_id = ? AND kind = 'refresh' LIMIT 1").get(row.grant_id) as { hash: string };
         await app.repo.write(tx => app.repo.oauth.revokeToken(tx, token.hash, OPENCODE_CLIENT, Date.now()));
         break;
@@ -133,7 +135,6 @@ export async function realRace(f: {
     if (scenario === "rebind") {
       // The plugin's late delivery call with the retired lease's capability is refused not_found and audited as
       // hosted.stale_capability, naming the session and never the capability (#226 §7, #383).
-      const session = hostedRow(app.db, root)!.session_id;
       const rebound = audits(app.db, "hosted.lease_closed").find(r => r.target === session && r.detail.reason === "rebound"); assert(rebound, "The out-of-band rebind closed the old lease");
       await until(() => audits(app.db, "hosted.stale_capability").length > 0, 12_000, "late old-capability call audited");
       for (const r of audits(app.db, "hosted.stale_capability")) assert.deepEqual(r, { id: r.id, actor: "you@example.com", target: session, detail: { client_id: OPENCODE_CLIENT } });

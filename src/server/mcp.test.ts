@@ -17,7 +17,7 @@ import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
 import { issueOAuth, rotateOAuth } from "../../tests/helpers/oauth.ts";
 import { hashToken } from "./auth.ts";
 import { OAUTH_TTL } from "./oauth-types.ts";
-import { sessionContext } from "./hosted.ts";
+import { mint, type Minted } from "../../tests/support/hosted_mint.ts";
 import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { DEFAULT_MCP_LIMITS, type McpLimits } from "./config.ts";
 import { stubAuthRead } from "../../tests/support/auth_stub.ts";
@@ -30,7 +30,6 @@ import { holdWrites } from "../../tests/support/write_hold.ts";
 import { TEST_BACKEND } from "../../tests/support/server.ts";
 import { drained, execOn, pgText, row, rows } from "../../tests/support/repo_sql.ts";
 import { NO_MEMBER_AUTHORITY } from "./store/identity.ts";
-const meta = { "ai.opencode/sessionID": "test-root" };
 const issuedOAuth = (repo: Parameters<typeof issueOAuth>[0], resource: string, email = "alice@example.com", scopes = ["grayboard:tools"]) => issueOAuth(repo, resource, email, scopes, Date.now(), OPENCODE_CLIENT);
 
 // The fixture's store, on GRAYBOARD_TEST_BACKEND's backend (#1491): SQLite by default, a Postgres database of its own
@@ -46,6 +45,8 @@ let user: AuthedUser;
 let token: string;
 let oauth: ReturnType<typeof createOAuthServer>;
 let blobDir: string;
+// The fixture root alice binds `be` in; connect() passes its handle as each tool call's `session` (#1690 §2).
+let root: Minted;
 const clients: Client[] = [];
 beforeEach(async () => {
   blobDir = mkdtempSync(join(tmpdir(), "gb-mcp-"));
@@ -58,7 +59,7 @@ beforeEach(async () => {
   user = issued.authed;
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.bind(principal, sessionContext(principal, meta), { name: "be", create: true, where: "tools" });
+  root = await mint(hosted.sessions, principal, "be", { where: "tools" });
 });
 afterEach(async () => {
   await Promise.all(clients.splice(0).map(c => c.close()));
@@ -137,7 +138,9 @@ test("legacy identity headers cannot select or create names; explicit bind retai
   expect(hosted.activeContexts).toBe(0);
 });
 
-async function connect(version = "2026-07-28", intercept?: (response: Response, request: Request) => Promise<void>, headers?: Headers, observeRequest?: (request: Request) => void, routing: Record<string, unknown> = meta, rewrite?: (request: Request) => Request) {
+// `session`: the handle each tool call passes (default the fixture root's); with none (null), the session a bind mints is
+// adopted from its answer, as a hosted client keeps the handle bind returns (#1690 §2).
+async function connect(version = "2026-07-28", intercept?: (response: Response, request: Request) => Promise<void>, headers?: Headers, observeRequest?: (request: Request) => void, session: string | null = root.session, rewrite?: (request: Request) => Request) {
   const client = new Client({ name: "unit", version: "1" }, {
     supportedProtocolVersions: [version], versionNegotiation: { mode: version === "2026-07-28" ? { pin: version } : "legacy" },
   });
@@ -145,20 +148,33 @@ async function connect(version = "2026-07-28", intercept?: (response: Response, 
   await client.connect(new StreamableHTTPClientTransport(new URL("http://localhost/mcp"), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     fetch: async (input, init) => {
-      let request = new Request(input, init);
+      let request = new Request(input, init), minting = false;
       if (request.method === "POST" && request.body) {
-        const body = await request.json() as { params?: Record<string, unknown> };
-        body.params = { ...body.params, _meta: { ...((body.params?._meta ?? {}) as object), ...routing } };
+        const body = await request.json() as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        if (body.method === "tools/call" && session !== null) body.params = { ...body.params, arguments: { session, ...body.params?.arguments } };
+        minting = body.method === "tools/call" && session === null && body.params?.name === "bind";
         request = new Request(request, { body: JSON.stringify(body) });
       }
       headers?.forEach((value, key) => request.headers.set(key, value));
       observeRequest?.(request);
       const response = await hosted.fetch(rewrite ? rewrite(request) : request);
+      if (minting) session = mintedSession(await response.clone().text()) ?? session;
       await intercept?.(response, request);
       return response;
     },
   }));
   return client;
+}
+
+// The handle a bind's answer minted, from its JSON or SSE body; undefined when it minted none.
+function mintedSession(text: string): string | undefined {
+  for (const line of text.split("\n")) {
+    const json = line.startsWith("data: ") ? line.slice(6) : line.startsWith("{") ? line : undefined;
+    if (json === undefined) continue;
+    const session = (JSON.parse(json) as { result?: { structuredContent?: { session?: unknown } } }).result?.structuredContent?.session;
+    if (typeof session === "string") return session;
+  }
+  return undefined;
 }
 
 // Subscriptions and outbox rows: what a consuming read would change.
@@ -231,7 +247,8 @@ for (const mapped of [true, false]) test(`#410: unbound tool reads judge visibil
   expect(text(await client.callTool({ name: "peer_list", arguments: { board: "general" } }))).toHaveProperty("peers");
   expect((await deliveryState())).toEqual(before);
   expect((await client.callTool({ name: "board_create", arguments: { name: "refused", purpose: "unbound" } })).isError).toBe(true);
-  expect((await client.callTool({ name: "bind", arguments: { name: "refused", create: true } })).isError).toBe(true);
+  // A writable grant's bind mints a session (#1690 §2); the unrelated reader's grant is read-only and can't.
+  if (!mapped) expect((await client.callTool({ name: "bind", arguments: { name: "refused", create: true } })).isError).toBe(true);
 });
 
 for (const version of ["2026-07-28", "2025-11-25", "2025-06-18"]) test(`${version}: tools-only contexts preserve live owner and its status`, async () => {
@@ -613,7 +630,7 @@ for (const version of ["2026-07-28", "2025-11-25", "2025-06-18"]) for (const sto
     return result;
   };
   const abort = new AbortController();
-  const params = { name: "board_create", arguments: { name: "blocked", purpose: "must not mutate" }, _meta: { ...meta }, ...(version === "2026-07-28" ? { _meta: { ...meta, "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientInfo": { name: "barrier", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {} } } : {}) };
+  const params = { name: "board_create", arguments: { name: "blocked", purpose: "must not mutate", session: root.session }, ...(version === "2026-07-28" ? { _meta: { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientInfo": { name: "barrier", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {} } } : {}) };
   try {
     const pending = hosted.fetch(new Request("http://localhost/mcp", { method: "POST", signal: abort.signal, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": version, ...(version === "2026-07-28" ? { "Mcp-Method": "tools/call", "Mcp-Name": "board_create" } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }) }));
     await selection;
@@ -756,11 +773,11 @@ async function fairCapacity(limits: McpLimits) {
   await hosted.close();
   hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits });
 }
-const fairLimits: McpLimits = { listen: { global: 3, perUser: 1 }, legacy: { global: 3, perUser: 1 }, post: { global: 8, perUser: 4 } };
+const fairLimits: McpLimits = { listen: { global: 3, perContext: 1 }, legacy: { global: 3, perContext: 1 }, post: { global: 8, perContext: 4 } };
 async function otherClient(version = "2026-07-28") {
   const original = token;
   token = (await issuedOAuth(store.repo, oauth.resource, "bob@example.com")).token;
-  try { return await connect(version); } finally { token = original; }
+  try { return await connect(version, undefined, undefined, undefined, null); } finally { token = original; }
 }
 async function capacityRows() {
   return (await auditRows("hosted.capacity_refused")).map(({ actor, detail }) => ({ actor, detail }));
@@ -779,7 +796,7 @@ test("one authenticated user cannot consume another user's modern listen share",
   const other = await second.listen({ resourceSubscriptions: ["grayboard://boards/other"] });
   expect(hosted.activeListens).toBe(2);
   expect((await capacityRows())).toEqual([{ actor: "alice@example.com", detail: expect.any(String) }]);
-  expect(JSON.parse((await capacityRows())[0]!.detail)).toEqual({ kind: "listen", scope: "user", client_id: OPENCODE_CLIENT });
+  expect(JSON.parse((await capacityRows())[0]!.detail)).toEqual({ kind: "listen", scope: "context", client_id: OPENCODE_CLIENT });
   await held.close();
   const replacement = await first.listen(filter);
   await replacement.close(); await other.close();
@@ -793,7 +810,7 @@ test("legacy admission is fair and releases its reservation on protocol session 
   await expect(connect("2025-11-25")).rejects.toThrow();
   const other = await otherClient("2025-11-25");
   expect(hosted.activeLegacySessions).toBe(2);
-  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "legacy", scope: "user" });
+  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "legacy", scope: "context" });
   const deleted = await hosted.fetch(new Request("http://localhost/mcp", { method: "DELETE", headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": sid, "Mcp-Protocol-Version": "2025-11-25" } }));
   expect(deleted.status).toBe(200);
   await first.close();
@@ -803,7 +820,7 @@ test("legacy admission is fair and releases its reservation on protocol session 
 });
 
 for (const ending of ["end", "error", "cancel", "shutdown"] as const) test(`POST fair shares release exactly once after body ${ending}`, async () => {
-  await fairCapacity({ ...fairLimits, post: { global: 2, perUser: 1 } });
+  await fairCapacity({ ...fairLimits, post: { global: 2, perContext: 1 } });
   const first = await connect(), other = await otherClient();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   let entered!: () => void;
@@ -817,7 +834,7 @@ for (const ending of ["end", "error", "cancel", "shutdown"] as const) test(`POST
   await untilHosted(() => hosted.activePosts === 1);
   await expect(first.listResources()).rejects.toThrow();
   await other.listResources();
-  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "post", scope: "user" });
+  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "post", scope: "context" });
   expect((await capacityRows())[0]!.actor).toBe("alice@example.com");
   if (ending === "end") { controller.enqueue(new TextEncoder().encode("{}")); controller.close(); }
   else if (ending === "error") controller.error(new Error("fixture body error"));
@@ -829,7 +846,7 @@ for (const ending of ["end", "error", "cancel", "shutdown"] as const) test(`POST
 });
 
 test("global POST admission remains bounded across distinct authenticated users", async () => {
-  await fairCapacity({ ...fairLimits, post: { global: 2, perUser: 1 } });
+  await fairCapacity({ ...fairLimits, post: { global: 2, perContext: 1 } });
   const held = [token, (await issuedOAuth(store.repo, oauth.resource, "bob@example.com")).token].map(access => {
     const abort = new AbortController();
     const body = new ReadableStream<Uint8Array>({ pull() { return new Promise<void>(() => {}); } });
@@ -854,7 +871,7 @@ test("global POST admission remains bounded across distinct authenticated users"
 // `tickStream` only the stream timer, which createHostedMcp starts last.
 // `manual`: the 1 s timers run only when the test calls tick or tickStream, never on real time.
 // `holdSweep`: the hosted 250 ms sweep timer never runs, for an oracle that counts every Repo call in a window (#1497).
-async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = false, holdSweep = false) {
+async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = false, holdSweep = false, idleSeconds?: number) {
   await hosted.close(); oauth.close();
   const time = { now: Date.now() };
   oauth = createOAuthServer(store.repo, { store: { kind: "sqlite" as const, path: scratchDbPath() }, blobDir, httpPort: 0, googleClientId: "dev", googleClientSecret: "", orgDomain: "example.com", publicUrl: "https://grayboard.example.com", messageRetentionDays: 90, auditRetentionDays: 90, devAuth: true, admins: [], helloLimit: DEFAULT_HELLO_LIMIT, authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES }, { now: () => time.now });
@@ -864,7 +881,7 @@ async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = fa
     if (ms === 1000) intervals.push(fn);
     return (manual && ms === 1000) || (holdSweep && ms === 250) ? interval(() => {}, 3_600_000) : interval(fn, ms, ...args);
   }) as typeof setInterval);
-  try { hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => time.now, ...(limits ? { limits } : {}), ...(streamRecheckMs ? { streamRecheckMs } : {}) }); }
+  try { hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => time.now, ...(limits ? { limits } : {}), ...(streamRecheckMs ? { streamRecheckMs } : {}), ...(idleSeconds ? { idleSeconds } : {}) }); }
   finally { spy.mockRestore(); }
   // Each resolves once the tick's async work (the stream timer's phase B, #807 P3 A7d) is done.
   return { time, tick: async () => { for (const tick of intervals) await tick(); }, tickStream: async () => { await intervals.at(-1)!(); } };
@@ -892,8 +909,10 @@ for (const ending of ["revoke", "expiry"] as const) test(`${ending} releases mod
 });
 
 // #476: a legacy-protocol client (OpenCode's native MCP client) idle past its access token's expiry.
+// Dormancy outlasts an access token (OAUTH_TTL.access, an hour), so the hosted idle window is set past it: with the
+// default 900 s, the root would end idle (#1690 §2, one clock) before the legacy session sleeps.
 async function dormantFixture(limits?: McpLimits) {
-  const { time, tick } = await clocked(limits);
+  const { time, tick } = await clocked(limits, undefined, false, false, 2 * OAUTH_TTL.access / 1000);
   const grant = await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT);
   token = grant.token;
   const headers = new Headers({ Authorization: `Bearer ${grant.token}` });
@@ -931,7 +950,6 @@ const rawLegacy = (method: string, sid: string, access: string) => hosted.fetch(
 test("a legacy session idle past access expiry sleeps without admission and resumes on the same sid after refresh", async () => {
   const f = await dormantFixture();
   const logged = spyOn(console, "error");
-  const hostedId = sessionContext((await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${f.grant.token}` } }))) as OAuthPrincipal, meta);
   f.time.now += OAUTH_TTL.access + 1;
   await f.refresh();
   await f.tick();
@@ -947,7 +965,8 @@ test("a legacy session idle past access expiry sleeps without admission and resu
   expect(f.hints).toEqual([f.uri]);
   expect([...f.sids]).toEqual([f.sid]);
   const rows = await legacyRows();
-  const target = "id" in hostedId ? hostedId.id : null;
+  // A legacy transport session carries no grayboard identity (#1690 §5): its lifecycle rows name no session.
+  const target = null;
   expect(rows).toEqual([
     { action: "hosted.legacy_dormant", target, subscriptions: 1, ref: expect.any(String), grant: f.grant.grantId, client_id: OPENCODE_CLIENT },
     { action: "hosted.legacy_rehydrated", target, dormant_ms: expect.any(Number), ref: rows[0]!.ref, grant: f.grant.grantId, client_id: OPENCODE_CLIENT },
@@ -1004,7 +1023,7 @@ for (const ending of ["idle", "grant_ended", "deleted", "shutdown"] as const) te
 });
 
 test("a full legacy limit refuses rehydration with the session's ref, keeps it dormant, and still lets DELETE drop it (#494 items 1, 3, 7)", async () => {
-  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perUser: 1 } });
+  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perContext: 1 } });
   f.time.now += OAUTH_TTL.access + 1;
   await f.tick();
   expect(hosted.dormantLegacySessions).toBe(1);
@@ -1025,7 +1044,7 @@ test("a full legacy limit refuses rehydration with the session's ref, keeps it d
 });
 
 test("the dormant registry is bounded by the legacy limits", async () => {
-  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perUser: 1 } });
+  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perContext: 1 } });
   f.time.now += OAUTH_TTL.access + 1;
   await f.tick();
   expect(hosted.dormantLegacySessions).toBe(1);
@@ -1049,7 +1068,7 @@ test("the dormant registry is bounded by the legacy limits", async () => {
 
 test("modern listen capacity is reserved and reusable after cancellation", async () => {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perUser: 128 }, post: { global: 256, perUser: 256 } } });
+  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 128 }, post: { global: 256, perContext: 256 } } });
   const client = await connect();
   await client.callTool({ name: "board_create", arguments: { name: "bounded", purpose: "listen quota" } });
   const filter = { resourceSubscriptions: ["grayboard://boards/bounded"] };
@@ -1067,7 +1086,7 @@ test("modern listen capacity is reserved and reusable after cancellation", async
 test("legacy registry is bounded and idle disconnected sessions are reclaimed", async () => {
   await hosted.close();
   let clock = Date.now();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => clock, limits: { ...DEFAULT_MCP_LIMITS, legacy: { global: 256, perUser: 256 } } });
+  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => clock, limits: { ...DEFAULT_MCP_LIMITS, legacy: { global: 256, perContext: 256 } } });
   for (let i = 0; i < 256; i++) await connect("2025-11-25");
   expect(hosted.activeLegacySessions).toBe(256);
   await expect(connect("2025-11-25")).rejects.toThrow();
@@ -1255,14 +1274,14 @@ test("authentication storage errors return a redacted HTTP 500 before identity s
 });
 
 // A raw initialized 2025-11-25 session: `post` (under another access token when given) and `get` (unawaited by it).
-async function rawLegacySession(access: string, initMeta?: Record<string, unknown>, extra: Record<string, string> = {}) {
+async function rawLegacySession(access: string, extra: Record<string, string> = {}) {
   const base = { Authorization: `Bearer ${access}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...extra };
   let next = 1;
   const send = async (headers: Record<string, string>, method: string, params?: Record<string, unknown>) => {
     const response = await hosted.fetch(new Request("http://localhost/mcp", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", ...(method.startsWith("notifications/") ? {} : { id: next++ }), method, ...(params ? { params } : {}) }) }));
     return { response, text: await response.text() };
   };
-  const init = await send(base, "initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "raw", version: "0" }, ...(initMeta ? { _meta: initMeta } : {}) });
+  const init = await send(base, "initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "raw", version: "0" } });
   const headers = { ...base, "Mcp-Session-Id": init.response.headers.get("Mcp-Session-Id")!, "Mcp-Protocol-Version": "2025-11-25" };
   await send(headers, "notifications/initialized");
   return {
@@ -1274,8 +1293,8 @@ async function rawLegacySession(access: string, initMeta?: Record<string, unknow
 }
 
 // #431: a raw 2025-11-25 standalone GET, as omp's native client opens it (1 s header timeout, no reopen).
-async function rawLegacyGet(access: string, initMeta?: Record<string, unknown>, extra: Record<string, string> = {}) {
-  const session = await rawLegacySession(access, initMeta, extra);
+async function rawLegacyGet(access: string, extra: Record<string, string> = {}) {
+  const session = await rawLegacySession(access, extra);
   const { headers } = session, post = (_headers: Record<string, string>, method: string, params?: Record<string, unknown>) => session.post(method, params);
   const abort = new AbortController();
   const get = await session.get(abort.signal);
@@ -1296,19 +1315,17 @@ async function rawLegacyGet(access: string, initMeta?: Record<string, unknown>, 
   };
   return {
     get, until, get ended() { return ended; }, abort: () => abort.abort(),
-    call: (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>) => post(headers, "tools/call", { name, arguments: args, ...(meta ? { _meta: meta } : {}) }),
-    subscribe: (uri: string, meta?: Record<string, unknown>) => post(headers, "resources/subscribe", { uri, ...(meta ? { _meta: meta } : {}) }),
+    // A tool call naming `session` (none: unbound, or a minting bind).
+    call: (name: string, args: Record<string, unknown>, session?: string) => post(headers, "tools/call", { name, arguments: { ...args, ...(session === undefined ? {} : { session }) } }),
+    subscribe: (uri: string) => post(headers, "resources/subscribe", { uri }),
     async close() { abort.abort(); await reader.cancel().catch(() => {}); await hosted.fetch(new Request("http://localhost/mcp", { method: "DELETE", headers })); },
   };
 }
 
-const UNBOUND_GETS = [
-  { label: "initialize without _meta", initMeta: undefined },
-  { label: "_meta for a never-bound session", initMeta: { "ai.opencode/sessionID": "never-bound" } },
-] as const;
+const mintedHandle = (text: string): string => mintedSession(text)!;
 
-for (const { label, initMeta } of [...UNBOUND_GETS, { label: "_meta for a bound session", initMeta: meta }]) test(`legacy GET (${label}) sends its first bytes at once`, async () => {
-  const raw = await rawLegacyGet(token, initMeta);
+test("a legacy GET sends its first bytes at once", async () => {
+  const raw = await rawLegacyGet(token);
   try {
     expect(raw.get.status).toBe(200);
     expect(raw.get.headers.get("Content-Type")).toContain("text/event-stream");
@@ -1319,7 +1336,7 @@ for (const { label, initMeta } of [...UNBOUND_GETS, { label: "_meta for a bound 
 
 test("a subscriber-role legacy GET without a lease stays open, primed, across a hosted change", async () => {
   const access = (await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT)).token;
-  const raw = await rawLegacyGet(access, undefined, { "X-Grayboard-Client": "subscriber" });
+  const raw = await rawLegacyGet(access, { "X-Grayboard-Client": "subscriber" });
   try {
     expect(await raw.until(text => text.length > 0)).toBe(": keepalive\n\n");
     // The reconcile runs synchronously inside the sweep's commit, so a stop would already show here.
@@ -1328,18 +1345,20 @@ test("a subscriber-role legacy GET without a lease stays open, primed, across a 
   } finally { await raw.close(); }
 });
 
-for (const { label, initMeta } of UNBOUND_GETS) test(`an unbound legacy GET (${label}) stays open through a bind and carries the later subscription's hints`, async () => {
-  const raw = await rawLegacyGet(token, initMeta);
+// A native legacy GET carries no session (#1690 §5): a bind on its transport is a hosted change it stays open through.
+test("a legacy GET stays open through a bind and carries the later subscription's hints", async () => {
+  const raw = await rawLegacyGet(token);
   try {
     expect(await raw.until(text => text.length > 0)).toBe(": keepalive\n\n");
-    const fresh = { "ai.opencode/sessionID": "fresh-root" };
     // The bind is a hosted change: before #431 its reconcile ended every unbound GET.
-    expect((await raw.call("bind", { name: "fe", create: true }, fresh)).text).not.toContain("isError\":true");
-    expect((await raw.call("board_create", { name: "attach", purpose: "legacy attach" }, fresh)).text).not.toContain("isError\":true");
+    const bound = await raw.call("bind", { name: "fe", create: true });
+    expect(bound.text).not.toContain("isError\":true");
+    const session = mintedHandle(bound.text);
+    expect((await raw.call("board_create", { name: "attach", purpose: "legacy attach" }, session)).text).not.toContain("isError\":true");
     expect(raw.ended).toBe(false);
-    expect((await raw.subscribe("grayboard://boards/attach", fresh)).text).not.toContain("\"error\"");
+    expect((await raw.subscribe("grayboard://boards/attach")).text).not.toContain("\"error\"");
     expect(hosted.activeWatches).toBe(1);
-    expect((await raw.call("board_post", { board: "attach", body: "hint me" }, fresh)).text).not.toContain("isError\":true");
+    expect((await raw.call("board_post", { board: "attach", body: "hint me" }, session)).text).not.toContain("isError\":true");
     const text = await raw.until(t => t.includes("notifications/resources/updated"));
     expect(text).toContain("\"uri\":\"grayboard://boards/attach\"");
     expect(raw.ended).toBe(false);
@@ -1347,37 +1366,33 @@ for (const { label, initMeta } of UNBOUND_GETS) test(`an unbound legacy GET (${l
   } finally { await raw.close(); }
 });
 
-// #939: the attach re-indexes the GET by its new binding rows, so a later commit to those rows still reaches it. The
-// `never-bound` variant opens indexed by another row, so it fails if the attach skips the re-index; the no-_meta one
-// opens row-less, which every commit checks.
-for (const { label, initMeta } of UNBOUND_GETS) test(`an idle legacy GET (${label}) attached by a subscribe ends when its new binding does`, async () => {
-  const raw = await rawLegacyGet(token, initMeta);
-  const fresh = { "ai.opencode/sessionID": "fresh-root" };
+// #1690 test 14: a legacy protocol session that never binds watches a board. The writes come from another transport
+// under the root's handle, so this one names no session in any request, and the bind mints no row for it.
+test("a legacy GET that never binds watches a board and gets its hints; it mints no session (#1690 test 14)", async () => {
+  const writer = await rawLegacyGet(token), raw = await rawLegacyGet(token);
   try {
+    expect((await writer.call("board_create", { name: "unbound", purpose: "legacy unbound" }, root.session)).text).not.toContain("isError\":true");
     expect(await raw.until(text => text.length > 0)).toBe(": keepalive\n\n");
-    expect((await raw.call("bind", { name: "fe", create: true }, fresh)).text).not.toContain("isError\":true");
-    expect((await raw.call("board_create", { name: "attach", purpose: "legacy attach" }, fresh)).text).not.toContain("isError\":true");
-    expect((await raw.subscribe("grayboard://boards/attach", fresh)).text).not.toContain("\"error\"");
-    expect(hosted.activeGetStreams).toBe(1);
-    // Unbinding the last name is a commit to the attached binding's row. The reconcile runs inside that commit, so
-    // the stop shows as soon as the call returns, not at the stream timer's next check.
-    expect((await raw.call("unbind", { name: "fe" }, fresh)).text).not.toContain("isError\":true");
-    expect(hosted.activeGetStreams).toBe(0);
-  } finally { await raw.close(); }
+    expect((await raw.subscribe("grayboard://boards/unbound")).text).toContain("\"result\":{}");
+    expect(hosted.activeWatches).toBe(1);
+    expect((await writer.call("board_post", { board: "unbound", body: "hint me" }, root.session)).text).not.toContain("isError\":true");
+    const text = await raw.until(t => t.includes("notifications/resources/updated"));
+    expect(text).toContain("\"uri\":\"grayboard://boards/unbound\"");
+    expect(raw.ended).toBe(false);
+    expect((await rows<{ session_id: string }>(store.repo, "SELECT session_id FROM hosted_sessions")).map(r => r.session_id)).toEqual([root.id]);
+  } finally { await raw.close(); await writer.close(); }
 });
 
 test("a legacy GET closed while a subscribe attaches it ends quietly; the subscription stays registered", async () => {
   const raw = await rawLegacyGet(token);
-  const fresh = { "ai.opencode/sessionID": "fresh-root" };
   const original = hosted.sessions.snapshot;
   try {
     expect(await raw.until(text => text.length > 0)).toBe(": keepalive\n\n");
-    expect((await raw.call("bind", { name: "fe", create: true }, fresh)).text).not.toContain("isError\":true");
-    expect((await raw.call("board_create", { name: "attach", purpose: "legacy attach" }, fresh)).text).not.toContain("isError\":true");
+    expect((await raw.call("board_create", { name: "attach", purpose: "legacy attach" }, root.session)).text).not.toContain("isError\":true");
     // The subscribe POST selects its own context first; the GET closes during the attach's selection.
     let calls = 0;
     hosted.sessions.snapshot = (...args) => { if (++calls === 2) raw.abort(); return original(...args); };
-    const subscribed = await raw.subscribe("grayboard://boards/attach", fresh);
+    const subscribed = await raw.subscribe("grayboard://boards/attach");
     expect(calls).toBe(2);
     expect(subscribed.text).toContain("\"result\":{}");
     await untilHosted(() => hosted.activeGetStreams === 0);
@@ -1385,54 +1400,40 @@ test("a legacy GET closed while a subscribe attaches it ends quietly; the subscr
   } finally { hosted.sessions.snapshot = original; await raw.close(); }
 });
 
-test("concurrent legacy subscribes from two session contexts register only one", async () => {
+test("peer_list doesn't show an idle legacy GET as an unbound session", async () => {
   const raw = await rawLegacyGet(token);
-  const a = { "ai.opencode/sessionID": "root-a" }, b = { "ai.opencode/sessionID": "root-b" };
-  try {
-    expect((await raw.call("bind", { name: "conc-a", create: true }, a)).text).not.toContain("isError\":true");
-    expect((await raw.call("bind", { name: "conc-b", create: true }, b)).text).not.toContain("isError\":true");
-    expect((await raw.call("board_create", { name: "attach", purpose: "legacy attach" }, a)).text).not.toContain("isError\":true");
-    const results = await Promise.all([raw.subscribe("grayboard://boards/attach", a), raw.subscribe("grayboard://boards/attach", b)]);
-    // Either may win: on Postgres the two race through pool reads before the write queue orders them (#1491).
-    expect(results.map(r => r.text.includes("\"error\"")).sort()).toEqual([false, true]);
-    expect(hosted.activeWatches).toBe(1);
-  } finally { await raw.close(); }
-});
-
-for (const { label, initMeta } of UNBOUND_GETS) test(`peer_list doesn't show an idle legacy GET (${label}) as an unbound session`, async () => {
-  const raw = await rawLegacyGet(token, initMeta);
-  const fresh = { "ai.opencode/sessionID": "fresh-root" };
   try {
     expect(await raw.until(text => text.length > 0)).toBe(": keepalive\n\n");
-    expect((await raw.call("bind", { name: "fe", create: true }, fresh)).text).not.toContain("isError\":true");
-    const listed = await raw.call("peer_list", {}, fresh);
+    const bound = await raw.call("bind", { name: "fe", create: true });
+    expect(bound.text).not.toContain("isError\":true");
+    const listed = await raw.call("peer_list", {}, mintedHandle(bound.text));
     expect(listed.text).not.toContain("isError\":true");
     expect(listed.text).not.toContain("unbound_sessions");
     expect(hosted.activeGetStreams).toBe(1);
   } finally { await raw.close(); }
 });
 
-test("an unbound native hosted session lists itself once in peer_list's unbound_sessions (#489)", async () => {
-  const raw = await rawLegacyGet(token);
-  const fresh = { "ai.opencode/sessionID": "lone-root" };
+// A subscriber's inbox listen under a lease of `email`'s session `session` (default a new root bound to `be`): the
+// listen a hosted row change reaches, since a native one reads by its principal alone (#1690 §5).
+async function subscriberListen(email: string, session?: string, now = Date.now()) {
+  const original = token;
+  token = (await issueOAuth(store.repo, oauth.resource, email, ["grayboard:tools", "grayboard:delivery"], now, OPENCODE_CLIENT)).token;
   try {
-    const listed = await raw.call("peer_list", {}, fresh);
-    const data = JSON.parse(listed.text.split("\n").find(line => line.startsWith("data: "))!.slice(6));
-    const unbound = JSON.parse(data.result.content[0].text).unbound_sessions as { session_id: string; self?: true }[];
-    expect(unbound).toHaveLength(1);
-    expect(unbound[0]).toMatchObject({ self: true });
-  } finally { await raw.close(); }
-});
+    const p = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${token}` } }));
+    if (p instanceof Response) throw new Error("fixture authorization failed");
+    const headers = new Headers({ "X-Grayboard-Client": "subscriber" });
+    const client = await connect("2026-07-28", undefined, headers, undefined, session ?? (await mint(hosted.sessions, p, "be")).session);
+    const opened = await client.callTool({ name: "delivery_open", arguments: {} });
+    expect(opened.isError).not.toBe(true);
+    headers.set("X-Grayboard-Lease", JSON.parse((opened.content as { text: string }[])[0]!.text).capability);
+    return await client.listen({ resourceSubscriptions: ["grayboard://inbox"] });
+  } finally { token = original; }
+}
 
 // #399: a hosted commit names the row it changed, and only the listens reading that row re-check their binding.
 test("an unbind stops only its own session's listen, through the per-row notice (#399)", async () => {
-  const first = await connect(), second = await otherClient();
-  expect((await first.callTool({ name: "bind", arguments: { name: "fe", create: true } })).isError).not.toBe(true);
-  expect((await first.callTool({ name: "board_create", arguments: { name: "mine", purpose: "first's watch" } })).isError).not.toBe(true);
-  expect((await second.callTool({ name: "bind", arguments: { name: "be", create: true } })).isError).not.toBe(true);
-  expect((await second.callTool({ name: "board_create", arguments: { name: "theirs", purpose: "second's watch" } })).isError).not.toBe(true);
-  const kept = await first.listen({ resourceSubscriptions: ["grayboard://boards/mine"] });
-  await second.listen({ resourceSubscriptions: ["grayboard://boards/theirs"] });
+  const kept = await subscriberListen("alice@example.com", root.session);
+  await subscriberListen("bob@example.com");
   expect(hosted.activeListens).toBe(2);
   // A binding change committed outside any request of either session, so only the notice can reach the listens.
   const rebind = async (email: string) => {
@@ -1486,24 +1487,19 @@ const QUIET_TICK = new Set(["boards.get", "oauth.findActiveAccess", "users.activ
 test("#807 P3 B1b: a notice that keeps a bound root's generation keeps its listen, judged with no holds read", async () => {
   // Both timers held (#1497): a real-time stream or sweep tick inside the window would make pool calls of its own.
   const { time } = await clocked(undefined, undefined, true, true);
-  token = (await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT)).token;
-  const client = await connect();
-  expect((await client.callTool({ name: "bind", arguments: { name: "fe", create: true } })).isError).not.toBe(true);
-  expect((await client.callTool({ name: "board_create", arguments: { name: "held", purpose: "B1b" } })).isError).not.toBe(true);
-  const listen = await client.listen({ resourceSubscriptions: ["grayboard://boards/held"] });
+  const listen = await subscriberListen("alice@example.com", root.session, time.now);
   expect(hosted.activeListens).toBe(1);
-  const root = async (r: Read) => (await store.repo.hosted.all(r)).find(row => !row.root_session_id && row.user_id === user.user_id)!;
   // Holds reads outside any transaction: the pool's, as bindingLive's was before B1b.
   const calls = repoCalls(store.repo);
   try {
     // A commit to the root's row that leaves its generation: its notice carries the row, and the judge keeps the live.
-    await seed(store.repo, async tx => { const r = await root(tx); return store.repo.hosted.update(tx, r.session_id, { last_seen_at: r.last_seen_at + 1 }); });
+    await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { last_seen_at: r.last_seen_at + 1 }); });
     expect(hosted.activeListens).toBe(1);
     expect(calls.list.filter(c => !c.tx && !NOTICE_OFF_TX.has(c.method))).toEqual([]);
     expect(calls.list.some(c => c.method === "hosted.update" && c.tx)).toBe(true); // the oracle sees the commit's calls
   } finally { calls.restore(); }
   // The same path still stops it once the generation moves.
-  await seed(store.repo, async tx => { const r = await root(tx); return store.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); });
+  await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); });
   await untilHosted(() => hosted.activeListens === 0);
   await listen.close();
 });
@@ -1534,32 +1530,40 @@ test("#902: a native tool call authorizes under one auth-generation read and lea
 });
 
 // #899: the stream timer re-reads a live's hosted rows only when they could have changed. A listen checked once
-// (stamped), then each way it can end, within a tick of the write or deadline that ends it.
-async function stampedListen(recheckMs = 3_600_000, manual = false, holdSweep = false) {
+// (stamped), then each way it can end, within a tick of the write or deadline that ends it. A native listen reads by
+// its principal alone (#1690 §5), so a row or lease end reaches only the subscriber's: `subscriber` listens on the
+// root's inbox under a lease the fixture root opens.
+async function stampedListen(recheckMs = 3_600_000, manual = false, holdSweep = false, subscriber = false) {
   const { time, tick, tickStream } = await clocked(undefined, recheckMs, manual, holdSweep);
-  const grant = await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT);
+  const grant = await issueOAuth(store.repo, oauth.resource, "alice@example.com", subscriber ? ["grayboard:tools", "grayboard:delivery"] : ["grayboard:tools"], time.now, OPENCODE_CLIENT);
   token = grant.token;
-  const client = await connect();
-  expect((await client.callTool({ name: "board_create", arguments: { name: "stamped", purpose: "#899" } })).isError).not.toBe(true);
-  const listen = await client.listen({ resourceSubscriptions: ["grayboard://boards/stamped"] });
+  const native = await connect();
+  expect((await native.callTool({ name: "board_create", arguments: { name: "stamped", purpose: "#899" } })).isError).not.toBe(true);
+  let listen: Awaited<ReturnType<Client["listen"]>>;
+  if (subscriber) {
+    const headers = new Headers({ "X-Grayboard-Client": "subscriber" }), client = await connect("2026-07-28", undefined, headers);
+    const opened = await client.callTool({ name: "delivery_open", arguments: {} });
+    headers.set("X-Grayboard-Lease", JSON.parse((opened.content as { text: string }[])[0]!.text).capability);
+    listen = await client.listen({ resourceSubscriptions: ["grayboard://inbox"] });
+  } else listen = await native.listen({ resourceSubscriptions: ["grayboard://boards/stamped"] });
   expect(hosted.activeListens).toBe(1);
   await tick(); await tick(); // the first stamps it; the second is a quiet one
   expect(hosted.activeListens).toBe(1);
   return { time, tick, tickStream, grant, listen };
 }
 const aliceRoot = async (r: Read = store.repo.read) => (await store.repo.hosted.all(r)).find(r => !r.root_session_id && r.user_id === user.user_id)!;
-const ends: [string, (f: Awaited<ReturnType<typeof stampedListen>>) => unknown][] = [
+const ends: [string, (f: Awaited<ReturnType<typeof stampedListen>>) => unknown, boolean?][] = [
   ["access revoke", ({ time }) => seed(store.repo, tx => store.repo.oauth.revokeToken(tx, hashToken(token), OPENCODE_CLIENT, time.now))],
   ["grant revoke", ({ time, grant }) => seed(store.repo, tx => store.repo.oauth.revokeToken(tx, hashToken(grant.refreshToken), OPENCODE_CLIENT, time.now))],
   ["sign-out everywhere", () => seed(store.repo, tx => store.repo.sessions.revokeAllForUser(tx, user.user_id))],
   ["disable", () => seed(store.repo, tx => store.repo.users.setDisabled(tx, user.user_id, true))],
   ["access expiry", ({ time }) => { time.now += OAUTH_TTL.access + 1; }],
-  ["binding change", () => seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); })],
+  ["binding change", () => seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); }), true],
 ];
 // Only the stream timer ticks (the hosted sweep would end an expired session's row itself), and the backstop sits
 // past the access TTL, so the expiry case reaches phase A's auth check with a fresh stamp.
-for (const [what, end] of ends) test(`#899: a stamped listen ends within a stream tick of ${what}`, async () => {
-  const f = await stampedListen(OAUTH_TTL.access * 10);
+for (const [what, end, subscriber] of ends) test(`#899: a stamped listen ends within a stream tick of ${what}`, async () => {
+  const f = await stampedListen(OAUTH_TTL.access * 10, false, false, subscriber);
   await end(f);
   await f.tickStream();
   expect(hosted.activeListens).toBe(0);
@@ -1606,7 +1610,7 @@ test("#807 P3 A7d: a failed generation read in phase B's check closes the stream
 });
 
 test("#899: a stamped listen ends within a tick of its root's lease lapsing, a deadline no write marks", async () => {
-  const f = await stampedListen();
+  const f = await stampedListen(undefined, false, false, true);
   const root = (await aliceRoot()).session_id;
   // The update's notice makes the next tick a full check, which stamps the new deadline.
   await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { lease_deadline: f.time.now + 5_000 }); });
@@ -1626,15 +1630,16 @@ test("#899: a stamped listen ends within a tick of its root's lease lapsing, a d
 // A board commit hints the listen from the write queue's holder (its afterCommit flush), where a lapsed root's settle
 // can't run as an async post: it goes through the queue behind the holder and ends the root (#807 P3 A6e2 audit).
 test("a lapsed root's settle from a board commit's hint, inside the write queue's holder, ends the root", async () => {
-  const f = await stampedListen();
+  const f = await stampedListen(undefined, false, false, true);
   const root = (await aliceRoot()).session_id;
   await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { lease_deadline: f.time.now + 5_000 }); });
-  f.time.now += 5_000;
   token = (await issueOAuth(store.repo, oauth.resource, "bob@example.com", ["grayboard:tools"], f.time.now, OPENCODE_CLIENT)).token;
-  const bob = await connect();
+  const bob = await connect(undefined, undefined, undefined, undefined, null);
+  // Bob's minting bind lands before the lapse: its commit's full pass would finish the lapsed lease itself.
+  expect((await bob.callTool({ name: "bind", arguments: { name: "bob-poster", create: true } })).isError).not.toBe(true);
+  f.time.now += 5_000;
   const logged = spyOn(console, "error").mockImplementation(() => {});
   try {
-    expect((await bob.callTool({ name: "bind", arguments: { name: "bob-poster", create: true } })).isError).not.toBe(true);
     const posted = await bob.callTool({ name: "board_post", arguments: { board: "stamped", body: "wake the listen" } });
     expect(posted.isError, JSON.stringify(posted.content)).not.toBe(true);
     await untilHosted(() => hosted.activeListens === 0);
@@ -1646,7 +1651,7 @@ test("a lapsed root's settle from a board commit's hint, inside the write queue'
 });
 
 test("#899: a write no notice or generation sees reaches a stamped listen at the recheck backstop", async () => {
-  const f = await stampedListen(10_000);
+  const f = await stampedListen(10_000, false, false, true);
   // Raw SQL on the repo's own connection: no hosted notice, no generation move.
   await seed(store.repo, async tx => execOn(tx, "UPDATE hosted_sessions SET bind_gen = bind_gen + 1 WHERE session_id = ?", (await aliceRoot(tx)).session_id));
   f.time.now += 9_999; await f.tick();
@@ -1659,7 +1664,7 @@ test("#899: a write no notice or generation sees reaches a stamped listen at the
 // #807 P3 A7h2: a notice that carries no row (here the full reconcile's null) leaves the lives to the full pass, which
 // reads their rows on its Tx and judges them in its apply: no stream tick needed, and none before the read.
 test("#807 P3 A7h2: a null notice's full pass stops a live whose binding moved, after the pass's read", async () => {
-  const f = await stampedListen(3_600_000, true);
+  const f = await stampedListen(3_600_000, true, false, true);
   // Raw SQL: the commit sends no notice, so only the pass below can see it.
   await seed(store.repo, async tx => execOn(tx, "UPDATE hosted_sessions SET bind_gen = bind_gen + 1 WHERE session_id = ?", (await aliceRoot(tx)).session_id));
   let during = -1;
@@ -1672,7 +1677,7 @@ test("#807 P3 A7h2: a null notice's full pass stops a live whose binding moved, 
 // #807 P3 A7h2 audit: the watcher rows are read before the rebuilds, and each rebuild in its own savepoint, so a rebuild
 // that throws still lets the pass's apply stop a live whose binding moved.
 test("#807 P3 A7h2: a full pass whose rebuild throws still stops a live whose binding moved", async () => {
-  const f = await stampedListen(3_600_000, true);
+  const f = await stampedListen(3_600_000, true, false, true);
   await seed(store.repo, async tx => execOn(tx, "UPDATE hosted_sessions SET bind_gen = bind_gen + 1 WHERE session_id = ?", (await aliceRoot(tx)).session_id));
   const builds = spyOn(application, "hostedBuildFacts").mockRejectedValue(new Error("build failed"));
   try {
@@ -1687,7 +1692,7 @@ test("#807 P3 A7h2: a full pass whose rebuild throws still stops a live whose bi
 // Postgres: the generation moves only on gb_auth, and another pod's hosted_sessions commit sends no in-process notice,
 // so it reaches the listen at the recheck backstop, no sooner (docs/architecture.md, docs/server-hosted-mcp.md §1).
 test("#899: another connection's commit reaches a stamped listen within a tick (SQLite) or at the recheck backstop (Postgres)", async () => {
-  const f = await stampedListen(10_000);
+  const f = await stampedListen(10_000, false, false, true);
   await store.otherCommit("UPDATE hosted_sessions SET bind_gen = bind_gen + 1 WHERE session_id = ?", (await aliceRoot()).session_id);
   if (TEST_BACKEND === "pg") {
     f.time.now += 9_999; await f.tick();
@@ -1753,7 +1758,7 @@ test("#807 P3 A7d: a revoke during a held phase-B check stales its stamp: the ne
 });
 
 test("#807 P3 A7d: a held phase-B check whose live stopped meanwhile acts on nothing", async () => {
-  const f = await stampedListen(10_000, true);
+  const f = await stampedListen(10_000, true, false, true);
   f.time.now += 10_000;
   const { failures } = await heldCheck(f.tickStream, async () => {
     // A binding change stops the live, unaudited; the revoke then refuses the released check.
@@ -1816,170 +1821,36 @@ test("#807 P3 A7d: a legacy GET whose session the sweep retires while its check 
 test("#807 P3 A7d: of two legacy GETs whose checks await together, one takes the stream and the other answers 409", async () => {
   const { time } = await clocked(undefined, undefined, true);
   const access = (await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT)).token;
-  const raw = await rawLegacySession(access, meta);
+  const raw = await rawLegacySession(access);
   const aborts = [new AbortController(), new AbortController()];
   const { value: gets } = await held("mcp:legacy:get-checked", () => Promise.all(aborts.map(a => raw.get(a.signal))), async () => {}, 2);
   expect(gets.map(g => g.status).sort()).toEqual([200, 409]);
   expect(hosted.activeGetStreams).toBe(1);
   // The SDK's transport would refuse the second stream too, but a GET that took the session's stream past the
   // recheck would clear it when its refused stream stopped: a later subscription would then join no stream.
-  expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "raced", purpose: "A7d" }, _meta: meta })).text).not.toContain("isError\":true");
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/raced", _meta: meta })).text).not.toContain("\"error\"");
+  expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "raced", purpose: "A7d", session: root.session } })).text).not.toContain("isError\":true");
+  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/raced" })).text).not.toContain("\"error\"");
   expect(hosted.activeWatches).toBe(1);
   for (const a of aborts) a.abort();
   for (const g of gets) await g.body?.cancel().catch(() => {});
   await raw.delete();
 });
 
-// #807 P3 A7h2: a live keeps its creator's rows only when no notice for them came after the read began; a GET whose
-// root's binding moved while its check awaited re-reads them once it opens, and stops, with no stream tick.
-test("#807 P3 A7h2: a legacy GET whose binding moves while its check awaits re-reads its rows and stops", async () => {
-  const { time } = await clocked(undefined, undefined, true);
-  const access = (await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT)).token;
-  const raw = await rawLegacySession(access, meta);
-  expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "moved", purpose: "A7h2" }, _meta: meta })).text).not.toContain("isError\":true");
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/moved", _meta: meta })).text).not.toContain("\"error\"");
-  const abort = new AbortController();
-  const { value: get } = await held("mcp:legacy:get-checked", () => raw.get(abort.signal), async () => {
-    await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); });
-  });
-  expect(get.status).toBe(200);
-  await untilHosted(() => hosted.activeGetStreams === 0);
-  abort.abort(); await get.body?.cancel().catch(() => {});
-  await raw.delete();
-});
-
-// #1196: a moved read whose notice the prune dropped is still re-read: `prunedThrough` past the read's start stands in
-// for the notice, so the GET re-reads its rows once it opens and stops, with no check of its own.
-test("#1196: a legacy GET whose binding moves, and whose notice the prune drops, while its check awaits re-reads its rows and stops", async () => {
-  const { time, tickStream } = await clocked(undefined, undefined, true);
-  const access = (await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT)).token;
-  const raw = await rawLegacySession(access, meta);
-  expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "pruned", purpose: "#1196" }, _meta: meta })).text).not.toContain("isError\":true");
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/pruned", _meta: meta })).text).not.toContain("\"error\"");
-  const abort = new AbortController();
-  const { value: get } = await held("mcp:legacy:get-checked", () => raw.get(abort.signal), async () => {
-    await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { bind_gen: r.bind_gen + 1 }); });
-    // Past the prune interval with no live stamped: the prune drops the root's notice.
-    time.now += 30_000; await tickStream();
-  });
-  expect(get.status).toBe(200);
-  await untilHosted(() => hosted.activeGetStreams === 0);
-  abort.abort(); await get.body?.cancel().catch(() => {});
-  await raw.delete();
-});
-
-// #1196: a live's bound starts from its creator's rows, so a root notice during the re-read its moved read queued
-// notes into a real pair: a child's live, whose own row the notice leaves, keeps streaming.
-test("#1196: a child's legacy GET whose read moved keeps streaming through a root notice during its re-read", async () => {
-  const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${token}` } }));
-  if (principal instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.register(principal, sessionContext(principal, meta), "test-child");
-  const childMeta = { "ai.opencode/sessionID": "test-child" };
-  const root = await rawLegacySession(token, meta);
-  expect((await root.post("tools/call", { name: "board_create", arguments: { name: "child", purpose: "#1196" }, _meta: meta })).text).not.toContain("isError\":true");
-  const raw = await rawLegacySession(token, childMeta);
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/child", _meta: childMeta })).text).not.toContain("\"error\"");
-  const child = (await store.repo.hosted.all(store.repo.read)).find(r => r.root_session_id)!;
-  const touch = (id: string) => seed(store.repo, tx => store.repo.hosted.update(tx, id, { last_seen_at: Date.now() }));
-  // The GET's own read is followed by a notice for the child's row: its live re-reads.
-  const readRoot = hosted.sessions.readRoot;
-  let inject = true, reads = 0;
-  const roots = spyOn(hosted.sessions, "readRoot").mockImplementation(async row => {
-    const read = await readRoot(row);
-    reads++;
-    if (inject) { inject = false; await touch(child.session_id); }
-    return read;
-  });
-  const abort = new AbortController();
-  try {
-    const { value: get } = await held("mcp:live:recheck", () => raw.get(abort.signal), async () => {
-      expect(hosted.activeGetStreams).toBe(1);
-      await touch(child.root_session_id!);
-    });
-    expect(get.status).toBe(200);
-    await untilHosted(() => reads >= 2);
-    await store.repo.write(() => {});
-    expect(hosted.activeGetStreams).toBe(1);
-    abort.abort(); await get.body?.cancel().catch(() => {});
-  } finally { roots.mockRestore(); }
-  await raw.delete(); await root.delete();
-});
-
-// #1486: a re-read a root notice raced is merged per row: the child's own row, which no notice followed, takes the
-// re-read's half (ended), so the child's listen stops on its first re-read, though a root notice races every re-read.
-// The stream timer runs only by hand and never does here: the stop is the re-read's own.
-test("#1486: a child's listen whose row ended during its read stops on its re-read though root notices race each one", async () => {
-  const { time } = await clocked(undefined, undefined, true);
-  token = (await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT)).token;
-  const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${token}` } }));
-  if (principal instanceof Response) throw new Error("fixture authorization failed");
-  await hosted.sessions.register(principal, sessionContext(principal, meta), "test-child");
-  expect((await (await connect()).callTool({ name: "board_create", arguments: { name: "churn", purpose: "#1486" } })).isError).not.toBe(true);
-  const child = (await store.repo.hosted.all(store.repo.read)).find(r => r.root_session_id)!;
-  const client = await connect(undefined, undefined, undefined, undefined, { "ai.opencode/sessionID": "test-child" });
-  const readRow = hosted.sessions.readRow;
-  let armed = false, reads = 0;
-  // The child's reads once armed: the first (the listen's own) is followed by the row's end, each later one (a
-  // re-read) by a root notice, up to a bound a re-read loop that never merges reaches.
-  const rows = spyOn(hosted.sessions, "readRow").mockImplementation(async id => {
-    const read = await readRow(id);
-    if (!armed || id !== child.session_id) return read;
-    reads++;
-    if (reads === 1) await seed(store.repo, tx => store.repo.hosted.childEnd(tx, child.session_id, Date.now(), "closed"));
-    else if (reads < 20) await seed(store.repo, tx => store.repo.hosted.update(tx, child.root_session_id!, { last_seen_at: Date.now() }));
-    return read;
-  });
-  try {
-    const { value: listen } = await held("mcp:authorize:facts", () => client.listen({ resourceSubscriptions: ["grayboard://boards/churn"] }), async () => { armed = true; });
-    await untilHosted(() => hosted.activeListens === 0, 5_000);
-    expect(reads).toBeGreaterThanOrEqual(2);
-    expect(reads).toBeLessThan(5);
-    await listen.close();
-  } finally { rows.mockRestore(); }
-});
-
-// #1196: an idle GET a subscription attaches adopts its re-selection's rows only when no notice for them followed
-// the selection's start; a notice after its read makes the live re-read them.
-test("#1196: an idle legacy GET whose re-selection a notice raced re-reads its rows when a subscription attaches it", async () => {
-  const raw = await rawLegacySession(token, meta);
-  expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "attached", purpose: "#1196" }, _meta: meta })).text).not.toContain("isError\":true");
-  const abort = new AbortController();
-  const get = await raw.get(abort.signal);
-  expect(get.status).toBe(200);
-  expect(hosted.activeGetStreams).toBe(1);
-  // Every selection from here is followed by a notice for the root's row: the attach's re-selection among them.
-  const snapshot = hosted.sessions.snapshot;
-  const snapshots = spyOn(hosted.sessions, "snapshot").mockImplementation(async (...args) => {
-    const selected = await snapshot(...args);
-    await seed(store.repo, async tx => { const r = await aliceRoot(tx); return store.repo.hosted.update(tx, r.session_id, { last_seen_at: Date.now() }); });
-    return selected;
-  });
-  try {
-    const { value: subscribed } = await held("mcp:live:recheck", () => raw.post("resources/subscribe", { uri: "grayboard://boards/attached", _meta: meta }), async () => {});
-    expect(subscribed.text).not.toContain("\"error\"");
-  } finally { snapshots.mockRestore(); }
-  await store.repo.write(() => {});
-  expect(hosted.activeGetStreams).toBe(1);
-  expect(hosted.activeWatches).toBe(1);
-  abort.abort(); await get.body?.cancel().catch(() => {});
-  await raw.delete();
-});
-
-// #1196: the bound text's facts are read only for a selection a server is built for: a legacy session's creating POST,
-// not its later requests or the re-selection an attach makes.
-test("#1196: a legacy session reads the bound text's facts for its creating POST alone", async () => {
+// #1196: the bound text's facts are read only for a selection a server is built for. A legacy session's creating POST
+// names no session (#1690 §3: connect instructions are the principal's), so none of its selections reads them: not
+// its later requests, nor the re-selection an attach makes.
+test("#1196: a legacy session's selections read no bound text facts", async () => {
   const launcher = spyOn(application, "hostedLauncher");
   try {
-    const raw = await rawLegacySession(token, meta);
-    expect(launcher).toHaveBeenCalledTimes(1);
-    expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "facts", purpose: "#1196" }, _meta: meta })).text).not.toContain("isError\":true");
+    const raw = await rawLegacySession(token);
+    expect(launcher).toHaveBeenCalledTimes(0);
+    expect((await raw.post("tools/call", { name: "board_create", arguments: { name: "facts", purpose: "#1196", session: root.session } })).text).not.toContain("isError\":true");
     const abort = new AbortController();
     const get = await raw.get(abort.signal);
     expect(get.status).toBe(200);
-    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/facts", _meta: meta })).text).not.toContain("\"error\"");
+    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/facts" })).text).not.toContain("\"error\"");
     expect(hosted.activeWatches).toBe(1);
-    expect(launcher).toHaveBeenCalledTimes(1);
+    expect(launcher).toHaveBeenCalledTimes(0);
     abort.abort(); await get.body?.cancel().catch(() => {});
     await raw.delete();
   } finally { launcher.mockRestore(); }
@@ -2077,9 +1948,9 @@ test("#807 P3 B5a2: a team removal reaches a stamped native listen within a stre
 
 test("#807 P3 B5a2: a board a legacy subscribe adds while the stream's board check holds waits for the next tick", async () => {
   const f = await teamFixture();
-  const raw = await rawLegacySession(token, meta);
-  for (const name of ["first", "second"]) expect((await raw.post("tools/call", { name: "board_create", arguments: { name, purpose: "B5a2" }, _meta: meta })).text).not.toContain("isError\":true");
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/first", _meta: meta })).text).not.toContain("\"error\"");
+  const raw = await rawLegacySession(token);
+  for (const name of ["first", "second"]) expect((await raw.post("tools/call", { name: "board_create", arguments: { name, purpose: "B5a2", session: root.session } })).text).not.toContain("isError\":true");
+  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/first" })).text).not.toContain("\"error\"");
   const abort = new AbortController();
   const get = await raw.get(abort.signal);
   expect(get.status).toBe(200);
@@ -2087,7 +1958,7 @@ test("#807 P3 B5a2: a board a legacy subscribe adds while the stream's board che
   await f.tickStream(); await f.tickStream();
   // The check read `first` alone; `second` joins the stream while it holds, read by the subscribe's own checks.
   const { failures } = await held(boardChecked, f.tickStream, async () => {
-    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/second", _meta: meta })).text).not.toContain("\"error\"");
+    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/second" })).text).not.toContain("\"error\"");
     expect(hosted.activeWatches).toBe(2);
   });
   expect(hosted.activeGetStreams).toBe(1);
@@ -2105,9 +1976,9 @@ test("#807 P3 B5a2: a board a legacy subscribe adds while the stream's board che
 // "(prune held)": the prune holds after its read while the next GET arrives, which waits for it.
 for (const stop of ["the stream tick", "the watch's close", "the stream tick (prune held)"] as const) test(`#807 P3 B5a2: a legacy GET after ${stop} stops a lost board's stream opens with the rest`, async () => {
   const f = await teamFixture();
-  const raw = await rawLegacySession(token, meta);
-  for (const args of [{ name: "open" }, { name: "private", team: "private" }]) expect((await raw.post("tools/call", { name: "board_create", arguments: { ...args, purpose: "B5a2" }, _meta: meta })).text).not.toContain("isError\":true");
-  for (const uri of ["grayboard://boards/private", "grayboard://boards/open"]) expect((await raw.post("resources/subscribe", { uri, _meta: meta })).text).not.toContain("\"error\"");
+  const raw = await rawLegacySession(token);
+  for (const args of [{ name: "open" }, { name: "private", team: "private" }]) expect((await raw.post("tools/call", { name: "board_create", arguments: { ...args, purpose: "B5a2", session: root.session } })).text).not.toContain("isError\":true");
+  for (const uri of ["grayboard://boards/private", "grayboard://boards/open"]) expect((await raw.post("resources/subscribe", { uri })).text).not.toContain("\"error\"");
   const first = new AbortController();
   const get = await raw.get(first.signal);
   expect(get.status).toBe(200);
@@ -2140,7 +2011,7 @@ for (const stop of ["the stream tick", "the watch's close", "the stream tick (pr
     const own = token;
     token = f.bob.token;
     try {
-      const bob = await connect();
+      const bob = await connect(undefined, undefined, undefined, undefined, null);
       expect((await bob.callTool({ name: "bind", arguments: { name: "bob-be", create: true } })).isError).not.toBe(true);
       expect((await bob.callTool({ name: "board_post", arguments: { board: "private", body: "after" } })).isError).not.toBe(true);
     }
@@ -2162,14 +2033,14 @@ for (const stop of ["the stream tick", "the watch's close", "the stream tick (pr
 // read holds adds a board that read missed, so the GET reads again rather than refusing it.
 test("#1216: a board a legacy subscribe registers while a GET's board read holds is read again, and the GET opens with it", async () => {
   await teamFixture();
-  const raw = await rawLegacySession(token, meta);
-  for (const name of ["first", "second"]) expect((await raw.post("tools/call", { name: "board_create", arguments: { name, purpose: "#1216" }, _meta: meta })).text).not.toContain("isError\":true");
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/first", _meta: meta })).text).not.toContain("\"error\"");
+  const raw = await rawLegacySession(token);
+  for (const name of ["first", "second"]) expect((await raw.post("tools/call", { name: "board_create", arguments: { name, purpose: "#1216", session: root.session } })).text).not.toContain("isError\":true");
+  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/first" })).text).not.toContain("\"error\"");
   const abort = new AbortController();
   const { value: get } = await held("mcp:authorize:facts", () => raw.get(abort.signal), async () => {
     // The GET's read covered `first` alone. The subscribe's own checks pass through the same point: unpaused.
     delete process.env.BUS_TEST_PAUSE;
-    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/second", _meta: meta })).text).not.toContain("\"error\"");
+    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/second" })).text).not.toContain("\"error\"");
   });
   // Read once, the GET would judge `second` unread and refuse it.
   expect(get.status).toBe(200);
@@ -2182,9 +2053,9 @@ test("#1216: a board a legacy subscribe registers while a GET's board read holds
 // waits out the prune, so the prune can't delete the registration it makes.
 test("#1216: a subscribe after a lost board comes back, while the stopped stream's prune holds, survives the prune", async () => {
   const f = await teamFixture();
-  const raw = await rawLegacySession(token, meta);
-  for (const args of [{ name: "open" }, { name: "private", team: "private" }]) expect((await raw.post("tools/call", { name: "board_create", arguments: { ...args, purpose: "#1216" }, _meta: meta })).text).not.toContain("isError\":true");
-  for (const uri of ["grayboard://boards/private", "grayboard://boards/open"]) expect((await raw.post("resources/subscribe", { uri, _meta: meta })).text).not.toContain("\"error\"");
+  const raw = await rawLegacySession(token);
+  for (const args of [{ name: "open" }, { name: "private", team: "private" }]) expect((await raw.post("tools/call", { name: "board_create", arguments: { ...args, purpose: "#1216", session: root.session } })).text).not.toContain("isError\":true");
+  for (const uri of ["grayboard://boards/private", "grayboard://boards/open"]) expect((await raw.post("resources/subscribe", { uri })).text).not.toContain("\"error\"");
   const first = new AbortController();
   const get = await raw.get(first.signal);
   expect(get.status).toBe(200);
@@ -2201,7 +2072,7 @@ test("#1216: a subscribe after a lost board comes back, while the stopped stream
     await untilHosted(() => hosted.activeGetStreams === 0);
     first.abort(); await get.body?.cancel().catch(() => {});
     await f.readd();
-    const again = raw.post("resources/subscribe", { uri: "grayboard://boards/private", _meta: meta }).then(r => r.text);
+    const again = raw.post("resources/subscribe", { uri: "grayboard://boards/private" }).then(r => r.text);
     again.then(subscribed.resolve, subscribed.reject);
     // The pause forces the overlap; this window only gives a subscribe that didn't wait the time to register.
     expect(await Promise.race([again.then(() => "answered", () => "answered"), Bun.sleep(200).then(() => "waiting")])).toBe("waiting");
@@ -2218,9 +2089,9 @@ test("#1216: a subscribe after a lost board comes back, while the stopped stream
 // the read ones judged, so a team removal the read saw stops the stream on that tick.
 test("#1216: a team removal stops a legacy stream on the tick whose board check a subscribe to another board overlaps", async () => {
   const f = await teamFixture();
-  const raw = await rawLegacySession(token, meta);
-  for (const args of [{ name: "open" }, { name: "private", team: "private" }]) expect((await raw.post("tools/call", { name: "board_create", arguments: { ...args, purpose: "#1216" }, _meta: meta })).text).not.toContain("isError\":true");
-  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/private", _meta: meta })).text).not.toContain("\"error\"");
+  const raw = await rawLegacySession(token);
+  for (const args of [{ name: "open" }, { name: "private", team: "private" }]) expect((await raw.post("tools/call", { name: "board_create", arguments: { ...args, purpose: "#1216", session: root.session } })).text).not.toContain("isError\":true");
+  expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/private" })).text).not.toContain("\"error\"");
   const abort = new AbortController();
   const get = await raw.get(abort.signal);
   expect(get.status).toBe(200);
@@ -2229,7 +2100,7 @@ test("#1216: a team removal stops a legacy stream on the tick whose board check 
   // Committed before the tick's read, which sees `private` lost; `open` joins the stream while the check holds.
   await f.remove();
   const { failures } = await held(boardChecked, f.tickStream, async () => {
-    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/open", _meta: meta })).text).not.toContain("\"error\"");
+    expect((await raw.post("resources/subscribe", { uri: "grayboard://boards/open" })).text).not.toContain("\"error\"");
     expect(hosted.activeWatches).toBe(2);
   });
   // Skipping the whole judgement once the uri set changed would leave the stream to the next tick.
@@ -2257,9 +2128,10 @@ const cutLines = () => {
 // client_aborted), answered 503, and its write never runs. Mutation: report() without the deadline arm logs client_aborted.
 for (const version of ["2026-07-28", "2025-11-25"]) test(`${version}: a call past its request deadline in the write queue logs server_cut with cut deadline and answers 503 (#1591)`, async () => {
   await deadlined(1000);
-  const statuses: string[] = [];
+  const statuses: string[] = [], gets: number[] = [];
   let target = false;
-  const client = await connect(version, async (response, request) => { if (target) statuses.push(`${request.method} ${response.status}`); });
+  // GETs are recorded for the whole run: the legacy client opens its stream on its own schedule, before or during the hold.
+  const client = await connect(version, async (response, request) => { if (request.method === "GET") gets.push(response.status); else if (target) statuses.push(`${request.method} ${response.status}`); });
   const log = cutLines();
   const hold = holdWrites(store.repo);
   try {
@@ -2272,12 +2144,13 @@ for (const version of ["2026-07-28", "2025-11-25"]) test(`${version}: a call pas
     await hold.done;
     log.restore();
   }
-  // The legacy client's GET stream, opened as the hold began, waits behind it too and is cut the same way.
-  expect(statuses.filter(s => s.startsWith("POST"))).toEqual(["POST 503"]);
-  expect(statuses.every(s => s.endsWith(" 503"))).toBe(true);
+  expect(statuses).toEqual(["POST 503"]);
+  // The legacy client's GET stream names no session (#1690 §5): it writes nothing, so it is never the deadline's cut.
+  await until(() => gets.length === (version === "2026-07-28" ? 0 : 1), 5_000, "the legacy GET is answered");
+  expect(gets).toEqual(version === "2026-07-28" ? [] : [200]);
   expect(log.lines.filter(l => l.includes("hosted MCP failed") || l.includes("hosted MCP client aborted"))).toEqual([]);
   const cut = log.lines.filter(l => l.includes("hosted MCP request cut by server"));
-  expect(cut).toHaveLength(statuses.length);
+  expect(cut).toHaveLength(1);
   for (const line of cut) { expect(line).toContain('"category":"server_cut"'); expect(line).toContain('"cut":"deadline"'); }
   await drained(store.repo);
   expect(await rows(store.repo, "SELECT name FROM boards WHERE name = 'late'")).toEqual([]);
@@ -2301,7 +2174,7 @@ test("a POST whose body keeps streaming past the deadline isn't cut (#1591)", as
     return new Request(request.url, { method: request.method, headers: request.headers, body, signal: request.signal, duplex: "half" } as RequestInit);
   };
   let slow = false;
-  const client = await connect(undefined, undefined, undefined, undefined, meta, request => slow ? dribble(request) : request);
+  const client = await connect(undefined, undefined, undefined, undefined, root.session, request => slow ? dribble(request) : request);
   const log = cutLines();
   try {
     slow = true;

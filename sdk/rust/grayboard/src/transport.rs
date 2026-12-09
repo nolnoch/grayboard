@@ -82,11 +82,68 @@ pub(crate) struct Shared {
     pub timeouts: Timeouts,
 }
 
+/// Which session a `Session`'s two connections act for (#1690 §2): the handle the `bind` that minted it returned, passed as every tool call's `session` argument, and the delivery the session declares by `session_update`. No handle until a bind mints one; a call refused `session_ended` or `session_unknown` drops the handle it sent, so the next bind mints a new session.
+pub(crate) struct Identity {
+    handle: Mutex<Option<String>>,
+    pub(crate) delivery: DeliveryMode,
+    /// The handle whose delivery `session_update` declared, so a minted session declares it once.
+    declared: Mutex<Option<String>>,
+}
+
+/// A session handle as the server mints it: `gbs_` and 43 url-safe base64 characters.
+pub(crate) fn handle_shaped(h: &str) -> bool {
+    h.len() == 47
+        && h.starts_with("gbs_")
+        && h[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl Identity {
+    pub(crate) fn new(delivery: DeliveryMode) -> Self {
+        Self {
+            handle: Mutex::new(None),
+            delivery,
+            declared: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> Option<String> {
+        self.handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// A bind's answer minted `handle`: the session's from now on.
+    pub(crate) fn minted(&self, handle: String) {
+        *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    /// `handle` was refused as ended or unknown: dropped, unless a later bind already replaced it.
+    pub(crate) fn ended(&self, handle: &str) {
+        let mut current = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(handle) {
+            *current = None;
+        }
+    }
+
+    /// The handle whose delivery is still undeclared, if any.
+    pub(crate) fn undeclared(&self) -> Option<String> {
+        let handle = self.handle()?;
+        let declared = self.declared.lock().unwrap_or_else(|e| e.into_inner());
+        (declared.as_deref() != Some(handle.as_str())).then_some(handle)
+    }
+
+    pub(crate) fn declared(&self, handle: String) {
+        *self.declared.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+}
+
 pub(crate) struct Connection {
     pub(crate) shared: Arc<Shared>,
     role: Role,
-    session: String,
-    delivery: Option<DeliveryMode>,
+    pub(crate) identity: Arc<Identity>,
     lease: Mutex<Option<String>>,
     pub(crate) cancel: CancellationToken,
     next_id: AtomicU64,
@@ -104,15 +161,13 @@ impl Connection {
     pub(crate) fn new(
         shared: Arc<Shared>,
         role: Role,
-        session: String,
-        delivery: Option<DeliveryMode>,
+        identity: Arc<Identity>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             shared,
             role,
-            session,
-            delivery,
+            identity,
             lease: Mutex::new(None),
             cancel,
             next_id: AtomicU64::new(1),
@@ -125,7 +180,7 @@ impl Connection {
         *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = capability;
     }
 
-    /// `server/discover`, once per connection: refuses a server without this crate's protocol, and surfaces a refused declaration or session key as `ConnectRefused`.
+    /// `server/discover`, once per connection: refuses a server without this crate's protocol, and surfaces a refused discovery as `ConnectRefused`.
     pub(crate) async fn discover(&self) -> Result<&Discovery, Error> {
         self.discovered
             .get_or_try_init(|| async {
@@ -164,7 +219,7 @@ impl Connection {
     }
 
     fn body(&self, id: Option<u64>, method: &str, mut params: Value) -> Value {
-        let mut meta = request_meta(&self.session, self.delivery.as_ref(), &self.shared.info);
+        let mut meta = request_meta(&self.shared.info);
         if let Some(Value::Object(own)) = params.get("_meta") {
             meta.extend(own.clone());
         }

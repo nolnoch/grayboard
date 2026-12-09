@@ -16,7 +16,6 @@ import { hashToken, verifySessionToken } from "./auth.ts";
 import { OAUTH_TTL } from "./oauth-types.ts";
 import type { Config, IdpId } from "./config.ts";
 import { BUILTIN_CLIENT_IDS, CLI_CLIENT_ID, LOGIN_SCOPE, OAUTH_SCOPES, OPENCODE_CLIENT, parseOAuthClients, type OAuthClient } from "./oauth-config.ts";
-import { GRAYBOARD_SESSION_META } from "../shared/session_meta.ts";
 import { issueOAuth } from "../../tests/helpers/oauth.ts";
 import { seed } from "../../tests/support/seed.ts";
 import { Browser, consentForm, submitConsent } from "../../tests/support/oauth_browser.ts";
@@ -325,31 +324,30 @@ test("each built-in client completes code and refresh on a random loopback port 
     const tokens = await redeem(issued);
     expect(tokens.scope).toBe("grayboard:delivery grayboard:tools");
     const granted = await principal(tokens, ["grayboard:delivery", "grayboard:tools"]);
-    expect([granted.clientId, granted.sourceKey]).toEqual([clientId, GRAYBOARD_SESSION_META]);
+    expect(granted.clientId).toBe(clientId);
     const renewed = await post("/oauth/token", { grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token });
     expect(renewed.status).toBe(200);
     const next = await renewed.json() as Tokens;
     expect(next.refresh_token).not.toBe(tokens.refresh_token);
-    expect(await principal(next)).toMatchObject({ grantId: granted.grantId, clientId, sourceKey: GRAYBOARD_SESSION_META });
+    expect(await principal(next)).toMatchObject({ grantId: granted.grantId, clientId });
     grants.add(granted.grantId);
   }
   expect(grants.size).toBe(BUILTIN_CLIENT_IDS.length * 2);
 });
 
 // #1683 B: the consent page states the write capability the config trusts the client with; the code, the grant and both
-// audit rows carry that bit; a principal is writable only while the bit and the config's trust both hold, and only a
-// writable one has a session key. Mutation: writable from the config alone (the raised grant writes), or from the bit
+// audit rows carry that bit; a principal is writable only while the bit and the config's trust both hold. Mutation: writable from the config alone (the raised grant writes), or from the bit
 // alone (the lowered grant writes).
 test("consent states write capability; the bit rides code, grant and audits; a principal writes only while bit and trust both hold", async () => {
   const pi = BUILTIN_CLIENT_IDS[0]!;
   const builtin = await issue(pi, "grayboard:delivery grayboard:tools");
   expect(builtin.consent.content).toContain("<p>Can act as you: bind names, post, send messages, take claims and receive delivery</p>");
-  expect(await principal(await redeem(builtin), ["grayboard:tools"])).toMatchObject({ clientId: pi, writable: true, sourceKey: GRAYBOARD_SESSION_META });
+  expect(await principal(await redeem(builtin), ["grayboard:tools"])).toMatchObject({ clientId: pi, writable: true });
   const readOnly = await issue();
   expect(readOnly.consent.content).toContain("<p>Read-only: can read boards, claims and peers; cannot post or send</p>");
   expect(readOnly.consent.content).not.toContain("Can act as you");
   const readOnlyTokens = await redeem(readOnly);
-  expect(await principal(readOnlyTokens)).toMatchObject({ clientId: "native", writable: false, sourceKey: null });
+  expect(await principal(readOnlyTokens)).toMatchObject({ clientId: "native", writable: false });
   const detail = (action: string) => accessAudits(storage.db, action).map(a => a.detail);
   expect(detail("oauth.consent_approved")).toEqual([{ client_id: pi, write_capable: true }, { client_id: "native", write_capable: false }]);
   expect(detail("oauth.grant_issued")).toEqual([{ client_id: pi, write_capable: true }, { client_id: "native", write_capable: false }]);
@@ -360,14 +358,14 @@ test("consent states write capability; the bit rides code, grant and audits; a p
   };
   // Trust added later raises no grant consented without it.
   trustNative(true);
-  expect(await principal(readOnlyTokens)).toMatchObject({ writable: false, sourceKey: null });
+  expect(await principal(readOnlyTokens)).toMatchObject({ writable: false });
   const trusted = await issue();
   expect(trusted.consent.content).toContain("Can act as you");
   const trustedTokens = await redeem(trusted);
-  expect(await principal(trustedTokens)).toMatchObject({ writable: true, sourceKey: GRAYBOARD_SESSION_META });
+  expect(await principal(trustedTokens)).toMatchObject({ writable: true });
   // Trust withdrawn lowers a grant consented with it.
   trustNative(false);
-  expect(await principal(trustedTokens)).toMatchObject({ writable: false, sourceKey: null });
+  expect(await principal(trustedTokens)).toMatchObject({ writable: false });
 });
 
 test("a built-in client's non-loopback or other-path redirect is refused before a flow is created", async () => {

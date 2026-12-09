@@ -9,7 +9,7 @@
 // src/server/board-access-parity.test.ts holds it equal to production `boardAccess`, as it held the two forms before.
 // Test-only: nothing under src/, scripts/ or adapters/ but *.test.ts imports it (src/server/policy.test.ts checks).
 import { addressParts, type AliasScope } from "../../src/core/addresses.ts";
-import { holdsOf, idRow } from "../../src/core/bindings.ts";
+import { holdsOf } from "../../src/core/bindings.ts";
 import type { Access, Board, CoreDb } from "../../src/core/boards.ts";
 import { CoreError } from "../../src/core/errors.ts";
 import { ownScope, type Principal } from "../../src/core/resolver.ts";
@@ -89,10 +89,10 @@ export function serverAccess(repo: Repo, db: CoreDb, humanReach: HumanReach = "t
     p.kind === "team" ? p.name === teamName : actsIn(repo, db, p, { scope_kind: "team", scope_ref: teamName });
 
   // seerIn's rule on the ambient connection (#1255, #1273 L4): for a scoped board or a service's names, an ID is
-  // judged as idActsAs's address (its primary, else its writes_as name, else itself); anything else as its own.
+  // judged as its primary, else itself (a hosted ID writes as nothing it doesn't hold, #1690); anything else as its own.
   const seer = (handle: string, scoped: boolean): Principal | null => {
     if (!scoped || addressParts(handle)?.kind !== "id") return now(repo, db).principalOf(handle);
-    return now(repo, db).principalOf(holdsOf(db, handle)[0] ?? idRow(db, handle)?.writes_as ?? handle);
+    return now(repo, db).principalOf(holdsOf(db, handle)[0] ?? handle);
   };
 
   const canSee = (handle: string, board: Board): boolean => {

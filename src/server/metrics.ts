@@ -35,8 +35,9 @@ export function countGrantInvalid(reason: typeof GRANT_INVALID_REASONS[number]) 
 export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]): number { return grantsInvalid.get(reason)!; }
 
 // Hosted MCP tool calls refused by the grant, not the call (#1683 B): `read_only`, a write tool called under a grant
-// that isn't writable. Every refusal counts here, past the audit-row budget too.
-export const HOSTED_REFUSALS = ["read_only"] as const;
+// that isn't writable; `session_unknown`, a `session` handle that is malformed, unknown or another authContext's
+// (#1690 §7). Every refusal counts here, past the audit-row budget too.
+export const HOSTED_REFUSALS = ["read_only", "session_unknown"] as const;
 const hostedRefusals = new Map<typeof HOSTED_REFUSALS[number], number>(HOSTED_REFUSALS.map(k => [k, 0]));
 export function countHostedRefusal(kind: typeof HOSTED_REFUSALS[number]) { hostedRefusals.set(kind, hostedRefusals.get(kind)! + 1); }
 export function hostedRefusalCount(kind: typeof HOSTED_REFUSALS[number]): number { return hostedRefusals.get(kind)!; }
@@ -82,9 +83,9 @@ export const QUEUE_DEPTH_BUCKETS = [0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
 // reconcile and heartbeat; a refusal's rows written after its rollback; mcp.ts's lapsed-lease settle; owning bodies
 // (bind, unbind, delivery open); register; session ends and releases; a tool's lost-hold take; the claim expiry
 // sweep; a lost-visibility push ack; alias rechecks and ends; the Slack bridge's human; startup and shutdown;
-// retention; uploads; the HTTP API (`admin`); OAuth; Slack; the IdP recheck; the CLI session touch; limiter rows. A
+// retention; uploads; a handle's first presentation (#1690 §2); the HTTP API (`admin`); OAuth; Slack; the IdP recheck; the CLI session touch; limiter rows. A
 // body queued with none (core's queuedTx, tests) is `other`.
-export const QUEUE_SITES = ["gate", "prior", "tool", "renew", "receipt", "touch", "audit", "sweep", "reconcile", "heartbeat", "refusal", "settle", "owning", "register", "end", "lost",
+export const QUEUE_SITES = ["gate", "prior", "tool", "renew", "receipt", "touch", "audit", "sweep", "reconcile", "heartbeat", "refusal", "settle", "owning", "register", "update", "end", "lost", "present",
   "claims", "boards", "alias", "human", "startup", "retention", "attachments", "admin", "oauth", "slack", "idp", "session", "limiter", "other"] as const;
 export type QueueSite = typeof QUEUE_SITES[number];
 
@@ -96,6 +97,20 @@ function bin(b: Bins, edges: readonly number[], v: number) {
   while (i < edges.length && v > edges[i]!) i++;
   b.counts[i]!++; b.sum += v; b.count++;
 }
+// Idle-window sizing (#1690 §7, docs/guide/server.md): the gap since a root's last_seen_at at each touch that writes
+// it (a coalesced touch, under min(5 s, idle/10), isn't seen; a gap past the window ended the root and is never seen,
+// so the histogram is right-censored), and binds of a name an idle end released within one more window from the same
+// authContext (the censored side: agents the window ended that were still working), by principal kind. No user,
+// client or session labels: cardinality, and privacy in a public deployment. Counted per name bound, not per root.
+export const CALL_GAP_BUCKETS = [5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600];
+const callGap = bins(CALL_GAP_BUCKETS);
+export const PRINCIPAL_KINDS = ["user", "service"] as const;
+const idleRebinds = new Map<typeof PRINCIPAL_KINDS[number], number>(PRINCIPAL_KINDS.map(k => [k, 0]));
+export function observeCallGap(seconds: number) { bin(callGap, CALL_GAP_BUCKETS, seconds); }
+export function callGapTotals(): { count: number; sum: number } { return { count: callGap.count, sum: callGap.sum }; }
+export function countIdleRebind(kind: typeof PRINCIPAL_KINDS[number]) { idleRebinds.set(kind, idleRebinds.get(kind)! + 1); }
+export function idleRebindCount(kind: typeof PRINCIPAL_KINDS[number]): number { return idleRebinds.get(kind)!; }
+
 const queueWait = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 const queueHold = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 const queueDepth = bins(QUEUE_DEPTH_BUCKETS);
@@ -162,7 +177,7 @@ export function statementTotals(site: QueueSite): { bodies: number; statements: 
 // tool body runs exclusive uncounted and a loadtest names which tools still take the world lock.
 export const GATE_SITES = ["gate", "prior", "renew", "receipt", "tool"] as const;
 export const GATE_OUTCOMES = ["keyed", "miss", "skipped"] as const;
-export const GATE_METHODS = ["selection", "tool", "transfer", "whoami", "end", "open", "bind", "unbind", "owning", "renew", "receipt", "pending", "release", "control", "dm_send", "board_post", "peer_list", "board_list", "claim_list", "dm_history", "board_create", "board_archive", "board_read", "board_subscribe", "peer_status", "claim_take", "claim_release", "claim_watch", "delegate", "dm_thread", "dm_inbox", "dm_ack", "dm_retract", "other"] as const;
+export const GATE_METHODS = ["selection", "tool", "transfer", "whoami", "end", "open", "bind", "unbind", "register", "update", "owning", "renew", "receipt", "pending", "release", "control", "dm_send", "board_post", "peer_list", "board_list", "claim_list", "dm_history", "board_create", "board_archive", "board_read", "board_subscribe", "peer_status", "claim_take", "claim_release", "claim_watch", "delegate", "dm_thread", "dm_inbox", "dm_ack", "dm_retract", "other"] as const;
 export type GateSite = typeof GATE_SITES[number];
 export type GateOutcome = typeof GATE_OUTCOMES[number];
 export type GateMethod = typeof GATE_METHODS[number];
@@ -307,6 +322,11 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
   for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_hosted_call_gap_seconds", "histogram", "Seconds since a hosted root was last seen, at each call that renews it; gaps under the touch interval aren't seen, and one past the idle window ended the root instead.");
+  histogram(out, "grayboard_hosted_call_gap_seconds", {}, CALL_GAP_BUCKETS, callGap);
+  family("grayboard_hosted_idle_rebind_total", "counter", "Binds of a name an idle end released within one more idle window, from the same user and client, by principal kind: agents the idle window ended that were still working.");
+  for (const [kind, n] of idleRebinds) out.push(`grayboard_hosted_idle_rebind_total${labelText({ kind })} ${n}`);
 
   family("grayboard_events_requests_total", "counter", "Events view requests (events/list, events/poll, events/stream), by method, refusals included.");
   for (const [method, n] of eventRequests) out.push(`grayboard_events_requests_total${labelText({ method })} ${n}`);

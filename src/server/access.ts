@@ -59,13 +59,13 @@ export const scopeKey = (s: AliasScopeOf): string => JSON.stringify([s.scope_kin
 // core's ownScope on the caller's handle: an alias's own scope, or the principal an ID acts for; null for anything
 // else. A bare name means this scope's alias of that name.
 // The address a session's ID acts as on a scoped board (#270 D6, #1255) and for a service's names: its session's
-// primary, the oldest hold, else a tools-only session's writes_as name, else the ID itself (its user). A session bound
+// primary, the oldest hold, else the ID itself (its user). A session bound
 // only to `eng/w-1` then sees eng's boards, not its binder's other teams', and holds a service's right only by eng's
 // binding, on every route (MCP, HTTP), as its ID or as its name alike, and for seeing a board as for posting on it
 // (D5: one right). An org board is everyone's; a team's or person's names are judged for the ID's user (#348).
 export async function idActsAs(repo: Repo, r: Read, id: string): Promise<string> {
   const holds = await repo.bindings.holdsOf(r, id);
-  return holds[0] ?? (await repo.bindings.idRow(r, id))?.writes_as ?? id;
+  return holds[0] ?? id;
 }
 
 // The principal `handle` is judged as on `board`: an ID on a scoped board as idActsAs's address, else its own.

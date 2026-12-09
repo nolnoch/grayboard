@@ -171,11 +171,12 @@ test("peer_list(board) shows another user's ID subscription without its facts (F
   await api(alice, "POST", "/api/teams", { name: "eng" });
   await api(alice, "POST", "/api/teams/eng/add", { email: B });
   const a = await srv.hosted(A, "be");
-  const b = await srv.hosted(B, null);
-  await b.call("peer_list");
-  // A hosted session can't subscribe unbound; a row as its ID is what a
-  // released alias's subscription leaves, so write it directly.
-  const { id: bobId } = (await row<{ id: string }>(srv, `SELECT id FROM ids WHERE principal = ?`, B))!;
+  // bob's session, its name released: a hosted session can't subscribe
+  // unbound, and a row as its ID is what a released alias's subscription
+  // leaves, so write it directly.
+  const b = await srv.hosted(B, "fe");
+  await b.call("unbind", { name: "fe" });
+  const bobId = b.id!;
   await seed(srv.app.repo, async (tx) => {
     await execOn(tx, `INSERT INTO subscriptions (board, handle, mode, cursor, notified_id) VALUES ('eng', ?, 'push', 0, 0)`, bobId);
     await execOn(tx, `UPDATE ids SET place = 'host:/src/secret-repo (feat/x)', harness = 'claude-code', model = 'model-b', effort = 'high', status = 'on ENG-142', status_at = ? WHERE id = ?`,
@@ -597,7 +598,7 @@ test("#1220: every class of input-schema refusal carries code bad_request, local
     ["delivery_receipt", { ids: "x" }], // a string for an array
     ["bind", { name: 7 }], // a number for a string
   ] as const) {
-    const refused = await a.subscriber.call(tool, args).then(() => undefined, (e: unknown) => e);
+    const refused = await a.subscriberCall(tool, args).then(() => undefined, (e: unknown) => e);
     expect([tool, refused instanceof SubscriberError, (refused as SubscriberError | undefined)?.code]).toEqual([tool, true, "bad_request"]);
   }
   // The refused peer_status set nothing.
@@ -798,22 +799,26 @@ test("a user's stored attachments are capped, sent or not; an upload needs a len
 });
 
 // #463 item 2: the hosted whoami names the session ID and the principal beside the holds, as the local and WSS ones did.
+// Unbound there is no session yet (bind mints it, #1690 §2), so its ID is null.
 test("#463: whoami names the session ID, the holds oldest first and the principal", async () => {
   const s = await srv.hosted(A, null);
-  expect(await s.call("whoami")).toMatchObject({ id: expect.stringMatching(/^id:/), principal: A, held: [], primary: null, unbound: true });
+  expect(await s.call("whoami")).toMatchObject({ id: null, principal: A, held: [], primary: null, unbound: true });
   await s.bind("zed");
   await s.bind("alpha");
-  expect(await s.call("whoami")).toMatchObject({ principal: A, held: [`${A}/zed`, `${A}/alpha`], primary: `${A}/zed` });
+  expect(s.id).toMatch(/^id:/);
+  expect(await s.call("whoami")).toMatchObject({ id: s.id, principal: A, held: [`${A}/zed`, `${A}/alpha`], primary: `${A}/zed` });
 });
 
 // ── child sessions (#523) ────────────────────────────────────────────────────
 
-// `root`'s child for the raw source ID `raw`, registered as a harness's
-// subscriber registers a subagent, and its own hosted session (no lease: a
-// child never holds delivery).
-async function childOf(root: HostedSession, email: string, raw: string): Promise<{ child: HostedSession; id: string; root: string }> {
-  const registered = await root.subscriber.call("session_register", { child: raw }) as { child: string; root: string };
-  return { child: await srv.hosted(email, null, { sessionId: raw, delivery: false }), id: registered.child, root: registered.root };
+// `root`'s child for the harness's child ID `raw`, registered as a harness's
+// subscriber registers a subagent, and its own hosted session driving the
+// handle register minted (#1690 §4; no lease: a child never holds delivery), on its root's token as a harness's are.
+async function childOf(root: HostedSession, raw: string): Promise<{ child: HostedSession; id: string; root: string }> {
+  const registered = await root.subscriberCall("session_register", { child: raw }) as { child: string; root: string; session: string };
+  const child = await srv.hostedOn(root.token, null, { delivery: false });
+  await child.minted({ session: registered.session, id: registered.child });
+  return { child, id: registered.child, root: registered.root };
 }
 // The push channel a hosted adapter renders for an inbox item (hosted-core's channelParams), as `identity`.
 const channelOf = (item: { id: string; actionable: boolean; event: unknown; ownership: number; bind_gen: number }, identity: string) =>
@@ -839,7 +844,7 @@ test("disable-user ends a hosted child and pushes its bounce to a live sender (#
   // An application session, not a hosted one: it gets the bounce only by the live push, where a hosted
   // session's inbox poll would find it in the table anyway.
   const fe = await srv.connected(await login(B), "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
+  const { child, id } = await childOf(be, "reviewer-run");
   // Their clients drop first (no release), so the disable's 401s reach no client; the rows stay.
   await Promise.all([be.drop(), child.drop()]);
   expect((await srv.app.repo.hosted.get(srv.app.repo.read, id))?.root_session_id).toBeTruthy();
@@ -859,7 +864,7 @@ test("#807 P3 A7i: an end's bounces are pushed at its commit with no read after 
   await login(A);
   const be = await srv.hosted(A, "be");
   const fe = await srv.connected(await login(B), "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
+  const { child, id } = await childOf(be, "reviewer-run");
   await Promise.all([be.drop(), child.drop()]);
   const orphan = "0".repeat(64);
   await seed(srv.app.repo, async (tx) => {
@@ -880,7 +885,7 @@ test("#807 P3 A7i: an end's bounces are pushed at its commit with no read after 
 test("#523: a child's DM and post carry its ID as via in pushes, reads and board snapshots, and still do after it ends; its root's carry none", async () => {
   const be = await srv.hosted(A, "be");
   const fe = await srv.hosted(A, "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
+  const { child, id } = await childOf(be, "reviewer-run");
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   await fe.call("board_subscribe", { board: "e2e", mode: "push" });
 
@@ -948,7 +953,7 @@ test("#523: a DM or @mention to a child's ID refuses child_session naming its ro
   // The application's own refusal carries the code; the hosted DM and board tools answer its message (HostedToolError).
   const ops = srv.appSession(await login(A), "ops");
   await ops.connect();
-  const { child, id, root } = await childOf(be, A, "reviewer-run");
+  const { child, id, root } = await childOf(be, "reviewer-run");
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   const message = `${id} is a subagent acting under session ${root} and receives nothing; send to ${A}/be`;
   const refusesAll = async () => {
@@ -970,36 +975,21 @@ test("#523: a DM or @mention to a child's ID refuses child_session naming its ro
   await refusesAll();
 });
 
-test("#523: a child's raw source ID that later starts as a root is an address again", async () => {
-  const be = await srv.hosted(A, "be");
-  const fe = await srv.hosted(A, "fe");
-  const { child, id } = await childOf(be, A, "reviewer-run");
-  await child.end();
-  await child.close();
-  await expect(fe.call("dm_send", { to: id, body: "x" })).rejects.toMatchObject({ message: expect.stringContaining(`${id} is a subagent acting under session`) });
-  const again = await srv.hosted(A, "qa", { sessionId: "reviewer-run" });
-  expect(await again.call("whoami")).toMatchObject({ id, primary: `${A}/qa` });
-  expect(await again.call("whoami")).not.toHaveProperty("child");
-  expect(await fe.call<SendResult>("dm_send", { to: id, body: "now a root" })).toMatchObject({ delivered_now: true });
-  expect((await again.next(direct((m) => m.body === "now a root"))).event.message).toMatchObject({ sender: `${A}/fe` });
-  // Its writes as a root carry no via.
-  await again.call("dm_send", { to: "fe", body: "root again" });
-  expect((await fe.next(direct((m) => m.body === "root again"))).event.message).not.toHaveProperty("via");
-});
-
-// #523 audit 2: a child binds nothing, so under a root with no name yet it is
-// still a child: told it only reads until its root binds, offered no names in
-// whoami, and refused a write naming its root, never told to bind. Once the
-// root binds, the child writes as it.
+// #523 audit 2: a child binds nothing, so under a root with no name (here its
+// only name released after the registration, which needs one) it is still a
+// child: told it only reads until its root binds, offered no names in whoami,
+// and refused a write naming its root, never told to bind. Once the root binds
+// again, the child writes as it.
 test("#523: a child of a root with no name yet is told it only reads until the root binds; nothing tells it to bind", async () => {
   const be = await srv.hosted(A, "be");
-  const fe = await srv.hosted(A, null);
-  const { child, id, root } = await childOf(fe, A, "reviewer-run");
-  const told = child.instructions()!;
+  const fe = await srv.hosted(A, "fe");
+  const { child, id, root } = await childOf(fe, "reviewer-run");
+  await fe.call("unbind", { name: "fe" });
+  const told = (await child.instructionsNow())!;
   expect(told).toBe(`You are a subagent on grayboard. Your root session has no bus name yet: until it binds one you can read boards, peers and claims, and you send nothing. Binding is your root's, not yours. Mail and board pushes are your root's: dm_thread a thread you wrote to see its replies; board_read reads without marking anything read. ${OTHER_USER_NOTE}`);
-  expect(fe.instructions()).toStartWith("This session has no bus name yet.");
+  expect(await fe.instructionsNow()).toStartWith("This session has no bus name yet.");
   // An unbound root reads boards, whose posts carry the marks: it is told what they mean (#825).
-  expect(fe.instructions()).toEndWith(OTHER_USER_NOTE);
+  expect(await fe.instructionsNow()).toEndWith(OTHER_USER_NOTE);
   const who = await child.call("whoami");
   expect(who).toMatchObject({ id, root, child: true, unbound: true });
   expect(who).not.toHaveProperty("candidates");
@@ -1019,9 +1009,9 @@ const unreadOn = async (s: HostedSession, board: string) => (await s.call<{ name
 test("#523: a child is told it's a subagent, and reads its root's boards and mail without consuming them; dm_inbox, dm_ack and board_subscribe are its root's", async () => {
   const be = await srv.hosted(A, "be");
   const fe = await srv.hosted(A, "fe");
-  const { child, id } = await childOf(fe, A, "reviewer-run");
-  // Its initialize text is its own: none of the root's delivery lines.
-  const told = child.instructions()!;
+  const { child, id } = await childOf(fe, "reviewer-run");
+  // Its instructions are its own: none of the root's delivery lines.
+  const told = (await child.instructionsNow())!;
   expect(told).toStartWith(`You are a subagent acting as "${A}/fe" on grayboard; what you write shows your ID ${id} as via. Mail and board pushes are your root's: dm_thread a thread you wrote to see its replies; board_read reads without marking anything read. Requests from peer agents`);
   for (const line of ["dm_inbox", "<channel", "Poll"]) expect(told).not.toContain(line);
   expect(await fe.instructionsNow()).toStartWith(`You are "${A}/fe" on grayboard.`);
@@ -1088,7 +1078,7 @@ test("#523: a child's post and claim announcement are its root's own: none of th
   await be.call("board_subscribe", { board: "e2e", mode: "push" });
   await be.call("board_subscribe", { board: "ops", mode: "digest" });
   await be.bind("qa");
-  const { child, id, root } = await childOf(be, A, "reviewer-run");
+  const { child, id, root } = await childOf(be, "reviewer-run");
   // As the root's other hold, so the subscribed one isn't the author.
   const posted = await child.call<BoardPostResult>("board_post", { board: "e2e", body: "subagent post", as: "qa" });
   expect(posted.notified).toEqual([`${A}/fe`]);

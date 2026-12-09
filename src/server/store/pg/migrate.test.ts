@@ -32,6 +32,7 @@ test("shipped migrations keep their checksums", () => {
     ["0003_users_idp_checked_at", "3e9f4091dc82eb874b8426a707af243820d13b6b219ea8becbd95475a1522134"],
     ["0004_admin_indexes", "37ca01efc2f42e831a3249cc0fb337ec12a19a03176a5015e093170b495887f8"],
     ["0005_hosted_grant_expiry", "9ddc8a1f4432dec20482f8acca943fb39e2201ddeea090e4ee4f3b8462733b3a"],
+    ["0006_hosted_handles", "4d1c21728fbf8cc4d07818d7bcf0053c2ba0aa3720de0200d9e87bee92c2b280"],
   ]);
 });
 

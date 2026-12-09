@@ -8,9 +8,8 @@ import { MCP_PROTOCOL_VERSIONS } from "../../src/server/mcp.ts";
 import { ATTACHMENT_LIMITS_CAPABILITY, DEFAULT_ATTACHMENT_LIMITS } from "../../src/shared/attachments.ts";
 import { type AppSession, type AppSessionOptions, signedIn } from "../support/app_session.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "../../src/server/oauth-config.ts";
-import { GRAYBOARD_LAUNCHER_META } from "../../src/shared/session_meta.ts";
-import { bindFixture, withMeta } from "../helpers/hosted.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
+import { bindFixture, type ClientSession, presentFixture, withSession } from "../helpers/hosted.ts";
 import { seed } from "../support/seed.ts";
 import { drained, row, rows } from "../support/repo_sql.ts";
 import { stubAuthRead } from "../support/auth_stub.ts";
@@ -58,7 +57,8 @@ function appSession(token: string, identity: string | null, opts: AppSessionOpti
   appSessions.push(s);
   return s;
 }
-async function connect(token: string, identity = "be", version = "2026-07-28", origin?: string, bind = true) {
+// A client bound to `identity` on `session`: a fresh session mints on its bind, every later tool call names it.
+async function connect(token: string, identity = "be", version = "2026-07-28", origin?: string, session: ClientSession = {}) {
   const client = new Client({ name: "http-test", version: "1" }, {
     supportedProtocolVersions: [version],
     versionNegotiation: { mode: version === "2026-07-28" ? { pin: version } : "legacy" },
@@ -66,9 +66,9 @@ async function connect(token: string, identity = "be", version = "2026-07-28", o
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${token}`, ...(origin === undefined ? {} : { Origin: origin }) } },
-    fetch: async (input, init) => fetch(await withMeta(new Request(input, init), OPENCODE_SESSION_META, identity)),
+    fetch: async (input, init) => fetch(await withSession(new Request(input, init), session)),
   }));
-  if (bind) await bindFixture(client, identity);
+  await bindFixture(client, session, identity);
   return client;
 }
 function value(result: Awaited<ReturnType<Client["callTool"]>>) {
@@ -150,7 +150,7 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: configured Origin
   expect(value(await client.callTool({ name: "board_list", arguments: {} }))).toEqual([]);
 });
 
-test("all HTTP methods authenticate; identity headers never bind an uncontextualized client", async () => {
+test("all HTTP methods authenticate; identity headers never bind a client", async () => {
   const token = await login();
   for (const method of ["POST", "GET", "DELETE", "OPTIONS", "PUT"]) {
     for (const auth of [undefined, "Bearer wrong"]) {
@@ -167,7 +167,6 @@ test("all HTTP methods authenticate; identity headers never bind an uncontextual
     expect(value(await client.callTool({ name: "board_list", arguments: {} }))).toEqual([]);
     expect(value(await client.callTool({ name: "whoami", arguments: {} })).primary).toBeNull();
     expect((await client.callTool({ name: "board_create", arguments: { name: "blocked", purpose: "no context" } })).isError).toBe(true);
-    expect((await client.callTool({ name: "bind", arguments: { name: "be", create: true } })).isError).toBe(true);
   }
   expect(await app.repo.aliases.find(app.repo.read, "alice@example.com/human")).toBeUndefined();
   expect(app.mcp.activeContexts).toBe(app.mcp.activeGetStreams);
@@ -217,10 +216,12 @@ test("invalid schemas and local paths fail without mutation; application errors 
 
 test("attachment IDs bind only the caller's uploads and downloads stay access checked", async () => {
   const [alice, bob, carol] = await Promise.all([login(), login("bob@example.com"), login("carol@example.com")]);
-  const [a, b, c] = await Promise.all([connect(alice), connect(bob), connect(carol)]);
-  // The hosted byte routes act as the session the header names: each user's connection is keyed "be".
+  const sessions = new Map<string, ClientSession>([[alice, {}], [bob, {}], [carol, {}]]);
+  const own = (token: string) => connect(token, "be", undefined, undefined, sessions.get(token));
+  const [a, b, c] = await Promise.all([own(alice), own(bob), own(carol)]);
+  // The hosted byte routes act as the session whose handle the header names: each token's own.
   const bytes = (token: string, path: string, init: RequestInit = {}) =>
-    fetch(`${base}/mcp/attachments${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, "X-Grayboard-Session": "be" } });
+    fetch(`${base}/mcp/attachments${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, "X-Grayboard-Session": sessions.get(token)!.handle! } });
   const uploaded = await bytes(alice, "?filename=note.txt", { method: "POST", body: "public fixture text" });
   expect(uploaded.status).toBe(201);
   const attachment = await uploaded.json() as { id: number };
@@ -391,41 +392,24 @@ test("production MCP storage errors are generic 500s, not invalid-token guesses"
   expect(app.mcp.activeContexts).toBe(app.mcp.activeGetStreams);
 });
 
-// #521 item 6: the launcher declaration rides a real HTTP request's `_meta` and is stored for that session; the
-// next initialize carries the launcher sentence only once delivery is live (#521 4).
-test("HTTP: a launcher declared in _meta is stored for its session; initialize carries the launcher sentence once a delivery lease opens", async () => {
-  // One grant with both scopes, as a harness installation holds (docs/server-hosted-mcp.md): the subscriber role adds only its header.
-  const token = await login("alice@example.com", ["grayboard:tools", "grayboard:delivery"]);
-  const open = async (raw: string, launcher: boolean, subscriber = false) => {
-    const client = new Client({ name: "http-test", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
-    clients.push(client);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
-      requestInit: { headers: { Authorization: `Bearer ${token}`, ...(subscriber ? { "X-Grayboard-Client": "subscriber" } : {}) } },
-      fetch: async (input, init) => {
-        const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, raw);
-        return fetch(launcher ? await withMeta(req, GRAYBOARD_LAUNCHER_META, true) : req);
-      },
-    }));
-    return client;
-  };
+// #521 item 6, #1690 §3: the launcher declaration is a real HTTP session_update on the subscriber role (the driver's,
+// after its minting bind), stored for that session; the session's own instructions (whoami with its session) carry the
+// launcher sentence only once delivery is live (#521 4).
+test("HTTP: a launcher declared through session_update is stored for its session; its instructions carry the launcher sentence once a delivery lease opens", async () => {
   const sentence = "You're a launcher session";
-  const lead = await open("lead-root", true), plain = await open("plain-root", false);
-  await bindFixture(lead, "lead");
-  await bindFixture(plain, "plain");
+  const lead = await srv.hosted("alice@example.com", "lead", { launcher: true, delivery: false });
+  const plain = await srv.hosted("alice@example.com", "plain", { delivery: false });
   // The declaration reached the server: the flag is stored for lead's session only.
-  const flags = (await rows<{ launcher: number }>(srv, `SELECT i.launcher FROM aliases a JOIN alias_holds h ON h.address = a.address JOIN ids i ON i.id = h.id WHERE a.address IN ('alice@example.com/lead', 'alice@example.com/plain') ORDER BY a.address`)).map((r) => r.launcher);
+  const flags = (await rows<{ launcher: number }>(srv, `SELECT launcher FROM ids WHERE id IN (?, ?) ORDER BY id = ? DESC`, lead.id, plain.id, lead.id)).map((r) => r.launcher);
   expect(flags).toEqual([1, 0]);
-  // A second initialize of each session, with no declaration on the wire and no delivery lease: neither carries
-  // the sentence, since a launcher whose delivery isn't live is no delegation target (#521 4).
-  expect((await open("lead-root", false)).getInstructions()).not.toContain(sentence);
-  expect((await open("plain-root", false)).getInstructions()).not.toContain(sentence);
-  // #883: a delivery lease opened over HTTP by each session's subscriber role: the next initialize follows the stored flag.
-  for (const raw of ["lead-root", "plain-root"]) {
-    const opened = await (await open(raw, false, true)).callTool({ name: "delivery_open", arguments: {} });
-    expect(opened.isError).not.toBe(true);
-  }
-  expect((await open("lead-root", false)).getInstructions()).toContain(sentence);
-  expect((await open("plain-root", false)).getInstructions()).not.toContain(sentence);
+  // No delivery lease: neither carries the sentence, since a launcher whose delivery isn't live is no delegation
+  // target (#521 4).
+  expect(await lead.instructionsNow()).not.toContain(sentence);
+  expect(await plain.instructionsNow()).not.toContain(sentence);
+  // #883: a delivery lease opened over HTTP by each session's subscriber role: the instructions follow the stored flag.
+  for (const s of [lead, plain]) await s.subscriberCall("delivery_open");
+  expect(await lead.instructionsNow()).toContain(sentence);
+  expect(await plain.instructionsNow()).not.toContain(sentence);
 });
 
 // #1312: a revoke that lands after admission, while a tool call is in flight (here between bind's commit and its
@@ -439,7 +423,7 @@ for (const role of ["native", "subscriber"] as const) for (const outcome of ["re
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}`, ...(role === "subscriber" ? { "X-Grayboard-Client": "subscriber" } : {}) } },
-    fetch: async (input, init) => { const r = await fetch(await withMeta(new Request(input, init), OPENCODE_SESSION_META, `post-commit-${role}`)); statuses.push(r.status); return r; },
+    fetch: async (input, init) => { const r = await fetch(new Request(input, init)); statuses.push(r.status); return r; },
   }));
   const dir = mkdtempSync(join(tmpdir(), "gb-1312-")), go = join(dir, "go"), hits: string[] = [];
   const said = spyOn(console, "error").mockImplementation((...args: unknown[]) => { hits.push(args.join(" ")); });
@@ -495,7 +479,7 @@ for (const outcome of ["closing", "aborted"] as const) test(`HTTP native: a call
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, `lost-${outcome}`);
+      const req = new Request(input, init);
       const r = await app.mcp.fetch(target ? new Request(req, { signal: abort.signal }) : req, "127.0.0.1");
       statuses.push(r.status);
       return r;
@@ -547,7 +531,7 @@ for (const outcome of ["closing", "aborted"] as const) test(`HTTP native: a call
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, `refused-${outcome}`);
+      const req = new Request(input, init);
       const r = await app.mcp.fetch(target ? new Request(req, { signal: abort.signal }) : req, "127.0.0.1");
       statuses.push(r.status);
       return r;
@@ -603,18 +587,19 @@ for (const outcome of ["closing", "aborted"] as const) test(`HTTP native: a disp
   const answers: { status: number; body: string }[] = [];
   const abort = new AbortController();
   let target = false;
+  const session: ClientSession = {};
   const client = new Client({ name: "http-test", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, `dispatched-${outcome}`);
+      const req = await withSession(new Request(input, init), session);
       const r = outcome === "aborted" && target ? await app.mcp.fetch(new Request(req, { signal: abort.signal }), "127.0.0.1") : await fetch(req);
       if (target) answers.push({ status: r.status, body: await r.clone().text() });
       return r;
     },
   }));
-  await bindFixture(client, `dispatched-${outcome}`);
+  await bindFixture(client, session, `dispatched-${outcome}`);
   const dir = mkdtempSync(join(tmpdir(), "gb-1342-")), go = join(dir, "go"), hits: string[] = [];
   const said = spyOn(console, "error").mockImplementation((...args: unknown[]) => { hits.push(args.join(" ")); });
   process.env.BUS_TEST_PAUSE = "hosted:tool:in-gate";
@@ -657,16 +642,18 @@ for (const stage of ["selection", "tool body"] as const) test(`HTTP native: a cl
   const issued = await issueOAuth(app.repo, app.oauth.resource, "carol@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
   const abort = new AbortController();
   let target = false;
+  const session: ClientSession = {};
   const client = new Client({ name: "http-test", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, identity);
+      const req = await withSession(new Request(input, init), session);
       return target ? app.mcp.fetch(new Request(req, { signal: abort.signal }), "127.0.0.1") : fetch(req);
     },
   }));
-  await bindFixture(client, identity);
+  await bindFixture(client, session, identity);
+  await presentFixture(client);
   const q = writeQueue();
   const site = stage === "selection" ? "gate" : "tool";
   const skipped = queueSkippedCount(site);
@@ -721,13 +708,14 @@ for (const ending of ["session_end", "delivery_release"] as const) test(`HTTP su
   const headers = new Headers({ Authorization: `Bearer ${issued.token}`, "X-Grayboard-Client": "subscriber" });
   const abort = new AbortController();
   let target = false;
+  const session: ClientSession = {};
   const client = new Client({ name: "http-test", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     fetch: async (input, init) => {
       const plain = new Request(input, init);
       for (const [k, v] of headers) plain.headers.set(k, v);
-      const req = await withMeta(plain, OPENCODE_SESSION_META, identity);
+      const req = await withSession(plain, session);
       return target ? app.mcp.fetch(new Request(req, { signal: abort.signal }), "127.0.0.1") : fetch(req);
     },
   }));
@@ -738,7 +726,8 @@ for (const ending of ["session_end", "delivery_release"] as const) test(`HTTP su
     if (first?.type !== "text") return undefined;
     try { return JSON.parse(first.text); } catch { return first.text; }
   };
-  await ok("bind", { name: identity, create: true });
+  await bindFixture(client, session, identity);
+  await presentFixture(client);
   const address = `carol@example.com/${identity}`;
   expect(await app.application.aliasHolderId(app.repo.read, address)).not.toBeNull();
   if (ending === "delivery_release") {
@@ -780,7 +769,7 @@ test("HTTP native: a call whose factory meets the close answers 503, not 500 (#1
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const r = await fetch(await withMeta(new Request(input, init), OPENCODE_SESSION_META, "factory-closing"));
+      const r = await fetch(new Request(input, init));
       if (target) answers.push({ status: r.status, body: await r.clone().text() });
       return r;
     },
@@ -819,7 +808,7 @@ test("HTTP native: a factory meeting the close and an aborted signal is a server
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, "factory-cut");
+      const req = new Request(input, init);
       if (!target) return fetch(req);
       const r = await app.mcp.fetch(new Request(req, { signal: abort.signal }), "127.0.0.1");
       statuses.push(r.status);
@@ -862,16 +851,18 @@ test("HTTP native: a request the shutdown cuts while it waits in the write queue
   const issued = await issueOAuth(app.repo, app.oauth.resource, "carol@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
   const abort = new AbortController();
   let target = false;
+  const session: ClientSession = {};
   const client = new Client({ name: "http-test", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   clients.push(client);
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${issued.token}` } },
     fetch: async (input, init) => {
-      const req = await withMeta(new Request(input, init), OPENCODE_SESSION_META, "stop-cut");
+      const req = await withSession(new Request(input, init), session);
       return target ? app.mcp.fetch(new Request(req, { signal: abort.signal }), "127.0.0.1") : fetch(req);
     },
   }));
-  await bindFixture(client, "stop-cut");
+  await bindFixture(client, session, "stop-cut");
+  await presentFixture(client);
   const q = writeQueue();
   const lines: string[] = [];
   const said = spyOn(console, "error").mockImplementation((...args: unknown[]) => { lines.push(args.join(" ")); });

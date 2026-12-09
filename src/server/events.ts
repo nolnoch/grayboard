@@ -55,7 +55,7 @@ export type EventKind = (typeof KINDS)[number];
 // events/list's one type (§2): consumers choose by argument, so grayboard defines no name per use.
 export const EVENT_TYPE = {
   name: EVENT_NAME,
-  description: "A record appended to one grayboard source: a board's posts (grayboard://boards/<name>), your direct messages (grayboard://inbox, or grayboard://inbox/<address> for one address you hold), claim events (grayboard://claims) or name bindings (grayboard://peers). Each record is shown as the read tool shows it to you.",
+  description: "A record appended to one grayboard source: a board's posts (grayboard://boards/<name>), direct messages to one address you may read (grayboard://inbox/<address>), claim events (grayboard://claims) or name bindings (grayboard://peers). Each record is shown as the read tool shows it to you.",
   delivery: ["poll", "push"],
   inputSchema: { type: "object", properties: { uri: { type: "string", description: "The source's resource URI." } }, required: ["uri"], additionalProperties: false },
   payloadSchema: {
@@ -161,8 +161,11 @@ export function pageOptions(params: { maxEvents?: unknown; maxAgeMs?: unknown },
 // and peer_list's do.
 type Mark = { other_user?: true; ungranted?: true; delegated?: true };
 export type EventReader = {
-  // The principal's name (a user's email, a service's name), as the ids table records it.
+  // The principal's name (a user's email, a service's name), as the ids table records it, its users row's id and its
+  // kind: an address's scope is judged against them (§1).
   principal: string;
+  userId: number;
+  kind: "user" | "service";
   // A bound session's addresses (its inbox); empty unbound.
   addresses: string[];
   // Who board visibility is judged for: a board source and a post, as board_read's.
@@ -183,7 +186,7 @@ export type Occurrence = { eventId: string; name: typeof EVENT_NAME; timestamp: 
 export type Page = { events: { event: Occurrence; cursor: string }[]; cursor: string; start: string; truncated: boolean; hasMore: boolean };
 
 // The streams `source` reads for this reader, or Forbidden (§1). Called on every poll and every emit, so an address
-// that moves to another principal, or a board that becomes hidden, is refused on the next read.
+// that another user binds, or a board that becomes hidden, is refused on the next read.
 export async function authorizeSource(deps: EventDeps, r: Read, reader: EventReader, source: Source): Promise<string[]> {
   const { repo, access } = deps;
   switch (source.kind) {
@@ -197,13 +200,18 @@ export async function authorizeSource(deps: EventDeps, r: Read, reader: EventRea
       if (!reader.addresses.length) forbidden();
       return [...reader.addresses];
     case "address": {
-      // A hold lookup, not ownerOf: the address is the principal's only while a live session of it holds it. The
-      // reserved `human` address is the Slack bridge's, with no session row and no client path to it.
+      // Visible by its scope alone (#1690 §5): the reader's own (a person's email, a service's name), or a team's the
+      // reader is a member of now. No holder or bind: a watcher outlives its holder's end, a never-bound own name reads
+      // empty, and a member removed from the team is refused on the next read. Only the scope's principal binds a person
+      // or service address (policy actIn), so the scope is the owner. The reserved `human` address is the Slack
+      // bridge's, with no session row and no client path to it.
       const slash = source.address.lastIndexOf("/");
       if (slash < 0 || source.address.slice(slash + 1) === HUMAN_NAME) forbidden();
-      const holder = await repo.bindings.holderOf(r, source.address);
-      const row = holder ? await repo.bindings.idRow(r, holder) : undefined;
-      if (!row || row.ended_at !== null || row.principal !== reader.principal) forbidden();
+      const scope = source.address.slice(0, slash);
+      if (scope !== reader.principal) {
+        const team = reader.kind === "user" ? await repo.teams.findByName(r, scope) : undefined;
+        if (!team || !(await repo.teams.isMember(r, team.id, reader.userId))) forbidden();
+      }
       return [source.address];
     }
   }

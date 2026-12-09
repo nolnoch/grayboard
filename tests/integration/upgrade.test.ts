@@ -11,7 +11,6 @@
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { Subprocess } from "bun";
-import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,15 +21,15 @@ import { runCli } from "../support/cli.ts";
 import { localEnv, serverEnv } from "../support/env.ts";
 import { closeSessions, localSession, mcpSession, stopSession, type Session } from "../support/mcp.ts";
 import type { DeliveryEvent } from "../../src/server/application.ts";
-import { hashToken } from "../../src/server/auth.ts";
 import { GOOGLE_ISSUER } from "../../src/server/idp_google.ts";
-import { OAUTH_TTL } from "../../src/server/oauth-types.ts";
-import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession } from "../support/hosted_session.ts";
+import { HostedSession } from "../support/hosted_session.ts";
 import { CLI } from "../support/paths.ts";
 import { newer } from "../../src/cli/update.ts";
-import { Browser, consentForm, submitConsent } from "../support/oauth_browser.ts";
+import { ReleaseHostedSession } from "../support/release_hosted.ts";
+import { releaseToken } from "../support/release_token.ts";
 import { latestRelease, releaseBinaries, type ReleaseBinaries } from "../support/releases.ts";
 import { keep } from "../support/run_dir.ts";
+import { accessAudits } from "../support/audit.ts";
 import { ServerProcess, TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
 
@@ -49,7 +48,7 @@ let slack: FakeSlack | undefined;
 let oldBridge: Subprocess | undefined;
 let bridge: BridgeHandle | undefined;
 // Hosted sessions on the release's server; each closes before it stops.
-const releaseHosted: HostedSession[] = [];
+const releaseHosted: ReleaseHostedSession[] = [];
 
 beforeAll(async () => {
   rel = await releaseBinaries(FROM);
@@ -199,8 +198,9 @@ function pluginWriter(s: Session, cwd: string): Writer {
   };
 }
 
-function hostedWriter(s: HostedSession): Writer {
-  const tools = async () => surface(await s.native.listTools());
+// A release server's hosted session (tests/support/release_hosted.ts): the release's own protocol.
+function hostedWriter(s: ReleaseHostedSession): Writer {
+  const tools = async () => surface(await s.listTools());
   return {
     call: (tool, args) => s.call(tool, args),
     tools,
@@ -216,46 +216,6 @@ function hostedWriter(s: HostedSession): Writer {
     },
     stop: () => s.close(),
   };
-}
-
-// A built-in client's access token from the release server's own OAuth
-// endpoints: authorize, consent and the token exchange. The upstream Google
-// sign-in can't be stubbed in another process, so the one row written by
-// hand is the browser session that sign-in leaves (oauth_browsers, in the
-// shape every hosted release writes it). `email` has signed in (dev login),
-// so its user exists.
-async function releaseToken(server: ServerProcess, dbPath: string, email: string): Promise<string> {
-  const secret = () => randomBytes(32).toString("base64url");
-  const session = secret();
-  const db = new Database(dbPath);
-  try {
-    db.run("PRAGMA busy_timeout = 5000");
-    const { id } = db.query("SELECT id FROM users WHERE email = ?").get(email) as { id: number };
-    const now = Date.now();
-    const row = { sessionHash: hashToken(session), userId: id, createdAt: now, expiresAt: now + OAUTH_TTL.browser };
-    db.run("INSERT INTO oauth_browsers(hash, user_id, expires_at, data) VALUES (?, ?, ?, ?)", [row.sessionHash, id, row.expiresAt, JSON.stringify(row)]);
-  } finally {
-    db.close();
-  }
-  // ServerProcess's public URL: the issuer, and the origin its redirects name.
-  const issuer = "http://localhost";
-  const browser = new Browser({ cookies: { gb_oauth_session: session }, rewrite: url => url.replace(issuer, server.base) }), request = browser.request.bind(browser);
-  const verifier = secret();
-  const redirectUri = "http://127.0.0.1:45678/callback";
-  const binding = { client_id: HOSTED_CLIENT, redirect_uri: redirectUri, resource: `${issuer}/mcp` };
-  const authorize = await request(`${issuer}/oauth/authorize?` + new URLSearchParams({ ...binding, response_type: "code", scope: HOSTED_SCOPES.join(" "), state: secret(),
-    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" }));
-  expect(authorize.status, await authorize.clone().text()).toBe(303);
-  // Anywhere else (Google's sign-in) means the release refused the hand-written session.
-  expect(authorize.headers.get("Location"), "the release didn't accept the hand-written oauth_browsers session").toStartWith(`${issuer}/oauth/consent`);
-  const page = await (await request(authorize.headers.get("Location")!)).text();
-  const decided = await submitConsent(browser, `${issuer}/oauth/consent`, consentForm(page));
-  expect(decided.status, page).toBe(303);
-  const code = new URL(decided.headers.get("Location")!).searchParams.get("code")!;
-  const token = await fetch(`${server.base}/oauth/token`, { method: "POST", body: new URLSearchParams({ ...binding, grant_type: "authorization_code", code, code_verifier: verifier }) });
-  const answer = (await token.json()) as { access_token?: string };
-  expect(token.status, JSON.stringify(answer)).toBe(200);
-  return answer.access_token!;
 }
 
 // Whether the release's CLI has `grayboard <path...> <command>`.
@@ -353,7 +313,7 @@ async function readAll(be: Reader, fe: Reader, w: Written, beHandle: string, feH
   const thread = await fe.call("board_read", { board: "e2e", thread: w.root });
   expect(thread.posts.map((p: { body: string }) => p.body)).toEqual(["root", "reply"]);
   expect(await fe.call("board_list")).toEqual(expect.arrayContaining([expect.objectContaining({ name: "e2e", purpose: "fixtures", mode: "digest" })]));
-  expect(await fe.call("claim_list")).toMatchObject([{ key: "ticket:ENG-1", holder: beHandle, note: "upgrade" }]);
+  expect((await fe.call("claim_list")).filter((c: { key: string }) => c.key === "ticket:ENG-1")).toMatchObject([{ key: "ticket:ENG-1", holder: beHandle, note: "upgrade" }]);
   // The watch reads back as its effect: fe hears the release.
   if (w.watched) {
     await be.call("claim_release", { key: "ticket:ENG-1", note: "done" });
@@ -434,7 +394,7 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
   if (HOSTED_ONLY) for (const email of Object.keys(signIns)) tokens[email] = await releaseToken(old, dbPath, email);
   const session = async (email: string, identity: string): Promise<Writer> => {
     if (!HOSTED_ONLY) return pluginWriter(await mcpSession({ bin: rel.cli, env: serverEnv(dir, old!.base, signIns[email]!, identity), cwd: dir, args: ["mcp", "--mode", "server"] }), dir);
-    const s = new HostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
+    const s = new ReleaseHostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
     releaseHosted.push(s);
     await s.connect();
     return hostedWriter(s);
@@ -465,8 +425,19 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
     `SELECT MAX(id) AS n FROM messages WHERE recipient_type = 'user' AND recipient = ?`,
   );
   await sendWhileOffline(m, be, fe, () => session("alice@example.com", "sim"), "alice@example.com/be", "bob@example.com/fe");
+  // A session the release still holds when it stops (its client gone without ending it, as a restart finds one): its
+  // row is what the cutover ends (#1690 test 19).
+  if (HOSTED_ONLY && newer("v4.0.0", FROM)) {
+    await (await session("alice@example.com", "held")).call("claim_take", { key: "ticket:ENG-2", note: "cutover" });
+    await releaseHosted.at(-1)!.drop();
+  }
   await stopOld();
   keep(`${label}-as-written`, join(dir, "old"));
+  // #1690 §11, test 19: a pre-4.0.0 server leaves its hosted sessions' rows live, none with a handle; the first open
+  // under this tree ends each `upgrade`, once, and their names bind freshly below with their claims kept (readAll).
+  const cutover = HOSTED_ONLY && newer("v4.0.0", FROM);
+  const live = cutover ? liveHosted(dbPath) : 0;
+  if (cutover) expect(live).toBeGreaterThan(0);
   // #927: ownership moves into role bindings once, on the first open. Bob is made an explicit owner and alice a
   // creator from before roles (a null role), the two rows the seed reads, by hand on whatever the release wrote (a
   // release from before team_members.role gets the column as this tree's open would add it).
@@ -486,6 +457,11 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
   const written = "idp_issuer" in (before.users ?? {}) ? identities(dbPath) : undefined;
 
   srv = await TestServer.open({ dbPath, blobDir: join(dir, "old", "blobs"), hostedRequestLimit: { burst: 10_000, perSec: 10_000 } });
+  if (cutover) {
+    expect((await accessAudits(srv.app.repo, "hosted.upgrade_cutover")).map(a => a.detail)).toEqual([{ ended: live, writes_as_cleared: expect.any(Number) }]);
+    expect((await accessAudits(srv.app.repo, "hosted.session_ended")).map(a => a.detail.reason)).toEqual(Array(live).fill("upgrade"));
+    expect(liveHosted(dbPath)).toBe(0);
+  }
   // #928 D3: on a release from before the column, every user it wrote (a v1.0.0 one with no idp_subject, or a
   // post-F-13 one) is stamped with Google's issuer; and the old index is gone.
   const stamped = new Map(written?.map(u => [u.email, u.idp_subject !== null ? GOOGLE_ISSUER : u.idp_issuer])
@@ -499,6 +475,11 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
   const fe2 = hostedReader(await srv.hosted("bob@example.com", "fe", { create: false }));
   await expectReadPointsKept(be2, fe2);
   await readAll(be2, fe2, w, "alice@example.com/be", "bob@example.com/fe");
+  if (cutover) {
+    // The ended session's name binds freshly, and the claim it took is still its.
+    const held = await srv.hosted("alice@example.com", "held", { create: false });
+    expect(await held.call("claim_list")).toEqual(expect.arrayContaining([expect.objectContaining({ key: "ticket:ENG-2", holder: "alice@example.com/held", note: "cutover" })]));
+  }
   writeFileSync(creds, JSON.stringify({ session_token: alice, server: srv.base, user_email: "alice@example.com" }));
   if (teams) {
     const members = await runCli(["--json", "team", "members", "core"], { cwd: dir, env: serverEnv(dir, srv.base, alice, "be", { GRAYBOARD_CREDENTIALS: creds }) });
@@ -525,6 +506,12 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
     expect(owners(dbPath)).toEqual([["alice@example.com", "core"]]);
   }
 }, 60_000);
+
+// The hosted sessions a server left live: rows still in hosted_sessions.
+function liveHosted(path: string): number {
+  const d = new Database(path, { readonly: true });
+  try { return (d.query("SELECT COUNT(*) AS n FROM hosted_sessions").get() as { n: number }).n; } finally { d.close(); }
+}
 
 // Every team_owner binding, as [holder, team].
 function owners(path: string): [string, string][] {

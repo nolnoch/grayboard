@@ -21,7 +21,9 @@
       "instructions": [
         "<instruction>"
       ],
-      "ownership": 1
+      "ownership": 2,
+      "session": "gbs_<handle>",
+      "id": "id:#1"
     }
   }
 }

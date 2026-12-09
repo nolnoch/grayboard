@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { BindGate } from "../shared/bindgate.ts";
@@ -8,85 +8,58 @@ import { launcherInstruction } from "../core/delegation.ts";
 import { channelInstructions, COORDINATION_INSTRUCTIONS, DEFAULT_CHANNEL_SOURCE, ownHumanInstruction } from "../core/tools.ts";
 import { normalizeAliasName } from "../core/addresses.ts";
 import { CoreError } from "../core/errors.ts";
-import { cleanFact } from "../core/text.ts";
 import { HUMAN_NAME, normalizeIdentityName } from "../shared/addressing.ts";
 import { ApplicationError, KeyedSendMiss, PURE_READS, UNBOUND_READS, type Application, type ApplicationSession, type BuildFacts, type DeliverySink, type IdentityInfo, type RefusalRow } from "./application.ts";
 import type { AuthedUser } from "./auth.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, harnessFor } from "./oauth-config.ts";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
-import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META, GRAYBOARD_WRITES_AS_META, validSourceId } from "../shared/session_meta.ts";
-import type { HostedEnd, HostedLost, HostedSession, LostReader } from "./hosted-types.ts";
+import { handleLine, PASS_SESSION, validSourceId } from "../shared/session_meta.ts";
+import { REQUEST_DEADLINE_MS, sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
-import { countGate, countRefusal, type GateMethod, TOOL_METHODS } from "./metrics.ts";
+import { countGate, countHostedRefusal, countIdleRebind, countRefusal, observeCallGap, type GateMethod, TOOL_METHODS } from "./metrics.ts";
+import { rowBudget } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
 
-// `facts`: the model and effort the request reports (#364); a key the request leaves out keeps the stored value, and
-// an empty string clears it (#558).
+// The model and effort a session reports (#364, session_update): display facts that grant nothing. An absent field keeps
+// the stored value; an empty string clears it (#558).
 export type SessionFacts = { model?: string; effort?: string };
-// `suggested`: the name the request's checkout suggests (#443), normalized.
-// `launcher`: the request declares its harness can spawn subagents (#473); any request of a root's ownership turns it on (#520), and it only
-// words the bind and initialize text afterwards.
 // The rows an exchange's selection read for its request (#907): the row and its root.
 export type Verdict = { row: HostedSession; root: HostedSession };
-// `client`: the name the request's MCP client info declares (#1298), read only for a generic service credential's harness label.
-export type SessionContext = { id: string; raw: string; writesAs?: string; facts?: SessionFacts; suggested?: string; launcher?: true; client?: string } | { missing: string };
-export function hostedSessionId(user: number, client: string, raw: string): string {
-  const hash = createHash("sha256");
-  for (const value of [String(user), client, raw]) {
-    const bytes = Buffer.from(value);
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(bytes.length);
-    hash.update(length).update(bytes);
-  }
-  return asSessionId(hash.digest("hex").slice(0, 16));
+// `client`: the name the request's MCP client info declares (#1298), read only for a generic service credential's harness
+// label, which a minting bind or a registration records. `traceparent`: the request's W3C trace context (#1690 §7),
+// recorded on its write audit; one that isn't well formed is no declaration.
+// `handle`: the SHA-256 of the `session` handle the call named (#1690 §2), which its first valid call presents.
+// A missing context (no `session`): `refusal`, the exchange's (an invalid handle, a tool that needs one), which the
+// tool's gate throws.
+export type RequestFacts = { client?: string; traceparent?: string };
+export type SessionContext = ({ id: string; raw: string; handle?: string } & RequestFacts) | ({ missing: string; refusal?: ApplicationError } & RequestFacts);
+// A session handle (#1690 §2): `gbs_` and 32 random bytes, base64url. Only its SHA-256 (hex) is stored.
+export const SESSION_HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
+export const handleHash = (handle: string): string => createHash("sha256").update(handle).digest("hex");
+// A new handle's secret (#1690 §2), returned to its session exactly once.
+const newHandle = (): string => `gbs_${randomBytes(32).toString("base64url")}`;
+// Whether a tool needs a session handle (#1690 §2): all but the reads a principal may make without one, and bind and
+// whoami, which mint a session or read the principal without one.
+export const sessionRequired = (tool: string): boolean => !UNBOUND_READS.has(tool) && tool !== "bind" && tool !== "whoami";
+// The caller's authContext (#1690 §2): handle validation and every per-caller cap and limiter key on it.
+export const authContext = (p: OAuthPrincipal): AuthContext => ({ user_id: p.authed.user_id, client_id: p.clientId });
+export const UNBOUND_HINT = "call bind with a name; it returns your session handle";
+// A handle's ended session (#1690 §2): names the session and why, so the agent binds again.
+export const sessionEnded = (h: Pick<HostedHandle, "session_id" | "end_reason" | "ended_at">, at: number): ApplicationError =>
+  new ApplicationError("session_ended", `session ${h.session_id} ended${h.end_reason ? ` (${h.end_reason})` : ""}; ${UNBOUND_HINT}`,
+    { session: { id: h.session_id, reason: h.end_reason, ended_at: h.ended_at ?? at } });
+// The facts a request's MCP-reserved `_meta` reports (#1298, #1690 §3): every grayboard key there is gone.
+export function requestFacts(principal: OAuthPrincipal, meta: unknown): RequestFacts {
+  const raw = meta && typeof meta === "object" ? (meta as Record<string, unknown>).traceparent : undefined;
+  const traceparent = typeof raw === "string" && TRACEPARENT.test(raw) ? raw : undefined;
+  return { ...(principal.source === "generic" ? declaredClient(meta) : {}), ...(traceparent ? { traceparent } : {}) };
 }
-// The one source mapping (#414): `_meta`, child registration and the attachment byte
-// routes all map a raw source through the principal's own key, namespaced per client.
-export function sourceContext(principal: OAuthPrincipal, raw: unknown): SessionContext {
-  if (principal.sourceKey === null) return { missing: "the client has no mapped source" };
-  if (!validSourceId(raw)) return { missing: `the key _meta["${principal.sourceKey}"] is missing` };
-  return { id: hostedSessionId(principal.authed.user_id, principal.clientId, raw), raw };
-}
-export function sessionContext(principal: OAuthPrincipal, meta: unknown): SessionContext {
-  const key = principal.sourceKey;
-  const base = sourceContext(principal, key !== null && meta && typeof meta === "object" ? (meta as Record<string, unknown>)[key] : undefined);
-  if (!("id" in base)) return base;
-  const context = { ...base, ...sessionFacts(meta), ...suggestedName(meta), ...(launcherClient(principal) ? launcherDeclaration(meta) : {}),
-    ...(principal.source === "generic" ? declaredClient(meta) : {}) };
-  // A generic-key poll root's tools-only declaration (#451); other clients' are never read.
-  if (principal.sourceKey !== GRAYBOARD_SESSION_META || !meta || typeof meta !== "object" || !(GRAYBOARD_WRITES_AS_META in meta)) return context;
-  const raw = (meta as Record<string, unknown>)[GRAYBOARD_WRITES_AS_META];
-  if (typeof raw !== "string" || !raw.length || raw.length > 128) throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_WRITES_AS_META}"] must be an alias name`);
-  return { ...context, writesAs: raw };
-}
-// The model and effort a request reports (#364), any client's: display facts that grant nothing. A value that isn't
-// a string is a client bug, refused like a malformed delivery declaration; one too long is cut when stored (`cleanFact`).
-// An empty one is the host saying it has none, and clears the stored fact (#558); an absent key leaves it.
-function sessionFacts(meta: unknown): { facts?: SessionFacts } {
-  if (!meta || typeof meta !== "object") return {};
-  const facts: SessionFacts = {};
-  for (const [key, field] of [[GRAYBOARD_MODEL_META, "model"], [GRAYBOARD_EFFORT_META, "effort"]] as const) {
-    if (!(key in meta)) continue;
-    const raw = (meta as Record<string, unknown>)[key];
-    if (typeof raw !== "string") throw new ApplicationError("bad_request", `_meta["${key}"] must be a string`);
-    facts[field] = raw;
-  }
-  return Object.keys(facts).length ? { facts } : {};
-}
-// The name a request's checkout suggests (#443), any client's: a hint that orders the unbound candidates and grants
-// nothing. A value that isn't a string is a client bug, refused as a malformed fact is; a string that isn't an identity
-// name (a checkout directory called `human`, a scoped `BUS_IDENTITY`) is no suggestion, as local mode treats it.
-function suggestedName(meta: unknown): { suggested?: string } {
-  if (!meta || typeof meta !== "object" || !(GRAYBOARD_SUGGESTED_META in meta)) return {};
-  const raw = (meta as Record<string, unknown>)[GRAYBOARD_SUGGESTED_META];
-  if (typeof raw !== "string") throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_SUGGESTED_META}"] must be a string`);
-  const normalized = normalizeIdentityName(raw);
-  return normalized.ok && normalized.name !== HUMAN_NAME ? { suggested: normalized.name } : {};
-}
+// W3C Trace Context's traceparent: version, trace ID, parent ID and flags, lowercase hex; all-zero IDs are invalid.
+const TRACEPARENT = /^[0-9a-f]{2}-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$/;
 // The client name a modern request's envelope declares (`clientInfo.name`, #1298), a generic service credential's only:
 // harnessFor bounds it to the built-in IDs, so anything else (absent, not a string, unknown) is no declaration.
 function declaredClient(meta: unknown): { client?: string } {
@@ -95,46 +68,29 @@ function declaredClient(meta: unknown): { client?: string } {
   const name = info && typeof info === "object" ? (info as Record<string, unknown>).name : undefined;
   return typeof name === "string" ? { client: name } : {};
 }
-// Whose requests' launcher declaration is read (#473): a built-in client's, OpenCode's, and a service credential's of
+// Whose sessions may declare a launcher (#473, session_update): a built-in client's, OpenCode's, and a service credential's of
 // either source (#1299). A launcher attracts its principal's delegation requests, task text included, so a third-party
 // client a person consented to can't claim it; a service's credential is the org's, and its launcher only receives
 // that service's own requests (routing scopes by the requester's principal; no team grant reaches a service).
 const launcherClient = (principal: OAuthPrincipal) => [...BUILTIN_CLIENT_IDS, OPENCODE_CLIENT].includes(principal.clientId) || (principal.source ?? null) !== null;
-// A launcher declaration (#473), a launcherClient's only: `true` marks the session a delegation launcher, `false` and
-// absence are the same (a session that never declared one). It grants nothing beyond receiving the session's own
-// principal's requests.
-function launcherDeclaration(meta: unknown): { launcher?: true } {
-  if (!meta || typeof meta !== "object" || !(GRAYBOARD_LAUNCHER_META in meta)) return {};
-  const raw = (meta as Record<string, unknown>)[GRAYBOARD_LAUNCHER_META];
-  if (typeof raw !== "boolean") throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_LAUNCHER_META}"] must be a boolean`);
-  return raw ? { launcher: true } : {};
-}
-// A request `_meta` with the model and effort removed: for a replayed meta (a legacy GET routes by its POST's), whose
-// facts are stale and would revert the latest (#364).
-export function withoutFacts(meta: unknown): unknown {
-  if (!meta || typeof meta !== "object" || !(GRAYBOARD_MODEL_META in meta || GRAYBOARD_EFFORT_META in meta)) return meta;
-  const { [GRAYBOARD_MODEL_META]: _model, [GRAYBOARD_EFFORT_META]: _effort, ...rest } = meta as Record<string, unknown>;
-  return rest;
-}
-// A generic-key client's declared delivery (#429): how its sessions receive messages, so
-// `initialize` and bind results describe that delivery with the client's own channel
-// source. Text only: it grants and authorizes nothing, so nothing audits it. Other
-// clients' declarations are never read, so OpenCode's text can't change.
+// A declared delivery (#429, #1690 §3 session_update): how a root receives messages, so its bind, unbind and bound text
+// describe that delivery with the client's own channel source. Text only: it grants and authorizes nothing.
 export type DeclaredDelivery = { mode: "push" | "poll"; source: string };
-const DELIVERY_SOURCE = /^[a-z0-9][a-z0-9:._-]{0,63}$/;
-const DELIVERY = z.strictObject({ mode: z.enum(["push", "poll"]), source: z.string().regex(DELIVERY_SOURCE) });
-export function deliveryDeclaration(principal: OAuthPrincipal, meta: unknown): DeclaredDelivery | undefined {
-  if (principal.sourceKey !== GRAYBOARD_SESSION_META || !meta || typeof meta !== "object" || !(GRAYBOARD_DELIVERY_META in meta)) return undefined;
-  const raw = meta[GRAYBOARD_DELIVERY_META];
-  const parsed = DELIVERY.safeParse(raw);
-  // No fallback: a malformed declaration would otherwise get text for the wrong delivery.
-  if (!parsed.success) throw new ApplicationError("bad_request", `_meta["${GRAYBOARD_DELIVERY_META}"] must be {"mode": "push" | "poll", "source": matching ${DELIVERY_SOURCE.source}}`);
-  return parsed.data;
-}
+export const DELIVERY_SOURCE = /^[a-z0-9][a-z0-9:._-]{0,63}$/;
+export const DELIVERY = z.strictObject({ mode: z.enum(["push", "poll"]), source: z.string().regex(DELIVERY_SOURCE) });
+// A row's declared delivery, or none.
+const declaredOf = (row: Pick<HostedSession, "delivery_mode" | "delivery_source"> | undefined): DeclaredDelivery | undefined =>
+  row?.delivery_mode && row.delivery_source !== null ? { mode: row.delivery_mode, source: row.delivery_source } : undefined;
 const POLL_NOTE = "No pushes reach this session; check dm_inbox and board_read yourself.";
 // A hosted session with no name reads and nothing else (master's model; see
 // UNBOUND_READS): its instructions say so, unlike the removed WSS session's, which
 // acted as its ID (#284 S13).
+// A native connect's instructions (#1690 §3): principal-only, since no connect names a session. `candidates`: the
+// principal's free names.
+export function hostedConnectInstruction(candidates: Candidate[]): string {
+  const list = candidates.length ? ` Candidates (free now): ${candidates.map(describeCandidate).join("; ")}.` : "";
+  return `${PASS_SESSION} Don't bind if the task doesn't need the bus.${list} Without a session you can read boards, peers and claims; you send and receive nothing. ${OTHER_USER_NOTE}`;
+}
 export function hostedUnboundInstruction(candidates: Candidate[], notes: string[] = []): string {
   const why = notes.map((n) => ` ${n}`).join("");
   const list = candidates.length ? ` Candidates (free now): ${candidates.map(describeCandidate).join("; ")}.` : "";
@@ -217,18 +173,24 @@ const TOUCH_EVERY_MS = 5_000;
 // `keyedGate: false` turns the gate's keyed fast path off (#1510): tests' reference for what the exclusive body writes.
 // `keyedTools: false` the same for keyed tool bodies (dm_send's, #1537 PR 5). The read tools' keyed bodies (#1604) also
 // need the gate's fast path, so `keyedGate: false` turns them off too.
-export function createHostedSessions(application: Application, options: { now?: () => number; idleSeconds?: number; caps?: HostedCaps["sessions"]; keyedGate?: false; keyedTools?: false; isAuthorized(principal: OAuthPrincipal, r?: Read): boolean | Promise<boolean> }) {
+export function createHostedSessions(application: Application, options: { now?: () => number; idleSeconds?: number; requestDeadlineMs?: number; caps?: HostedCaps["sessions"]; keyedGate?: false; keyedTools?: false; isAuthorized(principal: OAuthPrincipal, r?: Read): boolean | Promise<boolean> }) {
   const repo = application.repo, store = repo.hosted;
   const now = options.now ?? Date.now;
   // GRAYBOARD_HOSTED_IDLE_SECONDS is parsed strictly in config.ts and arrives here as options.idleSeconds.
   const rawIdle = options.idleSeconds ?? DEFAULT_IDLE_SECONDS;
   if (!Number.isSafeInteger(rawIdle) || rawIdle < 1) throw new Error("hosted idle seconds must be a positive integer");
   const idle = rawIdle * 1000;
+  // The unconfirmed takeover's age bound (#1690 change note 13): a bind's lost answer is retried within its request's deadline.
+  const unconfirmedWithin = options.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
   const touchEvery = Math.min(TOUCH_EVERY_MS, Math.floor(idle / 10));
-  // Returns the row's last_seen_at after the touch.
+  // attachGrant's audit budget, per (root, from, to); resolve's refusal rows', per grant (#1690 §7).
+  const attachAudits = rowBudget(now), handleRefusals = rowBudget(now);
+  // Returns the row's last_seen_at after the touch. A root's written touch observes its gap (#1690 §7,
+  // hosted_call_gap_seconds); one whose transaction then rolls back is observed again, larger, by the next.
   const touchRow = async (tx: Tx, r: HostedSession, t: number): Promise<number> => {
     if (t - r.last_seen_at < touchEvery) return r.last_seen_at;
     await store.touch(tx, r.session_id, t);
+    if (r.root_session_id === null) observeCallGap((t - r.last_seen_at) / 1000);
     return t;
   };
   // A delivery lease's TTL (createDelivery reads it from the service); the
@@ -238,8 +200,9 @@ export function createHostedSessions(application: Application, options: { now?: 
   // `parked`: a root's parked children past it are evicted, oldest first (#584); with `children` a root has at most
   // twice MAX_CHILDREN child rows.
   const caps = options.caps ?? DEFAULT_HOSTED_CAPS.sessions;
-  // service: a service principal's tier (#270 D4), picked by the principal's kind at admission; never above global.
-  const limits = { user: caps.perUser, service: Math.min(caps.perService ?? caps.perUser, caps.global), global: caps.global, children: MAX_CHILDREN, parked: MAX_CHILDREN };
+  // Per authContext (#1690 §2); service: a service principal's tier (#270 D4), picked by the principal's kind at
+  // admission; never above global.
+  const limits = { context: caps.perContext, service: Math.min(caps.perService ?? caps.perContext, caps.global), global: caps.global, children: MAX_CHILDREN, parked: MAX_CHILDREN };
   // Calls running per session ID (#584): a row with one is never idle-ended or parked. A child's call counts for
   // its root too, since ending a root deletes its children.
   const inflight = new Map<string, number>();
@@ -266,10 +229,10 @@ export function createHostedSessions(application: Application, options: { now?: 
     await store.lockCapacity(tx);
     if (await full(tx, async () => (await store.children(tx, root)).filter(r => r.parked_at === null).length >= limits.children, own)) { countRefusal("hosted_child"); throw new ApplicationError("bad_request", childCapacity(root)); }
   }
-  async function admit(tx: Tx, authed: AuthedUser, own: string[], root?: string) {
+  async function admit(tx: Tx, p: OAuthPrincipal, own: string[], root?: string) {
     await store.lockCapacity(tx);
-    const mine = authed.kind === "service" ? limits.service : limits.user;
-    if (await full(tx, async () => { const n = await store.counts(tx, authed.user_id); return n.total >= limits.global || n.user >= mine; }, own)) {
+    const mine = p.authed.kind === "service" ? limits.service : limits.context;
+    if (await full(tx, async () => { const n = await store.counts(tx, authContext(p)); return n.total >= limits.global || n.context >= mine; }, own)) {
       countRefusal("hosted_session");
       throw new ApplicationError("bad_request", "hosted session capacity reached; end unused sessions first");
     }
@@ -330,8 +293,6 @@ export function createHostedSessions(application: Application, options: { now?: 
   // `later`: a refusal's row, handed to the caller's `refusalRows` (the throw rolls back a row written inside, #452).
   // `wake`: a parked child's request makes it active again; an exchange's selection (`snapshot`) and session_end
   // don't, so ending one is never refused for capacity.
-  // `declare`: whether the request's launcher declaration counts; session_end's doesn't (#532), since its end clears
-  // the flag in the same request and would leave an `on: true` audit row for a launcher that never was one.
   // Security audit F-01 (#851): a hosted row of another user or client reads as missing, and its refusal is an
   // `authz.decision` row, handed to `later` (the throw rolls back a row written inside). `from`: the requesting
   // session, when it isn't the row itself.
@@ -344,42 +305,31 @@ export function createHostedSessions(application: Application, options: { now?: 
   }
   // `settled`: the row settle read in the transaction before this one and left unwritten (#881), so it isn't read
   // twice; with none, it's read here.
-  async function rowFor(tx: Tx, p: OAuthPrincipal, context: SessionContext, later: (write: RefusalRow) => void, create = true, wake = true, declare = true, settled?: { row: HostedSession | undefined }): Promise<HostedSession | undefined> {
+  async function rowFor(tx: Tx, p: OAuthPrincipal, context: SessionContext, later: (write: RefusalRow) => void, wake = true, settled?: { row: HostedSession | undefined }): Promise<HostedSession | undefined> {
     if (!("id" in context)) return undefined;
     let row = settled ? settled.row : await store.get(tx, context.id);
-    // A first request reads its row again under the capacity lock (#807 P3 C8 R1): a racer that created this ID since is
-    // found, not inserted twice (or refused id_collision by hostedRegister).
-    if (!row && create) {
-      await store.lockCapacity(tx);
-      row = await store.get(tx, context.id);
-    }
     if (row) ownRow(p, row, later);
     if (row && row.parked_at !== null && wake) row = await unpark(tx, p, row);
-    if (!row && create) {
-      await admit(tx, p.authed, []);
-      const t = now();
-      const writesAs = context.writesAs === undefined ? null : await application.hostedWritesAs(tx, p.authed, context.id, context.writesAs, true, (address, detail) => later(w => application.hostedRefused(w, context.id, address, detail)), later);
-      row = { session_id: context.id, ownership_id: await store.start(tx, context.id, p.authed.user_id, p.clientId, t, context.suggested), user_id: p.authed.user_id,
-        client_id: p.clientId, grant_id: p.grantId, source_session_id: context.raw, writes_as: writesAs, bind_gen: 0,
-        root_session_id: null, place: null, lease_deadline: null, created_at: t, last_seen_at: t, suggested: context.suggested ?? null, parked_at: null,
-        grant_expires_at: await grantLive(tx, p) };
-      await application.hostedRegister(tx, p.authed, row.session_id, harnessFor(p.clientId, p.source ?? null, context.client), writesAs, why => later(w => application.hostedCollided(w, p.authed, context.id, why)), context.facts);
-      // An ID that was a child (its source row ended) starts as a root: an address again (#523).
-      await application.hostedRoot(tx, row.session_id, null);
-      await store.insert(tx, row);
-    } else if (row && !row.root_session_id) {
-      // A tools-only root writes as one alias for its life, and a request that disagrees with
-      // its shape is refused on every request (#451 A4).
-      const declared = context.writesAs === undefined ? null : await application.hostedWritesAs(tx, p.authed, context.id, context.writesAs, false, (address, detail) => later(w => application.hostedRefused(w, context.id, address, detail)), later);
-      if (declared !== row.writes_as) throw new ApplicationError("id_collision", `session ${row.session_id} ${row.writes_as ? `writes as "${row.writes_as}"` : "holds its own aliases"}, and this request ${declared ? `writes as "${declared}"` : "declares no writes_as"}; a session's shape is fixed.`);
-    }
-    // The latest model and effort a request reports (#364); a write only on a change.
-    if (row && context.facts) await application.hostedFacts(tx, p.authed, row.session_id, context.facts);
-    // Any request of a root's ownership may turn its launcher flag on (#520): OpenCode's native client starts the
-    // ownership without the plugin's `_meta`, so the declaration arrives on a later subscriber request. A child's
-    // and a tools-only root's are ignored; only the ownership's end clears it.
-    if (row && declare && context.launcher && !row.root_session_id && row.writes_as === null) await application.hostedDeclareLauncher(tx, p.authed, row.session_id, { ownership: row.ownership_id, client_id: p.clientId });
     return row;
+  }
+  // A minting bind's new root (#1690 §2): admitted under the caps, a random public ID (retried while taken; it is also
+  // the row's source_session_id) and a handle, stored only as its hash. `later`: a refusal's row (rowFor).
+  async function mintRoot(tx: Tx, p: OAuthPrincipal, context: SessionContext, name: string, later: (write: RefusalRow) => void): Promise<{ row: HostedSession; handle: string }> {
+    await store.lockCapacity(tx);
+    await admit(tx, p, []);
+    let id = asSessionId(randomBytes(8).toString("hex"));
+    while (await store.get(tx, id)) id = asSessionId(randomBytes(8).toString("hex"));
+    const t = now();
+    const row: HostedSession = { session_id: id, ownership_id: await store.start(tx, id, p.authed.user_id, p.clientId, t), user_id: p.authed.user_id,
+      client_id: p.clientId, grant_id: p.grantId, source_session_id: id, bind_gen: 0,
+      root_session_id: null, place: null, lease_deadline: null, created_at: t, last_seen_at: t, delivery_mode: null, delivery_source: null, parked_at: null,
+      grant_expires_at: await grantLive(tx, p) };
+    await application.hostedRegister(tx, p.authed, id, harnessFor(p.clientId, p.source ?? null, context.client));
+    await store.insert(tx, row);
+    const handle = newHandle();
+    await store.mintHandle(tx, handleHash(handle), { session_id: id, root_session_id: null, user_id: p.authed.user_id, client_id: p.clientId, created_at: t });
+    auditAs(tx, id, "hosted.session_opened", { id, grant: p.grantId, name, ownership: row.ownership_id }, p);
+    return { row, handle };
   }
   async function rootOf(r: Read, row: HostedSession): Promise<HostedSession> {
     return rootCheck(row, row.root_session_id ? await store.get(r, row.root_session_id) : row);
@@ -422,14 +372,11 @@ export function createHostedSessions(application: Application, options: { now?: 
   // as a registration is (a refusal leaves it parked), under the root's grant, which `attach` moved past it.
   async function unpark(tx: Tx, p: OAuthPrincipal, row: HostedSession): Promise<HostedSession> {
     const root = await rootOf(tx, row), t = now();
-    await admit(tx, p.authed, [root.session_id, row.session_id], root.session_id);
+    await admit(tx, p, [root.session_id, row.session_id], root.session_id);
     await store.unpark(tx, row.session_id, root.grant_id, root.grant_expires_at, t);
     await audit(tx, root.session_id, "hosted.child_unparked", { child: row.session_id, ownership: row.ownership_id, parked_ms: t - row.parked_at! }, p);
     return { ...row, parked_at: null, grant_id: root.grant_id, grant_expires_at: root.grant_expires_at, last_seen_at: t };
   }
-  // Whether the root holds a name or writes as one; a root with neither reads and nothing else. `held`: its holds, read
-  // by the caller (#807 P3 B1b).
-  const named = (root: HostedSession, held: string[]) => held.length > 0 || root.writes_as !== null;
   // A root that holds a name has a holder session, rebuilt when its ownership or generation changes. `changed`:
   // the one row a commit changed (#399), with `facts` read on its committing transaction just before COMMIT
   // (#807 P3 A7g1, readHolder); null (startup, the backstop timer, a grant or user change) checks every root, in a
@@ -466,7 +413,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     const user = await repo.users.findById(tx, row.user_id);
     if (!user) return { row, held, build: null };
     const authed = authedOf(user);
-    return { row, held, build: { authed, facts: await application.hostedBuildFacts(tx, authed, id, { holds: held, writesAs: null, suggested: row.suggested, root: null }) } };
+    return { row, held, build: { authed, facts: await application.hostedBuildFacts(tx, authed, id, { holds: held, root: null }) } };
   }
   function applyNamed(id: string, { row, held, build }: HolderFacts) {
     const holder = holders.get(id);
@@ -477,7 +424,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (!row || !held.length || holders.has(id) || build === null) return;
     // Only close() can change `holders` between the read and here, and it stops the apply first: defensive.
     if (!build) { console.error(`hosted ${id}: holder facts read without a build; reconciling every root`); void requestFull().catch(e => hostedFailure("hosted.reconcile", e)); return; }
-    holders.set(id, { row, session: application.hostedBuild(build.authed, id, held, null, row, quietSink, build.facts).session });
+    holders.set(id, { row, session: application.hostedBuild(build.authed, id, held, row, quietSink, build.facts).session });
   }
   // The full pass: one queued transaction reads every root and the builds it needs, and `committed` applies them
   // before the queue's next body, so no commit lands between the read and the apply. Coalesced: a request while one
@@ -517,7 +464,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           const user = await repo.users.findById(sp, row.user_id);
           if (!user) return;
           const authed = authedOf(user);
-          builds.set(row.session_id, { authed, facts: await application.hostedBuildFacts(sp, authed, row.session_id, { holds: held.get(row.session_id)!, writesAs: null, suggested: row.suggested, root: null }) });
+          builds.set(row.session_id, { authed, facts: await application.hostedBuildFacts(sp, authed, row.session_id, { holds: held.get(row.session_id)!, root: null }) });
         });
       } catch (e) {
         // Left unbuilt: its holder is closed, if it no longer matches, and rebuilt by a later pass.
@@ -544,7 +491,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     for (const row of rows) if (!holders.has(row.session_id)) {
       const build = builds.get(row.session_id);
       if (!build) continue; // its user is gone
-      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.session_id, held.get(row.session_id)!, null, row, quietSink, build.facts).session });
+      holders.set(row.session_id, { row, session: application.hostedBuild(build.authed, row.session_id, held.get(row.session_id)!, row, quietSink, build.facts).session });
     }
   }
   // The sweep finds its rows by query (#399); a request settles only its own (`settle`). `full`: the idle and
@@ -562,8 +509,9 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (full) for (const row of await store.disabled(tx)) await store.end(tx, row.session_id, "disabled", t);
       for (const row of await store.expired(tx, t)) await store.end(tx, row.session_id, "expired", t, row.lease_deadline!);
       if (!full) return;
-      // A root whose grant expired and that is idle too (#1683 B); the end re-checks it.
-      for (const row of await store.grantExpired(tx, t, t - idle)) if (!busy(row.session_id)) await store.end(tx, row.session_id, "grant_expired", t, undefined, t - idle);
+      // A root whose attached grant expired, however recently seen (#1690 §2); the end re-checks it. A call in flight
+      // defers it to the next full sweep.
+      for (const row of await store.grantExpired(tx, t)) if (!busy(row.session_id)) await store.end(tx, row.session_id, "grant_expired", t);
       for (const row of await store.idle(tx, t - idle)) if (!row.root_session_id && !busy(row.session_id)) await store.end(tx, row.session_id, "idle", t, undefined, t - idle);
       // A child idle past the window is parked (#566): it stops counting against its root's capacity and the
       // user's rows, and its next request makes it active again. Roots ended above took their children with them.
@@ -596,7 +544,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       const t = now();
       if ((await store.expired(repo.read, t)).length) return true;
       if (!full) return false;
-      return (await store.disabled(repo.read)).length > 0 || (await store.grantExpired(repo.read, t, t - idle)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
+      return (await store.disabled(repo.read)).length > 0 || (await store.grantExpired(repo.read, t)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
     } catch (e) { hostedFailure("hosted.sweep", e); return true; }
   }
   // The store parks it only if it is still idle (#807 P3 C8 R6): a touch committed since the read keeps it active.
@@ -605,7 +553,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     await audit(tx, row.root_session_id!, "hosted.child_parked", { child: row.session_id, ownership: row.ownership_id, idle_ms: now() - row.last_seen_at });
     parkedUnder.add(row.root_session_id!);
   }
-  // Past the parked ceiling, the oldest parked children are released (#584): one returning starts as a root.
+  // Past the parked ceiling, the oldest parked children are ended (#584): one returning is refused session_ended.
   async function evictParked(tx: Tx, parkedUnder: Set<string>) {
     for (const root of parkedUnder) {
       const parked = (await store.children(tx, root)).filter(r => r.parked_at !== null && !busy(r.session_id))
@@ -613,8 +561,8 @@ export function createHostedSessions(application: Application, options: { now?: 
       for (const row of parked.slice(0, Math.max(0, parked.length - limits.parked))) await store.childEnd(tx, row.session_id, now(), "evicted");
     }
   }
-  // The sweep's rules for one request's own rows (#399): its root (disabled, lease lapsed, idle with no hold and
-  // no lease) and, for a child, itself (idle: parked, its request waking it again). `authed`: the user whose
+  // The sweep's rules for one request's own rows (#399): its root (disabled, lease lapsed, idle with no lease, names
+  // held or not, #1690 §2) and, for a child, itself (idle: parked, its request waking it again). `authed`: the user whose
   // authorization the caller checked with no await since (#881); their root skips the disabled read, which a
   // transaction takes uncached, since a disabled user no longer authorizes (activeAccess refuses one) and
   // setDisabled ends their rows in the transaction that disables them. Returns the row as read when it wrote nothing, for the caller's next transaction (#881);
@@ -632,7 +580,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       const t = now(), cutoff = t - idle;
       if (root.user_id !== authed && await repo.users.isDisabled(tx, root.user_id)) ended = await store.end(tx, root.session_id, "disabled", t);
       else if (root.lease_deadline !== null && root.lease_deadline <= t) ended = await store.end(tx, root.session_id, "expired", t, root.lease_deadline);
-      else if (root.lease_deadline === null && root.last_seen_at < cutoff && !busy(root.session_id) && !(await application.hostedHolds(tx, root.session_id)).length) ended = await store.end(tx, root.session_id, "idle", t, undefined, cutoff);
+      else if (root.lease_deadline === null && root.last_seen_at < cutoff && !busy(root.session_id)) ended = await store.end(tx, root.session_id, "idle", t, undefined, cutoff);
     }
     // A root's end may have ended this child with it.
     const child = !row.root_session_id ? undefined : ended ? await store.get(tx, row.session_id) : row;
@@ -659,6 +607,14 @@ export function createHostedSessions(application: Application, options: { now?: 
   function creditDowntime(): Promise<void> {
     return atSite("startup", () => store.write(async tx => {
       const t = now(), alive = await store.aliveAt(tx), downtime = alive === undefined ? null : t - alive;
+      // The 4.0.0 cutover (#1690 §10), at every start: a root with no handle was written by an older release (a 3.x
+      // database, or one a rollback ran on), and no call can ever name it, so it ends `upgrade` (audited
+      // hosted.session_ended, its children with it): its names are released, its claims and queued mail stay with
+      // them. Then no ids row keeps a writes_as, which only those releases' tools-only roots set.
+      let upgraded = 0;
+      for (const row of await store.unhandled(tx)) if (await store.end(tx, row.session_id, "upgrade", t)) upgraded++;
+      const writesAs = await store.clearWritesAs(tx);
+      if (upgraded || writesAs) writeAudit(repo, tx, "hosted.upgrade_cutover", null, null, { ended: upgraded, writes_as_cleared: writesAs });
       let credited = 0;
       if (alive !== undefined && downtime !== null && downtime > LIVE_STALENESS_MS) {
         // Disabled users' roots, by the sweep's query: no users read per row (#807 P3 A7u2).
@@ -692,6 +648,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     const rows: RefusalRow[] = [];
     return {
       defer: (write: RefusalRow) => { rows.push(write); },
+      get pending() { return rows.length > 0; },
       // Inside a write body (`withGate`'s settle body, whose own savepoint rolled back): written on its `tx`.
       async flush(tx: Tx) {
         for (const write of rows.splice(0)) {
@@ -723,22 +680,6 @@ export function createHostedSessions(application: Application, options: { now?: 
   // A keyed attempt that would have written more than the touch, or refused: it wrote nothing, and its caller runs the
   // exclusive body, which writes (or refuses) as it would have without the attempt.
   const MISS = Symbol("keyed gate miss");
-  // First contacts in flight (#1537a, D4), Postgres only (keyedFast): a session ID whose request read no row and runs
-  // the exclusive body that creates it, mapped to a promise that settles (never rejects) once that body has. A second
-  // request of the same ID (an MCP client's second wire, opened at once) that also read no row waits for it once and
-  // reads again, so it finds the row and runs keyed instead of a second exclusive body. Advisory: after the wait it
-  // takes the path of any later request, so a refused create is refused again by the waiter's own exclusive body.
-  const creating = new Map<string, Promise<void>>();
-  // `p`, or RequestAbortedError at once if `signal` fires first: a waiter whose request aborted writes nothing.
-  const settledOrAborted = (p: Promise<void>, signal: AbortSignal | undefined): Promise<void> => {
-    if (!signal) return p;
-    if (signal.aborted) return Promise.reject(new RequestAbortedError());
-    return new Promise<void>((resolve, reject) => {
-      const aborted = () => reject(new RequestAbortedError());
-      signal.addEventListener("abort", aborted, { once: true });
-      void p.then(() => { signal.removeEventListener("abort", aborted); resolve(); });
-    });
-  };
   // The gate body keyed by its root, `root:<id>`, for a request whose row exists, isn't parked and lives under `id`, and
   // whose settle and rowFor write nothing: the common call of a live session. In lock order (D4): the access and user
   // reads (authorized, uncached in a body: auth_cache ownsTx), the grant FOR SHARE (grantLive), then settle's root and
@@ -753,7 +694,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // scheduler never runs them beside a keyed body, and the body's authorized and grantLive read what committed before
   // it began; across processes a revoke waits on the grant's share lock, and the others on the rows' locks.
   // `signal`: the request's, for a body skipped if it aborts before the body starts (withGate).
-  async function keyedBody(p: OAuthPrincipal, context: SessionContext & { id: string }, id: string, create: boolean, wake: boolean, declare: boolean, signal: AbortSignal | undefined): Promise<{ r: HostedSession; seen: number } | typeof MISS> {
+  async function keyedBody(p: OAuthPrincipal, context: SessionContext & { id: string }, id: string, wake: boolean, signal: AbortSignal | undefined): Promise<{ r: HostedSession; seen: number } | typeof MISS> {
     const readsOnly = repo.readsOnly!;
     return abandonable(signal, () => atSite("gate", () => store.writeKeyed([`root:${id}`], async tx => {
       await authorized(p, tx);
@@ -763,7 +704,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         found = await readsOnly(tx, async () => {
           const settled = await settle(tx, context.id, p.authed.user_id);
           if (!settled?.row || settled.row.parked_at !== null) return MISS;
-          const row = await rowFor(tx, p, context, () => {}, create, wake, declare, settled);
+          const row = await rowFor(tx, p, context, () => {}, wake, settled);
           if (!row || (row.root_session_id ?? row.session_id) !== id) return MISS;
           return { row, root: await rootOf(tx, row) };
         });
@@ -772,48 +713,35 @@ export function createHostedSessions(application: Application, options: { now?: 
         throw error;
       }
       if (found === MISS) return MISS;
+      // A call under a grant other than its root's attaches (attachGrant), which moves every row of the ownership: an
+      // exclusive body's write, so the keyed body misses before its touch.
+      if (found.root.grant_id !== p.grantId && p.writable) return MISS;
       const { row, root } = found, t = now();
       const seen = await touchRow(tx, root, t);
-      return { r: row, seen: row.session_id === root.session_id ? seen : Math.min(seen, await touchRow(tx, row, t)) };
+      const at = row.session_id === root.session_id ? seen : Math.min(seen, await touchRow(tx, row, t));
+      return { r: attached(row, await attachGrant(tx, p, root)), seen: at };
     })));
   }
   // `endTouch`: whether the call's end is touched (`touchAfter`); an exchange's selection for a tool call leaves it
-  // to the tool's own gate, which ends later (#907). `create`: false admits no unknown ID (#1097): `fn` then gets no
-  // row, and the gate writes nothing but settle's. `signal`: the request's (#1535), for an entry call: its gate body is
+  // to the tool's own gate, which ends later (#907). Only bind and session_register create a session (#1690 §4): a
+  // context whose row is gone (its session ended since the handle was validated) is refused session_ended, unless
+  // `absent` (an ending call, the exchange's selection), when `fn` gets no row and the gate writes nothing but settle's.
+  // A context the exchange refused (`refusal`: an invalid handle, a missing one on a tool that needs it) throws it. `signal`: the request's (#1535), for an entry call: its gate body is
   // skipped, rejecting RequestAbortedError, if the signal fires while the body waits in the write queue (store/queue.ts
   // abandonable); undefined (an ending call, a caller with no request) always runs. Nothing the gate body writes is
   // owed to anyone but this request: settle's ends and parks are the sweep's, which the timer and the next request
   // apply anyway, and its refusal rows exist only once it runs. `method`: the call this gate serves, for the gate
   // counter's label (metrics.ts countGate, #1537 PR 0).
-  async function withGate<T>(p: OAuthPrincipal, context: SessionContext, writer: boolean, fn: (row: HostedSession | undefined) => Promise<T>, wake = true, declare = true, endTouch = true, create = true, signal?: AbortSignal, method: GateMethod = "tool"): Promise<T> {
+  async function withGate<T>(p: OAuthPrincipal, context: SessionContext, writer: boolean, fn: (row: HostedSession | undefined) => Promise<T>, wake = true, endTouch = true, absent = false, signal?: AbortSignal, method: GateMethod = "tool"): Promise<T> {
     await authorized(p);
-    if (!("id" in context)) return fn(undefined);
+    if (!("id" in context)) {
+      if (context.refusal) throw context.refusal;
+      return fn(undefined);
+    }
     const retry = Symbol("root changed");
-    let waitedCreate = false;
     for (;;) {
       const before = await store.get(repo.read, context.id);
       const id = before?.root_session_id ?? context.id;
-      // A first contact of an ID another request of this process is creating (#1537a, `creating`): wait once for that
-      // creator's exclusive body, then read again, keyed if its row now exists. The check and the registration run in
-      // the same synchronous step as the read's resumption, so of two concurrent reads exactly one registers. The
-      // registrant's entry goes once its exclusive body settles (before `fn`), or when it leaves the gate without one.
-      // A waiter that still reads no row runs its own exclusive body, with no second wait, so a refusal can't loop.
-      let created: (() => void) | undefined;
-      if (keyedFast && create && before === undefined) {
-        const inFlight = creating.get(context.id);
-        if (inFlight && !waitedCreate) {
-          waitedCreate = true;
-          await settledOrAborted(inFlight, signal);
-          continue;
-        }
-        if (!inFlight) {
-          let done!: () => void;
-          const mine = new Promise<void>(resolve => { done = resolve; });
-          const key = context.id;
-          creating.set(key, mine);
-          created = () => { created = undefined; if (creating.get(key) === mine) creating.delete(key); done(); };
-        }
-      }
       const result = await gate(id)[writer ? "bind" : "call"](async () => {
         const later = refusalRows();
         // Checked outside the transaction, where the auth cache serves it (#853); an idle queue runs the body below
@@ -833,7 +761,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         try { stale = g === undefined || repo.commitGeneration() !== g; } catch { stale = true; }
         // The keyed fast path first, where it can run (keyedBody); a miss wrote nothing and runs the exclusive body
         // below, which checks authorization in its transaction again.
-        const keyed = keyedFast && before !== undefined && before.parked_at === null ? await keyedBody(p, context, id, create, wake, declare, signal) : undefined;
+        const keyed = keyedFast && before !== undefined && before.parked_at === null ? await keyedBody(p, context, id, wake, signal) : undefined;
         countGate("gate", keyed === undefined ? "skipped" : keyed === MISS ? "miss" : "keyed", method);
         if (keyed === MISS) waited = true;
         // One queued body: settle commits whether or not rowFor refuses (rowFor's savepoint rolls back alone, and its
@@ -847,14 +775,25 @@ export function createHostedSessions(application: Application, options: { now?: 
             await grantLive(tx, p);
             // authorized(p) passed with no commit to the auth tables since: settle skips p's own disabled read (#881).
             const settled = await settle(tx, context.id, p.authed.user_id);
-            try { return { row: await tx.savepoint(async sp => { const r = await rowFor(sp, p, context, later.defer, create, wake, declare, settled); return r && { r, seen: await touch(sp, r) }; }) }; }
+            try {
+              return { row: await tx.savepoint(async sp => {
+                const r = await rowFor(sp, p, context, later.defer, wake, settled);
+                if (!r) return r;
+                const seen = await touch(sp, r);
+                return { r: attached(r, await attachGrant(sp, p, await rootOf(sp, r))), seen };
+              }) };
+            }
             catch (error) { await later.flush(tx); return { error }; }
           })));
           waited = true;
-          try { selected = await pending; } finally { created?.(); }
+          selected = await pending;
         }
         if ("error" in selected) throw selected.error;
-        if (!selected.row) return fn(undefined);
+        if (!selected.row) {
+          if (absent) return fn(undefined);
+          // Ended since the exchange resolved its handle (only bind and session_register create a session, #1690 §4).
+          throw await endedSince(repo.read, context);
+        }
         const { r: row, seen } = selected.row;
         if ((row.root_session_id ?? row.session_id) !== id) return retry;
         const ids = [...new Set([row.session_id, id])];
@@ -864,7 +803,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           for (const s of ids) { const n = inflight.get(s)! - 1; if (n) inflight.set(s, n); else inflight.delete(s); }
           if (endTouch) await touchAfter(row, seen);
         }
-      }).finally(() => created?.());
+      });
       if (result !== retry) return result as T;
     }
   }
@@ -872,23 +811,8 @@ export function createHostedSessions(application: Application, options: { now?: 
   // rows under its own gate moments before (`prior`); while they still read as it left them, they stand in for this
   // gate's settle and rowFor: one read of the row (and a child's root) in place of four. Any difference (an end, a
   // park, a lapsed lease, a new ownership, root or generation, an idle window passed) runs the full gate instead, so
-  // every refusal and recovery stays on its one path. `rowFor`'s writes are a selection's, already made: a request's
-  // facts and launcher declaration are written only on a change, and its writes_as is fixed for the ownership.
-  // Whether rowFor would write this request's change-only facts on `row` (#364): its model and effort (setIdFacts,
-  // compared as stored, cleanFact) and its launcher declaration (declareLauncher, under rowFor's conditions). The prior
-  // stands in for rowFor only while the selection's writes still read as made: a request built before a switch and
-  // committed after it (a lease op carrying the old facts) reverts them, and this request must then write its own.
-  async function priorWouldWrite(tx: Tx, context: SessionContext, row: HostedSession): Promise<boolean> {
-    if (!("id" in context)) return false;
-    const launcher = context.launcher === true && !row.root_session_id && row.writes_as === null;
-    if (!context.facts && !launcher) return false;
-    const stored = (await repo.bindings.idFacts(tx, [row.session_id])).get(row.session_id);
-    if (!stored) return false;
-    const f = context.facts;
-    if (f?.model !== undefined && cleanFact(f.model) !== stored.model) return true;
-    if (f?.effort !== undefined && cleanFact(f.effort) !== stored.effort) return true;
-    return launcher && stored.launcher !== 1;
-  }
+  // every refusal and recovery stays on its one path. `rowFor` writes nothing but a parked child's unpark, which a prior
+  // never stands in for (a parked prior runs the full gate).
   // `signal`: the request's, as withGate's: the touch is skipped if it fires while the body waits, rejecting the call.
   // `writer`: the call runs alone under the root's BindGate (gate(id).bind), as withGate's writer: `owning`'s bind and
   // delivery open (#1537 C7). `method`: the call, for the counter (countGate). Every fallback (a prior that differs
@@ -896,7 +820,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // and `method`, which admits (create) and wakes as `run`, `control` and `owning` ask. Called outside the BindGate's
   // callback, so a writer's fallback never waits on its own gate.
   async function withPrior<T>(p: OAuthPrincipal, context: SessionContext, prior: Verdict, fn: (row: HostedSession | undefined) => Promise<T>, signal?: AbortSignal, writer = false, method: GateMethod = "tool"): Promise<T> {
-    const full = () => withGate(p, context, writer, fn, true, true, true, true, signal, method);
+    const full = () => withGate(p, context, writer, fn, true, true, false, signal, method);
     await authorized(p);
     if (!("id" in context) || context.id !== prior.row.session_id || prior.row.parked_at !== null) { countGate("prior", "skipped", method); return full(); }
     const id = prior.root.session_id;
@@ -928,9 +852,12 @@ export function createHostedSessions(application: Application, options: { now?: 
         if (!fresh || !root || fresh.ownership_id !== prior.row.ownership_id || fresh.root_session_id !== prior.row.root_session_id || fresh.parked_at !== null
           || root.session_id !== id || root.ownership_id !== prior.root.ownership_id || root.bind_gen !== prior.root.bind_gen || root.root_session_id
           || (root.lease_deadline !== null && root.lease_deadline <= t) || idleAt(fresh) || idleAt(root)) return undefined;
-        if (await priorWouldWrite(tx, context, fresh)) return undefined;
+        // An attach moves every row of the ownership (attachGrant): an exclusive body's write, as in keyedBody, so a
+        // keyed body misses before its touch and the full gate attaches.
+        if (keyedFast && root.grant_id !== p.grantId && p.writable) return undefined;
         const seen = await touchRow(tx, root, t);
-        return { row: fresh, seen: fresh === root ? seen : Math.min(seen, await touchRow(tx, fresh, t)) };
+        const at = fresh === root ? seen : Math.min(seen, await touchRow(tx, fresh, t));
+        return { row: attached(fresh, await attachGrant(tx, p, root)), seen: at };
       };
       const pending = abandonable(signal, () => atSite("prior", () => keyedFast ? store.writeKeyed([`root:${id}`], body) : store.write(body)));
       waited = true;
@@ -948,24 +875,48 @@ export function createHostedSessions(application: Application, options: { now?: 
     });
     return result === MISS ? full() : result as T;
   }
-  async function attach(tx: Tx, p: OAuthPrincipal, row: HostedSession): Promise<HostedSession> {
+  // A context's session that ended after its handle was validated (#1690 §2): session_ended with its handle's end
+  // reason, read on `r` (the gate's read, or the body's Tx where the end committed before the lock).
+  async function endedSince(r: Read, context: { id: string; handle?: string }): Promise<ApplicationError> {
+    const found = context.handle === undefined ? undefined : await store.handle(r, context.handle);
+    return sessionEnded(found?.handle ?? { session_id: context.id, end_reason: null, ended_at: null }, now());
+  }
+  async function attach(tx: Tx, p: OAuthPrincipal, context: SessionContext, row: HostedSession): Promise<HostedSession> {
     await authorized(p, tx);
     // The root, locked before it is read (#807 P3 C8 R2, R3): an end can't delete it under a child this body registers.
+    // Gone, it ended after the gate read it (#1690 §2): only bind and session_register mint a session.
     const fresh = await store.lock(tx, row.session_id);
-    if (!fresh) throw new ApplicationError("unbound", "unbound; bind again");
+    if (!fresh) throw await endedSince(tx, "id" in context ? context : { id: row.session_id });
     rootOnly(fresh);
     await fence(tx, p, row, row);
     if (fresh.grant_id === p.grantId) return fresh;
-    testPause("hosted:attach:in-txn");
     await authorized(p, tx);
-    // Its callers read the grant before the root's lock (grantLive), so this read is re-entrant.
-    const expires = await grantLive(tx, p);
-    for (const child of await store.ofOwnership(tx, fresh.ownership_id)) await store.update(tx, child.session_id, { grant_id: p.grantId, grant_expires_at: expires });
-    await audit(tx, row.session_id, "hosted.grant_attached", { from: fresh.grant_id, to: p.grantId, ownership: fresh.ownership_id });
-    // The lease is tied to the grant (delivery.ts), so a reattach closes one only if it was open.
-    if (fresh.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "reattached" });
-    return { ...fresh, grant_id: p.grantId, grant_expires_at: expires };
+    return attachGrant(tx, p, fresh);
   }
+  // #1690 §2: a valid call under a writable grant other than its root's moves the ownership's active rows to the
+  // caller's grant in the call's transaction (a parked child takes its root's grant when it unparks). Every call's gate
+  // body runs it after its touch, an owning call's `attach` after its checks; a read-only grant reaches no owning
+  // call. hosted.grant_attached is audited at most once per (root, from, to) per ten seconds (attachAudits, #1688's
+  // writeRefusals budget), so two live grants alternating on one handle can't write a row per call. An open lease is
+  // the old grant's (delivery.ts), so the move closes it, clearing its deadline so a move back can't revive it, and
+  // audits that close every time: it happens once per lease. Its callers read the grant before the root's lock
+  // (grantLive), so this read is re-entrant. Returns the root as moved.
+  async function attachGrant(tx: Tx, p: OAuthPrincipal, root: HostedSession): Promise<HostedSession> {
+    if (root.grant_id === p.grantId || !p.writable) return root;
+    await testPauseAsync("hosted:attach:in-txn");
+    const expires = await grantLive(tx, p), leased = root.lease_deadline !== null;
+    for (const row of await store.ofOwnership(tx, root.ownership_id)) {
+      await store.update(tx, row.session_id, { grant_id: p.grantId, grant_expires_at: expires, ...(leased && row.session_id === root.session_id ? { lease_deadline: null } : {}) });
+    }
+    if (attachAudits(`${root.session_id} ${root.grant_id} ${p.grantId}`)) {
+      await audit(tx, root.session_id, "hosted.grant_attached", { from: root.grant_id, to: p.grantId, ownership: root.ownership_id });
+    }
+    if (leased) await audit(tx, root.session_id, "hosted.lease_closed", { reason: "reattached" });
+    return { ...root, grant_id: p.grantId, grant_expires_at: expires, ...(leased ? { lease_deadline: null } : {}) };
+  }
+  // A call's row after its root's attach: the root as moved, or a child (moved with it) with the root's grant.
+  const attached = (row: HostedSession, root: HostedSession): HostedSession =>
+    row.session_id === root.session_id ? root : { ...row, grant_id: root.grant_id, grant_expires_at: root.grant_expires_at };
   // `held`: the root's holds, when the caller read them for this row with no await since (#902).
   // `known`: row's root, when the caller just read it.
   // The stamp keeps whether the root held a name (#807 P3 B1b), read after the root: mcp.ts's `bindingLive` judges it
@@ -977,7 +928,18 @@ export function createHostedSessions(application: Application, options: { now?: 
     const holds = root ? held ?? await application.hostedHolds(repo.read, root.session_id) : [];
     // A child acts under its root's addresses, and its writes carry its own ID as `via` (#523).
     const childOf = row && root && row.session_id !== root.session_id ? root.session_id : null;
-    return { ...await application.hostedSession(repo.read, p.authed, row?.session_id ?? "no-context", holds, root?.writes_as ?? null, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
+    return { ...await application.hostedSession(repo.read, p.authed, row?.session_id ?? "no-context", holds, root ?? null, quietSink, false, childOf), stamp: root ? { ownership: root.ownership_id, generation: root.bind_gen, holding: holds.length > 0 } : undefined };
+  }
+  // A session's own instructions (#1690 §3), which bind, unbind, session_register and whoami {session} return: a
+  // child's, an unbound root's, or the bound text its root's stored delivery, launcher flag and lease word. `held`:
+  // the root's holds, when the caller read them.
+  async function sessionInstructions(p: OAuthPrincipal, row: HostedSession, root: HostedSession, held?: string[]): Promise<string> {
+    const { session, info } = await snapshot(p, row, held, root);
+    try {
+      if (session.via) return hostedChildInstruction(info, session.via, session.readOnly);
+      if (session.readOnly) return hostedUnboundInstruction(info.candidates ?? []);
+      return hostedBoundInstruction(info, declaredOf(root), await application.hostedLauncher(root.session_id), root.lease_deadline !== null, p.authed.kind === "service");
+    } finally { application.close(session); }
   }
   // The rows are read after the token check's await. On the pool a commit can land between the two reads (#807 P3
   // A7h1); each is compared to what the caller selected, so a mixed read can only refuse.
@@ -1031,14 +993,14 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (taken.length) told!(await lostNotice(p, row!, taken));
       const root = row ? await rootOf(repo.read, row) : undefined;
       const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
-      if (!(root && named(root, held)) && !UNBOUND_READS.has(tool) && !pure && tool !== "whoami") {
+      if (!(root && held.length > 0) && !UNBOUND_READS.has(tool) && !pure && tool !== "whoami") {
         throw new ApplicationError("unbound", row?.root_session_id ? childUnbound(row.root_session_id) : "unbound; bind a name first, or have this session's root register it as a child (session_register)");
       }
       const selected = await snapshot(p, row, held, root);
       const late = refusalRows();
       selected.session.afterRollback = late.defer;
       const audited = async (tx: Tx) => {
-        if (!writeReads.has(tool)) await audit(tx, row!.session_id, "hosted.write", { tool, session: row!.session_id, root: root!.session_id, grant: p.grantId, held: selected.session.holds, writes_as: root!.writes_as }, p);
+        if (!writeReads.has(tool)) await audit(tx, row!.session_id, "hosted.write", { tool, session: row!.session_id, root: root!.session_id, grant: p.grantId, held: selected.session.holds, as: selected.session.primary, ...(context.traceparent ? { traceparent: context.traceparent } : {}) }, p);
       };
       try {
         await testPauseAsync("hosted:tool:in-gate");
@@ -1100,7 +1062,33 @@ export function createHostedSessions(application: Application, options: { now?: 
         throw error;
       } finally { application.close(selected.session); }
     };
-    return prior ? withPrior(p, context, prior, body, signal) : withGate(p, context, false, body, true, true, true, true, signal);
+    return prior ? withPrior(p, context, prior, body, signal) : withGate(p, context, false, body, true, true, false, signal);
+  }
+  // A minting bind's body (#1690 §2): the root minted and `fn` run in one transaction, so a refused bind mints nothing.
+  // No gate: no other request can name the session before this one's answer carries its handle.
+  async function minting<T, R>(p: OAuthPrincipal, context: Extract<SessionContext, { missing: string }>, name: string, fn: (row: HostedSession, defer: (write: RefusalRow) => void, tx: Tx) => T | Promise<T>, committed: (value: T & { minted: { id: string; handle: string } }) => R | Promise<R>, signal?: AbortSignal): Promise<R> {
+    if (context.refusal) throw context.refusal;
+    await authorized(p);
+    const late = refusalRows();
+    let done = false, minted: string | undefined;
+    try {
+      return await abandonable(signal, () => atSite("owning", () => store.write(async tx => {
+        await authorized(p, tx);
+        await grantLive(tx, p);
+        const { row, handle } = await mintRoot(tx, p, context, name, late.defer);
+        minted = row.session_id;
+        return { ...await fn(row, late.defer, tx), minted: { id: row.session_id, handle } };
+      }, (result: T & { minted: { id: string; handle: string } }) => { done = true; return committed(result); })));
+    } catch (error) {
+      // A refused mint rolled its session back, so its refusal rows name an ID no session has (#1690 §2):
+      // hosted.bind_refused ties that ID to the principal. Written only beside them, which the bind limiter bounds.
+      if (!done && minted !== undefined && late.pending) {
+        const id = minted, code = error instanceof ApplicationError ? error.code : "internal";
+        late.defer(w => { auditAs(w, id, "hosted.bind_refused", { id, grant: p.grantId, name, code }, p); });
+      }
+      if (!done) await late.flushQueued();
+      throw error;
+    }
   }
   const service = {
     application,
@@ -1118,6 +1106,41 @@ export function createHostedSessions(application: Application, options: { now?: 
     gate,
     // A row and its root on the pool, for the MCP layer's row checks (#807 P3 A7h2): two reads, so a commit can land
     // between them; the caller judges the pair (mcp.ts `bindingLive`) and rechecks one a notice raced.
+    // The session a call's `session` argument names (#1690 §2), validated against the caller's authContext: one
+    // indexed read. Absent: `missing`, which a tool that needs a session refuses unbound. A grant that isn't writable
+    // never presents one (read_only). An unknown or malformed handle, or another authContext's, is session_unknown;
+    // another's live session writes an authz.decision row (ownRow) in place of hosted.handle_refused. Each is counted
+    // (grayboard_hosted_refusals_total{kind="session_unknown"}) and its row written at most once per grant per ten
+    // seconds (handleRefusals, #1690 §7), so a guessing loop can't flood access_log. An ended one is session_ended,
+    // naming the session and why, so the agent binds again. `tool`: the call's, for the row.
+    async resolve(p: OAuthPrincipal, raw: unknown, tool: string): Promise<SessionContext> {
+      if (raw === undefined) return { missing: UNBOUND_HINT };
+      if (!p.writable) throw new ApplicationError("read_only", "this grant is read-only: its calls are reads, which take no session");
+      const hash = typeof raw === "string" && SESSION_HANDLE.test(raw) ? handleHash(raw) : undefined;
+      const found = hash === undefined ? undefined : await store.handle(repo.read, hash);
+      const unknown = async (foreign?: HostedSession) => {
+        countHostedRefusal("session_unknown");
+        if (handleRefusals(p.grantId)) {
+          let decided = false;
+          if (foreign) {
+            const rows = refusalRows();
+            try { ownRow(p, foreign, rows.defer); } catch (e) { if (!(e instanceof ApplicationError)) throw e; decided = true; } // the caller sees session_unknown
+            await rows.flushQueued();
+          }
+          if (!decided) writeAudit(repo, repo.read, "hosted.handle_refused", p.authed.user_email, null, { client_id: p.clientId, grant: p.grantId, tool });
+        }
+        return new ApplicationError("session_unknown", `unknown session handle; ${UNBOUND_HINT}`);
+      };
+      if (!found) throw await unknown();
+      const { handle, session } = found;
+      if (!sameAuthContext(handle, authContext(p))) throw await unknown(session);
+      if (handle.ended_at !== null) throw sessionEnded(handle, now());
+      if (!session) throw await unknown();
+      // The first valid call that carries it presents it (#1690 §2): from then on a bind of its names never takes them
+      // as unconfirmed. Once per handle; an end that committed since makes it a no-op, and the call's gate refuses it.
+      if (handle.presented_at === null) await atSite("present", () => store.write(tx => store.presentHandle(tx, hash!, now())));
+      return { id: handle.session_id, raw: handle.session_id, handle: hash };
+    },
     readRow: (id: string) => store.get(repo.read, id),
     readRoot: (row: HostedSession) => rootOf(repo.read, row),
     rootOnly,
@@ -1140,13 +1163,14 @@ export function createHostedSessions(application: Application, options: { now?: 
     // gate does, except session_end's, so ending a parked child is never refused for capacity.
     // `verdict`: the rows it selected, for the same request's tool call (`run`'s `prior`, #907). `endTouch`: false
     // for a tool call's exchange, whose tool gate touches its end.
-    // `create`: false for a session_end exchange, which admits no unknown ID (#1097). `signal`: the request's, unless
-    // it is an ending call (withGate).
-    async snapshot(p: OAuthPrincipal, context: SessionContext, endTouch = true, create = true, signal?: AbortSignal) {
-      return withGate(p, context, false, async row => {
+    // A context the exchange refused is selected as missing: the tool's own gate throws its refusal. `signal`: the
+    // request's, unless it is an ending call (withGate).
+    async snapshot(p: OAuthPrincipal, context: SessionContext, endTouch = true, signal?: AbortSignal) {
+      const selected: SessionContext = "id" in context ? context : { missing: context.missing };
+      return withGate(p, selected, false, async row => {
         const root = row ? await rootOf(repo.read, row) : undefined;
         return { ...await snapshot(p, row, undefined, root), verdict: row && root ? { row, root } as Verdict : undefined };
-      }, false, true, endTouch, create, signal, "selection");
+      }, false, endTouch, true, signal, "selection");
     },
     // `told` (a native tool call): gets the alias_lost notice, if any, for the result. `prior`: its exchange's
     // verdict (#907). `signal`: the request's (withGate): the gate, the prior and the tool body are each skipped if it
@@ -1196,7 +1220,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       return withGate(p, context, false, async row => {
         const root = row ? await rootOf(repo.read, row) : undefined;
         const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
-        if (!(root && named(root, held))) throw new ApplicationError("unbound", "attachments require a bound source session");
+        if (!(root && held.length > 0)) throw new ApplicationError("unbound", "attachments require a bound source session");
         const selected = await snapshot(p, row, held, root);
         const late = refusalRows();
         selected.session.afterRollback = late.defer;
@@ -1213,7 +1237,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           await late.flushQueued();
           throw error;
         } finally { application.close(selected.session); }
-      }, true, true, true, true, undefined, "transfer");
+      }, true, true, false, undefined, "transfer");
     },
     // `defer`: for a session `fn` opens, its `afterRollback`. `tx`: the body's. `signal`: the request's (withGate), for
     // bind and unbind: the gate and the body are each skipped, with `committed`, if it fires while they wait. `method`:
@@ -1230,10 +1254,10 @@ export function createHostedSessions(application: Application, options: { now?: 
         // every open's cap check); its own failure isn't a rollback, so it flushes no refusal rows.
         let done = false;
         try {
-          return await abandonable(signal, () => atSite("owning", () => store.write(async tx => { await grantLive(tx, p); return fn(await attach(tx, p, row), late.defer, tx); }, (result: T) => { done = true; return committed ? committed(result) : result as unknown as R; })));
+          return await abandonable(signal, () => atSite("owning", () => store.write(async tx => { await grantLive(tx, p); return fn(await attach(tx, p, context, row), late.defer, tx); }, (result: T) => { done = true; return committed ? committed(result) : result as unknown as R; })));
         } catch (error) { if (!done) await late.flushQueued(); throw error; }
       };
-      return prior ? withPrior(p, context, prior, body, signal, true, method) : withGate(p, context, true, body, true, true, true, true, signal, method);
+      return prior ? withPrior(p, context, prior, body, signal, true, method) : withGate(p, context, true, body, true, true, false, signal, method);
     },
     // `absent`: an ending call's answer for an ID the server doesn't hold, which it then doesn't admit (#1097).
     // `method`: the call, for the gate counter (withGate). `prior`: the request's exchange's verdict (#1537 C5), for a
@@ -1245,14 +1269,16 @@ export function createHostedSessions(application: Application, options: { now?: 
         rootOnly(row);
         return fn(row);
       };
-      return prior && !absent ? withPrior(p, context, prior, body, undefined, writer, method) : withGate(p, context, writer, body, true, true, true, !absent, undefined, method);
+      return prior && !absent ? withPrior(p, context, prior, body, undefined, writer, method) : withGate(p, context, writer, body, true, true, !!absent, undefined, method);
     },
     // `held`: every hold, oldest first, and `primary` the one it sends as (#451): the client's
     // hold list, which the Controller restarts on when it changes (a bind, an unbind, a revocation).
     // `alias_lost` (#453): the holds the server took that this reader hasn't taken: `told` (the native whoami)
     // takes the agent's with the notice; the subscriber's (the Controller's) reports its own until its next
     // delivery_open, so either order works and a lost response loses nothing.
-    async whoami(p: OAuthPrincipal, context: SessionContext, told?: (notice: string) => void) {
+    // `suggested` (the subscriber's, #443, #1690 §3): a name the session's checkout suggests, offered first while free.
+    // A native call naming its session also returns the session's own instructions (`instructions`, for a resume).
+    async whoami(p: OAuthPrincipal, context: SessionContext, told?: (notice: string) => void, suggested?: string) {
       return withGate(p, context, false, async row => {
         const root = row ? await rootOf(repo.read, row) : undefined;
         const taken = await takeLost(p, row, told ? "agent" : "controller"), lost = taken.map(({ alias, reason }) => ({ alias, reason }));
@@ -1260,21 +1286,23 @@ export function createHostedSessions(application: Application, options: { now?: 
         const held = root ? await application.hostedHolds(repo.read, root.session_id) : [];
         // An await after `held` (#807 P3 A7g2; `root` was read before takeLost's): candidates are hints, so a bind
         // landing meanwhile only makes them a moment newer than `held`.
-        const offered = !(root && named(root, held)) && !row?.root_session_id ? await application.hostedCandidates(repo.read, p.authed, root?.suggested ?? null) : undefined;
+        const offered = !(root && held.length > 0) && !row?.root_session_id ? await application.hostedCandidates(repo.read, p.authed, suggested ?? null) : undefined;
+        // The subscriber's principal read gets the connect text with its suggestion among the candidates, for the
+        // adapter to hand an unminted session's model (parity row 17): no connect carries the suggestion any more.
+        const instructions = told && row && root ? await sessionInstructions(p, row, root, held) : !told && !row ? hostedConnectInstruction(offered ?? []) : undefined;
         // `principal_kind` (#270 D3): OpenCode V2's static mode enrolls a root without a human only for a service.
-        return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, held, primary: root?.writes_as ?? held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
-          ...(root?.writes_as ? { writes_as: root.writes_as } : {}),
+        return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, held, primary: held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
+          ...(instructions !== undefined ? { instructions } : {}),
           ...(row?.root_session_id ? { root: root?.session_id, child: true } : {}),
           // A child binds nothing, so it isn't offered names to bind (#523).
-          ...(!(root && named(root, held)) ? { unbound: true, ...(offered ? { candidates: offered } : {}) } : {}) };
-      }, true, true, true, true, undefined, "whoami");
+          ...(!(root && held.length > 0) ? { unbound: true, ...(offered ? { candidates: offered } : {}) } : {}) };
+      }, true, true, false, undefined, "whoami");
     },
-    // `declared`: the native request's declaration (deliveryDeclaration); text only. `prior`: the request's exchange's
-    // verdict (owning).
-    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, declared?: DeclaredDelivery, signal?: AbortSignal, prior?: Verdict) {
+    // The root's stored delivery (session_update) words the text. `prior`: the request's exchange's verdict (owning).
+    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, signal?: AbortSignal, prior?: Verdict) {
       const normalized = normalizeAliasName(args.name);
       if (!normalized.ok) throw new ApplicationError("bad_request", normalized.error);
-      const result = await service.owning(p, context, async (row, defer, tx) => {
+      const bindIn = async (row: HostedSession, defer: (write: RefusalRow) => void, tx: Tx) => {
         testPause("hosted:bind:in-txn");
         const before = await application.hostedHolds(tx, row.session_id);
         // A hosted contender idle past the window, or whose lease lapsed, ends and frees the alias; a live one
@@ -1282,11 +1310,25 @@ export function createHostedSessions(application: Application, options: { now?: 
         const address = await application.bindAddress(tx, p.authed, normalized.name);
         const holder = address ? await application.aliasHolderId(tx, address) : null;
         const other = holder && holder !== row.session_id ? await store.get(tx, holder) : undefined;
-        if (other && !other.root_session_id && ((other.lease_deadline !== null && other.lease_deadline <= now()) || (other.lease_deadline === null && idleAt(other)))) {
-          // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw.
-          await (other.lease_deadline === null ? store.end(tx, other.session_id, "idle", now(), undefined, now() - idle) : store.end(tx, other.session_id, "expired", now(), other.lease_deadline));
+        if (other && !other.root_session_id) {
+          const lapsed = (other.lease_deadline !== null && other.lease_deadline <= now()) || (other.lease_deadline === null && idleAt(other));
+          // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw. A live root of
+          // this authContext whose handle was never presented, minted within a request deadline, is a bind whose answer
+          // was lost (#1690 §2, change note 13): it ends unconfirmed, the end re-checking the handle. Once presented, or
+          // older (another agent of one grant binding the name before the minter's first call), the bind meets its hold
+          // (alias_held). The mint time never changes, so only the presentation needs the end's re-check.
+          const lost = sameAuthContext(other, authContext(p)) && now() - other.created_at < unconfirmedWithin;
+          const reason: HostedEnd | undefined = lapsed ? (other.lease_deadline === null ? "idle" : "expired") : lost ? "unconfirmed" : undefined;
+          const ended = reason === "idle" ? await store.end(tx, other.session_id, "idle", now(), undefined, now() - idle)
+            : reason === "expired" ? await store.end(tx, other.session_id, "expired", now(), other.lease_deadline!)
+            : reason === "unconfirmed" ? await store.end(tx, other.session_id, "unconfirmed", now()) : false;
+          if (ended) await audit(tx, row.session_id, "hosted.name_taken", { name: address, from: other.session_id, to: row.session_id, reason });
         }
-        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
+        // Read before bindNow logs this bind's own row (#1690 §7): a name an idle end of this authContext released
+        // within one window, counted at the commit when the bind added it.
+        const releaser = address ? await store.idleReleaser(tx, address, now() - idle) : undefined;
+        const idleRebind = releaser !== undefined && releaser.user_id === p.authed.user_id && releaser.client_id === p.clientId;
+        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) });
@@ -1298,33 +1340,42 @@ export function createHostedSessions(application: Application, options: { now?: 
           if (added && row.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "rebound" });
           // A lost hold bound again is no longer lost: neither reader is told it, and the Controller keeps it (#453).
           if (added) await store.forgetLost(tx, row.session_id, ok.alias);
-          return { ok, added: ok.held.length !== before.length, first: before.length === 0, ownership: row.ownership_id };
+          return { ok, added: ok.held.length !== before.length, first: before.length === 0, ownership: row.ownership_id, declared: declaredOf(row), idleRebind: added && idleRebind };
         } finally { application.close(selected.session, tx); }
-      }, async result => {
+      };
+      const committed = async <T extends { idleRebind: boolean },>(result: T) => {
+        if (result.idleRebind) countIdleRebind(p.authed.kind);
         await testPauseAsync("hosted:bind:after-commit");
         await authorized(p);
         return result;
-      }, signal, "bind", prior);
+      };
+      const result: Awaited<ReturnType<typeof bindIn>> & { minted?: { id: string; handle: string } } = "id" in context
+        ? await service.owning(p, context, bindIn, committed, signal, "bind", prior)
+        : await minting(p, context, normalized.name, bindIn, committed, signal);
+      // A minted session's handle, returned exactly once (#1690 §2): the model passes it to every tool.
+      const minted = result.minted ? { session: result.minted.handle, id: result.minted.id } : {};
+      const mintedLine = result.minted ? [handleLine(result.minted.handle)] : [];
       // A push client opens delivery right after bind and reports it itself if it can't. A
       // poll session gets no channel lines, as in its `initialize` text.
       const short = shortOf(p.authed.user_email), held = result.ok.held.map(short), name = short(result.ok.alias);
       // A notice the bind consumed (the bridge's death, once) rides the answer, even one for a hold already held.
       const notices = result.ok.notices ?? [];
       if (!result.added) return { content: [{ type: "text" as const, text: [`already bound to "${name}"`, ...notices].join(" ") }], structuredContent: { name, instructions: notices, ownership: result.ownership } };
+      const launcherId = result.minted?.id ?? ("id" in context ? context.id : undefined), declared = result.declared;
       const note = !declared ? [noLeaseNote(name)] : declared.mode === "poll" ? [POLL_NOTE] : [];
       const source = declared?.mode === "poll" ? null : declared?.source ?? DEFAULT_CHANNEL_SOURCE;
       // Read before the reply's thunks, which are synchronous (#807 P3 A7h1).
-      const launcher = source !== null && "id" in context && await application.hostedLauncher(context.id);
+      const launcher = source !== null && launcherId !== undefined && await application.hostedLauncher(launcherId);
       // The general part rides the text on a root's first hold: a hosted root has had no bind to carry it before.
-      const response = bindOk(name, held, general => boundInstructions(held[0]!, source, general || result.first, () => hostedGeneral(launcher, p.authed.kind === "service"), notices, held.slice(1)), note);
-      return { ...response, structuredContent: { ...response.structuredContent, ownership: result.ownership } };
+      const response = bindOk(name, held, general => boundInstructions(held[0]!, source, general || result.first, () => hostedGeneral(launcher, p.authed.kind === "service"), notices, held.slice(1)), [...mintedLine, ...note]);
+      return { ...response, structuredContent: { ...response.structuredContent, ownership: result.ownership, ...minted } };
     },
     // unbind (#451): release one hold. Its mail and claims stay with the alias; the primary becomes the
     // oldest remaining hold, and the last one leaves the root unbound but owning, its lease closed.
-    async unbind(p: OAuthPrincipal, context: SessionContext, args: { name: string }, declared?: DeclaredDelivery, signal?: AbortSignal) {
+    async unbind(p: OAuthPrincipal, context: SessionContext, args: { name: string }, signal?: AbortSignal) {
       const result = await service.owning(p, context, async (row, defer, tx) => {
         const before = await application.hostedHolds(tx, row.session_id);
-        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row.writes_as, row, quietSink);
+        const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row, quietSink);
         selected.session.afterRollback = defer;
         try {
           const ok = await application.unbind(tx, selected.session, args.name);
@@ -1333,7 +1384,7 @@ export function createHostedSessions(application: Application, options: { now?: 
             await store.update(tx, row.session_id, { bind_gen: row.bind_gen + 1, ...(ok.held.length ? {} : { lease_deadline: null }) });
             if (row.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "unbound" });
           }
-          return { ok, before, ownership: row.ownership_id, suggested: row.suggested };
+          return { ok, before, ownership: row.ownership_id, declared: declaredOf(row) };
         } finally { application.close(selected.session, tx); }
       }, async result => {
         await testPauseAsync("hosted:unbind:after-commit");
@@ -1342,9 +1393,9 @@ export function createHostedSessions(application: Application, options: { now?: 
       }, signal, "unbind");
       const short = shortOf(p.authed.user_email), held = result.ok.held.map(short), alias = short(result.ok.alias);
       if (!result.ok.released) return { content: [{ type: "text" as const, text: notHolding(alias) }], structuredContent: { name: held[0] ?? null, instructions: [], ownership: result.ownership } };
-      const source = declared?.mode === "poll" ? null : declared?.source ?? DEFAULT_CHANNEL_SOURCE;
+      const source = result.declared?.mode === "poll" ? null : result.declared?.source ?? DEFAULT_CHANNEL_SOURCE;
       // Read before the reply's thunk, which is synchronous (#807 P3 A7g2, A7h1).
-      const offered = held.length ? [] : await application.hostedCandidates(repo.read, p.authed, result.suggested);
+      const offered = held.length ? [] : await application.hostedCandidates(repo.read, p.authed, null);
       const launcher = held.length > 0 && source !== null && "id" in context && await application.hostedLauncher(context.id);
       const instructions = held.length
         ? (general: boolean) => boundInstructions(held[0]!, source, general, () => hostedGeneral(launcher, p.authed.kind === "service"), [], held.slice(1))
@@ -1352,65 +1403,72 @@ export function createHostedSessions(application: Application, options: { now?: 
       const response = unbindOk(alias, short(result.before[0] ?? ""), held[0] ?? null, result.ok.left ?? [], instructions);
       return { ...response, structuredContent: { ...response.structuredContent, ownership: result.ownership } };
     },
+    // A child of a bound root (#1690 §4): `child`, the harness's subagent ID, and `via` its ancestry. A repeat of the
+    // same `child` under the root ends the earlier child (`replaced`): a handle is returned only once, so a repeat mints
+    // a new one. Returns the child's public ID and handle.
     async register(p: OAuthPrincipal, context: SessionContext, child: string, via: string[] = []) {
-      if (!("id" in context)) throw new ApplicationError("unbound", "registration requires session context");
-      const mapped = sourceContext(p, child);
-      if (!("id" in mapped) || !Array.isArray(via) || via.length > 16 || !via.every(validSourceId)) throw new ApplicationError("invalid_registration", "invalid child session source or ancestry");
-      const childId = mapped.id;
-      if (childId === context.id) throw new ApplicationError("invalid_registration", "a session cannot register itself");
-      const before = await store.get(repo.read, context.id);
-      const ids = [context.id, childId].sort();
-      const locked = async (index: number): Promise<unknown> => {
-        if (index < ids.length) return gate(ids[index]!).bind(() => locked(index + 1));
+      if (!("id" in context)) throw context.refusal ?? new ApplicationError("unbound", `session_register needs its root's session; ${UNBOUND_HINT}`);
+      if (!validSourceId(child) || !Array.isArray(via) || via.length > 16 || !via.every(validSourceId)) throw new ApplicationError("invalid_registration", "invalid child session source or ancestry");
+      return withGate(p, context, true, async row => {
+        if (row!.root_session_id) throw new ApplicationError("root_is_child", `session ${row!.session_id} is itself registered under ${row!.root_session_id}; register ${child} from ${row!.root_session_id}.`);
         await testPauseAsync("hosted:register:before-txn");
         const later = refusalRows();
         try { return await atSite("register", () => store.write(async tx => {
           await authorized(p, tx);
           const grantExpires = await grantLive(tx, p);
           testPause("hosted:register:in-txn");
-          // The root's row before the child's and before rowFor's or admit's capacity lock (#807 P3 C8 lock order):
-          // grant, root, child, capacity. attach's lock of it below is then re-entrant. A missing root has no row to lock
-          // yet; rowFor creates it under the capacity lock, so the child's row, when it has one, is locked here too, before
-          // that lock (#807 P3 C8b2); the child's lock below is then re-entrant.
-          await store.lock(tx, context.id);
-          await store.lock(tx, childId);
-          const root = (await rowFor(tx, p, context, later.defer))!;
-          if (root.root_session_id) throw new ApplicationError("root_is_child", `session ${root.session_id} is itself registered under ${root.root_session_id}; register ${childId} under ${root.root_session_id}.`);
-          // An external end/recreate of the root while this waited refuses it (a convert is root_is_child above);
-          // a rebind of the same ownership (bind_gen) is what the gate made it wait for, not a change.
-          if (before && root.ownership_id !== before.ownership_id) throw new ApplicationError("unbound", "session binding changed; select the current binding again");
-          // Locked (its root first, when it is a child) before it is judged and ended or re-registered (#807 P3 C8 R2).
-          const existing = await store.lock(tx, childId);
-          if (existing) ownRow(p, existing, later.defer, root.session_id);
-          const childHolds = existing ? await application.hostedHolds(tx, childId) : [];
-          if (existing && (childHolds.length || existing.writes_as)) throw new ApplicationError("child_bound", `session ${childId} holds ${childHolds.length ? childHolds.map(h => `"${h}"`).join(", ") : `nothing, writing as "${existing.writes_as}",`} as its own root (bound ${new Date(existing.created_at).toISOString()}${existing.place ? `, in ${existing.place}` : ""}); end it with session_end from that session, or leave it as its own root.`);
-          if (existing?.root_session_id && existing.root_session_id !== root.session_id) throw new ApplicationError("child_registered_elsewhere", `session ${childId} is registered under root ${existing.root_session_id}; a session has one root. session_end(${childId}) from ${existing.root_session_id} first.`);
-          const descendants = await store.children(tx, childId);
-          if (descendants.length) throw new ApplicationError("has_children", `session ${childId} has ${descendants.length} registered children, so it can't become a child.`);
-          if (!existing) await admit(tx, p.authed, [root.session_id, childId], root.session_id);
-          else if (!existing.root_session_id) await admitChild(tx, root.session_id, [root.session_id, childId]);
-          const attached = await attach(tx, p, root);
-          await touch(tx, attached);
-          // A registration is the child's activity too (#566): the call that follows never meets it parked.
-          if (existing?.root_session_id === root.session_id) {
-            const current = (await store.get(tx, childId))!;
-            if (current.parked_at !== null) await unpark(tx, p, current); else await store.touch(tx, current.session_id, now());
-            return { message: "already registered" };
+          // The root locked (attach) before the capacity lock (admit): #807 P3 C8 lock order.
+          const root = await attach(tx, p, context, row!);
+          if (!(await application.hostedHolds(tx, root.session_id)).length) throw new ApplicationError("unbound", "the root holds no name yet; bind one before registering a child");
+          for (const prior of await store.children(tx, root.session_id)) {
+            if (prior.source_session_id !== child) continue;
+            await store.childEnd(tx, prior.session_id, now(), "replaced");
+            await audit(tx, root.session_id, "hosted.child_replaced", { child: prior.session_id, ownership: root.ownership_id, source_session_id: child }, p);
           }
-          if (existing) await store.end(tx, existing.session_id, "closed", now());
-          // The refusal rolls this body back: its id.collision row is written after, as rowFor's (#1077).
-          await application.hostedRegister(tx, p.authed, childId, harnessFor(p.clientId, p.source ?? null, context.client), null, why => later.defer(w => application.hostedCollided(w, p.authed, childId, why)));
+          await admit(tx, p, [root.session_id], root.session_id);
+          let childId = asSessionId(randomBytes(8).toString("hex"));
+          while (await store.get(tx, childId)) childId = asSessionId(randomBytes(8).toString("hex"));
+          const t = now();
+          await application.hostedRegister(tx, p.authed, childId, harnessFor(p.clientId, p.source ?? null, context.client));
           await application.hostedRoot(tx, childId, root.session_id);
-          await store.insert(tx, { session_id: childId, ownership_id: attached.ownership_id, user_id: p.authed.user_id, client_id: p.clientId, grant_id: p.grantId,
-            grant_expires_at: grantExpires, source_session_id: child, writes_as: null, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: now(), last_seen_at: now(), suggested: null, parked_at: null });
-          await audit(tx, root.session_id, "hosted.child_registered", { child: childId, ownership: root.ownership_id, source_session_id: child, via });
-          return { message: "registered", child: childId, root: root.session_id };
+          await store.insert(tx, { session_id: childId, ownership_id: root.ownership_id, user_id: p.authed.user_id, client_id: p.clientId, grant_id: p.grantId,
+            grant_expires_at: grantExpires, source_session_id: child, bind_gen: 0, root_session_id: root.session_id, place: null, lease_deadline: null, created_at: t, last_seen_at: t, parked_at: null, delivery_mode: null, delivery_source: null });
+          const handle = newHandle();
+          await store.mintHandle(tx, handleHash(handle), { session_id: childId, root_session_id: root.session_id, user_id: p.authed.user_id, client_id: p.clientId, created_at: t });
+          await audit(tx, root.session_id, "hosted.child_registered", { child: childId, ownership: root.ownership_id, source_session_id: child, via }, p);
+          return { message: "registered", child: childId, root: root.session_id, session: handle };
         })); } catch (e) { await later.flushQueued(); throw e; }
-      };
-      return locked(0);
+      }, true, true, false, undefined, "register").then(async result => {
+        // The child's own text (#1690 §4), read after the commit: the agent gets it with the handle.
+        const row = await store.get(repo.read, result.child);
+        return { ...result, ...(row ? { instructions: await sessionInstructions(p, row, await rootOf(repo.read, row)) } : {}) };
+      });
+    },
+    // session_update (#1690 §3): the latest model and effort a session reports, and its root's launcher flag and
+    // delivery. Latest wins; an omitted field never clears; `launcher: false` is no declaration (the flag is the
+    // ownership's, cleared by its end). launcher and delivery are the root's, and launcher is a launcherClient's only.
+    async update(p: OAuthPrincipal, context: SessionContext, args: SessionFacts & { launcher?: boolean; delivery?: DeclaredDelivery }) {
+      if (!("id" in context)) throw context.refusal ?? new ApplicationError("unbound", `session_update needs a session; ${UNBOUND_HINT}`);
+      return withGate(p, context, true, async row => {
+        if (args.launcher || args.delivery) rootOnly(row!);
+        if (args.launcher && !launcherClient(p)) throw new ApplicationError("forbidden", "this client can't declare a launcher: only a built-in client's or a service credential's session can");
+        return atSite("update", () => store.write(async tx => {
+          await authorized(p, tx);
+          const facts = { ...(args.model !== undefined ? { model: args.model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}) };
+          if (facts.model !== undefined || facts.effort !== undefined) await application.hostedFacts(tx, p.authed, row!.session_id, facts);
+          if (!args.launcher && !args.delivery) return { ok: true };
+          const root = await attach(tx, p, context, row!);
+          if (args.launcher) await application.hostedDeclareLauncher(tx, p.authed, root.session_id, { ownership: root.ownership_id, client_id: p.clientId });
+          if (args.delivery && (root.delivery_mode !== args.delivery.mode || root.delivery_source !== args.delivery.source)) {
+            await store.update(tx, root.session_id, { delivery_mode: args.delivery.mode, delivery_source: args.delivery.source });
+            await audit(tx, root.session_id, "hosted.delivery_declared", { ownership: root.ownership_id, before: declaredOf(root) ?? null, after: args.delivery }, p);
+          }
+          return { ok: true };
+        }));
+      }, true, true, false, undefined, "update");
     },
     async end(p: OAuthPrincipal, context: SessionContext, session?: string) {
-      if (!("id" in context)) throw new ApplicationError("unbound", "session_end requires session context");
+      if (!("id" in context)) throw context.refusal ?? new ApplicationError("unbound", "session_end requires session context");
       return withGate(p, context, true, async row => {
         if (!row) return { ended: false };
         const target = session ?? row.session_id;
@@ -1426,7 +1484,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           await (candidate.root_session_id ? store.childEnd(tx, target, now(), "closed") : store.end(tx, target, "closed", now()));
         })); } catch (e) { await later.flushQueued(); throw e; }
         return { ended: true };
-      }, false, false, true, false, undefined, "end");
+      }, false, true, true, undefined, "end");
     },
     release(id: string, reason: HostedEnd, deadline?: number): Promise<void> {
       return atSite("end", () => store.write(tx => store.end(tx, id, reason, now(), deadline)));

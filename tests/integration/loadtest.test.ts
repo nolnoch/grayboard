@@ -10,7 +10,7 @@ import { BUCKETS, lapses, leaseOp, opMix, type Hist } from "../../scripts/loadte
 import { LeaseUnavailable, SubscriberError } from "../../adapters/hosted-core/src/wire.ts";
 import { LATENCY_BUCKETS } from "../../src/server/metrics.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
-import { DEFAULT_HOSTED_REQUEST_LIMIT } from "../../src/server/rate_limit.ts";
+import { DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT } from "../../src/server/rate_limit.ts";
 import { runCli } from "../support/cli.ts";
 import { SdkError, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
 import { ServerUnreachable } from "../../adapters/hosted-core/src/wire.ts";
@@ -56,17 +56,33 @@ describe("loadtest sizing", () => {
     expect(Number(capsEnv(quick).GRAYBOARD_DELIVERY_LEASES_GLOBAL)).toBe(256);
   });
 
-  test("capsEnv never lowers a shipped default, and no per-user cap exceeds its global", () => {
-    const floors: Record<string, { global: number; perUser: number }> = {
+  // #1690 §14 test 16: one grant (one authContext) driving 200 sessions at the full profile's cadence. Its tool calls
+  // fit the default request bucket and its sessions the default per-context cap; its delivery upkeep does not fit the
+  // default subscriber bucket (40/s, per authContext as it was per user), so the profile raises that bucket, as the
+  // quick one does. A connect storm of 200 sessions at once also outruns the default request (120) and bind (60) bursts:
+  // the run that holds this shape is scripts/loadtest.ts --sessions 204 --users 1 --env GRAYBOARD_HOSTED_REQUEST_BURST=4000
+  // --env GRAYBOARD_HELLO_BURST=400.
+  test("one grant driving 200 sessions: tool calls fit the default request bucket and the default session cap", () => {
+    const grant = options(["--sessions", "1004", "--users", "5"]);
+    expect(userSessions(grant) / grant.users).toBe(200);
+    expect(perUserRate(grant).tools * 2).toBeLessThanOrEqual(DEFAULT_HOSTED_REQUEST_LIMIT.perSec);
+    expect(capsEnv(grant).GRAYBOARD_HOSTED_REQUEST_PER_SEC).toBeUndefined();
+    expect(200).toBeLessThanOrEqual(DEFAULT_HOSTED_CAPS.sessions.perContext);
+    expect(perUserRate(grant).subscriber).toBeGreaterThan(DEFAULT_HOSTED_SUBSCRIBER_LIMIT.perSec);
+    expect(Number(capsEnv(grant).GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC)).toBeGreaterThanOrEqual(Math.ceil(perUserRate(grant).subscriber * 2));
+  });
+
+  test("capsEnv never lowers a shipped default, and no per-context cap exceeds its global", () => {
+    const floors: Record<string, { global: number; perContext: number }> = {
       GRAYBOARD_HOSTED_SESSIONS: DEFAULT_HOSTED_CAPS.sessions, GRAYBOARD_DELIVERY_LEASES: DEFAULT_HOSTED_CAPS.leases,
       GRAYBOARD_MCP_LISTEN: DEFAULT_MCP_LIMITS.listen, GRAYBOARD_MCP_POST: DEFAULT_MCP_LIMITS.post,
     };
     for (const argv of [[], ["--quick"], ["--users", "1", "--sessions", "400"], ["--sessions", "2", "--users", "2", "--drivers", "1", "--service-workers", "0"]]) {
       const env = capsEnv(options(argv));
       for (const [prefix, d] of Object.entries(floors)) {
-        const global = Number(env[`${prefix}_GLOBAL`]), perUser = Number(env[`${prefix}_PER_USER`]);
-        expect({ argv, prefix, global: global >= d.global, perUser: perUser >= Math.min(d.perUser, global), within: perUser <= global })
-          .toEqual({ argv, prefix, global: true, perUser: true, within: true });
+        const global = Number(env[`${prefix}_GLOBAL`]), perContext = Number(env[`${prefix}_PER_CONTEXT`]);
+        expect({ argv, prefix, global: global >= d.global, perContext: perContext >= Math.min(d.perContext, global), within: perContext <= global })
+          .toEqual({ argv, prefix, global: true, perContext: true, within: true });
       }
     }
   });
@@ -531,7 +547,7 @@ describe("loadtest run", () => {
   }, 90_000);
 
   test("a lease cap below the fleet fails the run and names why", async () => {
-    const r = await run(["--env", "GRAYBOARD_DELIVERY_LEASES_PER_USER=2"]);
+    const r = await run(["--env", "GRAYBOARD_DELIVERY_LEASES_PER_CONTEXT=2"]);
     expect(r.code, r.out).toBe(1);
     expect(r.summary.failures.join("\n")).toMatch(/only \d+ of 8 sessions connected/);
     expect(r.summary.failures.join("\n")).toMatch(/capacity refusals/);

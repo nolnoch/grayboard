@@ -8,6 +8,8 @@ import { instrument } from "./effect-instrument.js";
 import { Plugin, Provider, Model } from "@opencode/plugin";
 import type { Context } from "@opencode/plugin/promise/plugin";
 import { durableCases, DurableFixture } from "./durable-cases.ts";
+import { handleOwners } from "./handle-owners.ts";
+import { rootStatus } from "./causal.ts";
 
 const root = process.env.GRAYBOARD_GIT_TEST_ROOT!;
 assert(root); assert.equal(Bun.version, "1.4.4");
@@ -18,18 +20,24 @@ const subscriberWork = await observeSubscriberWork(directory);
 const { default: installed, Grayboard } = await import(pathToFileURL(join(directory, "src/index.ts")).href) as typeof import("../src/index.js");
 const issuer = "https://grayboard.example.com", resource = issuer + "/mcp", scope = "grayboard:delivery grayboard:tools";
 type State = { held: string[]; ownership: number | null; gen: number; capability?: string };
-const sessions = new Map<string, State>(), children = new Map<string, string>();
-const calls: { name: string; session: string; args: Record<string, unknown>; subscriber: boolean }[] = [];
+// Like the real server (#1690 §2), the fixture keys sessions by the handle a bind mints and never sees OpenCode's
+// session IDs; it attributes a handle to the OpenCode session the plugin's storage holds it for (`owners`, learned
+// once and kept). `children`: a registered child's raw ID to its root's OpenCode ID; `childHandles` its handle.
+const sessions = new Map<string, State>(), children = new Map<string, string>(), childHandles = new Map<string, { raw: string; root: string }>();
+const ownerOf = new Map<string, string>(), byOwner = new Map<string, string>(), learning = new Map<string, Promise<string | null>>();
+const calls: { name: string; session: string | null; handle?: string; args: Record<string, unknown>; subscriber: boolean }[] = [];
 let nextOwnership = 0, codes = 0, refreshes = 0, callbackOrigin = "", mode = process.env.GRAYBOARD_NATIVE_MODE ?? "direct", target = "first";
 let ctx!: Context;
 let modelIssued = false;
-const parallelDispatch = new Set<string>(), streams = new Map<string, Set<symbol>>();
-const opened: { session: string; held: string[]; ownership: number }[] = [];
+const streams = new Map<string, Set<symbol>>();
+let parallelMinted: string | undefined;
+const opened: { session: string | null; held: string[]; ownership: number }[] = [];
 const receipted = new Set<string>();
 const durable = mode === "durable" ? new DurableFixture(root) : undefined;
 if (durable?.phase === "reload") {
   const saved = await Bun.file(join(root, "service.json")).json();
-  for (const [id, value] of saved.sessions) sessions.set(id, value);
+  for (const [handle, value] of saved.sessions) sessions.set(handle, value);
+  for (const [handle, id] of saved.owners) { ownerOf.set(handle, id); byOwner.set(id, handle); }
   nextOwnership = saved.nextOwnership;
   const replay = await Bun.file(join(root, "durable.json")).json();
   for (const [id, items] of replay.batches) durable.batches.set(id, items.map((item: import("./durable-cases.ts").Batch) => ({ ...item, event: { text: "ALTERED REPLAY MUST NOT REPLACE ORIGINAL" } })));
@@ -37,7 +45,30 @@ if (durable?.phase === "reload") {
 }
 const instrumented = durable ? instrument(installed, (input, forward) => durable.synthetic(input, forward)) : installed;
 const address = (name: string) => "you@example.com/" + name;
-const state = (id: string) => { if (!sessions.has(id)) sessions.set(id, { held: [], ownership: null, gen: 0 }); return sessions.get(id)!; };
+const byHandle = (handle: string) => { if (!sessions.has(handle)) sessions.set(handle, { held: [], ownership: null, gen: 0 }); return sessions.get(handle)!; };
+// An OpenCode session's state: its latest learned handle's, or an unbound one.
+const state = (id: string): State => { const handle = byOwner.get(id); return handle ? byHandle(handle) : { held: [], ownership: null, gen: 0 }; };
+const mint = () => "gbs_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url").slice(0, 43);
+// The OpenCode session a handle belongs to. Every call but a minting bind follows the plugin's storing of the handle
+// it carries, so a short wait finds it; one the plugin dropped before the fixture learned it reads null.
+function learn(handle: string): Promise<string | null> {
+  const known = ownerOf.get(handle);
+  if (known) return Promise.resolve(known);
+  let pending = learning.get(handle);
+  if (!pending) {
+    pending = (async () => {
+      for (let i = 0; i < 80 && ctx; i++) {
+        const id = await handleOwners(join(root, "native-host.sqlite")).owner(handle);
+        if (id) { ownerOf.set(handle, id); byOwner.set(id, handle); return id; }
+        await Bun.sleep(25);
+      }
+      return null;
+    })().finally(() => learning.delete(handle));
+    learning.set(handle, pending);
+  }
+  return pending;
+}
+const leaseHandle = (capability: string | null) => capability ? [...sessions].find(([, s]) => s.capability === capability)?.[0] : undefined;
 const fetch0 = globalThis.fetch;
 const json = (id: unknown, result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
 const result = (output: Record<string, unknown>) => ({ resultType: "complete", content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output });
@@ -75,13 +106,18 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (b.method === "initialize") return json(b.id, { protocolVersion: b.params.protocolVersion, capabilities: { tools: {}, resources: { subscribe: true } }, serverInfo: { name: "grayboard-fixture", version: "0" } });
   if (b.method === "tools/list") return json(b.id, { tools: [{ name: "bind", description: "Bind a task name", inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false } }, { name: "whoami", description: "Read session binding", inputSchema: { type: "object", properties: {}, additionalProperties: false } }] });
   if (b.method === "resources/list") return json(b.id, { resources: [] });
-  const session = b.params?._meta?.["ai.opencode/sessionID"];
-  assert.equal(typeof session, "string", "All subscriber/native operations carry host session attribution");
-  const s = state(session);
+  // A tool call names its session by handle; a lease's inbox read and listen by the lease alone. OpenCode's own MCP
+  // connection (disabled mode) stamps its session ID in _meta and carries no handle.
+  const handle: string | undefined = b.method === "tools/call" ? (typeof b.params?.arguments?.session === "string" ? b.params.arguments.session : undefined) : leaseHandle(req.headers.get("X-Grayboard-Lease"));
+  const stamped = b.params?._meta?.["ai.opencode/sessionID"];
+  const session: string | null = handle ? await learn(handle) : typeof stamped === "string" ? stamped : null;
+  if (b.method === "resources/read" || b.method === "subscriptions/listen") assert(handle && session, "A lease read names its session by its lease");
+  const child = handle ? childHandles.get(handle) : undefined;
+  const s = handle && !child ? byHandle(handle) : { held: [], ownership: null, gen: 0 } as State;
   console.log("SUBSCRIBER_REQUEST", JSON.stringify({ method: b.method, session }));
   if (b.method === "subscriptions/listen") {
-    const token = Symbol(); if (!streams.has(session)) streams.set(session, new Set());
-    const live = streams.get(session)!; live.add(token);
+    const token = Symbol(); if (!streams.has(session!)) streams.set(session!, new Set());
+    const live = streams.get(session!)!; live.add(token);
     const stream = new ReadableStream({ start(c) {
       const close = () => { live.delete(token); try { c.close(); } catch {} };
       if (req.signal.aborted) { close(); return; }
@@ -91,42 +127,54 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
   }
   if (b.method === "resources/read") {
-    if (durable && !durable.batches.has(session)) await wait(async () => durable.batches.has(session), Boolean, "durable batch ready");
-    const items = durable ? (durable.batches.get(session) ?? []).filter(i => !durable.cursor.has(i.id)) : s.held.includes("parallel-final") && !receipted.has(session) ? [{ id: "fixture:parallel", actionable: false, event: { text: "Final parallel digest" }, ownership: s.ownership, bind_gen: s.gen }] : [];
+    if (durable && !durable.batches.has(session!)) await wait(async () => durable.batches.has(session!), Boolean, "durable batch ready");
+    const items = durable ? (durable.batches.get(session!) ?? []).filter(i => !durable.cursor.has(i.id)) : s.held.includes("parallel-final") && !receipted.has(session!) ? [{ id: "fixture:parallel", actionable: false, event: { text: "Final parallel digest" }, ownership: s.ownership, bind_gen: s.gen }] : [];
     return json(b.id, { resultType: "complete", ttlMs: 0, cacheScope: "private", contents: [{ uri: b.params.uri, mimeType: "application/json", text: JSON.stringify({ items }) }] });
   }
   if (b.method !== "tools/call") return json(b.id, {});
   const name = b.params.name, args = b.params.arguments ?? {}, subscriber = req.headers.get("X-Grayboard-Client") === "subscriber";
-  calls.push({ name, session, args, subscriber }); console.log("MCP_CALL", JSON.stringify({ name, session, args, subscriber }));
+  // A minting bind's session is learned once the plugin stores the handle it minted: read on demand.
+  calls.push({ name, get session() { return handle ? ownerOf.get(handle) ?? null : session; }, ...(handle ? { handle } : {}), args, subscriber }); console.log("MCP_CALL", JSON.stringify({ name, session, args, subscriber }));
   if (name === "whoami") {
-    if (children.has(session)) return json(b.id, result({ kind: "child", root: children.get(session) }));
-    return json(b.id, result({ kind: "root", held: s.held.map(address), primary: s.held[0] ? address(s.held[0]) : null, ownership: s.ownership, candidates: [] }));
+    if (child) return json(b.id, result({ kind: "child", root: children.get(child.raw) }));
+    return json(b.id, result({ kind: handle ? "root" : "principal", held: s.held.map(address), primary: s.held[0] ? address(s.held[0]) : null, ownership: s.ownership, candidates: [] }));
   }
+  if (name === "session_update") return json(b.id, result({ ok: true }));
   if (name === "bind") {
-    if (children.has(session)) return json(b.id, { resultType: "complete", isError: true, content: [{ type: "text", text: "child_session: bind is root-only" }] });
-    if (args.name === "parallel-first" || args.name === "parallel-final") {
-      parallelDispatch.add(args.name);
-      await wait(async () => parallelDispatch.size, n => n === 2, "both native before hooks finished before first completion");
-      if (args.name === "parallel-final") {
-        await wait(async () => opened, os => os.some(o => o.session === session && o.held.includes("parallel-first")), "first completion lease before second completion");
-        console.log("PARALLEL_OVERLAP_ASSERTED", mode);
-      }
+    if (child) return json(b.id, { resultType: "complete", isError: true, content: [{ type: "text", text: "child_session: bind is root-only" }] });
+    // A session's binds reach the server one at a time (hosted-core sessionCall): the second of two sent at once
+    // from an unbound session carries the handle the first minted, and lands on the same session.
+    if (args.name === "parallel-final") {
+      assert(parallelMinted && handle === parallelMinted, "the second parallel bind goes under the first's minted handle");
+      await wait(async () => opened, os => os.some(o => o.session === session && o.held.includes("parallel-first")), "first completion lease before second completion");
+      console.log("PARALLEL_OVERLAP_ASSERTED", mode);
     }
-    if (!s.held.includes(args.name)) s.held.push(args.name); s.ownership ??= ++nextOwnership; s.gen++; s.capability = undefined;
-    return json(b.id, result({ name: s.held[0]!, ownership: s.ownership, instructions: ["Bound fixture"] }));
+    const minted = handle ? undefined : mint(), bound = minted ? byHandle(minted) : s;
+    if (args.name === "parallel-first") parallelMinted = minted;
+    if (!bound.held.includes(args.name)) bound.held.push(args.name); bound.ownership ??= ++nextOwnership; bound.gen++; bound.capability = undefined;
+    return json(b.id, result({ name: bound.held[0]!, ownership: bound.ownership, instructions: ["Bound fixture"], ...(minted ? { session: minted } : {}) }));
   }
-  if (name === "session_register") { await Bun.sleep(80); children.set(args.child, session); return json(b.id, result({ registered: true })); }
-  if (name === "session_end") { children.delete(session); s.held = []; s.ownership = null; s.capability = undefined; return json(b.id, result({ ended: true })); }
+  if (name === "session_register") {
+    assert(handle && session, "session_register goes over its root's handle");
+    await Bun.sleep(80);
+    const childHandle = mint(); children.set(args.child, session); childHandles.set(childHandle, { raw: args.child, root: handle });
+    return json(b.id, result({ child: args.child, root: handle, session: childHandle }));
+  }
+  if (name === "session_end") {
+    if (typeof args.child === "string") { children.delete(args.child); for (const [h, c] of childHandles) if (c.raw === args.child && c.root === handle) childHandles.delete(h); }
+    else { s.held = []; s.ownership = null; s.capability = undefined; }
+    return json(b.id, result({ ended: true }));
+  }
   if (name === "delivery_open") {
     assert(s.held.length && s.ownership); opened.push({ session, held: [...s.held], ownership: s.ownership });
     s.capability = String(s.ownership).padStart(40, "a") + String(s.gen).padStart(3, "0");
     return json(b.id, result({ capability: s.capability, ownership: s.ownership, bind_gen: s.gen, expiresAt: Date.now() + 60_000, identity: { user_email: "you@example.com", identity_full: address(s.held[0]!) } }));
   }
   if (name.startsWith("delivery_")) {
-    if (durable?.invalid.has(session)) return json(b.id, { resultType: "complete", isError: true, structuredContent: { code: "not_found" }, content: [{ type: "text", text: "no live delivery lease" }] });
+    if (durable?.invalid.has(session!)) return json(b.id, { resultType: "complete", isError: true, structuredContent: { code: "not_found" }, content: [{ type: "text", text: "no live delivery lease" }] });
     assert.equal(req.headers.get("X-Grayboard-Lease"), s.capability);
     if (durable && name === "delivery_receipt") {
-      try { durable.receipt(session, args.ids); } catch {
+      try { durable.receipt(session!, args.ids); } catch {
         if (durable.scenario === "reload" && durable.phase === "admit") await durable.receiptRelease.promise;
         throw new Error("fixture receipt connection disconnected");
       }
@@ -134,7 +182,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     if (name === "delivery_receipt") {
       assert.deepEqual(args.ids, ["fixture:parallel"]);
-      receipted.add(session);
+      receipted.add(session!);
     }
     return json(b.id, result({ ok: true }));
   }
@@ -177,7 +225,7 @@ try {
     await durableCases(durable, host, ctx, rpc, location, state, subscriberWork);
     assert.equal(codes, durable.phase === "reload" ? 0 : 1); assert.equal(refreshes, 0);
     console.log("DURABLE_NATIVE_AUTH_OK", JSON.stringify({ scenario: durable.scenario, boundary: durable.boundary, phase: durable.phase, codes, refreshes }));
-    await Bun.write(join(root, "service.json"), JSON.stringify({ sessions: [...sessions], nextOwnership }));
+    await Bun.write(join(root, "service.json"), JSON.stringify({ sessions: [...sessions], owners: [...ownerOf], nextOwnership }));
   } else {
   const a = await host.session.create({ location, title: "Root A", permissions: [{ action: "*", resource: "*", effect: "allow" }] });
   if (mode === "disabled") {
@@ -218,14 +266,15 @@ try {
   assert.equal(state(grandchild.id).ownership, null, "child bind is refused, not inherited as a successful root bind");
   assert.equal(calls.filter(c => c.name === "delivery_open").length, 2, "Children never receive their own leases");
   await host.session.update({ sessionID: child.id, archived: true });
-  await wait(async () => calls, cs => cs.some(c => c.name === "session_end" && c.session === child.id), "child lifecycle");
+  await wait(async () => calls, cs => cs.some(c => c.name === "session_end" && c.session === a.id && c.args.child === child.id), "child lifecycle");
   assert.deepEqual(state(a.id).held, ["first"]);
   await host.session.remove({ sessionID: a.id });
-  await wait(async () => calls, cs => cs.some(c => c.name === "session_end" && c.session === a.id), "root lifecycle");
+  await wait(async () => calls, cs => cs.some(c => c.name === "session_end" && c.session === a.id && c.args.child === undefined), "root lifecycle");
   const parallel = await host.session.create({ location, title: "Parallel root", permissions: [{ action: "*", resource: "*", effect: "allow" }] });
   await rpc.enroll({ sessionID: parallel.id }, { location });
   await invoke(parallel.id, "parallel");
-  await wait(async () => rpc.status({}, { location }), s => s.state === "active" && s.message.includes("parallel-final"), "final parallel binding active");
+  // The parallel root's own record: status() speaks for the last live root, and root B is still live.
+  await wait(async () => rootStatus(await rpc.status({}, { location }), parallel.id), s => { if (s?.state !== "active") console.log("WAIT_PARALLEL", JSON.stringify(s)); return s?.state === "active" && s.message.includes("parallel-final"); }, "final parallel binding active");
   await wait(async () => streams.get(parallel.id)?.size, n => n === 1, "exactly one live final stream");
   await wait(async () => receipted.has(parallel.id), Boolean, "final binding durable admission and receipt");
   assert.equal((await host.session.context({ sessionID: parallel.id })).filter((m: { id?: string; type?: string }) => m.type === "synthetic").length, 1);

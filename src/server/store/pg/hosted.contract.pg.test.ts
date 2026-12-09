@@ -40,13 +40,13 @@ async function openPgHosted(): Promise<PgHosted> {
     },
     async seedIds(id, f = {}) {
       // held_aliases_json is the JSON text; cast through text so it's parsed, not stored as a string scalar.
-      await sql`INSERT INTO ids (id, started_at, last_seen, root_id, ended_at, held_aliases_json, writes_as, launcher)
-        VALUES (${id}, 0, 0, ${f.rootId ?? null}::text, ${f.endedAt ?? null}::int8, ${f.heldAliasesJson ?? null}::text::jsonb, ${f.writesAs ?? null}::text, ${f.launcher === undefined ? false : f.launcher})`;
+      await sql`INSERT INTO ids (id, started_at, last_seen, root_id, ended_at, held_aliases_json, launcher)
+        VALUES (${id}, 0, 0, ${f.rootId ?? null}::text, ${f.endedAt ?? null}::int8, ${f.heldAliasesJson ?? null}::text::jsonb, ${f.launcher === undefined ? false : f.launcher})`;
     },
     async seedHold(address, id, boundAt) { await sql`INSERT INTO alias_holds (address, id, bound_at) VALUES (${address}, ${id}, ${boundAt})`; },
     async ids(id) {
-      const [r] = await sql`SELECT root_id, ended_at, held_aliases_json::text AS held_aliases_json, writes_as, launcher FROM ids WHERE id = ${id}`;
-      return r && { root_id: r.root_id, ended_at: int8OrNull(r.ended_at), held_aliases_json: r.held_aliases_json, writes_as: r.writes_as, launcher: r.launcher === true };
+      const [r] = await sql`SELECT root_id, ended_at, held_aliases_json::text AS held_aliases_json, launcher FROM ids WHERE id = ${id}`;
+      return r && { root_id: r.root_id, ended_at: int8OrNull(r.ended_at), held_aliases_json: r.held_aliases_json, launcher: r.launcher === true };
     },
     async ownership(id) {
       const [r] = await sql`SELECT session_id, ended_at, end_reason FROM hosted_ownerships WHERE id = ${id}`;
@@ -72,8 +72,8 @@ describePg("hosted contract (Postgres)", () => hostedContract(pgHostedBackend));
 const T0 = 1_800_000_000_000;
 const ME = "you@example.com";
 const rowOf = (over: Partial<HostedSession> & Pick<HostedSession, "session_id" | "ownership_id" | "user_id">): HostedSession => ({
-  client_id: "client", grant_id: "g1", source_session_id: over.session_id, writes_as: null, bind_gen: 0, root_session_id: null, place: null,
-  lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, grant_expires_at: null, ...over,
+  client_id: "client", grant_id: "g1", source_session_id: over.session_id, bind_gen: 0, root_session_id: null, place: null,
+  lease_deadline: null, created_at: T0, last_seen_at: T0, delivery_mode: null, delivery_source: null, parked_at: null, grant_expires_at: null, ...over,
 });
 async function root(h: PgHosted, id: string, user: number, over: Partial<HostedSession> = {}): Promise<HostedSession> {
   return h.write(async tx => {
@@ -237,7 +237,7 @@ describePg("hosted store (Postgres): beyond the contract", () => {
     const u = await h.seedUser(ME);
     const r = await root(h, "r", u, { lease_deadline: T0 + 1_000 });
     await child(h, "c", r);
-    await h.seedIds("r", { writesAs: `${ME}/fe`, launcher: true });
+    await h.seedIds("r", { launcher: true });
     await h.seedIds("c", { rootId: "r" });
     await h.seedHold(`${ME}/fe`, "r", T0);
     const audits = (await h.auditRows()).length;
@@ -265,7 +265,7 @@ describePg("hosted store (Postgres): beyond the contract", () => {
     expect((await h.hosted.get(h.read, "r"))?.session_id).toBe("r");
     expect((await h.hosted.get(h.read, "c"))?.session_id).toBe("c");
     expect(await h.ownership(r.ownership_id)).toMatchObject({ ended_at: null });
-    expect(await h.ids("r")).toMatchObject({ writes_as: `${ME}/fe`, launcher: true });
+    expect(await h.ids("r")).toMatchObject({ launcher: true });
     expect(await h.holdRows()).toEqual([{ address: `${ME}/fe`, id: "r" }]);
     expect(await h.bindingRows()).toEqual([]);
     expect((await h.auditRows()).length).toBe(audits);

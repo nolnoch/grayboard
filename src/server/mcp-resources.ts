@@ -5,13 +5,13 @@ import { SESSION_ID } from "../core/session_id.ts";
 import { ApplicationError, type ApplicationSession } from "./application.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import type { Delivery } from "./delivery.ts";
-import type { HostedSessions, SessionContext, Verdict } from "./hosted.ts";
+import { DELIVERY, type HostedSessions, type SessionContext, type Verdict } from "./hosted.ts";
 import type { HostedSession } from "./hosted-types.ts";
 import type { Resources } from "./resources.ts";
 import { EventsRefusal, parseBoardResourceUri, parseSource, type Source } from "./events.ts";
 import { CLAIMS_URI, INBOX_ADDRESS_PREFIX, PEERS_URI } from "../shared/source_uri.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
-import { isValidIdentityName } from "../shared/addressing.ts";
+import { HUMAN_NAME, isValidIdentityName, normalizeIdentityName } from "../shared/addressing.ts";
 import { BIND_NAME_RULE, BIND_PARAM_TEXT } from "../core/bindings.ts";
 
 // bind and unbind inputs for both hosted roles, the native agent's and the subscriber's (#454): BIND_TOOL's and
@@ -27,7 +27,11 @@ export const HOSTED_UNBIND_INPUT = z.strictObject({ name: z.string().max(160).de
 // ~6% of server CPU at 1000 sessions (#912), since every hosted request builds its own McpServer.
 const EMPTY_INPUT = z.strictObject({});
 const REGISTER_INPUT = z.strictObject({ child: z.string().min(1).max(1024), via: z.array(z.string().min(1).max(1024)).max(16).optional() });
-const END_INPUT = z.strictObject({ session: z.string().regex(SESSION_ID).optional() });
+const END_INPUT = z.strictObject({ child: z.string().regex(SESSION_ID).optional() });
+// `suggested`: a name the session's checkout suggests (#443), offered first among the candidates while free.
+const WHOAMI_INPUT = z.strictObject({ suggested: z.string().max(160).optional() });
+// session_update (#1690 §3): the facts a harness reports. An omitted field keeps the stored value.
+const UPDATE_INPUT = z.strictObject({ model: z.string().max(200).optional(), effort: z.string().max(200).optional(), launcher: z.boolean().optional(), delivery: DELIVERY.optional() });
 const OPEN_INPUT = z.strictObject({ context: z.boolean().optional() });
 const RECEIPT_INPUT = z.strictObject({ ids: z.array(z.string().min(1).max(128)).max(100).refine(ids => new Set(ids).size === ids.length, "IDs must be distinct") });
 
@@ -48,14 +52,30 @@ const domainCode = (error: unknown) => error instanceof ApplicationError && erro
 // A holder names another session of the same account (bind only searches the caller's own); it reaches the
 // subscriber so a refused rebind can say who holds the name. Free text: bounded, and no control or bidi characters.
 const holderText = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 2048 && !/[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩]/.test(value);
+// An ended session's public ID, end reason and time (#1690 §2: `session_ended {id, reason, ended_at}`).
+export type EndedSession = { id: string; reason: string | null; ended_at: number };
+const endedSession = (value: unknown): EndedSession | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const field = (k: string) => Object.getOwnPropertyDescriptor(value, k)?.value;
+  const id = field("id"), reason = field("reason"), endedAt = field("ended_at");
+  if (typeof id !== "string" || id.length === 0 || id.length > 64 || !/^[\x21-\x7e]+$/.test(id)) return undefined;
+  if (reason !== null && (typeof reason !== "string" || !/^[a-z_]{1,32}$/.test(reason))) return undefined;
+  if (!Number.isSafeInteger(endedAt) || endedAt < 0) return undefined;
+  return { id, reason, ended_at: endedAt };
+};
 // A refusal's wire data, the same on every role's tool and resource errors (#806): its code, and for
-// identity_unknown/alias_held the sanitized known names or holder.
-export function domainData(error: unknown): { code: string; known?: string[]; holder?: string } {
-  const result: { code: string; known?: string[]; holder?: string } = { code: domainCode(error) };
-  if (!(error instanceof ApplicationError) || (result.code !== "identity_unknown" && result.code !== "alias_held")) return result;
+// identity_unknown/alias_held/session_ended the sanitized known names, holder or ended session.
+export function domainData(error: unknown): { code: string; known?: string[]; holder?: string; session?: EndedSession } {
+  const result: { code: string; known?: string[]; holder?: string; session?: EndedSession } = { code: domainCode(error) };
+  if (!(error instanceof ApplicationError) || (result.code !== "identity_unknown" && result.code !== "alias_held" && result.code !== "session_ended")) return result;
   try {
     const extra = Object.getOwnPropertyDescriptor(error, "extra")?.value;
     if (!extra || typeof extra !== "object") return result;
+    if (result.code === "session_ended") {
+      const session = endedSession(Object.getOwnPropertyDescriptor(extra, "session")?.value);
+      if (session) result.session = session;
+      return result;
+    }
     if (result.code === "alias_held") {
       const holder = Object.getOwnPropertyDescriptor(extra, "holder")?.value;
       if (holderText(holder)) result.holder = holder;
@@ -130,6 +150,8 @@ export function registerHostedResources(server: McpServer, context: {
   // `checked`: the authorization its caller awaited with no await since (#881), so it isn't made twice.
   const leaseCapability = (checked: { row: HostedSession | undefined }) => {
     const { principal, sessionContext, session, request } = context.current();
+    // A refused handle (unknown, ended, read-only) answers as itself, ahead of the lease it can no longer name.
+    if (!("id" in sessionContext) && sessionContext.refusal) throw sessionContext.refusal;
     const capability = request.headers.get("X-Grayboard-Lease");
     if (!capability || !/^[A-Za-z0-9_-]{43}$/.test(capability) ||
         delivery.identityFull(principal, sessionContext, capability, checked) !== session.identityFull) {
@@ -199,12 +221,19 @@ export function registerHostedResources(server: McpServer, context: {
       return refused(error);
     }
   };
-  server.registerTool("whoami", { description: "Current session binding and ownership.", inputSchema: EMPTY_INPUT }, (_, ctx) => run(ctx, () => hosted.whoami(context.current().principal, context.current().sessionContext)));
+  server.registerTool("whoami", { description: "Current session binding and ownership.", inputSchema: WHOAMI_INPUT }, (args, ctx) => run(ctx, () => {
+    const suggested = args.suggested === undefined ? undefined : normalizeIdentityName(args.suggested);
+    return hosted.whoami(context.current().principal, context.current().sessionContext, undefined, suggested?.ok && suggested.name !== HUMAN_NAME ? suggested.name : undefined);
+  }));
+  server.registerTool("session_update", {
+    description: "Report this session's model and effort, and its root's launcher flag and delivery. Latest wins; an omitted field is kept.",
+    inputSchema: UPDATE_INPUT,
+  }, (args, ctx) => run(ctx, () => hosted.update(context.current().principal, context.current().sessionContext, args)));
   server.registerTool("bind", {
     description: "Add a name to this root's holds; never enrolls it for host admission.",
     inputSchema: HOSTED_BIND_INPUT,
   }, async (args, ctx) => {
-    try { context.current(ctx); await authorize(ctx.mcpReq.signal); const c = context.current(); return await hosted.bind(c.principal, c.sessionContext, args, undefined, undefined, c.verdict); }
+    try { context.current(ctx); await authorize(ctx.mcpReq.signal); const c = context.current(); return await hosted.bind(c.principal, c.sessionContext, args, undefined, c.verdict); }
     catch (error) { return refused(error); }
   });
   server.registerTool("unbind", {
@@ -220,7 +249,7 @@ export function registerHostedResources(server: McpServer, context: {
   server.registerTool("session_end", {
     description: "End this ownership, or remove one registered child without ending its root.",
     inputSchema: END_INPUT,
-  }, (args, ctx) => run(ctx, () => hosted.end(context.current().principal, context.current().sessionContext, args.session)));
+  }, (args, ctx) => run(ctx, () => hosted.end(context.current().principal, context.current().sessionContext, args.child)));
   server.registerTool("delivery_open", {
     description: "Explicitly acquire delivery ownership for this identity. Reads do not acknowledge items. context: false for a host that starts a turn for every item: non-waking items then wait for a waking one.",
     inputSchema: OPEN_INPUT,

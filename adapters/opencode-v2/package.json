@@ -1,6 +1,6 @@
 {
   "name": "grayboard-opencode",
-  "version": "1.10.0",
+  "version": "2.0.0",
   "description": "OpenCode v2 hosted Grayboard subscriber and durable session admission",
   "type": "module",
   "exports": { ".": "./src/index.ts", "./tui": "./src/tui.ts", "./rpc": "./src/rpc.ts" },

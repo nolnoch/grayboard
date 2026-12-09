@@ -18,7 +18,6 @@ import { writeJsonAtomic } from "../../adapters/hosted-core/src/storage.ts";
 import type { RecordStatus } from "../../adapters/hosted-core/src/diagnostics.ts";
 import { startServer } from "../../src/server/app.ts";
 import { DEFAULT_TRUSTED_PROXIES } from "../../src/server/client_addr.ts";
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "../../src/server/rate_limit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { accessAudits } from "../support/audit.ts";
@@ -166,9 +165,9 @@ test("login round trip: PKCE through the real consent page, a 0600 store, and a 
   expect(s.loginRequired).toBeUndefined();
   expect((await Bun.file(l.path).stat()).mode & 0o777).toBe(0o600);
   expect(grants()).toBe(1);
-  const wire = new NativeWire({ url: resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT, version: "1.0.0" } }, { token: () => l.token() }, new AbortController().signal, "raw-root");
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } }, { token: () => l.token() }, new AbortController().signal);
   await wire.connect();
-  expect((await wire.callTool("whoami", {}, "raw-root")).isError).toBeFalsy();
+  expect((await wire.callTool("whoami", {}, undefined)).isError).toBeFalsy();
   await wire.close();
   expect(refreshes).toBe(0);
 });
@@ -608,9 +607,9 @@ test("403 insufficient_scope needs a new login, never a refresh", async () => {
   const l = login();
   const credential = l.credential();
   const e = await credential.capture("raw-root");
-  const wire = new NativeWire({ url: resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT, version: "1.0.0" } },
-    { token: () => credential.token(e), onUnauthorized: async () => credential.unauthorized(e, "") }, new AbortController().signal, "raw-root");
-  const error = await wire.connect().then(() => wire.callTool("whoami", {}, "raw-root")).then(() => undefined, err => err);
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+    { token: () => credential.token(e), onUnauthorized: async () => credential.unauthorized(e, "") }, new AbortController().signal);
+  const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined)).then(() => undefined, err => err);
   await wire.close();
   expect(error).toBeInstanceOf(InsufficientScope);
   expect(refreshes).toBe(0);
@@ -620,10 +619,10 @@ test("a 401 runs one forced refresh, then the retried request succeeds", async (
   await seed({ access: "unknown-access-token-0123456789abcdefghijklmnopqr", expiresIn: 3_600_000 });
   const l = login();
   let current = "";
-  const wire = new NativeWire({ url: resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT, version: "1.0.0" } },
-    { token: async () => (current = await l.token()), onUnauthorized: async () => l.unauthorized(current) }, new AbortController().signal, "raw-root");
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+    { token: async () => (current = await l.token()), onUnauthorized: async () => l.unauthorized(current) }, new AbortController().signal);
   await wire.connect();
-  expect((await wire.callTool("whoami", {}, "raw-root")).isError).toBeFalsy();
+  expect((await wire.callTool("whoami", {}, undefined)).isError).toBeFalsy();
   await wire.close();
   expect(refreshes).toBe(1);
   expect(current).toBe((await l.read())!.access!);
@@ -638,11 +637,11 @@ test("a 401's forced refresh fires rotated once, when the retried request is ser
   const e = await port.capture("raw-root");
   let heard = 0, current = "";
   const watching = port.rotated!(e, () => { heard++; });
-  const wire = new NativeWire({ url: resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT, version: "1.0.0" } },
-    { token: async () => (current = await port.token(e)), onUnauthorized: async () => port.unauthorized(e, current) }, new AbortController().signal, "raw-root");
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+    { token: async () => (current = await port.token(e)), onUnauthorized: async () => port.unauthorized(e, current) }, new AbortController().signal);
   try {
     await wire.connect();
-    expect((await wire.callTool("whoami", {}, "raw-root")).isError).toBeFalsy();
+    expect((await wire.callTool("whoami", {}, undefined)).isError).toBeFalsy();
   } finally { await wire.close(); watching.dispose(); }
   expect(refreshes).toBe(1);
   expect(current).toBe((await l.read())!.access!);

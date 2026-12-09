@@ -5,7 +5,7 @@ import { testPause, testPauseAsync, testPaused } from "../shared/testpause.ts";
 import { ApplicationError, type ApplicationSession, type DeliveryEvent, type IdentityInfo } from "./application.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import type { HostedSessions, SessionContext, Verdict } from "./hosted.ts";
-import type { HostedSession } from "./hosted-types.ts";
+import { contextKey, type HostedSession } from "./hosted-types.ts";
 import type { Board } from "./store/boards.ts";
 import { ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { atSite } from "./store/queue.ts";
@@ -115,12 +115,13 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
     return queue.sort();
   }
   // A session holds at most one lease (a reopen finishes the previous first): looked up and counted without a
-  // scan (#805).
-  const bySession = new Map<string, Lease>(), perUser = new Map<number, number>();
+  // scan (#805), per authContext (#1690 §2).
+  const bySession = new Map<string, Lease>(), perContext = new Map<string, number>();
+  const keyOf = (p: DeliveryPrincipal) => contextKey({ user_id: p.authed.user_id, client_id: p.clientId });
   function track(lease: Lease) {
     leases.set(lease.capability, lease); bySession.set(lease.sessionId, lease);
-    const user = lease.principal.authed.user_id;
-    perUser.set(user, (perUser.get(user) ?? 0) + 1);
+    const key = keyOf(lease.principal);
+    perContext.set(key, (perContext.get(key) ?? 0) + 1);
   }
   const attempts = new WeakMap<DeliveryLease, { lease: Lease; version: number; created: boolean; hooks: DeliveryHooks }>();
   function opened(lease: Lease, created: boolean, hooks: DeliveryHooks) {
@@ -141,8 +142,8 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
     if (!leases.delete(lease.capability)) return;
     if (lease.row?.ownership_id !== lease.ownership) drained.delete(drainKey(lease));
     if (bySession.get(lease.sessionId) === lease) bySession.delete(lease.sessionId);
-    const user = lease.principal.authed.user_id, n = (perUser.get(user) ?? 1) - 1;
-    if (n) perUser.set(user, n); else perUser.delete(user);
+    const key = keyOf(lease.principal), n = (perContext.get(key) ?? 1) - 1;
+    if (n) perContext.set(key, n); else perContext.delete(key);
     application.close(lease.session);
     lease.issued.clear(); lease.acknowledged.clear(); notify("delivery.closed", lease.hooks.closed);
   }
@@ -196,6 +197,13 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
   const describe = (l: Lease): DeliveryLease => ({ capability: l.capability, identity: structuredClone(l.identity), expiresAt: l.expiresAt, ownership: l.ownership, bind_gen: l.generation });
   const service = {
     get activeLeaseCount() { return leases.size; },
+    // The session a subscriber's non-tool request reaches through its lease (#1690 §5): the lease `capability` names,
+    // if `p` opened it; the methods that use it check it again (getChecked).
+    sessionOf(p: DeliveryPrincipal, capability: string | null): string | undefined {
+      const lease = capability === null ? undefined : leases.get(capability);
+      if (!lease || p.authed.user_id !== lease.principal.authed.user_id || p.clientId !== lease.principal.clientId || p.grantId !== lease.principal.grantId) return undefined;
+      return lease.sessionId;
+    },
     // `checked`: the caller's row for context.id, read after it authorized p with no await since (#853). Required: a
     // caller without one has no synchronous way to check the token (#807 P3 A7d2b).
     describe(p: DeliveryPrincipal, context: SessionContext, capability: string, checked: { row: HostedSession | undefined }) {
@@ -225,15 +233,15 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
         // lease map is read again after the await: a session's close (D4's exception, outside the queue) can finish
         // `previous` meanwhile. No lease can appear: only an open's `committed` adds one, and it runs inside the queue this
         // body holds, so the re-read never reuses; it stays as a guard should that ever change (#1188).
-        const facts = await application.hostedBuildFacts(tx, p.authed, row.session_id, { holds, writesAs: null, suggested: row.suggested, root: null });
+        const facts = await application.hostedBuildFacts(tx, p.authed, row.session_id, { holds, root: null });
         const again = reuse();
         if (again) return again;
         // A lease this open replaces (another grant's) frees its slot here, not after the check; a
-        // session is one user's, so that slot is this user's.
+        // session is one authContext's, so that slot is this caller's.
         const replaced = previous ? 1 : 0;
-        // A service's tier (#270 D4) in place of the per-user cap, never above the global one.
-        const mine = p.authed.kind === "service" ? Math.min(caps.perService ?? caps.perUser, caps.global) : caps.perUser;
-        if (leases.size - replaced >= caps.global || (perUser.get(p.authed.user_id) ?? 0) - replaced >= mine) { countRefusal("delivery_lease"); throw new ApplicationError("bad_request", "delivery lease capacity reached"); }
+        // A service's tier (#270 D4) in place of the per-authContext cap, never above the global one.
+        const mine = p.authed.kind === "service" ? Math.min(caps.perService ?? caps.perContext, caps.global) : caps.perContext;
+        if (leases.size - replaced >= caps.global || (perContext.get(keyOf(p)) ?? 0) - replaced >= mine) { countRefusal("delivery_lease"); throw new ApplicationError("bad_request", "delivery lease capacity reached"); }
         const expiresAt = now() + ttl;
         const opened = { ...row, lease_deadline: expiresAt, last_seen_at: now() };
         // The lease's columns only (#807 P3 C8 decision 2); attach locked the row.
@@ -252,7 +260,7 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
         if (previous) finish(previous);
         const { row, expiresAt, holds, facts } = result;
         let lease!: Lease;
-        const selected = application.hostedBuild(p.authed, row.session_id, holds, null, row, {
+        const selected = application.hostedBuild(p.authed, row.session_id, holds, row, {
           deliver() { if (lease && matches(lease, lease.row)) { lease.session.inflight.clear(); notify("delivery.changed", lease.hooks.changed); } },
           closed() { if (lease) finish(lease); },
         }, facts, true);

@@ -6,7 +6,9 @@ import { OpenCodeController, nativeFetcher, setup, suggestion, watchRoots } from
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EFFORT_META, LAUNCHER_META, MODEL_META, NativeWire, SUGGESTED_META, ServerUnreachable, type Wire } from "../src/core/wire.js";
+import { NativeWire, ServerUnreachable, Wire } from "../src/core/wire.js";
+import { BIND_SENTENCE } from "../src/core/handles.js";
+import { PASS_SESSION } from "../src/core/session-meta.js";
 import { AccessExpired, Refusal } from "../src/core/model.js";
 import type { RecordStatus } from "../src/core/diagnostics.js";
 import { fixture } from "./native-fixture.js";
@@ -220,33 +222,45 @@ test("watchRoots keeps at most its limit of shapes, the oldest going first (#538
   expect(changed).toEqual(["A", "B", "C", "B", "C"]);
 });
 
-test("the native fetcher names the root on a native connection with the launcher declaration and no delivery, and the controller reports bind and unbind", async () => {
+const HANDLE_R = "gbs_" + "R".repeat(43);
+// A native connection's whoami under a handle, as the fetcher reads it: its text, the handle, the headers its requests carry.
+function nativeWhoami(seen: unknown[], text: (handle: string | undefined) => string) {
+  return spyOn(NativeWire.prototype, "callTool").mockImplementation(async function(this: NativeWire, name: string, args: Record<string, unknown>, handle: string | undefined) {
+    const h = new Headers(); (this as unknown as { decorate(h: Headers): void }).decorate(h);
+    seen.push({ name, args, handle, headers: [...h.keys()] });
+    return { content: [], structuredContent: { instructions: text(handle) } };
+  });
+}
+test("the native fetcher asks whoami under the root's handle on a sessionless native connection, before one the subscriber principal whoami with the suggested name (row 17), and the controller reports bind and unbind", async () => {
   const f = fixture(), metadata = new Map<string, Record<string, unknown>>();
   const ctx = {
     ...f.ctx, location: { directory: "/worktree" },
     session: { get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, time: {}, metadata: metadata.get(sessionID) ?? {} }), update: async ({ sessionID, metadata: m }: { sessionID: string; metadata: Record<string, unknown> }) => { metadata.set(sessionID, m); }, synthetic: async () => {} },
     tool: { list: async () => ["bind", "unbind", "whoami"].map(name => ({ id: `grayboard_${name}`, options: { namespace: "grayboard" } })) },
   } as unknown as Context;
-  class IdleWire { client = { setNotificationHandler: () => {} }; constructor(_o: unknown, _a: unknown, readonly signal: AbortSignal, readonly sessionID: string) {} async connect() {} async close() {} async call(name: string) { return name === "whoami" ? { held: [], primary: null, unbound: true, candidates: [] } : {}; } async read() { return { items: [] }; } async listen() { return { closed: new Promise<void>(() => {}), close: async () => {} }; } }
+  class IdleWire { client = { setNotificationHandler: () => {} }; constructor(_o: unknown, _a: unknown, readonly signal: AbortSignal, public handle?: string) {} async connect() {} async close() {} async call(name: string) { return name === "whoami" ? { held: [], primary: null, unbound: true, candidates: [] } : {}; } async read() { return { items: [] }; } async listen() { return { closed: new Promise<void>(() => {}), close: async () => {} }; } }
   const controller = new OpenCodeController(ctx, { mcpName: "grayboard", launcher: true }, IdleWire as unknown as typeof Wire);
   const seen: unknown[] = [];
   const connect = spyOn(Client.prototype, "connect").mockResolvedValue(undefined);
   const close = spyOn(Client.prototype, "close").mockResolvedValue(undefined);
-  const instructions = spyOn(NativeWire.prototype, "instructions").mockImplementation(function(this: NativeWire) {
-    seen.push({ meta: (this as unknown as { meta(): Record<string, unknown> }).meta(), headers: (() => { const h = new Headers(); (this as unknown as { decorate(h: Headers): void }).decorate(h); return [...h.keys()]; })() });
-    return bound;
+  const principalCalls: unknown[] = [];
+  const instructions = spyOn(Wire.prototype, "call").mockImplementation(async function(this: Wire, name: string, args?: Record<string, unknown>) {
+    principalCalls.push({ name, args, handle: this.handle }); return { held: [], unbound: true, instructions: `You are signed in to grayboard. ${PASS_SESSION}` };
   });
+  const whoami = nativeWhoami(seen, () => bound);
   try {
     const fetch = nativeFetcher(controller);
     expect(await fetch("R", new AbortController().signal)).toBeUndefined();
-    expect((await controller.enroll("R")).state).toBe("approved");
+    expect((await controller.enroll("R")).state).toBe("unbound");
+    // No handle yet: the connect's principal text, which tells the model to bind, never to pass a session (#1690 §3).
+    expect(await fetch("R", new AbortController().signal)).toBe(`You are signed in to grayboard. ${BIND_SENTENCE}`);
+    expect(seen).toEqual([]);
+    const suggested = controller.port.suggested?.("R");
+    expect(principalCalls).toEqual([{ name: "whoami", args: suggested ? { suggested } : {}, handle: undefined }]);
+    // A bind minted R's handle: whoami under it, on a native connection with no subscriber header.
+    await f.ctx.storage.set("handle:R", HANDLE_R);
     expect(await fetch("R", new AbortController().signal)).toBe(bound);
-    // "/worktree" is outside git: local mode's name is the directory's (#696).
-    expect(seen).toEqual([{ meta: { "ai.opencode/sessionID": "R", [LAUNCHER_META]: true, [SUGGESTED_META]: "worktree" }, headers: [] }]);
-    // The root's noted model rides its next native connection (#364).
-    controller.noteModel("R", { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" });
-    await fetch("R", new AbortController().signal);
-    expect(seen[1]).toEqual({ meta: { "ai.opencode/sessionID": "R", [LAUNCHER_META]: true, [MODEL_META]: "anthropic/claude-opus-5-5", [EFFORT_META]: "high", [SUGGESTED_META]: "worktree" }, headers: [] });
+    expect(seen).toEqual([{ name: "whoami", args: {}, handle: HANDLE_R, headers: [] }]);
     const changed: string[] = [];
     controller.bindingChanged = id => { changed.push(id); };
     for (const tool of ["grayboard_bind", "grayboard_unbind", "grayboard_whoami", "other_bind"]) await controller.after({ sessionID: "R", tool, id: "c", status: "error" });
@@ -262,7 +276,7 @@ test("the native fetcher names the root on a native connection with the launcher
     expect(changed).toEqual([]);
   } finally {
     await controller.close();
-    instructions.mockRestore(); connect.mockRestore(); close.mockRestore();
+    instructions.mockRestore(); whoami.mockRestore(); connect.mockRestore(); close.mockRestore();
   }
 });
 
@@ -308,7 +322,7 @@ test("the suggested name is local mode's for the plugin's directory", () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("setup's context hook leaves unenrolled sessions as built, never rejects, and shuts down before the controller", async () => {
+test("setup's context hook leaves unenrolled sessions as built but for PASS_SESSION (#1690 §3), never rejects, and shuts down before the controller", async () => {
   const f = fixture();
   let hook: ((request: unknown) => Promise<void>) | undefined;
   const order: string[] = [];
@@ -333,6 +347,15 @@ test("setup's context hook leaves unenrolled sessions as built, never rejects, a
   expect(noted.mock.calls).toEqual([["ses_unenrolled", model]]);
   noted.mockRestore();
   expect(system[1]!.text).toBe(render(unbound));
+  // The connect's principal text: the plugin's tools inject the handle, so the model is told only to bind, in the
+  // system prompt and in a persisted instructions-changed message; the agent prompt and other parts stay as built.
+  const principal = `${PASS_SESSION} Don't bind if the task doesn't need the bus.`, told = `${BIND_SENTENCE} Don't bind if the task doesn't need the bus.`;
+  const agent = { type: "text", text: `agent quotes ${PASS_SESSION}` }, persisted = { type: "text", text: `changed:\n${render(principal)}` }, other = { type: "text", text: PASS_SESSION };
+  const connectSystem = [agent, { type: "text", text: render(principal) }];
+  await hook!({ sessionID: "ses_unenrolled", system: connectSystem, messages: [{ role: "system", content: [persisted] }, { role: "user", content: [other] }] });
+  expect(connectSystem.map(p => p.text)).toEqual([`agent quotes ${PASS_SESSION}`, render(told)]);
+  expect(persisted.text).toBe(`changed:\n${render(told)}`);
+  expect(other.text).toBe(PASS_SESSION);
   await expect(hook!({ sessionID: "R", system: null, messages: null })).resolves.toBeUndefined();
   // An enrolled root's request goes through rewrite (#538): rebuilt, and a malformed one still never rejects.
   const enrolled = spyOn(OpenCodeController.prototype, "enrollment").mockImplementation(id => id === "R" ? {} as never : undefined);
@@ -390,7 +413,7 @@ test("forget aborts a running fetch rather than leaving it beside the next, and 
   cache.close();
 });
 
-test("the native fetcher registers a subagent under its enrolled root before naming it, and its wire declares no launcher (#535)", async () => {
+test("the native fetcher registers a subagent under its enrolled root's handle before asking whoami under its own (#535, #1690 §4)", async () => {
   const f = fixture(), metadata = new Map<string, Record<string, unknown>>();
   const parents: Record<string, string> = { C: "R", G: "C", U: "S", X: "R" };
   const ctx = {
@@ -399,14 +422,15 @@ test("the native fetcher registers a subagent under its enrolled root before nam
     tool: { list: async () => [] },
   } as unknown as Context;
   const order: string[] = [];
-  class IdleWire { client = { setNotificationHandler: () => {} }; constructor(_o: unknown, _a: unknown, readonly signal: AbortSignal, readonly sessionID: string) {} async connect() {} async close() {} async call(name: string, args?: unknown) { if (name === "session_register") { order.push(`register ${this.sessionID} ${JSON.stringify(args)}`); if ((args as { child: string }).child === "X") throw new Error("child_bound"); } return name === "whoami" ? { held: [], primary: null, unbound: true, candidates: [] } : {}; } async read() { return { items: [] }; } async listen() { return { closed: new Promise<void>(() => {}), close: async () => {} }; } }
+  const childHandle = (child: string) => `gbs_${child.repeat(43)}`;
+  class IdleWire { client = { setNotificationHandler: () => {} }; constructor(_o: unknown, _a: unknown, readonly signal: AbortSignal, public handle?: string) {} async connect() {} async close() {} async call(name: string, args?: unknown) { if (name === "session_register") { const child = (args as { child: string }).child; order.push(`register ${this.handle === HANDLE_R ? "R" : this.handle} ${JSON.stringify(args)}`); if (child === "X") throw new Error("child_bound"); return { child, session: childHandle(child) }; } return name === "whoami" ? { held: [], primary: null, unbound: true, candidates: [] } : {}; } async read() { return { items: [] }; } async listen() { return { closed: new Promise<void>(() => {}), close: async () => {} }; } }
   const records: RecordStatus[] = [];
   const controller = new OpenCodeController(ctx, { mcpName: "grayboard", launcher: true }, IdleWire as unknown as typeof Wire, undefined, record => { records.push(record); });
   const connect = spyOn(Client.prototype, "connect").mockResolvedValue(undefined);
   const close = spyOn(Client.prototype, "close").mockResolvedValue(undefined);
-  const instructions = spyOn(NativeWire.prototype, "instructions").mockImplementation(function(this: NativeWire) {
-    order.push(`initialize ${JSON.stringify((this as unknown as { meta(): Record<string, unknown> }).meta())}`);
-    return "child text";
+  const instructions = spyOn(NativeWire.prototype, "callTool").mockImplementation(async (name: string, _args: Record<string, unknown>, handle: string | undefined) => {
+    order.push(`${name} ${handle === childHandle("G") ? "G" : handle}`);
+    return { content: [], structuredContent: { instructions: "child text" } };
   });
   try {
     const fetch = nativeFetcher(controller);
@@ -414,23 +438,24 @@ test("the native fetcher registers a subagent under its enrolled root before nam
     expect(await fetch("C", new AbortController().signal)).toBeUndefined();
     expect(await controller.childRoot("U")).toBeUndefined();
     expect(order).toEqual([]);
-    expect((await controller.enroll("R")).state).toBe("approved");
+    expect((await controller.enroll("R")).state).toBe("unbound");
+    await f.ctx.storage.set("handle:R", HANDLE_R);
     expect(await controller.childRoot("R")).toBeUndefined();
     expect(await controller.childRoot("G")).toEqual({ sessionID: "G", root: "R", via: ["C"] });
     expect(await fetch("G", new AbortController().signal)).toBe("child text");
-    expect(order).toEqual([`register R {"child":"G","via":["C"]}`, `initialize {"ai.opencode/sessionID":"G","${SUGGESTED_META}":"worktree"}`]);
+    expect(order).toEqual([`register R {"child":"G","via":["C"]}`, "whoami G"]);
     // A refused registration names no wire: unregistered, the key would start an ownership of its own.
     order.length = 0;
     await expect(fetch("X", new AbortController().signal)).rejects.toThrow("child_bound");
     expect(order).toEqual([`register R {"child":"X"}`]);
     // The fetch reports its own failure; the refusal doesn't degrade the root.
     expect(records.filter(r => r.operation === "child_register")).toEqual([]);
-    // A fetch whose entry was forgotten (its signal aborted) while it registered names no wire. R holds no lease
-    // here, so G's earlier registration isn't remembered: it registers again (#567).
+    // A fetch whose entry was forgotten (its signal aborted) names no wire. G's handle was kept under R's current
+    // one, so it doesn't register again.
     order.length = 0;
     const forgotten = new AbortController(); forgotten.abort();
     expect(await fetch("G", forgotten.signal)).toBeUndefined();
-    expect(order).toEqual([`register R {"child":"G","via":["C"]}`]);
+    expect(order).toEqual([]);
   } finally {
     await controller.close();
     instructions.mockRestore(); connect.mockRestore(); close.mockRestore();
