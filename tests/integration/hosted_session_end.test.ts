@@ -208,3 +208,25 @@ test("ending calls under an ended session write nothing; session_end reports end
   expect(hostedRowCount(app.db)).toBe(0);
   expect(audits()).toEqual(before);
 });
+
+// #1690 §14 test 3: an ended handle is session_ended while its hosted_handles row lasts; once retention prunes that
+// row the handle is just unknown, session_unknown, and the server remembers nothing of it.
+test("an ended handle is session_ended until its handle row is pruned, then session_unknown", async () => {
+  const grant = await issue();
+  const client = await connect("2026-07-28", grant.token);
+  const session = await bind(client, "be");
+  expect((await value(client, "session_end", { session })).ended).toBe(true);
+  const refusal = async () => {
+    const refused = await client.callTool({ name: "whoami", arguments: { session } });
+    expect(refused.isError).toBe(true);
+    return (refused.structuredContent as { code?: string } | undefined)?.code;
+  };
+  expect(await refusal()).toBe("session_ended");
+  // Retention's cutoff is exclusive: a handle that ended at the cutoff stays.
+  const endedAt = app.db.query<{ ended_at: number }, []>("SELECT ended_at FROM hosted_handles").get()!.ended_at;
+  expect(await app.repo.write(tx => app.repo.hosted.pruneHandles(tx, endedAt))).toBe(0);
+  expect(await refusal()).toBe("session_ended");
+  expect(await app.repo.write(tx => app.repo.hosted.pruneHandles(tx, endedAt + 1))).toBe(1);
+  expect(app.db.query("SELECT 1 FROM hosted_handles").all()).toEqual([]);
+  expect(await refusal()).toBe("session_unknown");
+});
