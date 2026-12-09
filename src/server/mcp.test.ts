@@ -1366,6 +1366,23 @@ test("a legacy GET stays open through a bind and carries the later subscription'
   } finally { await raw.close(); }
 });
 
+// #1690 test 14: a legacy protocol session that never binds watches a board. The writes come from another transport
+// under the root's handle, so this one names no session in any request, and the bind mints no row for it.
+test("a legacy GET that never binds watches a board and gets its hints; it mints no session (#1690 test 14)", async () => {
+  const writer = await rawLegacyGet(token), raw = await rawLegacyGet(token);
+  try {
+    expect((await writer.call("board_create", { name: "unbound", purpose: "legacy unbound" }, root.session)).text).not.toContain("isError\":true");
+    expect(await raw.until(text => text.length > 0)).toBe(": keepalive\n\n");
+    expect((await raw.subscribe("grayboard://boards/unbound")).text).toContain("\"result\":{}");
+    expect(hosted.activeWatches).toBe(1);
+    expect((await writer.call("board_post", { board: "unbound", body: "hint me" }, root.session)).text).not.toContain("isError\":true");
+    const text = await raw.until(t => t.includes("notifications/resources/updated"));
+    expect(text).toContain("\"uri\":\"grayboard://boards/unbound\"");
+    expect(raw.ended).toBe(false);
+    expect((await rows<{ session_id: string }>(store.repo, "SELECT session_id FROM hosted_sessions")).map(r => r.session_id)).toEqual([root.id]);
+  } finally { await raw.close(); await writer.close(); }
+});
+
 test("a legacy GET closed while a subscribe attaches it ends quietly; the subscription stays registered", async () => {
   const raw = await rawLegacyGet(token);
   const original = hosted.sessions.snapshot;
