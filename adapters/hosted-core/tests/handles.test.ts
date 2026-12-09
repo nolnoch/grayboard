@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import { sessionCall, type SessionSource } from "../src/handles.js";
+import { handleLine } from "../../../src/shared/session_meta.ts";
 
 const DEAD = "gbs_" + "d".repeat(43), NEXT = "gbs_" + "n".repeat(43), MINTED = "gbs_" + "m".repeat(43);
 const ended: CallToolResult = { isError: true, content: [{ type: "text", text: "session ended" }], structuredContent: { code: "session_ended" } };
@@ -37,7 +38,7 @@ test("with nothing to recover, a bind is sent again as the session resolves now:
   const { sessions, minted } = source(undefined, undefined), sent: (string | undefined)[] = [];
   const result = await sessionCall(sessions, "R", "bind", async handle => {
     sent.push(handle);
-    return handle === DEAD ? ended : { content: [{ type: "text", text: `Bound. Your session handle is ${MINTED}; pass it as "session" to every tool.` }], structuredContent: { name: "lead", session: MINTED } };
+    return handle === DEAD ? ended : { content: [{ type: "text", text: `Bound. ${handleLine(MINTED)}` }], structuredContent: { name: "lead", session: MINTED } };
   });
   expect(sent).toEqual([DEAD, undefined]);
   expect(minted).toEqual([MINTED]);

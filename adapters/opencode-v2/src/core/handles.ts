@@ -7,7 +7,7 @@ import type { CallToolResult } from "@modelcontextprotocol/client";
 import type { Delivery, KeyValueStorage, SessionFacts } from "./port.js";
 import { SessionEnded, type NativeWire, type Wire } from "./wire.js";
 import { outputOf } from "./results.js";
-import { PASS_SESSION } from "./session-meta.js";
+import { HANDLE_LINE, PASS_SESSION } from "./session-meta.js";
 
 const HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
 export type ChildHandle = { handle: string; id: string; root: string };
@@ -78,7 +78,6 @@ async function forward(sessions: SessionSource, sessionID: string, tool: string,
   await sessions.minted(sessionID, minted);
   return redacted(result);
 }
-const HANDLE_LINE = /\s*Your session handle is gbs_[A-Za-z0-9_-]{43}; pass it as "session" to every tool\./g;
 export function redacted(result: CallToolResult): CallToolResult {
   const structured = result.structuredContent as Record<string, unknown> | undefined;
   const { session: _, ...kept } = structured ?? {};

@@ -14,7 +14,7 @@ import type { AuthedUser } from "./auth.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, harnessFor } from "./oauth-config.ts";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
-import { PASS_SESSION, validSourceId } from "../shared/session_meta.ts";
+import { handleLine, PASS_SESSION, validSourceId } from "../shared/session_meta.ts";
 import { sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
@@ -1349,7 +1349,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         : await minting(p, context, normalized.name, bindIn, committed, signal);
       // A minted session's handle, returned exactly once (#1690 §2): the model passes it to every tool.
       const minted = result.minted ? { session: result.minted.handle, id: result.minted.id } : {};
-      const handleLine = result.minted ? [`Your session handle is ${result.minted.handle}; pass it as "session" to every tool.`] : [];
+      const mintedLine = result.minted ? [handleLine(result.minted.handle)] : [];
       // A push client opens delivery right after bind and reports it itself if it can't. A
       // poll session gets no channel lines, as in its `initialize` text.
       const short = shortOf(p.authed.user_email), held = result.ok.held.map(short), name = short(result.ok.alias);
@@ -1362,7 +1362,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       // Read before the reply's thunks, which are synchronous (#807 P3 A7h1).
       const launcher = source !== null && launcherId !== undefined && await application.hostedLauncher(launcherId);
       // The general part rides the text on a root's first hold: a hosted root has had no bind to carry it before.
-      const response = bindOk(name, held, general => boundInstructions(held[0]!, source, general || result.first, () => hostedGeneral(launcher, p.authed.kind === "service"), notices, held.slice(1)), [...handleLine, ...note]);
+      const response = bindOk(name, held, general => boundInstructions(held[0]!, source, general || result.first, () => hostedGeneral(launcher, p.authed.kind === "service"), notices, held.slice(1)), [...mintedLine, ...note]);
       return { ...response, structuredContent: { ...response.structuredContent, ownership: result.ownership, ...minted } };
     },
     // unbind (#451): release one hold. Its mail and claims stay with the alias; the primary becomes the
