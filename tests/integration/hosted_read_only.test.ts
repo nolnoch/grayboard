@@ -8,6 +8,7 @@ import { READ_ONLY_TOOLS } from "../../src/server/mcp.ts";
 import { hostedRefusalCount } from "../../src/server/metrics.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { accessAudits } from "../support/audit.ts";
+import { row } from "../support/repo_sql.ts";
 import { HOSTED_CLIENT, HOSTED_SCOPES } from "../support/hosted_session.ts";
 import { TestServer } from "../support/server.ts";
 
@@ -91,4 +92,23 @@ test("a grant consented before its CIMD ID was write-listed stays read-only afte
   const fresh = await connect(srv, after.token);
   expect(await names(fresh)).toContain("bind");
   expect((await fresh.callTool({ name: "bind", arguments: { name: "be", create: true } })).isError).toBeFalsy();
+});
+
+test("a CIMD write-list ID past 64 characters starts the server; its session shows its host, the grant keeps the full ID (#1700)", async () => {
+  // A realistic metadata-document URL (the shape #1700's consumer uses), past SESSION_FACT_MAX.
+  const long = `https://agent-app.dev.example-org.example/api/mcp-oauth/${"c".repeat(16)}/client.json`;
+  expect(long.length).toBeGreaterThan(64);
+  srv = await TestServer.open({ oauthCimdClients: [long], oauthCimdWriteClients: [long] });
+  const grant = await issue(srv, long, true);
+  const client = await connect(srv, grant.token);
+  const bound = await client.callTool({ name: "bind", arguments: { name: "be", create: true } });
+  expect(bound.isError).toBeFalsy();
+  const host = "agent-app.dev.example-org.example";
+  const id = (bound.structuredContent as { id: string }).id;
+  expect((await accessAudits(srv.app.repo, "id.registered")).map(a => [a.target, a.detail])).toEqual([[id, { harness: host }]]);
+  // peer_list reads the session's harness from its ids row.
+  expect(await row(srv, "SELECT harness FROM ids WHERE id = ?", id)).toEqual({ harness: host });
+  // The label is display only: the grant keeps the full client ID.
+  const data = await row<{ data: string | object }>(srv, "SELECT data FROM oauth_grants WHERE id = ?", grant.grantId);
+  expect((typeof data!.data === "string" ? JSON.parse(data!.data) : data!.data).clientId).toBe(long);
 });

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, harnessFor, matchesRedirect, oauthPublicUrl, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, validateRedirect, writeTrusted, type OAuthClient } from "./oauth-config.ts";
+import { BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, clientLabel, harnessFor, matchesRedirect, oauthPublicUrl, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, validateRedirect, writeTrusted, type OAuthClient } from "./oauth-config.ts";
 const client: OAuthClient = { clientId: "native", name: "Native", redirectUris: ["http://127.0.0.1/callback?fixed=1", "http://[::1]/callback", "https://client.example/callback"], scopes: ["grayboard:tools"], tokenEndpointAuthMethod: "none" };
 test("client registration is strict, bounded, hash-only, and opt-in for refresh", () => {
   expect(parseOAuthClients(undefined)).toEqual([]);
@@ -31,7 +31,7 @@ test("sessionSource is an operator boolean opt-in, on any client ID (#1683 B: th
   const shadow = new Map([["https://agent.example/client.json", { ...client, clientId: listed }]]);
   expect(writeTrusted(listed, shadow, new Set([listed]))).toBe(false);
 });
-test("the CIMD write list must sit inside the CIMD allowlist, outside the operator clients, and within SESSION_FACT_MAX (#1683 B)", () => {
+test("the CIMD write list must sit inside the CIMD allowlist and outside the operator clients, at any length (#1683 B, #1700)", () => {
   const listed = "https://agent.example/client.json";
   expect([undefined, "", "  "].map(raw => parseCimdWriteClients(raw, [OPENCODE_CLIENT], []))).toEqual([[], [], []]);
   expect(parseCimdWriteClients(` ${listed} `, [OPENCODE_CLIENT, listed], [])).toEqual([listed]);
@@ -39,7 +39,17 @@ test("the CIMD write list must sit inside the CIMD allowlist, outside the operat
   expect(() => parseCimdWriteClients(listed, [listed], [{ ...client, clientId: listed }])).toThrow("is also a GRAYBOARD_OAUTH_CLIENTS entry");
   expect(() => parseCimdWriteClients(`${listed},${listed}`, [listed], [])).toThrow("duplicate GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry");
   const long = `https://agent.example/${"c".repeat(64)}.json`;
-  expect(() => parseCimdWriteClients(long, [long], [])).toThrow("longer than 64 characters");
+  expect(parseCimdWriteClients(long, [long], [])).toEqual([long]);
+});
+test("an https: client shows its host, bounded to its rightmost 64 characters; any other ID shows itself (#1700)", () => {
+  expect(harnessFor(`https://agent.example:8443/${"c".repeat(80)}/client.json`)).toBe("agent.example:8443");
+  const host = `${"a".repeat(40)}.${"b".repeat(40)}.owner.example`;
+  expect(clientLabel(`https://${host}/client.json`)).toBe(`…${host.slice(host.length - 63)}`);
+  expect(clientLabel(`https://${host}/client.json`)).toHaveLength(64);
+  expect(clientLabel(`https://${host}/client.json`).endsWith(".owner.example")).toBe(true);
+  // An operator https: ID opted in at any length, and a non-https one still capped where peer_list would cut it.
+  expect(parseOAuthClients(JSON.stringify([{ ...client, clientId: `https://agent.example/${"c".repeat(80)}`, sessionSource: true }]))[0]!.sessionSource).toBe(true);
+  expect([clientLabel("native"), clientLabel("http://agent.example/client.json"), harnessFor(`svc_${"b".repeat(32)}`)]).toEqual(["native", "http://agent.example/client.json", `svc_${"b".repeat(32)}`]);
 });
 test("the cutover's write IDs are the rule before grants carried the bit: never an https: operator entry (#1683 B)", () => {
   const ops = parseOAuthClients(JSON.stringify([{ ...client, sessionSource: true }, { ...client, clientId: "plain" }, { ...client, clientId: "https://agent.example/client.json", sessionSource: true }]));
