@@ -85,7 +85,7 @@ describePg("session end races through the server (Postgres)", () => {
   // The end lands inside the registration: the request is held at its transaction's first grant read (after it read
   // the root's ownership), the end commits on A, and the registration's root lock waits for it. Mutation: register
   // without the root's lock (hosted.ts attach `store.lock`: the child registers under the root the end deleted).
-  test("E3: an ownership's end between a session_register's read of its root and its root lock: the lock waits, then the registration is refused", async () => {
+  test("E3: an ownership's end between a session_register's read of its root and its root lock: the lock waits, then the registration is refused session_ended", async () => {
     await using w = await world();
     const root = await w.srv.hosted(W, "be");
     const R = root.id!;
@@ -111,8 +111,8 @@ describePg("session end races through the server (Postgres)", () => {
       held.undo();
     }
     expect(committed(await a!)).toBe(true);
-    // hosted.ts attach: the locked root is gone, "unbound; bind again".
-    expect(refused(await b)).toBe("refused unbound");
+    // hosted.ts attach: the locked root is gone, so it ended after the gate read it (#1690 §2).
+    expect(refused(await b)).toBe("refused session_ended");
     expect(await w.sql`SELECT session_id FROM hosted_sessions WHERE root_session_id IS NOT NULL`).toEqual([]);
     expect(await w.sql`SELECT id FROM ids WHERE root_id IS NOT NULL`).toEqual([]);
     expect(waitEvent).not.toBeNull();

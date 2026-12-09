@@ -84,6 +84,10 @@ export interface HostedStore {
   handle(r: Read, hash: string): Promise<HandleLookup | undefined>;
   presentHandle(tx: Tx, hash: string, now: number): Promise<boolean>;
   pruneHandles(tx: Tx, endedBefore: number): Promise<number>;
+  // The authContext of the root whose idle end last released `address` (#1690 §7, hosted_idle_rebind_total): when the
+  // name's latest bound, moved or released binding event is a release with reason idle at or after `since`, and that
+  // root's handle is still retained. One read on the name's binding_events, joined to hosted_handles by session.
+  idleReleaser(r: Read, address: string, since: number): Promise<{ user_id: number; client_id: string } | undefined>;
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
   // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
   // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still

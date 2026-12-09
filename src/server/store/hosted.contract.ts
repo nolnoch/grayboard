@@ -491,6 +491,22 @@ function handles(it: It): void {
     expect((await handleOf(h, "hr"))?.handle.presented_at).toBeNull();
   });
 
+  it("idleReleaser names the authContext of the idle end that last released a name, since the cutoff; another reason's release names none", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u, { client_id: "c9" });
+    const o = await root(h, "o", u);
+    await mint(h, "hr", r);
+    await mint(h, "ho", o);
+    await h.seedHold(`${ME}/fe`, "r", T0);
+    await h.seedHold(`${ME}/be`, "o", T0);
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/fe`, T0)).toBeUndefined();
+    expect(await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 30, undefined, T0 + 6))).toBe(true);
+    expect(await h.write(tx => h.hosted.end(tx, "o", "closed", T0 + 30))).toBe(true);
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/fe`, T0 + 30)).toEqual({ user_id: u, client_id: "c9" });
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/fe`, T0 + 31)).toBeUndefined();
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/be`, T0)).toBeUndefined();
+  });
+
   it("a child's end ends its handle with its reason, an eviction's too; a rolled-back one leaves it live", async h => {
     const u = await h.seedUser(ME);
     const r = await root(h, "r", u);

@@ -42,6 +42,7 @@ export type AuditAction =
   | "bind.rate_limit_ended"
   | "bind.rate_limited"
   | "hosted.alias_lost_notified"
+  | "hosted.bind_refused"
   | "hosted.alias_lost_seen"
   | "hosted.capacity_refused"
   | "hosted.child_parked"

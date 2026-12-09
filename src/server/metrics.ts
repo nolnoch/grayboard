@@ -97,6 +97,20 @@ function bin(b: Bins, edges: readonly number[], v: number) {
   while (i < edges.length && v > edges[i]!) i++;
   b.counts[i]!++; b.sum += v; b.count++;
 }
+// Idle-window sizing (#1690 §7, docs/guide/server.md): the gap since a root's last_seen_at at each touch that writes
+// it (a coalesced touch, under min(5 s, idle/10), isn't seen; a gap past the window ended the root and is never seen,
+// so the histogram is right-censored), and binds of a name an idle end released within one more window from the same
+// authContext (the censored side: agents the window ended that were still working), by principal kind. No user,
+// client or session labels: cardinality, and privacy in a public deployment. Counted per name bound, not per root.
+export const CALL_GAP_BUCKETS = [5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600];
+const callGap = bins(CALL_GAP_BUCKETS);
+export const PRINCIPAL_KINDS = ["user", "service"] as const;
+const idleRebinds = new Map<typeof PRINCIPAL_KINDS[number], number>(PRINCIPAL_KINDS.map(k => [k, 0]));
+export function observeCallGap(seconds: number) { bin(callGap, CALL_GAP_BUCKETS, seconds); }
+export function callGapTotals(): { count: number; sum: number } { return { count: callGap.count, sum: callGap.sum }; }
+export function countIdleRebind(kind: typeof PRINCIPAL_KINDS[number]) { idleRebinds.set(kind, idleRebinds.get(kind)! + 1); }
+export function idleRebindCount(kind: typeof PRINCIPAL_KINDS[number]): number { return idleRebinds.get(kind)!; }
+
 const queueWait = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 const queueHold = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 const queueDepth = bins(QUEUE_DEPTH_BUCKETS);
@@ -308,6 +322,11 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
   for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_hosted_call_gap_seconds", "histogram", "Seconds since a hosted root was last seen, at each call that renews it; gaps under the touch interval aren't seen, and one past the idle window ended the root instead.");
+  histogram(out, "grayboard_hosted_call_gap_seconds", {}, CALL_GAP_BUCKETS, callGap);
+  family("grayboard_hosted_idle_rebind_total", "counter", "Binds of a name an idle end released within one more idle window, from the same user and client, by principal kind: agents the idle window ended that were still working.");
+  for (const [kind, n] of idleRebinds) out.push(`grayboard_hosted_idle_rebind_total${labelText({ kind })} ${n}`);
 
   family("grayboard_events_requests_total", "counter", "Events view requests (events/list, events/poll, events/stream), by method, refusals included.");
   for (const [method, n] of eventRequests) out.push(`grayboard_events_requests_total${labelText({ method })} ${n}`);

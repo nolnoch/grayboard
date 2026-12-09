@@ -2737,6 +2737,9 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
       "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
     pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
+    idleReleaser: async (r, address, since) => sqliteOf(r).query<{ user_id: number; client_id: string }, [string, number]>(`SELECT h.user_id, h.client_id
+      FROM (SELECT session_id, event, detail, at FROM binding_events WHERE name = ? AND event IN ('bound', 'moved', 'released') ORDER BY id DESC LIMIT 1) b
+      JOIN hosted_handles h ON h.session_id = b.session_id WHERE b.event = 'released' AND b.detail = 'idle' AND b.at >= ?`).get(address, since) ?? undefined,
     childEnd: ends.childEnd,
     takeEnded() {
       const taken = ended.list;

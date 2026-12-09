@@ -20,7 +20,7 @@ import { sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, t
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
-import { countGate, countHostedRefusal, countRefusal, type GateMethod, TOOL_METHODS } from "./metrics.ts";
+import { countGate, countHostedRefusal, countIdleRebind, countRefusal, observeCallGap, type GateMethod, TOOL_METHODS } from "./metrics.ts";
 import { rowBudget } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
@@ -187,10 +187,12 @@ export function createHostedSessions(application: Application, options: { now?: 
   const touchEvery = Math.min(TOUCH_EVERY_MS, Math.floor(idle / 10));
   // attachGrant's audit budget, per (root, from, to); resolve's refusal rows', per grant (#1690 §7).
   const attachAudits = rowBudget(now), handleRefusals = rowBudget(now);
-  // Returns the row's last_seen_at after the touch.
+  // Returns the row's last_seen_at after the touch. A root's written touch observes its gap (#1690 §7,
+  // hosted_call_gap_seconds); one whose transaction then rolls back is observed again, larger, by the next.
   const touchRow = async (tx: Tx, r: HostedSession, t: number): Promise<number> => {
     if (t - r.last_seen_at < touchEvery) return r.last_seen_at;
     await store.touch(tx, r.session_id, t);
+    if (r.root_session_id === null) observeCallGap((t - r.last_seen_at) / 1000);
     return t;
   };
   // A delivery lease's TTL (createDelivery reads it from the service); the
@@ -639,6 +641,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     const rows: RefusalRow[] = [];
     return {
       defer: (write: RefusalRow) => { rows.push(write); },
+      get pending() { return rows.length > 0; },
       // Inside a write body (`withGate`'s settle body, whose own savepoint rolled back): written on its `tx`.
       async flush(tx: Tx) {
         for (const write of rows.splice(0)) {
@@ -779,8 +782,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         if (!selected.row) {
           if (absent) return fn(undefined);
           // Ended since the exchange resolved its handle (only bind and session_register create a session, #1690 §4).
-          const found = context.handle === undefined ? undefined : await store.handle(repo.read, context.handle);
-          throw sessionEnded(found?.handle ?? { session_id: context.id, end_reason: null, ended_at: null }, now());
+          throw await endedSince(repo.read, context);
         }
         const { r: row, seen } = selected.row;
         if ((row.root_session_id ?? row.session_id) !== id) return retry;
@@ -860,11 +862,18 @@ export function createHostedSessions(application: Application, options: { now?: 
     });
     return result === MISS ? full() : result as T;
   }
-  async function attach(tx: Tx, p: OAuthPrincipal, row: HostedSession): Promise<HostedSession> {
+  // A context's session that ended after its handle was validated (#1690 §2): session_ended with its handle's end
+  // reason, read on `r` (the gate's read, or the body's Tx where the end committed before the lock).
+  async function endedSince(r: Read, context: { id: string; handle?: string }): Promise<ApplicationError> {
+    const found = context.handle === undefined ? undefined : await store.handle(r, context.handle);
+    return sessionEnded(found?.handle ?? { session_id: context.id, end_reason: null, ended_at: null }, now());
+  }
+  async function attach(tx: Tx, p: OAuthPrincipal, context: SessionContext, row: HostedSession): Promise<HostedSession> {
     await authorized(p, tx);
     // The root, locked before it is read (#807 P3 C8 R2, R3): an end can't delete it under a child this body registers.
+    // Gone, it ended after the gate read it (#1690 §2): only bind and session_register mint a session.
     const fresh = await store.lock(tx, row.session_id);
-    if (!fresh) throw new ApplicationError("unbound", "unbound; bind again");
+    if (!fresh) throw await endedSince(tx, "id" in context ? context : { id: row.session_id });
     rootOnly(fresh);
     await fence(tx, p, row, row);
     if (fresh.grant_id === p.grantId) return fresh;
@@ -1048,15 +1057,25 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (context.refusal) throw context.refusal;
     await authorized(p);
     const late = refusalRows();
-    let done = false;
+    let done = false, minted: string | undefined;
     try {
       return await abandonable(signal, () => atSite("owning", () => store.write(async tx => {
         await authorized(p, tx);
         await grantLive(tx, p);
         const { row, handle } = await mintRoot(tx, p, context, name, late.defer);
+        minted = row.session_id;
         return { ...await fn(row, late.defer, tx), minted: { id: row.session_id, handle } };
       }, (result: T & { minted: { id: string; handle: string } }) => { done = true; return committed(result); })));
-    } catch (error) { if (!done) await late.flushQueued(); throw error; }
+    } catch (error) {
+      // A refused mint rolled its session back, so its refusal rows name an ID no session has (#1690 §2):
+      // hosted.bind_refused ties that ID to the principal. Written only beside them, which the bind limiter bounds.
+      if (!done && minted !== undefined && late.pending) {
+        const id = minted, code = error instanceof ApplicationError ? error.code : "internal";
+        late.defer(w => { auditAs(w, id, "hosted.bind_refused", { id, grant: p.grantId, name, code }, p); });
+      }
+      if (!done) await late.flushQueued();
+      throw error;
+    }
   }
   const service = {
     application,
@@ -1219,7 +1238,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         // every open's cap check); its own failure isn't a rollback, so it flushes no refusal rows.
         let done = false;
         try {
-          return await abandonable(signal, () => atSite("owning", () => store.write(async tx => { await grantLive(tx, p); return fn(await attach(tx, p, row), late.defer, tx); }, (result: T) => { done = true; return committed ? committed(result) : result as unknown as R; })));
+          return await abandonable(signal, () => atSite("owning", () => store.write(async tx => { await grantLive(tx, p); return fn(await attach(tx, p, context, row), late.defer, tx); }, (result: T) => { done = true; return committed ? committed(result) : result as unknown as R; })));
         } catch (error) { if (!done) await late.flushQueued(); throw error; }
       };
       return prior ? withPrior(p, context, prior, body, signal, true, method) : withGate(p, context, true, body, true, true, false, signal, method);
@@ -1277,6 +1296,10 @@ export function createHostedSessions(application: Application, options: { now?: 
           // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw.
           await (other.lease_deadline === null ? store.end(tx, other.session_id, "idle", now(), undefined, now() - idle) : store.end(tx, other.session_id, "expired", now(), other.lease_deadline));
         }
+        // Read before bindNow logs this bind's own row (#1690 §7): a name an idle end of this authContext released
+        // within one window, counted at the commit when the bind added it.
+        const releaser = address ? await store.idleReleaser(tx, address, now() - idle) : undefined;
+        const idleRebind = releaser !== undefined && releaser.user_id === p.authed.user_id && releaser.client_id === p.clientId;
         const selected = await application.hostedSession(tx, p.authed, row.session_id, before, row, quietSink);
         selected.session.afterRollback = defer;
         try {
@@ -1289,10 +1312,11 @@ export function createHostedSessions(application: Application, options: { now?: 
           if (added && row.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "rebound" });
           // A lost hold bound again is no longer lost: neither reader is told it, and the Controller keeps it (#453).
           if (added) await store.forgetLost(tx, row.session_id, ok.alias);
-          return { ok, added: ok.held.length !== before.length, first: before.length === 0, ownership: row.ownership_id, declared: declaredOf(row) };
+          return { ok, added: ok.held.length !== before.length, first: before.length === 0, ownership: row.ownership_id, declared: declaredOf(row), idleRebind: added && idleRebind };
         } finally { application.close(selected.session, tx); }
       };
-      const committed = async <T,>(result: T) => {
+      const committed = async <T extends { idleRebind: boolean },>(result: T) => {
+        if (result.idleRebind) countIdleRebind(p.authed.kind);
         await testPauseAsync("hosted:bind:after-commit");
         await authorized(p);
         return result;
@@ -1366,7 +1390,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           const grantExpires = await grantLive(tx, p);
           testPause("hosted:register:in-txn");
           // The root locked (attach) before the capacity lock (admit): #807 P3 C8 lock order.
-          const root = await attach(tx, p, row!);
+          const root = await attach(tx, p, context, row!);
           if (!(await application.hostedHolds(tx, root.session_id)).length) throw new ApplicationError("unbound", "the root holds no name yet; bind one before registering a child");
           for (const prior of await store.children(tx, root.session_id)) {
             if (prior.source_session_id !== child) continue;
@@ -1405,7 +1429,7 @@ export function createHostedSessions(application: Application, options: { now?: 
           const facts = { ...(args.model !== undefined ? { model: args.model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}) };
           if (facts.model !== undefined || facts.effort !== undefined) await application.hostedFacts(tx, p.authed, row!.session_id, facts);
           if (!args.launcher && !args.delivery) return { ok: true };
-          const root = await attach(tx, p, row!);
+          const root = await attach(tx, p, context, row!);
           if (args.launcher) await application.hostedDeclareLauncher(tx, p.authed, root.session_id, { ownership: root.ownership_id, client_id: p.clientId });
           if (args.delivery && (root.delivery_mode !== args.delivery.mode || root.delivery_source !== args.delivery.source)) {
             await store.update(tx, root.session_id, { delivery_mode: args.delivery.mode, delivery_source: args.delivery.source });

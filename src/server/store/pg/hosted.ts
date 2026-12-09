@@ -307,6 +307,12 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
     async pruneHandles(tx, endedBefore) {
       return (await pgOf(tx)`DELETE FROM hosted_handles WHERE ended_at < ${endedBefore} RETURNING 1`).length;
     },
+    async idleReleaser(r, address, since) {
+      const [row]: Row[] = await pgOf(r)`SELECT h.user_id, h.client_id
+        FROM (SELECT session_id, event, detail, at FROM binding_events WHERE name = ${address} AND event IN ('bound', 'moved', 'released') ORDER BY id DESC LIMIT 1) b
+        JOIN hosted_handles h ON h.session_id = b.session_id WHERE b.event = 'released' AND b.detail = 'idle' AND b.at >= ${since}::int8`;
+      return row ? { user_id: int8(row.user_id), client_id: row.client_id as string } : undefined;
+    },
     takeEnded() {
       const taken = ended;
       ended = [];

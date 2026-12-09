@@ -18,6 +18,7 @@ import { until } from "../support/until.ts";
 import { seed } from "../support/seed.ts";
 import { drained, exec, rows as sqlRows } from "../support/repo_sql.ts";
 import { endId } from "../support/end_id.ts";
+import { accessAudits } from "../support/audit.ts";
 
 let srv: TestServer;
 let alice: string;
@@ -177,6 +178,11 @@ test("4, 13: a never-seen name needs create; the refusal lists the closest names
   expect(bound).toEqual({ session_id: s.id!, event: "bound", detail: null });
   expect(refused!.session_id).not.toBe(s.id!);
   expect(await rows(`SELECT 1 FROM ids WHERE id = ?`, refused!.session_id)).toEqual([]);
+  // hosted.bind_refused ties that ID to the principal that tried the bind (D-0019 attribution).
+  await drained(srv.app.repo);
+  expect(await accessAudits(srv.app.repo, "hosted.bind_refused")).toEqual([
+    { at: expect.any(Number), actor: A, target: refused!.session_id, detail: expect.objectContaining({ id: refused!.session_id, name: "fee", code: "identity_unknown", grant: expect.any(String) }) },
+  ]);
 }, 20_000);
 
 // hosted twin: #451 (unbind, multi-alias holds)

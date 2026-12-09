@@ -1365,7 +1365,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // Trusted in-process bridge capability; never expose this through client arguments.
     attachHuman,
     bindNow,
-    hostedRefused(tx: Tx, id: string, address: string, detail: string): Promise<void> { return repo.bindings.log(tx, id, address, "refused", detail); },
     unbind,
     close,
     revalidateSession: valid,

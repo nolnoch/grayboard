@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { isTx, type Tx } from "./store/tx.ts";
-import { gateCount, refusalCount } from "./metrics.ts";
+import { callGapTotals, gateCount, idleRebindCount, refusalCount } from "./metrics.ts";
 import { until } from "../../tests/support/until.ts";
 import { AppSession } from "../../tests/support/app_session.ts";
 import { hostedRowCount } from "../../tests/support/hosted_rows.ts";
@@ -1085,6 +1085,18 @@ for (const op of ["bind", "unbind"] as const) test(`an aborted ${op}'s queued bo
   expect(await application.aliasHolderId(application.repo.read, "you@example.com/fe")).not.toBeNull();
 });
 
+// A root that ends between session_register's gate and its body's root lock (`hosted:register:before-txn`) refuses
+// the registration session_ended with the end's reason, not unbound: only bind and session_register mint a session
+// (#1690 §2). Mutation: attach's missing-root refusal back to unbound.
+test("a root ended between session_register's gate and its root lock refuses it session_ended (#1690 §2)", async () => {
+  const root = await mint(hosted, principal, "fe");
+  const call = paused("hosted:register:before-txn", () => hosted.register(principal, root, "kid"), async () => {
+    await seed(database.repo, tx => tx.savepoint(sp => database.repo.hosted.end(sp, root.id, "closed", Date.now())));
+  });
+  await expect(call).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: root.id, reason: "closed" } } });
+  expect(hostedRowCount(database.db)).toBe(0);
+});
+
 // A tool call reusing its exchange's verdict (`prior`): its keyed touch queued behind a holder and aborted rejects
 // RequestAbortedError, without falling back to the full gate, and the tool never runs. Mutation: withPrior's write
 // without its signal (the touch runs and the tool after it).
@@ -1221,13 +1233,14 @@ test("refusal rows whose queued write fails as a whole are all counted lost, onc
   }) as typeof write);
   const quiet = spyOn(console, "error").mockImplementation(() => {});
   try {
-    // The reserved name, a policy refusal: its binding row and its decision row, two rows in one flush.
+    // The reserved name, a policy refusal of a minting bind: its binding row, its decision row and its
+    // hosted.bind_refused row (#1690 §2), three rows in one flush.
     await expect(hosted.bind(principal, UNBOUND, { name: "human", create: true })).rejects.toHaveProperty("code", "forbidden");
-    expect(rows).toBe(2);
-    expect(hosted.refusalRowsLost).toBe(2);
+    expect(rows).toBe(3);
+    expect(hosted.refusalRowsLost).toBe(3);
     expect(database.db.query("SELECT event FROM binding_events WHERE event = 'refused'").all()).toHaveLength(0);
     // One diagnostic per failed row, and one for the refused write.
-    expect(quiet.mock.calls.filter(([line]) => String(line).includes('"operation":"hosted.refusal_row"'))).toHaveLength(3);
+    expect(quiet.mock.calls.filter(([line]) => String(line).includes('"operation":"hosted.refusal_row"'))).toHaveLength(4);
   } finally { writes.mockRestore(); quiet.mockRestore(); }
 });
 
@@ -2937,4 +2950,42 @@ test("a native whoami naming its session returns the session's instructions; reg
   // An unbound root's text says it has no name yet.
   await hosted.unbind(principal, root, { name: "fe" });
   expect((await hosted.whoami(principal, root, () => {})).instructions).toContain("This session has no bus name yet.");
+});
+
+// hosted_call_gap_seconds (#1690 §7): a root's touch that writes observes the gap since its last_seen_at; a call
+// within the touch interval writes nothing and observes nothing. Mutation: touchRow without observeCallGap.
+test("a root's renewing call observes its gap; a coalesced one doesn't (#1690 §7)", async () => {
+  const root = await mint(hosted, principal, "fe");
+  const before = callGapTotals();
+  now += 60_000;
+  await hosted.whoami(principal, root);
+  const after = callGapTotals();
+  expect(after.count - before.count).toBe(1);
+  expect(after.sum - before.sum).toBeGreaterThanOrEqual(60);
+  now += 1_000;
+  await hosted.whoami(principal, root);
+  expect(callGapTotals().count).toBe(after.count);
+});
+
+// hosted_idle_rebind_total (#1690 §7): a bind of a name an idle end released, within one more window from the same
+// authContext, counts; another client's bind of it, or one past that window, doesn't. Mutation: the bind's
+// idleReleaser read dropped (nothing counts), or its authContext check dropped (the other client's counts).
+test("a bind of a name an idle end released counts once per same-authContext rebind within the window (#1690 §7)", async () => {
+  await mint(hosted, principal, "fe");
+  now += 900_001; await hosted.sweep();
+  const before = idleRebindCount("user");
+  await mint(hosted, principal, "fe");
+  expect(idleRebindCount("user")).toBe(before + 1);
+  // Another client of the same user is another authContext.
+  now += 900_001; await hosted.sweep();
+  await mint(hosted, { ...principal, clientId: "other-client" }, "fe");
+  expect(idleRebindCount("user")).toBe(before + 1);
+  // Past one more window, a rebind is a new session, not the ended one coming back.
+  now += 900_001; await hosted.sweep();
+  await mint(hosted, principal, "fe");
+  expect(idleRebindCount("user")).toBe(before + 1);
+  now += 900_001; await hosted.sweep();
+  now += 900_001;
+  await mint(hosted, principal, "fe");
+  expect(idleRebindCount("user")).toBe(before + 1);
 });
