@@ -436,6 +436,8 @@ try {
     await app.repo.write(tx => app.repo.oauth.revokeToken(tx, principal.accessHash, OPENCODE_CLIENT, Date.now()));
     await invoke(s.id, "whoami", {});
     await wait(() => refreshes, n => n === 1, "native MCP refresh after revoked access");
+    // The token endpoint answers before OpenCode stores the refreshed access: wait for the store, not the refresh count.
+    await wait(async () => { const c = await ctx.integration.connection.resolve(selected); return c?.type === "oauth" ? c.access : undefined; }, access => access !== before.access, "OpenCode stores the refreshed native access");
     const current = await ctx.integration.connection.resolve(selected); assert(current?.type === "oauth"); assert.notEqual(current.access, before.access);
     assert((await app.oauth.authenticate(new Request(resource, { headers: { Authorization: "Bearer " + before.access } }))) instanceof Response);
     const renewed = await app.oauth.authenticate(new Request(resource, { headers: { Authorization: "Bearer " + current.access } })); assert(!(renewed instanceof Response)); assert.equal(renewed.grantId, principal.grantId);
