@@ -319,16 +319,19 @@ describe("pre-seam refusals", () => {
   });
 
   test("a call presenting a handle nobody holds is refused session_unknown, counted each time, one hosted.handle_refused row per grant per window", async () => {
-    const b = await srv.hosted(B, "be");
+    // #1690 §14 test 23: a guessing loop of 100 under one grant, and one more guess under a second grant.
+    const [b, other] = [await srv.hosted(B, "be"), await srv.hosted(B, "fe")];
     const counted = hostedRefusalCount("session_unknown");
-    for (const session of ["not-a-handle", "y".repeat(43), "z".repeat(43)]) {
+    const guesses = ["not-a-handle", ...Array.from({ length: 99 }, (_, i) => `gbs_${String(i).padStart(43, "y")}`)];
+    for (const session of guesses) {
       expect(new HostedToolError("board_post", await b.callRaw("board_post", { session, board: "e2e", body: "x" })).code).toBe("session_unknown");
     }
-    expect(hostedRefusalCount("session_unknown")).toBe(counted + 3);
+    expect(new HostedToolError("board_post", await other.callRaw("board_post", { session: "z".repeat(43), board: "e2e", body: "x" })).code).toBe("session_unknown");
+    expect(hostedRefusalCount("session_unknown")).toBe(counted + 101);
     await drained(srv);
     const refused = await accessAudits(srv, "hosted.handle_refused");
-    expect(refused.map(a => [a.actor, a.target, a.detail.tool, a.detail.client_id])).toEqual([[B, null, "board_post", HOSTED_CLIENT]]);
-    expect(typeof refused[0]!.detail.grant).toBe("string");
+    expect(refused.map(a => [a.actor, a.target, a.detail.tool, a.detail.client_id])).toEqual([[B, null, "board_post", HOSTED_CLIENT], [B, null, "board_post", HOSTED_CLIENT]]);
+    expect(new Set(refused.map(a => a.detail.grant)).size).toBe(2);
   });
 
   test("a download another identity can't read reads as missing, as before, and leaves its download_refused row and one decision row; a readable one leaves none", async () => {
