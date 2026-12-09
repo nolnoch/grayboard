@@ -25,6 +25,8 @@ import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
 import { drained, row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
 import { holderOf } from "../support/hosted_rows.ts";
+import { BIND_SENTENCE } from "../../adapters/hosted-core/src/handles.ts";
+import { PASS_SESSION } from "../../src/shared/session_meta.ts";
 import { memorySessions } from "../support/sessions.ts";
 
 const CLIENT = "grayboard-pi";
@@ -316,6 +318,27 @@ test("instructions are per session and cached until that session's bind result o
   // forget(): a binding the host changed outside this proxy (its Controller's own bind).
   p.forget("pi-other");
   expect(p.instructions("pi-other")).not.toBe(other);
+});
+
+// #1690 test 20, the adapter half: the model never hears the server's "pass the returned session" sentence (the adapter
+// passes it); a process that resumes with the persisted handle gets the bound text back from whoami {session}.
+test("unbound instructions bind without the pass-session sentence; a resumed process's persisted handle restores the bound text (#1690 §3)", async () => {
+  const { token } = await issue();
+  const sessions = memorySessions();
+  const first = proxy({ token: async () => token }, { sessions });
+  const unbound = await first.instructions("pi-root");
+  expect(unbound).toContain(BIND_SENTENCE);
+  expect(unbound).not.toContain(PASS_SESSION);
+  expect(unbound).not.toMatch(/pass (it|the returned session)/);
+  await first.call("bind", { name: "proxy-resume", create: true }, "pi-root");
+  await first.close();
+  // The resumed process: a new proxy over the same persisted handles, no bind.
+  const resumed = proxy({ token: async () => token }, { sessions });
+  const bound = await resumed.instructions("pi-root");
+  expect(bound).toContain("proxy-resume");
+  expect(bound).not.toContain(BIND_SENTENCE);
+  expect(bound).not.toContain(PASS_SESSION);
+  expect(bound).not.toMatch(/gbs_/);
 });
 
 test("dm_send with a local file uploads and attaches it; attachment_get saves it after checking the digest", async () => {
