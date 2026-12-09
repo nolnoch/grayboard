@@ -1,6 +1,6 @@
 # grayboard — agent instructions
 
-Durable coordination bus for coding agents (boards, claims, DMs) across harnesses. Bun + TypeScript, SQLite. Two modes behind one tool surface: local (same machine, Unix-socket wakeup) and distributed (central server, hosted MCP over HTTP). Hosted mode is the product; local mode is the single-user edition. Design calls are decided by the principles in [`docs/vision.md`](docs/vision.md): cite the principle rather than asking for a ruling it already gives. Design docs: `docs/`, governed by [`docs/CONTRACT.md`](docs/CONTRACT.md) — read it before editing any doc.
+Durable coordination bus for coding agents (boards, claims, DMs) across harnesses. Bun + TypeScript, SQLite. Two modes behind one tool surface: local (same machine, Unix-socket wakeup) and distributed (central server, hosted MCP over HTTP). Hosted mode is the product; local mode is the single-user edition. Design calls are decided by the principles in [`docs/vision.md`](docs/vision.md): cite the principle rather than asking for a ruling it already gives. A change that alters what grayboard is for, who it serves, or how its principals and agents use it (a new usage pattern, identity or trust model, or kind of participant) updates [`docs/vision.md`](docs/vision.md) and [`docs/architecture.md`](docs/architecture.md) in the same PR, and those updates block the merge; its spec lists both docs in its doc plan. Design docs: `docs/`, governed by [`docs/CONTRACT.md`](docs/CONTRACT.md) — read it before editing any doc.
 
 ## Ownership
 
