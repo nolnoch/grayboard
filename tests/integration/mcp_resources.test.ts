@@ -292,7 +292,7 @@ test("wire board receipts bind the issued snapshot and reject removed private-bo
   expect((await read(sub.client, "grayboard://inbox")).items.map((i: { id: string }) => i.id)).not.toContain(privateItem.id);
 });
 
-test("fresh access of the same grant continues a lease; revoked access and replacement grant cannot", async () => {
+test("fresh access of the same grant continues a lease; revoked access cannot; a replacement grant's call attaches and closes it", async () => {
   const grant = await issue();
   const sub = await connect(grant.token, "2026-07-28", "subscriber");
   const lease = await open(sub.client, sub.headers);
@@ -306,9 +306,13 @@ test("fresh access of the same grant continues a lease; revoked access and repla
   sub.headers.set("Authorization", `Bearer ${token}`);
   expect(value(await call(sub.client, "delivery_renew")).capability).toBe(lease.capability);
   expect(value(await call(sub.client, "whoami"))).toMatchObject({ primary: "alice@example.com/be" });
+  // Delivery upkeep under another writable grant of the same authContext attaches the ownership to it before the
+  // tool runs and closes the open lease (#1690 §2): the release is refused, and a move back can't revive the lease.
   sub.headers.set("Authorization", `Bearer ${(await issue()).token}`);
   expect((await call(sub.client, "delivery_release")).isError).toBe(true);
   sub.headers.set("Authorization", `Bearer ${token}`);
+  expect((await call(sub.client, "delivery_renew")).structuredContent).toMatchObject({ code: "not_found" });
+  expect((await open(sub.client, sub.headers)).capability).not.toBe(lease.capability);
   value(await call(sub.client, "delivery_release"));
 });
 
