@@ -16,6 +16,7 @@ import { accessAudits } from "./audit.ts";
 import { row as sqlRow } from "./repo_sql.ts";
 import { serviceRun } from "./service_token.ts";
 import { SERVICE_CLIENT } from "../../adapters/hosted-core/src/static.ts";
+import { expectNoHandle, expectNoHandleUnder } from "./handles.ts";
 import { until } from "./until.ts";
 
 // `env`: extra environment for the harness process (a static run's launcher variables, BUS_IDENTITY).
@@ -77,15 +78,21 @@ export async function named(h: { name: string; version: string }, run: () => Pro
 export function withHosted(h: HostedHarness, dir: string, rules: Rule[], run: (hosted: Hosted) => Promise<void>, server: Partial<Config> = {}): Promise<void> {
   return named(h, async () => {
     const procs: ChildProcess[] = [];
+    const started: Pi[] = [];
     const srv = await hostedServer(server);
     const model = startFakeModel([answerPeer(h.prefix), ...rules]);
     let peer: Peer | undefined;
     try {
       peer = await hostedPeer(srv, dir);
       h.install(dir, srv, model.port);
-      await run({ srv, model, peer, start: (o) => h.start(dir, procs, o) });
+      await run({ srv, model, peer, start: (o) => { const p = h.start(dir, procs, o); started.push(p); return p; } });
       expect(model.unhandled).toEqual([]);
       expect(peer.reports).toEqual([]);
+      // #1690 test 5: the model's requests, the harness's stderr (the adapter's log) and its files (session
+      // transcripts) carry no session handle; the adapter's state dir keeps them by design.
+      expectNoHandle(`${h.name}'s model requests`, JSON.stringify(model.requests));
+      for (const p of started) expectNoHandle(`${h.name}'s stderr`, p.stderr);
+      expectNoHandleUnder(dir, [h.stateDir(dir)]);
     } finally {
       await stopAll(procs);
       await peer?.close();
