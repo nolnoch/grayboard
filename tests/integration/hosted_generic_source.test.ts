@@ -361,6 +361,43 @@ test("a malformed delivery declaration is refused bad_request and stores nothing
   expect((await app.repo.hosted.get(app.repo.read, json(await call(native, "whoami", { session })).id))).toMatchObject({ delivery_mode: null, delivery_source: null });
 });
 
+// #1690 §14 test 4: OpenCode core stamps `ai.opencode/sessionID` on every call over its native connection, and an old
+// adapter sends the deleted grayboard keys. A minting bind carrying them all succeeds, and no call reads them: a bind
+// mints a new session whatever session ID it carries, an unhandled call is the principal's, a write goes as the
+// handle's session, and the stored session takes none of the declared facts. Mutation: any key read back (a session
+// selected by its sessionID, writes_as honoured, a model or launcher stored) fails it.
+test("#1690 test 4: a minting bind carrying ai.opencode/sessionID and the old grayboard _meta keys succeeds; those keys change nothing on any call", async () => {
+  start([]);
+  const token = await grant(OPENCODE_CLIENT);
+  const old: [string, unknown][] = [
+    ["ai.opencode/sessionID", "ses_opencode-root"], ["io.github.nolnoch.grayboard/sessionID", "pi-session-1"], ["io.github.nolnoch.grayboard/delivery", { mode: "push", source: "grayboard-pi" }],
+    ["io.github.nolnoch.grayboard/writes_as", "alice@example.com/someone-else"], ["io.github.nolnoch.grayboard/model", "model-x"], ["io.github.nolnoch.grayboard/effort", "high"],
+    ["io.github.nolnoch.grayboard/suggested", "suggested-name"], ["io.github.nolnoch.grayboard/launcher", true],
+  ];
+  const stamped = await connect(token, old), plain = await connect(token, []);
+  // Unbound, the stamped connection reads exactly what a plain one does: no session, no suggested candidate.
+  const unbound = json(await call(stamped, "whoami"));
+  expect(unbound).toEqual(json(await call(plain, "whoami")));
+  expect(unbound).toMatchObject({ id: null, unbound: true });
+  expect(JSON.stringify(unbound)).not.toContain("suggested-name");
+
+  const session = await bind(stamped, "oc-meta");
+  const id = json(await call(stamped, "whoami", { session })).id as string;
+  // The same session ID again: a second bind mints a second session, not the first.
+  const second = await bind(stamped, "oc-meta-two");
+  expect(json(await call(stamped, "whoami", { session: second })).id).not.toBe(id);
+  // A call with no handle is the principal's, the stamped session ID notwithstanding.
+  expect(json(await call(stamped, "whoami"))).toMatchObject({ id: null });
+  // A write goes as the handle's session, never the writes_as name, from either connection alike.
+  json(await call(plain, "board_create", { session, name: "e2e", purpose: "test 4" }));
+  for (const c of [stamped, plain]) expect((await call(c, "board_post", { session, board: "e2e", body: `from ${c === stamped ? "stamped" : "plain"}` })).isError).not.toBe(true);
+  const posts = json(await call(plain, "board_read", { board: "e2e" })) as { posts: { author: string; body: string }[] };
+  expect(posts.posts.map(p => [p.author, p.body])).toEqual([["alice@example.com/oc-meta", "from stamped"], ["alice@example.com/oc-meta", "from plain"]]);
+  // The stored session holds none of the declared facts.
+  expect(await app.repo.hosted.get(app.repo.read, id)).toMatchObject({ delivery_mode: null, delivery_source: null });
+  expect(app.db.query("SELECT model, effort, launcher, writes_as FROM ids WHERE id = ?").get(id)).toEqual({ model: null, effort: null, launcher: 0, writes_as: null });
+});
+
 test("OpenCode's undeclared session: its open lease words its own instructions", async () => {
   start([]);
   const oc = await grant(OPENCODE_CLIENT);

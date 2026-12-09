@@ -155,3 +155,64 @@ function refusalFields(e: HostedToolError): unknown {
   const first = e.result.content?.find(c => c.type === "text");
   return first?.type === "text" ? JSON.parse(first.text) : undefined;
 }
+
+// #1690 §14 test 8, the lapsed half: a held, presented name is alias_held to a second bind (test 9 covers that half);
+// once its holder lapses, the bind ends the holder itself (no sweep runs) and takes the name, audited
+// hosted.name_taken. "idle": a root with no lease, quiet past the idle window. "expired": a root whose lease lapsed.
+// Mutation: either clause of bind's lapsed rule removed (that case's bind stays alias_held).
+for (const lapse of ["idle", "expired"] as const) test(`8: a bind takes a name whose holder lapsed (${lapse}): the holder ends ${lapse} and the takeover is audited`, async () => {
+  const clock = { t: Date.now() };
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, { now: () => clock.t });
+  await srv.app.ready;
+  const holder = await srv.hosted(A, "be", { delivery: lapse === "expired" });
+  sessions.push(holder);
+  await holder.call("whoami");
+  const row = async () => (await srv!.app.repo.hosted.all(srv!.app.repo.read)).find(r => r.session_id === holder.id);
+  expect((await row())!.lease_deadline === null).toBe(lapse === "idle");
+  // Presented and live: another session's bind is refused.
+  const taker = await srv.hosted(A, null, { delivery: false });
+  sessions.push(taker);
+  await expect(taker.bind("be", { create: false })).rejects.toMatchObject({ code: "alias_held" });
+  // Lapsed: past the idle window, or past the lease's deadline (well inside the idle window, so only the lease lapsed).
+  clock.t = lapse === "idle" ? clock.t + IDLE_MS + 1 : (await row())!.lease_deadline! + 1;
+  await taker.bind("be", { create: false });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/be`)).toBe(taker.id!);
+  expect(await row()).toBeUndefined();
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.name_taken")).map(a => [a.target, a.detail.from, a.detail.reason])).toEqual([[taker.id, holder.id, lapse]]);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === holder.id).map(a => a.detail.reason)).toEqual([lapse]);
+});
+
+// #1690 §14 test 26: a session read with a handle renews the session: one making only whoami {session} calls, each
+// inside the idle window of the last, outlives the window several times over. A principal read (no handle) writes no
+// audit row and renews nothing: the same calls without the handle leave the root to end idle.
+// Mutation: the call's touch skipped (touchRow writing nothing; the first sweep past one window ends the root).
+test("26: whoami {session} renews its session past the idle window; a principal read writes no audit row and renews nothing", async () => {
+  const clock = { t: Date.now() };
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, { now: () => clock.t });
+  await srv.app.ready;
+  const be = await srv.hosted(A, "be", { delivery: false });
+  sessions.push(be);
+  const live = async () => (await srv!.app.repo.hosted.all(srv!.app.repo.read)).some(r => r.session_id === be.id);
+  for (let i = 0; i < 4; i++) {
+    clock.t += IDLE_MS / 2;
+    await be.call("whoami");
+    await srv.app.mcp.sessions.sweep();
+    expect(await live()).toBe(true);
+  }
+  const seen = (await srv.app.repo.hosted.all(srv.app.repo.read)).find(r => r.session_id === be.id)!.last_seen_at;
+  await drained(srv);
+  const audited = async () => { await drained(srv!); return (await rows<{ n: number }>(srv!, "SELECT count(*) AS n FROM access_log"))[0]!.n; };
+  const before = await audited();
+  for (let i = 0; i < 3; i++) {
+    clock.t += IDLE_MS / 2;
+    expect(await be.call("whoami", { session: undefined })).toMatchObject({ id: null });
+    for (const tool of ["board_list", "peer_list"]) await be.call(tool, { session: undefined });
+    expect(await audited()).toBe(before);
+    expect((await srv.app.repo.hosted.all(srv.app.repo.read)).find(r => r.session_id === be.id)?.last_seen_at ?? seen).toBe(seen);
+  }
+  await srv.app.mcp.sessions.sweep();
+  expect(await live()).toBe(false);
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === be.id).map(a => a.detail.reason)).toEqual(["idle"]);
+});
