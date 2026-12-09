@@ -57,9 +57,9 @@ export function makePgAudit(): AuditStore {
       const o = requestOrigin();
       const detail = row.detail === null ? null : jsonSafe(JSON.parse(row.detail) as unknown);
       const note = eagerFailure(tx);
-      sql`INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id)
+      sql`INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id, actor_id)
         VALUES (${row.at}, ${textSafeOrNull(row.actor)}, ${row.action}, ${textSafeOrNull(row.target)}, ${detail},
-          ${o?.ip ?? null}, ${o?.ua ?? null}, ${o?.client_id ?? null})`.catch(e => { note(e); logged(e); });
+          ${o?.ip ?? null}, ${o?.ua ?? null}, ${o?.client_id ?? null}, ${o?.actor_id ?? null})`.catch(e => { note(e); logged(e); });
     },
     async last(r, action, target) {
       const [row] = await pgOf(r).unsafe(PG_ACCESS_LOG_LAST_SQL, [action, target]);

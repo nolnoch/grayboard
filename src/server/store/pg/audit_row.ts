@@ -11,6 +11,6 @@ import type { PgSql } from "./tx.ts";
 // misses, and a top-level scalar fails or stores SQL NULL (AuditDetail refuses all three).
 export async function insertAudit(sql: PgSql, at: number, actor: string | null, action: string, target: string | null, detail: AuditDetail): Promise<void> {
   const o = requestOrigin();
-  await sql`INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id)
-    VALUES (${at}, ${textSafeOrNull(actor)}, ${action}, ${textSafeOrNull(target)}, ${jsonSafe(detail)}, ${o?.ip ?? null}, ${o?.ua ?? null}, ${o?.client_id ?? null})`;
+  await sql`INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id, actor_id)
+    VALUES (${at}, ${textSafeOrNull(actor)}, ${action}, ${textSafeOrNull(target)}, ${jsonSafe(detail)}, ${o?.ip ?? null}, ${o?.ua ?? null}, ${o?.client_id ?? null}, ${o?.actor_id ?? null})`;
 }

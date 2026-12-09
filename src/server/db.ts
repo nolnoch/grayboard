@@ -441,6 +441,12 @@ function authGenerationTriggers(db: Database): void {
     db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS auth_generation_${table}_${op.toLowerCase()} AFTER ${op} ON ${table}
       BEGIN UPDATE auth_generation SET n = n + 1; END`);
   }
+  // oauth_actors (#1691 §3): a revoke, restore or prune moves it; a creation doesn't, since no cached answer is a miss
+  // (the actor cache holds found rows only). last_used_at's hourly write changes nothing cached, so it doesn't either.
+  for (const op of ["UPDATE OF revoked_at, revoked_by, user_id, client_id, label, id", "DELETE"]) {
+    db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS auth_generation_oauth_actors_${op.split(" ")[0]!.toLowerCase()} AFTER ${op} ON oauth_actors
+      BEGIN UPDATE auth_generation SET n = n + 1; END`);
+  }
 }
 
 // #451: a hosted root holds aliases like any session, in alias_holds, whose address
@@ -588,6 +594,15 @@ function initSchema(db: Database): void {
       created_at INTEGER NOT NULL, presented_at INTEGER, ended_at INTEGER, end_reason TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_hosted_handles_ended ON hosted_handles(ended_at);
+    -- An actor (#1691 §2): one agent under one (user, client), named by its harness's X-Grayboard-Actor label and created
+    -- on first use. A row, not a token: it and its public ID (act_ + 16 hex) outlive token renewal, harness restarts and
+    -- re-consent. Unique per (user, client, label), revoked rows included, so a revoked label stays refused until an
+    -- explicit restore clears revoked_at on the same row. last_used_at: written at creation, then at most hourly.
+    CREATE TABLE IF NOT EXISTS oauth_actors (
+      id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), client_id TEXT NOT NULL, label TEXT NOT NULL,
+      created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, revoked_at INTEGER, revoked_by TEXT,
+      UNIQUE (user_id, client_id, label)
+    );
     -- Server-wide scalar state. alive_at: the server's last heartbeat (epoch ms),
     -- so a restart can credit hosted leases with the downtime (#423). builtin_clients:
     -- when this database first ran with the built-in OAuth clients (#429), which revoked
@@ -886,6 +901,13 @@ function initSchema(db: Database): void {
   if (!logCols.some((c) => c.name === "ua")) db.exec(`ALTER TABLE access_log ADD COLUMN ua TEXT`);
   // client_id: the OAuth client of the hosted MCP request that wrote the row (#847); null off /mcp and on older rows.
   if (!logCols.some((c) => c.name === "client_id")) db.exec(`ALTER TABLE access_log ADD COLUMN client_id TEXT`);
+  // actor_id: the actor (#1691 §2) the request that wrote the row named; null for an actor-less request and older rows.
+  if (!logCols.some((c) => c.name === "actor_id")) db.exec(`ALTER TABLE access_log ADD COLUMN actor_id TEXT`);
+  // hosted_handles.actor_id: the actor whose request minted the handle (#1691 §4); null for an actor-less mint. The
+  // partial unique index is the one-root lookup, and holds an actor to one live root.
+  const handleCols = db.prepare(`PRAGMA table_info(hosted_handles)`).all() as { name: string }[];
+  if (!handleCols.some((c) => c.name === "actor_id")) db.exec(`ALTER TABLE hosted_handles ADD COLUMN actor_id TEXT`);
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_hosted_handles_actor_root ON hosted_handles(actor_id) WHERE actor_id IS NOT NULL AND ended_at IS NULL AND root_session_id IS NULL");
 }
 
 /**
@@ -896,8 +918,8 @@ function initSchema(db: Database): void {
  */
 export function insertAudit(db: Database, at: number, actor: string | null, action: string, target: string | null, detail: string | null): void {
   const o = requestOrigin();
-  db.run("INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    [at, textSafeOrNull(actor), action, textSafeOrNull(target), detail === null ? null : jsonTextSafe(detail), o?.ip ?? null, o?.ua ?? null, o?.client_id ?? null]);
+  db.run("INSERT INTO access_log (at, actor, action, target, detail, ip, ua, client_id, actor_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [at, textSafeOrNull(actor), action, textSafeOrNull(target), detail === null ? null : jsonTextSafe(detail), o?.ip ?? null, o?.ua ?? null, o?.client_id ?? null, o?.actor_id ?? null]);
 }
 
 // #284's seeds, inside the schema transaction. Principals follow users and
