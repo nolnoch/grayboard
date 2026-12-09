@@ -74,6 +74,9 @@ test("a keyed root that keeps calling under a re-consented grant outlives its fi
   const [root] = await srv.app.repo.hosted.all(srv.app.repo.read);
   const live = async () => (await srv!.app.repo.hosted.all(srv!.app.repo.read)).some(r => r.session_id === root!.session_id);
 
+  // A call under the first grant shortly before it expires renews the root (#1690 §2: one clock, its name or not).
+  clock.t = expiresAt - 1_000;
+  await be.call("whoami");
   // The first grant expires; the user consents again, and the harness's next calls carry the new grant's token.
   clock.t = expiresAt + 1_000;
   const second = await issueOAuth(srv.app.repo, srv.app.oauth.resource, A, HOSTED_SCOPES, clock.t, HOSTED_CLIENT);

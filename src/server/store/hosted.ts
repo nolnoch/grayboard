@@ -67,7 +67,7 @@ export interface HostedStore {
   // Activity only: `last_seen_at`, observed by no one (#399).
   touch(tx: Tx, session: string, now: number): Promise<void>;
   // The sweep's candidates by query, not by scanning every row (#399): roots whose lease lapsed by `now`; idle
-  // unparked rows (children, and roots with no lease and no hold) last seen before `cutoff`; disabled users' roots.
+  // unparked rows (children, and roots with no lease, names held or not: #1690 §2's one clock) last seen before `cutoff`; disabled users' roots.
   expired(r: Read, now: number): Promise<HostedSession[]>;
   idle(r: Read, cutoff: number): Promise<HostedSession[]>;
   disabled(r: Read): Promise<HostedSession[]>;

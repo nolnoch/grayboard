@@ -556,8 +556,8 @@ export function createHostedSessions(application: Application, options: { now?: 
       for (const row of parked.slice(0, Math.max(0, parked.length - limits.parked))) await store.childEnd(tx, row.session_id, now(), "evicted");
     }
   }
-  // The sweep's rules for one request's own rows (#399): its root (disabled, lease lapsed, idle with no hold and
-  // no lease) and, for a child, itself (idle: parked, its request waking it again). `authed`: the user whose
+  // The sweep's rules for one request's own rows (#399): its root (disabled, lease lapsed, idle with no lease, names
+  // held or not, #1690 §2) and, for a child, itself (idle: parked, its request waking it again). `authed`: the user whose
   // authorization the caller checked with no await since (#881); their root skips the disabled read, which a
   // transaction takes uncached, since a disabled user no longer authorizes (activeAccess refuses one) and
   // setDisabled ends their rows in the transaction that disables them. Returns the row as read when it wrote nothing, for the caller's next transaction (#881);
@@ -575,7 +575,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       const t = now(), cutoff = t - idle;
       if (root.user_id !== authed && await repo.users.isDisabled(tx, root.user_id)) ended = await store.end(tx, root.session_id, "disabled", t);
       else if (root.lease_deadline !== null && root.lease_deadline <= t) ended = await store.end(tx, root.session_id, "expired", t, root.lease_deadline);
-      else if (root.lease_deadline === null && root.last_seen_at < cutoff && !busy(root.session_id) && !(await application.hostedHolds(tx, root.session_id)).length) ended = await store.end(tx, root.session_id, "idle", t, undefined, cutoff);
+      else if (root.lease_deadline === null && root.last_seen_at < cutoff && !busy(root.session_id)) ended = await store.end(tx, root.session_id, "idle", t, undefined, cutoff);
     }
     // A root's end may have ended this child with it.
     const child = !row.root_session_id ? undefined : ended ? await store.get(tx, row.session_id) : row;

@@ -219,7 +219,7 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
     idle: (r, cutoff) => {
       const sql = pgOf(r);
       return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions h WHERE h.parked_at IS NULL AND h.last_seen_at < ${cutoff}
-        AND (h.root_session_id IS NOT NULL OR (h.lease_deadline IS NULL AND NOT EXISTS (SELECT 1 FROM alias_holds a WHERE a.id = h.session_id)))`);
+        AND (h.root_session_id IS NOT NULL OR h.lease_deadline IS NULL)`);
     },
     disabled: r => {
       const sql = pgOf(r);

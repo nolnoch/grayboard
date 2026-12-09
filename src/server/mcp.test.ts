@@ -871,7 +871,7 @@ test("global POST admission remains bounded across distinct authenticated users"
 // `tickStream` only the stream timer, which createHostedMcp starts last.
 // `manual`: the 1 s timers run only when the test calls tick or tickStream, never on real time.
 // `holdSweep`: the hosted 250 ms sweep timer never runs, for an oracle that counts every Repo call in a window (#1497).
-async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = false, holdSweep = false) {
+async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = false, holdSweep = false, idleSeconds?: number) {
   await hosted.close(); oauth.close();
   const time = { now: Date.now() };
   oauth = createOAuthServer(store.repo, { store: { kind: "sqlite" as const, path: scratchDbPath() }, blobDir, httpPort: 0, googleClientId: "dev", googleClientSecret: "", orgDomain: "example.com", publicUrl: "https://grayboard.example.com", messageRetentionDays: 90, auditRetentionDays: 90, devAuth: true, admins: [], helloLimit: DEFAULT_HELLO_LIMIT, authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES }, { now: () => time.now });
@@ -881,7 +881,7 @@ async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = fa
     if (ms === 1000) intervals.push(fn);
     return (manual && ms === 1000) || (holdSweep && ms === 250) ? interval(() => {}, 3_600_000) : interval(fn, ms, ...args);
   }) as typeof setInterval);
-  try { hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => time.now, ...(limits ? { limits } : {}), ...(streamRecheckMs ? { streamRecheckMs } : {}) }); }
+  try { hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => time.now, ...(limits ? { limits } : {}), ...(streamRecheckMs ? { streamRecheckMs } : {}), ...(idleSeconds ? { idleSeconds } : {}) }); }
   finally { spy.mockRestore(); }
   // Each resolves once the tick's async work (the stream timer's phase B, #807 P3 A7d) is done.
   return { time, tick: async () => { for (const tick of intervals) await tick(); }, tickStream: async () => { await intervals.at(-1)!(); } };
@@ -909,8 +909,10 @@ for (const ending of ["revoke", "expiry"] as const) test(`${ending} releases mod
 });
 
 // #476: a legacy-protocol client (OpenCode's native MCP client) idle past its access token's expiry.
+// Dormancy outlasts an access token (OAUTH_TTL.access, an hour), so the hosted idle window is set past it: with the
+// default 900 s, the root would end idle (#1690 §2, one clock) before the legacy session sleeps.
 async function dormantFixture(limits?: McpLimits) {
-  const { time, tick } = await clocked(limits);
+  const { time, tick } = await clocked(limits, undefined, false, false, 2 * OAUTH_TTL.access / 1000);
   const grant = await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools"], time.now, OPENCODE_CLIENT);
   token = grant.token;
   const headers = new Headers({ Authorization: `Bearer ${grant.token}` });

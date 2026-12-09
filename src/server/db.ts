@@ -2723,7 +2723,7 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     expired: async (r, now) => sqliteOf(r).query<HostedSession, [number]>(
       "SELECT * FROM hosted_sessions WHERE lease_deadline <= ? AND +root_session_id IS NULL").all(now),
     idle: async (r, cutoff) => sqliteOf(r).query<HostedSession, [number]>(`SELECT * FROM hosted_sessions h WHERE h.parked_at IS NULL AND h.last_seen_at < ?
-      AND (h.root_session_id IS NOT NULL OR (h.lease_deadline IS NULL AND NOT EXISTS (SELECT 1 FROM alias_holds a WHERE a.id = h.session_id)))`).all(cutoff),
+      AND (h.root_session_id IS NOT NULL OR h.lease_deadline IS NULL)`).all(cutoff),
     disabled: async (r) => sqliteOf(r).query<HostedSession, []>(
       "SELECT * FROM hosted_sessions WHERE user_id IN (SELECT id FROM users WHERE disabled_at IS NOT NULL) AND +root_session_id IS NULL").all(),
     // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).

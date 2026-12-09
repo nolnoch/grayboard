@@ -603,7 +603,7 @@ test("hosted source IDs attribute child writes and release only the root alias h
 
 test("unbound row quota survives service restart, idle cleanup frees rows and gates", async () => {
   await roomy();
-  for (let i = 0; i < hosted.limits.user; i++) await unheld(`unbound-${i}`);
+  for (let i = 0; i < hosted.limits.user; i++) await mint(hosted, principal, `unbound-${i}`);
   expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(hosted.limits.user);
   expect(hosted.gateCount).toBe(0);
   const before = database.db.query<{ count: number }, []>("SELECT count(*) AS count FROM hosted_ownerships").get()?.count;
@@ -1600,7 +1600,7 @@ test("the sweep parks children idle past the window, audited; parked children fr
   const root = await mint(hosted, principal, "be");
   for (let i = 0; i < hosted.limits.children; i++) await child(hosted, principal, root, `child-${i}`);
   await expect(hosted.register(principal, root, "overflow")).rejects.toHaveProperty("code", "bad_request");
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   const parked = childAudits("hosted.child_parked");
   expect(parked).toHaveLength(hosted.limits.children);
   expect(parked.every(a => a.target === root.id && a.idle_ms > 900_000)).toBe(true);
@@ -1616,7 +1616,7 @@ test("a parked child's next call runs as its root's child under the same ownersh
   const sub = await child(hosted, principal, root, "child");
   const ownerships = () => database.db.query<{ n: number }, []>("SELECT count(*) AS n FROM hosted_ownerships").get()!.n;
   const before = ownerships();
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   expect((await rowOf(sub))?.parked_at).not.toBeNull();
   await hosted.run(principal, sub, "dm_send", (session, tx) => application.send(tx, session, "be", "after parking"));
   expect(database.db.query("SELECT sender_id FROM messages WHERE body='after parking'").get()).toEqual({ sender_id: sub.id });
@@ -1641,7 +1641,7 @@ test("a repeat register of a child source ends the earlier child, replaced and a
   expect(await rowOf({ id: second.child })).toMatchObject({ root_session_id: root.id, source_session_id: "child", last_seen_at: now, parked_at: null });
   await expect(hosted.resolve(principal, first.session)).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: first.child, reason: "replaced" } } });
   expect(childAudits("hosted.child_replaced")).toEqual([expect.objectContaining({ target: root.id, child: first.child, source_session_id: "child" })]);
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   expect((await rowOf({ id: second.child }))?.parked_at).not.toBeNull();
   const third = await hosted.register(principal, root, "child");
   expect(await rowOf({ id: second.child })).toBeUndefined();
@@ -1653,7 +1653,7 @@ test("a repeat register of a child source ends the earlier child, replaced and a
 test("an unpark at full child capacity is refused and leaves the child parked; its session_end still ends it (#566)", async () => {
   const root = await mint(hosted, principal, "be");
   const sleeper = await child(hosted, principal, root, "sleeper");
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, root, `child-${i}`);
   await expect(hosted.whoami(principal, sleeper)).rejects.toHaveProperty("code", "bad_request");
   expect((await rowOf(sleeper))?.parked_at).not.toBeNull();
@@ -1668,7 +1668,7 @@ test("a parked child goes with its root's ownership; its handle and an ended chi
   const parked = await child(hosted, principal, root, "parked");
   const ended = await child(hosted, principal, root, "ended");
   await hosted.end(principal, ended);
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   await hosted.end(principal, root);
   expect(await rowOf(parked)).toBeUndefined();
   for (const c of [parked, ended]) {
@@ -1697,11 +1697,11 @@ test("past the parked ceiling the sweep evicts a root's oldest parked children, 
   const root = await mint(hosted, principal, "be");
   const kids: Minted[] = [];
   for (const raw of ["first", "second"]) { kids.push(await child(hosted, principal, root, raw)); now += 1000; }
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   expect((await database.repo.hosted.children(database.repo.read, root.id)).filter(r => r.parked_at !== null)).toHaveLength(2);
   kids.push(await child(hosted, principal, root, "third"));
   const [first, second, third] = kids as [Minted, Minted, Minted];
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   expect(await rowOf(first)).toBeUndefined();
   expect((await database.repo.hosted.children(database.repo.read, root.id)).map(r => r.session_id).sort()).toEqual([second.id, third.id].sort());
   expect(childAudits("hosted.child_parked").map(a => a.child)).toEqual([first.id, second.id, third.id]);
@@ -1715,7 +1715,7 @@ test("children parked in one sweep past the ceiling are evicted by last activity
   const c = await child(hosted, principal, root, "c"), a = await child(hosted, principal, root, "a"), b = await child(hosted, principal, root, "b");
   // Past the touch window (5 s, #912): activity inside it doesn't move last_seen_at.
   now += 10_000; await hosted.whoami(principal, c);
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   expect((await database.repo.hosted.children(database.repo.read, root.id)).map(r => r.session_id)).toEqual([c.id]);
   const evicted = childAudits("hosted.child_released").map(a => a.child);
   expect(evicted).toEqual([a.id, b.id].sort());
@@ -1726,7 +1726,7 @@ test("children parked in one sweep past the ceiling are evicted by last activity
 test("a refused unpark and a refused new register each say local mode's child-capacity text (#584)", async () => {
   const root = await mint(hosted, principal, "be");
   const sleeper = await child(hosted, principal, root, "sleeper");
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   for (let i = 0; i < hosted.limits.children; i++) await hosted.register(principal, root, `child-${i}`);
   const text = childCapacity(root.id);
   await expect(hosted.whoami(principal, sleeper)).rejects.toMatchObject({ code: "bad_request", message: text });
@@ -1740,13 +1740,10 @@ async function roomy(caps?: { global: number; perUser: number }) {
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized, ...(caps ? { caps } : {}) }); await hosted.ready;
   delivery = createDelivery(hosted, { isAuthorized: () => authorized });
 }
-// An unheld root: one whose last name was unbound, which the idle sweep may end.
-const unheld = async (name: string) => { const root = await mint(hosted, principal, name); await hosted.unbind(principal, root, { name }); return root; };
 
-test("a child's call past the idle window neither parks it nor ends its unheld root; the window restarts at the call's end (#584)", async () => {
+test("a child's call past the idle window neither parks it nor ends its root; the window restarts at the call's end (#584)", async () => {
   const root = await mint(hosted, principal, "fe");
   const kid = await child(hosted, principal, root, "kid");
-  await hosted.unbind(principal, root, { name: "fe" });
   // Held in its gate, before its tool body: the call is in flight while the sweep runs.
   let during: unknown;
   await paused("hosted:tool:in-gate", () => hosted.run(principal, kid, "whoami", () => null).catch(() => null), async () => {
@@ -1762,8 +1759,8 @@ test("a child's call past the idle window neither parks it nor ends its unheld r
   expect(hosted.inflightCount).toBe(0);
 });
 
-test("an unheld root's own call past the idle window doesn't end it (#584)", async () => {
-  const root = await unheld("fe");
+test("a root's own call past the idle window doesn't end it (#584)", async () => {
+  const root = await mint(hosted, principal, "fe");
   const alive = await hosted.control(principal, root, false, async () => { now += 900_001; await hosted.sweep(); return await rowOf(root) !== undefined; });
   expect(alive).toBe(true);
   expect((await rowOf(root))?.last_seen_at).toBe(now);
@@ -1805,7 +1802,7 @@ const creditRows = () => database.db.query<{ detail: string }, []>("SELECT detai
 const lastStart = () => JSON.parse(database.db.query<{ detail: string }, []>("SELECT detail FROM access_log WHERE action='server.started' ORDER BY id DESC LIMIT 1").get()!.detail);
 
 test("the restart credit is what keeps an unbound idle root alive across a long outage", async () => {
-  const root = await unheld("idle-root");
+  const root = await mint(hosted, principal, "idle-root");
   const seen = (await database.repo.hosted.get(database.repo.read, root.id))!.last_seen_at;
   await hosted.close();
   // 20 minutes down: without the credit, the unbound root is past the 15-minute idle window at startup.
@@ -1864,7 +1861,7 @@ test("a released child's ID ends with the release's reason, not at the next star
   await hosted.end(principal, closed);
   expect(idEnd(closed.id)).toBe(now);
   expect(endedWhy(closed.id)).toEqual(["closed"]);
-  now += 900_001; await hosted.sweep();
+  now += 900_001; await keepLive(root); await hosted.sweep();
   expect(await rowOf(evicted)).toBeUndefined();
   expect(endedWhy(evicted.id)).toEqual(["evicted"]);
   // A root's end takes its children with it, each ended with the root's reason.
@@ -1930,7 +1927,7 @@ test("admitting a new session reads the same rows however many other sessions ex
 // tick) and is admitted when the sweep freed a row.
 test("a user at capacity with idle rows is admitted after the refusal's re-sweep, at most once per tick (#399)", async () => {
   await roomy();
-  for (let i = 0; i < hosted.limits.user; i++) await unheld(`unbound-${i}`);
+  for (let i = 0; i < hosted.limits.user; i++) await mint(hosted, principal, `unbound-${i}`);
   const idle = spyOn(database.repo.hosted, "idle");
   try {
     now += 1_000;
@@ -2033,7 +2030,7 @@ for (const [change, apply] of windows) for (const caller of ["root", "child"] as
       if (!parkedFirst) await delivery.open(principal, root);
       const m = { root, other, child: await child(hosted, principal, root, `child-${tag}`), name };
       const self = caller === "root" ? m.root : m.child;
-      if (parkedFirst) { now += 900_001; await hosted.sweep(); }
+      if (parkedFirst) { now += 900_001; await keepLive(root); await hosted.sweep(); }
       const { verdict } = await hosted.snapshot(principal, self, false);
       await apply(m);
       const body = `${mode} ${change} ${caller} ${parkedFirst}`;
@@ -2487,7 +2484,7 @@ test("#807 P3 C8a: register reads its grant first, then locks the root before th
 test("#807 P3 C8a audit: a parked child's call locks it (its root first) before unpark takes the capacity lock", async () => {
   const root = await mint(hosted, principal, "seam-wk");
   const sub = await child(hosted, principal, root, "seam-wake-child"), id = sub.id;
-  now += 900_001;
+  now += 900_001; await keepLive(root);
   await hosted.sweep();
   expect((await rowOf(sub))!.parked_at).not.toBeNull();
   const seams = seamCalls();
@@ -2562,7 +2559,7 @@ test("#807 P3 C8a: a cancelled creating open locks the row before it ends the se
 
 test("#807 P3 C8a: a restart's downtime credit locks each root before it reads the column it credits", async () => {
   // An unleased root seen during the outage's idle window: the restart credits its last_seen_at.
-  const id = (await unheld("seam-credit")).id;
+  const id = (await mint(hosted, principal, "seam-credit")).id;
   delivery.close(); await hosted.close();
   await seed(database.repo, async tx => { await database.repo.hosted.heartbeat(tx, now - 600_000); await database.repo.hosted.touch(tx, id, now - 300_000); });
   const seams = seamCalls();
@@ -2579,7 +2576,7 @@ test("#807 P3 C8a: a restart's downtime credit locks each root before it reads t
 
 test("#807 P3 C8a audit: a restart's downtime credit is computed from the locked row, and skips one parked since the listing", async () => {
   // Two unleased roots seen during the outage's idle window; the listing reads them so, the lock reads them changed.
-  const bumped = (await unheld("credit-bumped")).id, parked = (await unheld("credit-parked")).id;
+  const bumped = (await mint(hosted, principal, "credit-bumped")).id, parked = (await mint(hosted, principal, "credit-parked")).id;
   delivery.close(); await hosted.close();
   // A lease still live at the last heartbeat, whose credit stays under the one-TTL cap.
   const alive = now - 600_000, deadline = now - 590_000;
@@ -2611,7 +2608,7 @@ test("#807 P3 C8a audit: a restart's downtime credit is computed from the locked
 test("#807 P3 C8a audit: a park the store refuses writes no child_parked audit and evicts nothing", async () => {
   const root = await mint(hosted, principal, "refused-pk");
   const sub = await child(hosted, principal, root, "refused-park-child");
-  now += 900_001;
+  now += 900_001; await keepLive(root);
   const store = database.repo.hosted;
   const parks = spyOn(store, "park").mockImplementation(async () => false), childEnds = spyOn(store, "childEnd");
   let ended: number;
@@ -2645,14 +2642,14 @@ test("#807 P3 C8a audit: a delivery open and a renew move the root's last_seen_a
 
 test("#807 P3 C8a: the sweep hands each end and park the value it judged, for the store to check on the row it acts on", async () => {
   // An idle unleased root, a lapsed lease and an idle child.
-  const idle = await unheld("sweep-idle");
+  const idle = await mint(hosted, principal, "sweep-idle");
   const leased = await mint(hosted, principal, "sweep-ls");
   await delivery.open(principal, leased);
-  // The child's root holds a name and has no lease: neither idle nor expired, so the child parks.
-  const held = await mint(hosted, principal, "sweep-hd");
-  const sub = await child(hosted, principal, held, "sweep-child");
+  // The child's root has no lease and is renewed: neither idle nor expired, so the child parks.
+  const live = await mint(hosted, principal, "sweep-hd");
+  const sub = await child(hosted, principal, live, "sweep-child");
   const deadline = (await rowOf(leased))!.lease_deadline!;
-  now += 900_001;
+  now += 900_001; await keepLive(live);
   const store = database.repo.hosted;
   const ends = spyOn(store, "end"), parks = spyOn(store, "park");
   let endArgs: unknown[][], parkArgs: unknown[][];
@@ -2688,14 +2685,14 @@ async function endArgsOf(fn: () => Promise<unknown>): Promise<unknown[][]> {
 }
 
 test("#807 P3 C8a: settle's end of an idle root it was called on passes the idle cutoff it judged", async () => {
-  const root = await unheld("seam-settle-idle");
+  const root = await mint(hosted, principal, "seam-settle-idle");
   now += 900_001;
   const args = await endArgsOf(() => hosted.whoami(principal, root).catch(() => {}));
   expect(args).toContainEqual([root.id, "idle", now, undefined, now - 900_000]);
 });
 
 test("#807 P3 C8a audit: settle whose idle end the store refused keeps the row it read rather than reading it again", async () => {
-  const root = await unheld("seam-settle-refused"), id = root.id;
+  const root = await mint(hosted, principal, "seam-settle-refused"), id = root.id;
   now += 900_001;
   const store = database.repo.hosted, get = store.get.bind(store), calls: string[] = [];
   const ends = spyOn(store, "end").mockImplementation(async (_tx, session, reason) => { calls.push(`end ${session} ${reason}`); return false; });

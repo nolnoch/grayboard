@@ -130,7 +130,10 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: idle children are
   const children: string[] = [];
   for (let i = 0; i < MAX_CHILDREN; i++) children.push((await app.mcp.sessions.register(principal, context, `sub-${i}`)).session);
   expect((await root.callTool({ name: "session_register", arguments: { session: rootSession, child: "late" } })).isError).toBe(true);
-  skew += 900_001;
+  // The root renews halfway through the window (#1690 §2: one clock, names or not); only the children idle past it.
+  skew += 450_000;
+  await value(root, "whoami", { session: rootSession });
+  skew += 450_001;
   const late = await value(root, "session_register", { session: rootSession, child: "late" });
   expect(late.child).toMatch(SESSION_ID);
   const parked = app.db.query<{ n: number }, []>("SELECT count(*) AS n FROM access_log WHERE action = 'hosted.child_parked'").get()!.n;
@@ -149,7 +152,9 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: a parked child's 
   const principal = await principalOf(grant.token);
   const context = await resolved(app.mcp.sessions, principal, rootSession);
   const sleeper = await value(root, "session_register", { session: rootSession, child: "sleeper" });
-  skew += 900_001;
+  skew += 450_000;
+  await value(root, "whoami", { session: rootSession }); // the root renews (#1690 §2); the sleeper doesn't
+  skew += 450_001;
   await value(root, "whoami", { session: rootSession }); // its request sweeps, parking the sleeper
   for (let i = 0; i < MAX_CHILDREN; i++) await app.mcp.sessions.register(principal, context, `busy-${i}`);
   expect((await app.repo.hosted.get(app.repo.read, sleeper.child))?.parked_at).not.toBeNull();

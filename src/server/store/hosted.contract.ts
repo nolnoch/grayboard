@@ -157,15 +157,15 @@ function counting(it: It): void {
     expect(ids(await h.hosted.roots(h.read, v))).toEqual(["v-1"]);
   });
 
-  it("expired, idle and disabled select the sweep's candidates: roots by lease and by user; idle unparked children and unleased, unheld roots", async h => {
+  it("expired, idle and disabled select the sweep's candidates: roots by lease and by user; idle unparked children and unleased roots, held or not (#1690 §2)", async h => {
     const u = await h.seedUser(ME), off = await h.seedUser("off@example.com", true);
     const lapsed = await root(h, "lapsed", u, { lease_deadline: T0 + 10 });
     await root(h, "live", u, { lease_deadline: T0 + 11 });
     // A child with a deadline is never an expiry candidate.
     await child(h, "c-lease", lapsed, { lease_deadline: T0 });
     expect(sorted(await h.hosted.expired(h.read, T0 + 10))).toEqual(["lapsed"]);
-    // Idle before T0 + 100: an old child; an old unleased root with no hold. Not: a recent row, a parked child, a held
-    // root, a leased root.
+    // Idle before T0 + 100: an old child; an old unleased root, a name held or not (one clock). Not: a recent row, a
+    // parked child, a leased root.
     const old = await root(h, "old", u, { last_seen_at: T0 + 50 });
     await root(h, "recent", u, { last_seen_at: T0 + 100 });
     await root(h, "held", u, { last_seen_at: T0 + 50 });
@@ -174,7 +174,7 @@ function counting(it: It): void {
     await child(h, "c-recent", old, { last_seen_at: T0 + 100 });
     await child(h, "c-parked", old, { last_seen_at: T0 + 50 });
     await h.write(tx => h.hosted.park(tx, "c-parked", T0 + 60, T0 + 100));
-    expect(sorted(await h.hosted.idle(h.read, T0 + 100))).toEqual(["c-lease", "c-old", "old"]);
+    expect(sorted(await h.hosted.idle(h.read, T0 + 100))).toEqual(["c-lease", "c-old", "held", "old"]);
     // Disabled: that user's roots, not their children nor anyone else's roots.
     const d = await root(h, "off-root", off);
     await child(h, "off-child", d);
