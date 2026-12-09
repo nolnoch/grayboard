@@ -31,7 +31,7 @@ import { NotStarted, RootDelivery } from "../../adapters/hosted-core/src/root.ts
 import { AccessExpired } from "../../adapters/hosted-core/src/model.ts";
 import { CallAborted, ToolProxy, type NativeTool } from "../../adapters/hosted-core/src/proxy.ts";
 import { deliveryPath, FileStorage, sessionPath } from "../../adapters/hosted-core/src/storage.ts";
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
+import { Handles } from "../../adapters/hosted-core/src/handles.ts";
 import { describeLocation } from "../../src/shared/identity.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { browse, hostedServer, seedGrant, storeLogin, type HostedServer } from "../support/hosted_oauth.ts";
@@ -40,6 +40,7 @@ import { accessAudits } from "../support/audit.ts";
 import { row as sqlRow } from "../support/repo_sql.ts";
 import { childOf, holderOf } from "../support/hosted_rows.ts";
 import { until } from "../support/until.ts";
+import { memorySessions } from "../support/sessions.ts";
 
 const CLIENT = "grayboard-pi";
 const EMAIL = "alice@example.com";
@@ -168,11 +169,14 @@ async function root(id: string, name: string, extra: Partial<SessionInfo> = {}, 
 // sign-out revokes and logs the store out.
 const loginElsewhere = (epoch: string) => seedGrant(srv, stateDir, CLIENT, EMAIL, undefined, epoch);
 const logoutElsewhere = () => storeLogin(srv, stateDir, CLIENT).logout();
-// A session in another pi process, with its own grant and connection.
-async function elsewhere(): Promise<ToolProxy> {
+// A session in another pi process, with its own grant and connection; given a root's ID, it presents that root's
+// stored handle (#1690 §2: a session is reached only by its handle).
+async function elsewhere(shares?: string): Promise<ToolProxy> {
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, SCOPES, Date.now(), CLIENT);
+  const handle = shares ? await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, CLIENT, shares))).get(shares) : undefined;
   return new ToolProxy({
-    wire: { url: srv.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT, version: "1.0.0" }, delivery: { mode: "poll", source: "grayboard" } },
+    wire: { url: srv.resource, client: { name: CLIENT, version: "1.0.0" } },
+    sessions: memorySessions(new Map(handle ? [[shares!, handle]] : [])),
     harness: "pi", loginAction: "run /grayboard login", auth: { token: async () => token }, report: () => {},
   });
 }
@@ -327,8 +331,11 @@ test("/new carries the outgoing root's name, bound with this checkout as its pla
   // Between the two sessions a session in another pi process (its own grant
   // and connection, none of this process's extension state) takes the name.
   const thief = await elsewhere();
-  try { expect((await thief.call("bind", { name: "carrier", create: false }, "carry-thief")).isError).toBeUndefined(); }
-  finally { await thief.close(); }
+  try {
+    expect((await thief.call("bind", { name: "carrier", create: false }, "carry-thief")).isError).toBeUndefined();
+    // Presented once, its hold is live (#1690 §2): an unpresented one would be a lost bind answer the carry displaces.
+    expect((await thief.call("whoami", {}, "carry-thief")).isError).toBeUndefined();
+  } finally { await thief.close(); }
   const thiefId = (await rootId("carrier"))!;
   const third = instance();
   await third.ext.start({ id: "carry-3", reason: "new" });
@@ -648,7 +655,11 @@ test("a resume whose rebind is refused says so at once and in the next tool resu
   const first = await root("rebind-s", "rebinder");
   await first.ext.shutdown("quit");
   const thief = await elsewhere();
-  try { expect((await thief.call("bind", { name: "rebinder", create: false }, "rebind-thief")).isError).toBeUndefined(); }
+  try {
+    expect((await thief.call("bind", { name: "rebinder", create: false }, "rebind-thief")).isError).toBeUndefined();
+    // Presented, so the rebind meets a live hold (#1690 §2), not a lost bind answer it displaces.
+    expect((await thief.call("whoami", {}, "rebind-thief")).isError).toBeUndefined();
+  }
   finally { await thief.close(); }
   const thiefId = (await rootId("rebinder"))!;
 
@@ -659,7 +670,7 @@ test("a resume whose rebind is refused says so at once and in the next tool resu
   const result = await again.call("whoami");
   expect(texts(result)[0]).toMatch(refused);
   expect(payload(result)).toMatchObject({ unbound: true });
-  expect(await again.ext.instructions()).toStartWith("This session has no bus name yet.");
+  expect(await again.ext.instructions()).toStartWith("Call bind with a task name to send and receive.");
 
   // The Controller's own bind drops the cached unbound instructions.
   await srv.app.mcp.sessions.release(thiefId, "expired");
@@ -770,7 +781,7 @@ test("a pause the Controller's run loop reaches on its own is said at once and i
   const a = await root("sink-a", "sinker");
   // The same session bound to another name outside this extension: the run
   // loop won't deliver under a binding it didn't make.
-  const other = await elsewhere();
+  const other = await elsewhere("sink-a");
   try { expect((await other.call("bind", { name: "switched", create: true }, "sink-a")).isError).toBeUndefined(); }
   finally { await other.close(); }
   const paused = "grayboard: delivery paused: Operation failed; run /grayboard resume";
@@ -834,6 +845,8 @@ test("a /reload between an item's admission and its receipt doesn't deliver it t
   expect(after.records.filter(r => r.event === "admitted" && r.itemId === first)).toEqual([]);
 });
 
+// A call held on its child's registration is a call in flight: the shutdown lets it land, then ends the registration
+// it made (#1690 §4: the end goes over the root's handle, so nothing it sends after can start the child again).
 test("a child shut down while its registration is in flight still ends it, so it never counts toward the root's child cap", async () => {
   await root("midreg-root", "midreg");
   const child = instance({ child: true, root: "midreg-root" });
@@ -846,15 +859,12 @@ test("a child shut down while its registration is in flight still ends it, so it
     down = child.ext.shutdown("quit");
   } finally { pause.release(); }
   await down;
-  // The call that waited on the register never goes out (#1160): sent beside the shutdown's end, the server could see
-  // it after the end and start the ID again as an unregistered root (the row this test once found left behind).
   const result = await call;
-  expect(result.isError).toBe(true);
-  expect(texts(result).join("\n")).toContain("the pi session closed");
+  expect(result.isError, texts(result).join("\n")).toBeUndefined();
   expect(await childRow("midreg", "midreg-child")).toBeNull();
 });
 
-test("a child's instructions fetch held on its register doesn't go out once the child shuts down (#1160)", async () => {
+test("a child's instructions fetch held on its register lands before the child's end, which ends the registration it made (#1160)", async () => {
   await root("midreg-fetch-root", "midregf");
   const child = instance({ child: true, root: "midreg-fetch-root" });
   await child.ext.start({ id: "midreg-fetch-child", reason: "startup" });
@@ -866,8 +876,7 @@ test("a child's instructions fetch held on its register doesn't go out once the 
     down = child.ext.shutdown("quit");
   } finally { pause.release(); }
   await down;
-  // Fetched beside the shutdown's end, its connect could start the ID again as an unregistered root.
-  expect(await fetched).toBeUndefined();
+  expect(await fetched).toStartWith(`You are a subagent acting as "${EMAIL}/midregf" on grayboard;`);
   expect(await childRow("midregf", "midreg-fetch-child")).toBeNull();
 });
 
@@ -889,7 +898,8 @@ function holdCall(marker: string) {
 }
 
 // #1477: a pi/omp child's or loose session's shutdown waits for calls already sent before its end (#1160), and
-// only up to SHUTDOWN_CALLS_WAIT_MS, inside omp's 2 s handler cap.
+// only up to SHUTDOWN_CALLS_WAIT_MS, inside omp's 2 s handler cap. A loose session binds nothing, so it holds no
+// session (#1690 §2) and sends no end: its shutdown's wait is what's seen.
 for (const kind of ["child", "loose"] as const) {
   const start = async (tag: string) => {
     if (kind === "child") await root(`wait-${tag}-root`, `w${tag}`);
@@ -910,14 +920,17 @@ for (const kind of ["child", "loose"] as const) {
     try {
       const running = s.call("peer_list");
       await hold.holding;
-      const down = s.ext.shutdown("quit");
-      await until(() => hold.endedAt() > 0, 500, "an early end").catch(() => {});
+      let downAt = 0;
+      const down = s.ext.shutdown("quit").then(() => { downAt = Date.now(); });
+      await until(() => hold.endedAt() > 0 || downAt > 0, 500, "an early end").catch(() => {});
       expect(hold.endedAt(), "the end went out while the call was held").toBe(0);
+      expect(downAt, "the shutdown finished while the call was held").toBe(0);
       hold.release();
       const listed = await running;
       expect(listed.isError, texts(listed).join("\n")).toBeUndefined();
       await down;
-      expect(hold.endedAt()).toBeGreaterThan(0);
+      if (kind === "child") expect(hold.endedAt()).toBeGreaterThan(0);
+      else expect(hold.endedAt()).toBe(0);
     } finally { hold.restore(); }
     expect(await left(`land${kind[0]}`)).toBeNull();
   });
@@ -930,12 +943,15 @@ for (const kind of ["child", "loose"] as const) {
       await hold.holding;
       const t0 = Date.now();
       await s.ext.shutdown("quit");
-      const ended = hold.endedAt() - t0;
-      expect(ended).toBeGreaterThanOrEqual(SHUTDOWN_CALLS_WAIT_MS - 50);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(SHUTDOWN_CALLS_WAIT_MS - 50);
       expect(Date.now() - t0).toBeLessThan(2_000);
+      if (kind === "child") expect(hold.endedAt() - t0).toBeGreaterThanOrEqual(SHUTDOWN_CALLS_WAIT_MS - 50);
+      else expect(hold.endedAt()).toBe(0);
       expect(await left(`stall${kind[0]}`)).toBeNull();
-      hold.fail();
+      // The stalled call goes out after the end and fails (a child's on its ended handle), registering nothing again.
+      hold.release();
       expect((await running).isError).toBe(true);
+      expect(await left(`stall${kind[0]}`)).toBeNull();
     } finally { hold.restore(); }
   });
 }

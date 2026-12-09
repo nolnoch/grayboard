@@ -25,9 +25,9 @@ import { Controller } from "../../adapters/hosted-core/src/controller.ts";
 import { Diagnostics } from "../../adapters/hosted-core/src/diagnostics.ts";
 import { tryAcquire } from "../../adapters/hosted-core/src/lock.ts";
 import { ToolProxy } from "../../adapters/hosted-core/src/proxy.ts";
-import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
+import { deliveryPath, FileStorage, sessionPath } from "../../adapters/hosted-core/src/storage.ts";
+import { Handles } from "../../adapters/hosted-core/src/handles.ts";
 import { hasCalled, putSignIn, sessionDir, SIGN_IN } from "../../src/shared/claude_agents.ts";
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { CLIENT_ID, createPlugin, LOGIN_ELSEWHERE, pluginStaticMode, SOURCE, STATIC_LOGOUT } from "../../plugins/claude-code/src/plugin.ts";
 import { NEW_RUN } from "../../adapters/hosted-core/src/static.ts";
 import { serviceRun } from "../support/service_token.ts";
@@ -40,6 +40,7 @@ import { closeSessions, mcpSession, stopSession, type ClientShape, type Session 
 import { until } from "../support/until.ts";
 import { RESTARTED } from "../support/harness.ts";
 import { descendants } from "../support/claude_code.ts";
+import { memorySessions } from "../support/sessions.ts";
 
 const ENTRY = resolve(import.meta.dir, "../../plugins/claude-code/src/main.ts");
 const EMAIL = "alice@example.com";
@@ -300,7 +301,7 @@ test("a plugin restarted after a subagent's call still ends that child's session
   // No call after the restart: it watches the ended markers from its start.
   runHook(root, "subagent-stop", { hook_event_name: "SubagentStop", agent_id: agent });
   await until(async () => !(await childRow(rootId, id, agent)), 10_000, "the earlier child's hosted session to end");
-  expect((await row(id))?.name).toBe("lead");
+  expect((await row("lead"))?.name).toBe("lead");
 }, 60_000);
 
 test("a /mcp reconnect's release ends the subagent's session and its note, so its SubagentStop later starts no session to end it (#555 item 8)", async () => {
@@ -877,8 +878,10 @@ test("a delivery lock that couldn't be opened is retried by the next tool call: 
 test("a shutdown while an admit waits for `initialized` records no pause", async () => {
   await seedGrant(srv, data, CLIENT_ID, EMAIL);
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, ["grayboard:delivery", "grayboard:tools"], Date.now(), CLIENT_ID);
+  const sessions = memorySessions();
   const proxy = new ToolProxy({
-    wire: { url: srv.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT_ID, version: "1.0.0" }, delivery: { mode: "poll", source: SOURCE } },
+    wire: { url: srv.resource, client: { name: CLIENT_ID, version: "1.0.0" } },
+    sessions,
     harness: "Claude Code", loginAction: "log in", auth: { token: async () => token }, report: () => {},
   });
   try {
@@ -886,6 +889,8 @@ test("a shutdown while an admit waits for `initialized` records no pause", async
     expect((await proxy.call("bind", { name: "wait-sender", create: true }, "sess-wait-sender")).isError).toBeFalsy();
     expect((await proxy.call("dm_send", { to: "waiter", body: "waits for initialized" }, "sess-wait-sender")).isError).toBeFalsy();
   } finally { await proxy.close(); }
+  // The plugin restores "waiter" from the handle its bind minted, kept where the plugin keeps it (#1690 §9).
+  await new Handles(new FileStorage(sessionPath(data, srv.resource, CLIENT_ID, "sess-wait"))).set("sess-wait", sessions.handles.get("sess-wait")!);
 
   const { promise: reached, resolve: admitting } = Promise.withResolvers<void>();
   const restore = Controller.prototype.restore;

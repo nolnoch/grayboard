@@ -9,12 +9,13 @@ import { AccessExpired, Refusal, render } from "./core/model.js";
 import { resolveRoot, type SessionPath } from "./core/sessions.js";
 import { sessionIdentity } from "./core/naming.js";
 import { NativeWire, subscriberError, unreachable, type Wire } from "./core/wire.js";
+import { sessionInstructions } from "./core/handles.js";
 import { observeEvents } from "./core/events.js";
 import { Approval, type OpenCodeEnrollment } from "./approval.js";
 import { Binding, NEW_RUN, SIGN_IN, timedOut, type StaticMode } from "./binding.js";
 import { Grayboard } from "./rpc.js";
 import { RootInstructions, rewrite, type Fetcher, type Plan } from "./instructions.js";
-import { attachmentTools } from "./transfer-tools.js";
+import { nativeTools } from "./native-tools.js";
 import { issuerEndpoint } from "./core/endpoint.js";
 
 // `static`: the service-credential mode (#270 D3), from the launcher's environment only (`staticMode`), never from
@@ -81,8 +82,8 @@ export function suggestion(directory: () => string): () => string | undefined {
 function hostPort(ctx: Context, options: Options, binding: Binding, facts: Map<string, SessionFacts>): HostPort<OpenCodeEnrollment> {
   return {
     harness: "OpenCode", resumeHint: "explicitly enroll again", loginAction: options.static ? NEW_RUN : SIGN_IN,
-    sessionKey: "ai.opencode/sessionID", client: { name: "grayboard-opencode", version: VERSION },
-    // Plugin option `launcher: true`, OpenCode's BUS_LAUNCHER=1 (#520): the Controller's wires declare it.
+    client: { name: "grayboard-opencode", version: VERSION },
+    // Plugin option `launcher: true`, OpenCode's BUS_LAUNCHER=1 (#520): the Controller declares it by session_update.
     ...(options.launcher ? { launcher: true as const } : {}),
     storage: ctx.storage,
     facts: sessionID => facts.get(sessionID),
@@ -324,45 +325,40 @@ export class OpenCodeController extends Controller<OpenCodeEnrollment> {
   }
 }
 
-// A session's current server instructions over a native connection that names
-// it, as the root's own wires would (same URL and client; no delivery
-// declaration, so no lease): one connect and close per fetch. A root's wire
-// declares a launcher as its own do. A subagent's runs under its root's
-// enrollment, registered first (an unregistered key would start an ownership of
-// its own), and never declares one: a child is never a launcher (#535).
+// A session's current server instructions (#1690 §3): whoami under its handle, over a native connection that names
+// no session; one connect and close per fetch. A subagent's runs under its root's enrollment and registers first, so
+// its handle is its child session's (#535). A root with no handle gets the connect's principal text.
 export function nativeFetcher(controller: OpenCodeController): Fetcher {
   return async (sessionID, signal) => {
-    let e = controller.enrollment(sessionID), launcher = !!e && !!controller.port.launcher;
+    let e = controller.enrollment(sessionID);
     if (!e) {
       const path = await controller.childRoot(sessionID);
       e = path && controller.enrollment(path.root);
       if (!path || !e) return;
-      await controller.enlist(path, true);
     }
-    // A session (or its root) that ended since the lookup or the registration: an `initialize` landing after its
-    // end would start an ownership for its key that only the idle sweep ends (#567). `forget` aborts `signal`.
+    const handle = await controller.handle(sessionID, "whoami", true);
+    // A session (or its root) that ended, or a root paused, since the lookup or the registration: nothing to say.
     const root = controller.routes.get(sessionID)?.root ?? sessionID;
-    // A root paused meanwhile: its release ended the rows an `initialize` would start again (#567).
     if (signal.aborted || controller.routes.isEnded(sessionID) || controller.routes.isEnded(root) || !controller.enrollment(root)) return;
-    const port = controller.port, enrollment = e;
+    const enrollment = e;
     let current: string | undefined;
-    const wire = new NativeWire({ url: e.configuration.url, sessionKey: port.sessionKey, client: port.client, ...(launcher ? { launcher: true as const } : {}), ...(port.facts ? { facts: (id: string) => port.facts!(id) } : {}), ...(port.suggested ? { suggested: (id: string) => port.suggested!(id) } : {}) }, {
+    const wire = new NativeWire({ url: e.configuration.url, client: controller.port.client }, {
       token: async () => (current = await controller.binding.token(enrollment)),
       onUnauthorized: async () => controller.binding.unauthorized(enrollment, current ?? ""),
-    }, signal, sessionID);
-    try { await wire.connect(); return wire.instructions(); }
+    }, signal);
+    try { await wire.connect(); return await sessionInstructions(wire, handle); }
     finally { void wire.close().catch(error => controller.fetchCloseFailure(error)); }
   };
 }
 
-// The run token's principal and its kind (`whoami`'s `principal` and `principal_kind`), asked with no session key so
-// the question starts no hosted session: a token that turns out to be a user's leaves nothing behind on the server.
+// The run token's principal and its kind (`whoami`'s `principal` and `principal_kind`), asked with no session handle:
+// the principal's own answer, which mints nothing on the server.
 // `stop`: auto-enroll's abort (#1285), on top of the 10 s timeout; the wire treats its own signal's abort as a stop,
 // never an outage, and auto-enroll checks `stopped` before it reads the error.
 export async function whoami(controller: OpenCodeController, e: OpenCodeEnrollment, stop?: AbortSignal): Promise<{ kind?: string; principal?: string }> {
   let current: string | undefined;
   const port = controller.port;
-  const wire = new NativeWire({ url: e.configuration.url, sessionKey: port.sessionKey, client: port.client }, {
+  const wire = new NativeWire({ url: e.configuration.url, client: port.client }, {
     token: async () => (current = await controller.binding.token(e)),
     onUnauthorized: async () => controller.binding.unauthorized(e, current ?? ""),
   }, stop ? AbortSignal.any([AbortSignal.timeout(10_000), stop]) : AbortSignal.timeout(10_000));
@@ -449,7 +445,7 @@ export async function setup(ctx: Context, sink: DiagnosticSink, debug: Debug = (
   });
   const before = await ctx.tool.hook("execute.before", event => controller.before(event));
   const after = await ctx.tool.hook("execute.after", event => controller.after(event).catch(() => controller.backgroundFailure("after")));
-  const transfers = await attachmentTools(ctx, controller);
+  const transfers = await nativeTools(ctx, controller);
   const events = new AbortController();
   const listening = observeEvents(
     () => ctx.event.subscribe({ signal: events.signal }),

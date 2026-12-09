@@ -12,7 +12,6 @@ import type { CallToolResult } from "@modelcontextprotocol/client";
 import { LeaseUnavailable, NativeWire, SubscriberError, Wire, type WireOptions } from "../../adapters/hosted-core/src/wire.ts";
 import type { DeliveryEvent } from "../../src/server/application.ts";
 import type { PendingDelivery } from "../../src/server/delivery.ts";
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { until } from "./until.ts";
 
 export const HOSTED_CLIENT = "grayboard-pi";
@@ -22,8 +21,8 @@ export const HOSTED_SCOPES = ["grayboard:tools", "grayboard:delivery"];
 // launcher), with HOSTED_SCOPES. After the bind that mints the session, the
 // driver reports its delivery and, with `launcher`, its launcher flag through
 // the subscriber's session_update (#1690 §3), as a hosted client does.
-// sessionId: the raw session ID both wires still send (random by default; the
-// server ignores it). create: bind's create (default true). receipt: "auto"
+// sessionId: the harness's raw session ID, a label the wires never send
+// (random by default). create: bind's create (default true). receipt: "auto"
 // receipts every item next()/none() read, as a harness does once it has
 // delivered them; "manual" leaves that to receipt(). delivery: whether the
 // session receives (default true): it declares push delivery, its client name
@@ -87,7 +86,7 @@ function leaseOf(value: unknown): { capability: string; expiresAt: number } {
 }
 
 export class HostedSession {
-  // The raw ID the wires still send in `_meta` (#1690 §3: it means nothing to the server).
+  // The harness's raw session ID: a label only (#1690 §3: no wire sends it).
   readonly sessionId: string;
   // The session's handle and public ID, from the bind that minted it; unset until then.
   handle?: string;
@@ -116,11 +115,11 @@ export class HostedSession {
   ) {
     const client = opts.clientName ?? HOSTED_CLIENT;
     this.sessionId = opts.sessionId ?? `test-${randomBytes(8).toString("hex")}`;
-    const options: WireOptions = { url, sessionKey: GRAYBOARD_SESSION_META, client: { name: client, version: "1.0.0" } };
+    const options: WireOptions = { url, client: { name: client, version: "1.0.0" } };
     const auth = { token: opts.token ?? (async () => token) };
     this.wireOptions = options;
-    this.native = new NativeWire(options, auth, this.abort.signal, this.sessionId);
-    this.subscriber = new Wire(options, auth, this.abort.signal, this.sessionId);
+    this.native = new NativeWire(options, auth, this.abort.signal);
+    this.subscriber = new Wire(options, auth, this.abort.signal);
   }
 
   private get label(): string {
@@ -137,17 +136,22 @@ export class HostedSession {
 
   // A native tool's result untouched: content, structuredContent, isError, _meta.
   callRaw(tool: string, args: Record<string, unknown> = {}): Promise<CallToolResult> {
-    return this.native.callTool(tool, this.withSession(args), this.sessionId);
+    const { session, rest } = this.withSession(args);
+    return this.native.callTool(tool, rest, session);
   }
 
   // A subscriber tool's answer, the session's handle passed as `session`.
   subscriberCall(tool: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    return this.subscriber.call(tool, this.withSession(args));
+    const { session, rest } = this.withSession(args);
+    // The wire sends its own handle as `session`: this call's, read per call (a test may set `handle`).
+    this.subscriber.handle = session;
+    return this.subscriber.call(tool, rest);
   }
 
-  // `args` with this session's handle as `session`, unless the caller passed its own.
-  private withSession(args: Record<string, unknown>): Record<string, unknown> {
-    return this.handle === undefined ? args : { session: this.handle, ...args };
+  // The `session` a call passes: the caller's own (any value, a malformed one included), else this session's handle.
+  private withSession(args: Record<string, unknown>): { session: string | undefined; rest: Record<string, unknown> } {
+    const { session, ...rest } = args;
+    return { session: "session" in args ? session as string | undefined : this.handle, rest };
   }
 
   // A native tool's result: its structured content, else its text parsed as

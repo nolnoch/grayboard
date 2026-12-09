@@ -18,9 +18,8 @@ export interface HostPort<E extends Enrollment = Enrollment> {
   readonly harness: string;      // "OpenCode" | "pi" | "omp" | "Claude Code", used in messages
   readonly resumeHint: string;   // how this harness restarts a paused root: "explicitly enroll again" | "run /grayboard resume" | "call any grayboard tool to retry"
   readonly loginAction: string;  // how this harness signs in again, for AccessExpired: "reconnect or sign in using OpenCode" | "run /grayboard login"
-  readonly sessionKey: string;   // "ai.opencode/sessionID" | "io.github.nolnoch.grayboard/sessionID"
   readonly client: { name: string; version: string };
-  readonly delivery?: Delivery;  // adapters only; OpenCode omits it
+  readonly delivery?: Delivery;  // adapters only, sent by session_update; OpenCode omits it
   readonly launcher?: true;      // the harness can spawn subagents: every wire declares it, and the server turns the ownership's flag on (#473, #520)
   // Optional: the session's current model and effort, read per request (#364). Omitted where the harness exposes none (Claude Code).
   facts?(sessionID: string): SessionFacts | undefined;

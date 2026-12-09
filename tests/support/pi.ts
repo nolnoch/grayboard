@@ -12,9 +12,9 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFi
 import { delimiter, dirname, join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { hostTools, snapshotTools, ToolProxy } from "../../adapters/hosted-core/src/proxy.ts";
-import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
+import { deliveryPath, FileStorage, sessionPath } from "../../adapters/hosted-core/src/storage.ts";
+import { BIND_SENTENCE, Handles } from "../../adapters/hosted-core/src/handles.ts";
 import { adapterBundle } from "../../src/cli/adapters.ts" with { type: "macro" };
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { attachRoots } from "../../src/shared/attachments.ts";
 import { sha256Hex } from "../../src/shared/hash.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
@@ -32,6 +32,7 @@ import { adapterChildren, grayboardChildren, grayboardChildPids, grayboardDescen
 import { until } from "./until.ts";
 import { hostedCarryScenario, hostedRefreshLogoutScenario, hostedStaticScenario, loginNotice, named, withHosted, type HostedHarness } from "./hosted_harness.ts";
 import { NO_MEMBER_AUTHORITY } from "../../src/server/store/identity.ts";
+import { memorySessions } from "./sessions.ts";
 
 const ADAPTER = join(ROOT, "adapters/pi/grayboard.ts");
 const PI_PKG = join(ROOT, "node_modules/@earendil-works/pi-coding-agent/package.json");
@@ -1219,7 +1220,8 @@ export async function hostedPeer(srv: HostedServer, dir: string): Promise<Peer> 
   const { token } = await issueOAuth(srv.app.repo, srv.resource, "bob@example.com", ["grayboard:delivery", "grayboard:tools"], Date.now(), "grayboard-omp");
   const reports: string[] = [];
   const proxy = new ToolProxy({
-    wire: { url: srv.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-omp", version: "1.0.0" }, delivery: { mode: "poll", source: "grayboard" } },
+    wire: { url: srv.resource, client: { name: "grayboard-omp", version: "1.0.0" } },
+    sessions: memorySessions(),
     harness: "omp", loginAction: "log in", auth: { token: async () => token },
     roots: attachRoots({ BUS_ATTACH_ROOTS: home }, home), env: { GRAYBOARD_ATTACHMENTS_DIR: join(home, "saved") },
     report: (operation, error) => { reports.push(`${operation}: ${String(error)}`); },
@@ -1250,7 +1252,8 @@ export async function tokenPeer(srv: HostedServer, dir: string, token: string, n
   mkdirSync(home, { recursive: true });
   const reports: string[] = [];
   const proxy = new ToolProxy({
-    wire: { url: srv.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-omp", version: "1.0.0" }, delivery: { mode: "poll", source: "grayboard" } },
+    wire: { url: srv.resource, client: { name: "grayboard-omp", version: "1.0.0" } },
+    sessions: memorySessions(),
     harness: "omp", loginAction: "start a new run", auth: { token: async () => token },
     roots: attachRoots({ BUS_ATTACH_ROOTS: home }, home), env: { GRAYBOARD_ATTACHMENTS_DIR: join(home, "saved") },
     report: (operation, error) => { reports.push(`${operation}: ${String(error)}`); },
@@ -1285,25 +1288,34 @@ export async function statusOf(pi: Pi): Promise<string> {
   return until(() => pi.notices().slice(before).find((n) => n.startsWith("grayboard: server: ")), 5_000, "/grayboard status");
 }
 
-// The hosted session `client` keeps for the harness session `raw`, on either backend (#807 P3 C11d): `name` is the
-// first alias it holds, less its user's prefix.
-export const hostedRow = async (srv: HostedServer, client: string, raw: string): Promise<HostedRow | undefined> => {
+// The server session of harness session `raw`: the one the handle its adapter stored names (#1690 §2: a root's
+// session ID is random, so only its handle leads to it). `stateKey`: the state file's key, the OAuth client ID (a
+// static run's is its login's stateKey). Undefined while it holds none: unbound, or ended (its end drops the handle).
+export const serverSession = async (srv: HostedServer, stateDir: string, stateKey: string, raw: string): Promise<string | undefined> => {
+  const handle = await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, stateKey, raw))).get(raw);
+  if (!handle) return undefined;
+  return (await row<{ session_id: string }>(srv, "SELECT session_id FROM hosted_handles WHERE handle_hash = ?", sha256Hex(handle)))?.session_id;
+};
+// Hosted session `id`'s row, on either backend (#807 P3 C11d): `name` is the first alias it holds, less its user's
+// prefix. Undefined once it ended (an end deletes the row).
+export const hostedRow = async (srv: HostedServer, id: string | undefined): Promise<HostedRow | undefined> => {
+  if (!id) return undefined;
   const r = await row<HostedRow & { address: string | null }>(srv,
-    "SELECT (SELECT address FROM alias_holds WHERE id = session_id ORDER BY bound_at, address LIMIT 1) AS address, lease_deadline, ownership_id FROM hosted_sessions WHERE client_id = ? AND source_session_id = ?", client, raw);
+    "SELECT (SELECT address FROM alias_holds WHERE id = session_id ORDER BY bound_at, address LIMIT 1) AS address, lease_deadline, ownership_id FROM hosted_sessions WHERE session_id = ?", id);
   if (!r) return undefined;
   const { address, ...rest } = r;
   return { ...rest, name: address === null ? null : address.slice(address.indexOf("/") + 1) };
 };
-// `raw`'s hosted session holds `name` and the server's one delivery lease.
-export const leased = async (srv: HostedServer, client: string, raw: string, name: string): Promise<boolean> => {
-  const r = await hostedRow(srv, client, raw);
-  return r?.name === name && r.lease_deadline !== null && srv.app.mcp.activeLeases === 1;
+// Harness session `raw`'s hosted session holds `name` and the server's one delivery lease; its ID, else undefined.
+export const leased = async (srv: HostedServer, stateDir: string, stateKey: string, raw: string, name: string): Promise<string | undefined> => {
+  const id = await serverSession(srv, stateDir, stateKey, raw);
+  const r = await hostedRow(srv, id);
+  return r?.name === name && r.lease_deadline !== null && srv.app.mcp.activeLeases === 1 ? id : undefined;
 };
-// The model and effort the server holds for `raw`'s hosted session (#364).
-export const factsOf = async (srv: HostedServer, client: string, raw: string) => (await row<{ model: string | null; effort: string | null }>(srv,
-  "SELECT model, effort FROM ids WHERE id = (SELECT session_id FROM hosted_sessions WHERE client_id = ? AND source_session_id = ?)", client, raw)) ?? undefined;
-const piRow = (srv: HostedServer, raw: string) => hostedRow(srv, PI_CLIENT, raw);
-const leasedAs = (srv: HostedServer, raw: string, name: string) => leased(srv, PI_CLIENT, raw, name);
+// The model and effort the server holds for hosted session `id` (#364).
+export const factsOf = async (srv: HostedServer, id: string | undefined) => id === undefined ? undefined : (await row<{ model: string | null; effort: string | null }>(srv,
+  "SELECT model, effort FROM ids WHERE id = ?", id)) ?? undefined;
+const leasedAs = (srv: HostedServer, dir: string, raw: string, name: string) => leased(srv, stateDirOf(dir), PI_CLIENT, raw, name);
 export const ownershipEnded = async (srv: HostedServer, id: number): Promise<boolean> =>
   (await row<{ ended_at: number | null }>(srv, "SELECT ended_at FROM hosted_ownerships WHERE id = ?", id))?.ended_at != null;
 
@@ -1460,7 +1472,9 @@ export function piHostedLoadSmoke(dir: string): Promise<void> {
     expect(pi.events.filter((e) => e.type === "extension_error")).toEqual([]);
     expect(pi.notices()).not.toContain(LOGIN_NOTICE);
     expect(existsSync(deliveryPath(stateDirOf(dir), srv.resource, PI_CLIENT, sessionId))).toBe(true);
-    expect((await piRow(srv, sessionId))?.name).toBeNull();
+    // Unbound, it holds no session (#1690 §2: only a bind mints one).
+    expect(await serverSession(srv, stateDirOf(dir), PI_CLIENT, sessionId)).toBeUndefined();
+    expect(await row(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE client_id = ?", PI_CLIENT)).toEqual({ n: 0 });
     expect(grayboardDescendants(pi.pid)).toEqual([]);
     await pi.quit();
     await until(() => srv.app.mcp.activeLeases === 0, 10_000, "nothing leased after quit");
@@ -1504,13 +1518,13 @@ export function piHostedScenario(dir: string): Promise<void> {
     const bound = await toolResult(pi, "bind");
     expect(bound.isError).toBeFalsy();
     expect(resultText(bound)).toStartWith('Bound to "pi-task"');
-    await until(() => leasedAs(srv, sessionId, "pi-task"), 15_000, "pi-task holds the lease");
-    // Its requests report pi's model and thinking level (#364).
+    const id = await until(() => leasedAs(srv, dir, sessionId, "pi-task"), 15_000, "pi-task holds the lease");
+    // Its session_update reports pi's model and thinking level (#364).
     const { thinkingLevel } = await pi.command({ type: "get_state" });
-    expect(await factsOf(srv, PI_CLIENT, sessionId)).toEqual({ model: "fake/fake-1", effort: thinkingLevel });
+    expect(await factsOf(srv, id)).toEqual({ model: "fake/fake-1", effort: thinkingLevel });
     const first = model.requests[0]!.body;
     expect(requestTools(first).filter((n) => n.startsWith("mcp__grayboard__")).sort()).toEqual(GRAYBOARD_TOOLS);
-    expect(systemText(first)).toContain("no bus name yet");
+    expect(systemText(first)).toContain(BIND_SENTENCE);
     expect(grayboardDescendants(pi.pid)).toEqual([]);
     await idle(pi);
 
@@ -1549,7 +1563,7 @@ export function piHostedScenario(dir: string): Promise<void> {
 
     // Quitting releases the lease and ends the session.
     await pi.quit();
-    await until(async () => srv.app.mcp.activeLeases === 0 && !(await piRow(srv, sessionId)), 10_000, "released on quit");
+    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, id)), 10_000, "released on quit");
   });
 }
 
@@ -1571,7 +1585,7 @@ export function piHostedTwiceScenario(dir: string): Promise<void> {
     const a = start({ persist: true });
     const state = await a.command({ type: "get_state" });
     await a.command({ type: "prompt", message: "bind" });
-    await until(() => leasedAs(srv, state.sessionId, "pi-twice"), 30_000, "pi-twice leased");
+    const id = await until(() => leasedAs(srv, dir, state.sessionId, "pi-twice"), 30_000, "pi-twice leased");
     await idle(a);
     await until(() => existsSync(state.sessionFile), 5_000, "session file on disk");
 
@@ -1588,13 +1602,17 @@ export function piHostedTwiceScenario(dir: string): Promise<void> {
     expect(resultText(checked)).toMatch(/"primary":\s*"[^"]*\/pi-twice"/);
     await idle(b);
     expect(await opened()).toBe(1);
-    expect(await leasedAs(srv, state.sessionId, "pi-twice")).toBe(true);
+    expect(await leasedAs(srv, dir, state.sessionId, "pi-twice")).toBe(id);
 
-    // a quits, releasing its ownership; b takes delivery and rebinds the name
-    // under a new one.
-    const held = (await piRow(srv, state.sessionId))!.ownership_id;
+    // a quits, releasing its ownership and ending its session; b takes delivery and rebinds the name under a new
+    // session and ownership.
+    const held = (await hostedRow(srv, id))!.ownership_id;
     await a.quit();
-    await until(async () => await leasedAs(srv, state.sessionId, "pi-twice") && (await piRow(srv, state.sessionId))!.ownership_id !== held, 20_000, "b leased as pi-twice");
+    await until(async () => {
+      const next = await leasedAs(srv, dir, state.sessionId, "pi-twice");
+      return next !== undefined && next !== id && (await hostedRow(srv, next))!.ownership_id !== held;
+    }, 20_000, "b leased as pi-twice");
+    expect(await hostedRow(srv, id)).toBeUndefined();
     expect(await ownershipEnded(srv, held)).toBe(true);
     expect(await statusOf(b)).not.toContain(HELD);
     await pingPong(srv, peer, "pi-twice");

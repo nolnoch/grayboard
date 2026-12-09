@@ -1,22 +1,21 @@
-// A descendant session's registration under its top-level root, and its end.
-// Both run over a temporary subscriber wire: session_register exists only on
-// the subscriber role and must run before the child's first native call (a
-// child row that already bound a name refuses with child_bound).
+// A descendant session's registration under its top-level root, and its end (#1690 §4). Both run over a temporary
+// subscriber wire carrying the root's handle: session_register exists only on the subscriber role, and returns the
+// child's public ID, its handle (returned once) and its own instructions.
 import type { Wire } from "./wire.js";
 
-// Opens a subscriber wire whose `_meta[sessionKey]` is `sessionID`, runs
-// `call` on it, and closes it. `ending`: the wire only ends its session, so its
-// connect names none and admits nothing (#1099).
-export type Temporary = <T>(sessionID: string, call: (wire: Wire) => Promise<T>, ending?: boolean) => Promise<T>;
+// Opens a subscriber wire whose calls carry `handle` (none: the first bind mints one), runs `call` on it, and closes it.
+export type Temporary = <T>(handle: string | undefined, call: (wire: Wire) => Promise<T>) => Promise<T>;
+export type Registered = { handle: string; id: string; instructions?: string };
 
-// `root` and `child` are raw session ids; `via` lists the intermediate raw ids
-// from the root down, empty for a direct child (sent as no `via`).
-export async function register(temporary: Temporary, path: { root: string; via: string[]; child: string }) {
-  await temporary(path.root, wire => wire.call("session_register", { child: path.child, ...(path.via.length ? { via: path.via } : {}) }));
+// `child` is the harness's raw subagent id; `via` lists the intermediate raw ids from the root down, empty for a
+// direct child (sent as no `via`). A repeat under the same root replaces the earlier child server-side.
+export async function register(temporary: Temporary, rootHandle: string, path: { via: string[]; child: string }): Promise<Registered> {
+  const result = await temporary(rootHandle, wire => wire.call("session_register", { child: path.child, ...(path.via.length ? { via: path.via } : {}) })) as { child?: unknown; session?: unknown; instructions?: unknown };
+  if (typeof result?.child !== "string" || typeof result.session !== "string") throw new Error("Invalid session_register response");
+  return { handle: result.session, id: result.child, ...(typeof result.instructions === "string" ? { instructions: result.instructions } : {}) };
 }
 
-// session_end with no argument over the child's own raw id: the tool's
-// `session` argument is a hosted session id, never a raw one.
-export async function end(temporary: Temporary, path: { child: string }) {
-  await temporary(path.child, wire => wire.call("session_end"), true);
+// session_end {child} over the root's handle: `childId` is the child's public ID.
+export async function end(temporary: Temporary, rootHandle: string, childId: string): Promise<void> {
+  await temporary(rootHandle, wire => wire.call("session_end", { child: childId }));
 }

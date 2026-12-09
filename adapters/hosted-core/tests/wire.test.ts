@@ -10,7 +10,7 @@ import { abortOf, ConnectRefused, LISTEN_CAPACITY, listenCapacity, subscriberErr
 test("a real connect whose token() throws an access expiry surfaces that expiry through the SDK, before any request (#424)", async () => {
   const expired = new AccessExpired("OpenCode", "sign in again", "expired");
   let tokens = 0;
-  const wire = new Wire({ url: "http://127.0.0.1:9/mcp", sessionKey: "ses_test", client: { name: "grayboard-test", version: "1.0.0" } },
+  const wire = new Wire({ url: "http://127.0.0.1:9/mcp", client: { name: "grayboard-test", version: "1.0.0" } },
     { token: async () => { tokens++; throw expired; } }, new AbortController().signal, "ses_test");
   const caught = await wire.connect().then(() => undefined, (error: unknown) => error);
   try {
@@ -42,7 +42,7 @@ test("abortOf matches only the signal's own abort", () => {
 // #1349: session_register's refusals keep their own code, on a tool result and on a refused connect's body;
 // a code outside the set (or none) is still invalid_response.
 test("subscriberError keeps session_register's refusal codes; an unknown code is invalid_response", () => {
-  const codes = ["child_bound", "child_registered_elsewhere", "has_children", "root_is_child", "invalid_registration"];
+  const codes = ["root_is_child", "invalid_registration"];
   expect(codes.map(code => subscriberError({ code }, false).code)).toEqual(codes);
   expect(codes.map(code => new ConnectRefused(400, JSON.stringify({ code, message: "refused" })).code)).toEqual(codes);
   expect([{ code: "child_unknown" }, { code: 7 }, {}, undefined].map(value => subscriberError(value, false).code)).toEqual(Array(4).fill("invalid_response"));

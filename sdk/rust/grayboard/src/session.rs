@@ -4,9 +4,10 @@ use crate::credential::Credential;
 use crate::delivery::{Control, DeliveryStream, Holds, alias_lost_meta, held_of, unbound_output};
 use crate::envelope::{CallToolResult, ClientInfo, DeliveryMode};
 use crate::error::Error;
-use crate::tools::{Args, SessionEndArgs, WhoamiArgs, to_arguments};
+use crate::tools::{Args, SessionEndArgs, SessionUpdateArgs, SubscriberWhoamiArgs, to_arguments};
 use crate::transport::{
-    CONNECT_TIMEOUT, Connection, Discovery, Role, Shared, Subscription, Timeouts,
+    CONNECT_TIMEOUT, Connection, Discovery, Identity, Role, Shared, Subscription, Timeouts,
+    handle_shaped,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -53,22 +54,21 @@ impl Client {
         self
     }
 
-    /// A session for the raw session ID `id`. Native requests declare push delivery from `source` (`DeliveryMode::push`), so a push-mode `bind` works; nothing is sent until the first call.
+    /// A session labelled `id`, receiving by push from `delivery`'s source. Nothing is sent until the first call. The server knows the session only by the handle its first `bind` mints (#1690 §2), which every later tool call passes as `session`; once minted, the session declares `delivery` by `session_update`. `id` is never sent: it is this process's label, which keys `Delivery::stable_id`, so a restart that reuses it keeps the dedup IDs of items it sees again.
     pub fn session(&self, id: impl Into<String>, delivery: DeliveryMode) -> Session {
         let id = id.into();
         let cancel = CancellationToken::new();
+        let identity = Arc::new(Identity::new(delivery));
         let native = Arc::new(Connection::new(
             Arc::clone(&self.shared),
             Role::Native,
-            id.clone(),
-            Some(delivery.clone()),
+            Arc::clone(&identity),
             cancel.child_token(),
         ));
         let subscriber = Arc::new(Connection::new(
             Arc::clone(&self.shared),
             Role::Subscriber,
-            id.clone(),
-            Some(delivery),
+            identity,
             cancel.child_token(),
         ));
         Session {
@@ -140,14 +140,19 @@ impl Session {
 
     /// A native tool call, its result untouched: a refusal comes back as `is_error` (see `CallToolResult::refusal`), never as `Err`. `Err` is the transport's.
     ///
-    /// The bind rule lives here (`docs/sdk-rust.md` §2): `bind` and `unbind` pause the delivery stream, run, refresh the holds it rebinds from the subscriber `whoami`, then resume it under them; any other result that reports the session `unbound: true` or carries the alias-lost marker restarts it, so it rebinds the remembered holds or drops the lost ones.
+    /// The session's handle rides as `session` (a `session` in `arguments` is replaced): none before the first `bind`, which mints the session and whose answer's handle is kept. A result refused `session_ended` or `session_unknown` drops the handle it was sent with, so the next `bind` mints a new session (#1690 §2).
+    ///
+    /// The bind rule lives here (`docs/sdk-rust.md` §2): `bind` and `unbind` pause the delivery stream, run, declare a newly minted session's delivery, refresh the holds the stream rebinds from the subscriber `whoami`, then resume it under them; any other result that reports the session `unbound: true` or carries the alias-lost marker restarts it, so it rebinds the remembered holds or drops the lost ones.
     pub async fn call_raw(&self, tool: &str, arguments: Value) -> Result<CallToolResult, Error> {
         if tool == "bind" || tool == "unbind" {
             let _one = self.binding.lock().await;
             let paused = self.pause().await;
             let result = self.native_call(tool, arguments).await;
+            // A failed declaration leaves it undeclared: the delivery stream declares it before its next lease.
+            let _ = declare(&self.subscriber).await;
             // After every bind and unbind, stream or not: a later `deliveries()` rebinds these, so they must be what the session holds now, not what a stopped or dropped stream last saw. A failed read keeps them as they were: the next open's whoami then stops on a change it can't explain.
-            if let Ok(value) = subscriber_call(&self.subscriber, &WhoamiArgs {}).await
+            if let Ok(value) =
+                subscriber_call(&self.subscriber, &SubscriberWhoamiArgs::default()).await
                 && let Ok(held) = held_of(&value)
             {
                 *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = held;
@@ -169,12 +174,7 @@ impl Session {
         tool: &str,
         arguments: Value,
     ) -> Result<CallToolResult, Error> {
-        let result = self
-            .native
-            .request("tools/call", json!({"name": tool, "arguments": arguments}))
-            .await?;
-        serde_json::from_value(result)
-            .map_err(|e| Error::InvalidResponse(format!("tools/call result: {e}")))
+        call_tool(&self.native, tool, arguments).await
     }
 
     fn live_stream(&self) -> Option<mpsc::UnboundedSender<Control>> {
@@ -249,7 +249,7 @@ impl Session {
         self.subscriber.listen(uris).await
     }
 
-    /// Ends the session: stops the delivery stream, releasing its lease, then `session_end`, then cancels anything in flight. A release that fails is not an error here (the lease then lapses within its 30 s TTL), as `controller.ts` `release` treats it.
+    /// Ends the session: stops the delivery stream, releasing its lease (which ends the session on the server), then `session_end` while the session still has a handle (none: never minted, or already ended), then cancels anything in flight. A release that fails is not an error here (the lease then lapses within its 30 s TTL), as `controller.ts` `release` treats it.
     pub async fn end(self) -> Result<(), Error> {
         if let Some(tx) = self.live_stream() {
             let (ack, done) = oneshot::channel();
@@ -257,9 +257,20 @@ impl Session {
                 let _ = done.await;
             }
         }
-        let result = subscriber_call(&self.subscriber, &SessionEndArgs::default())
-            .await
-            .map(|_| ());
+        let result = match self.subscriber.identity.handle() {
+            None => Ok(()),
+            Some(handle) => {
+                match subscriber_call(&self.subscriber, &SessionEndArgs::default()).await {
+                    Ok(_) => {
+                        self.subscriber.identity.ended(&handle);
+                        Ok(())
+                    }
+                    // Ended already: what `end` asked for.
+                    Err(Error::Refusal { code, .. }) if session_gone(&code) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+        };
         self.cancel.cancel();
         result
     }
@@ -298,6 +309,67 @@ async fn list_tools(conn: &Connection) -> Result<Vec<Value>, Error> {
     }
 }
 
+/// The server's refusal codes for a handle that names no live session: ended, or unknown (#1690 §2).
+pub(crate) fn session_gone(code: &str) -> bool {
+    code == "session_ended" || code == "session_unknown"
+}
+
+/// One `tools/call` on `conn` for its session (#1690 §2): the session's handle as `session` (none before a bind mints one); a `bind` answer's minted handle becomes the session's; a refusal naming the sent handle ended or unknown drops it.
+pub(crate) async fn call_tool(
+    conn: &Connection,
+    tool: &str,
+    mut arguments: Value,
+) -> Result<CallToolResult, Error> {
+    let sent = conn.identity.handle();
+    if let Value::Object(args) = &mut arguments {
+        args.remove("session");
+        if let Some(h) = &sent {
+            args.insert("session".into(), json!(h));
+        }
+    }
+    let result = conn
+        .request("tools/call", json!({"name": tool, "arguments": arguments}))
+        .await?;
+    let result: CallToolResult = serde_json::from_value(result)
+        .map_err(|e| Error::InvalidResponse(format!("tools/call result: {e}")))?;
+    let structured = result.structured_content.as_ref();
+    if result.is_error {
+        if let Some(h) = &sent
+            && structured
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str)
+                .is_some_and(session_gone)
+        {
+            conn.identity.ended(h);
+        }
+    } else if tool == "bind"
+        && let Some(minted) = structured
+            .and_then(|v| v.get("session"))
+            .and_then(Value::as_str)
+            .filter(|h| handle_shaped(h))
+    {
+        conn.identity.minted(minted.to_owned());
+    }
+    Ok(result)
+}
+
+/// Declares the session's delivery by `session_update`, once per minted handle (#1690 §3); nothing while no handle is held or it is declared already.
+pub(crate) async fn declare(conn: &Connection) -> Result<(), Error> {
+    let Some(handle) = conn.identity.undeclared() else {
+        return Ok(());
+    };
+    subscriber_call(
+        conn,
+        &SessionUpdateArgs {
+            delivery: Some(conn.identity.delivery.clone()),
+            ..SessionUpdateArgs::default()
+        },
+    )
+    .await?;
+    conn.identity.declared(handle);
+    Ok(())
+}
+
 /// `call_subscriber` with an argument struct, so the request is what the schema test checked.
 pub(crate) async fn subscriber_call<A: Args>(conn: &Connection, args: &A) -> Result<Value, Error> {
     call_subscriber(conn, A::TOOL, to_arguments(args)).await
@@ -309,11 +381,7 @@ pub(crate) async fn call_subscriber(
     tool: &str,
     arguments: Value,
 ) -> Result<Value, Error> {
-    let result = conn
-        .request("tools/call", json!({"name": tool, "arguments": arguments}))
-        .await?;
-    let result: CallToolResult = serde_json::from_value(result)
-        .map_err(|e| Error::InvalidResponse(format!("tools/call result: {e}")))?;
+    let result = call_tool(conn, tool, arguments).await?;
     if let Some(refusal) = result.refusal() {
         return Err(refusal);
     }

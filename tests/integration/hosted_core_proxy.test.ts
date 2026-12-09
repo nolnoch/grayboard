@@ -17,7 +17,6 @@ import { CallAborted, hostTools, unlessAborted, loadMode, snapshotTools, ToolPro
 import { ConnectProbeFailed, connectProbe, NativeWire, OutcomeUnknown, ServerBusy, ServerUnreachable } from "../../adapters/hosted-core/src/wire.ts";
 import { failureText } from "../../adapters/hosted-core/src/client.ts";
 import { hashToken } from "../../src/server/auth.ts";
-import { GRAYBOARD_SESSION_META } from "../../src/shared/session_meta.ts";
 import { ATTACHMENT_LIMITS_CAPABILITY, ATTACHMENTS_PARAM, attachRoots, publishedLimits } from "../../src/shared/attachments.ts";
 import { sha256Hex } from "../../src/shared/hash.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
@@ -26,6 +25,7 @@ import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
 import { drained, row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
 import { holderOf } from "../support/hosted_rows.ts";
+import { memorySessions } from "../support/sessions.ts";
 
 const CLIENT = "grayboard-pi";
 let srv: TestServer, dir: string;
@@ -54,7 +54,8 @@ function recorder(): CallHooks & { calls: Recorded[] } {
 function proxy(auth: AuthProvider, extra: Partial<ProxyOptions> = {}) {
   const reports: [string, unknown][] = [];
   const p = new ToolProxy({
-    wire: { url: `${srv.base}/mcp`, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-pi", version: "1.0.0" }, delivery: { mode: "push", source: "grayboard-pi" } },
+    sessions: memorySessions(),
+    wire: { url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } },
     harness: "pi", loginAction: "run /grayboard login", auth, roots: attachRoots({ BUS_ATTACH_ROOTS: dir }, dir), env: { GRAYBOARD_ATTACHMENTS_DIR: join(dir, "saved") },
     report: (operation, error) => { reports.push([operation, error]); }, ...extra,
   });
@@ -105,7 +106,7 @@ test("before login: the snapshot's tools with local-path attachments, and every 
 });
 
 test("the MCP URL must be canonical HTTPS or loopback HTTP, without credentials, query or fragment", () => {
-  const wire = { sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-pi", version: "1.0.0" }, delivery: { mode: "push" as const, source: "grayboard-pi" } };
+  const wire = { client: { name: "grayboard-pi", version: "1.0.0" }, delivery: { mode: "push" as const, source: "grayboard-pi" } };
   for (const url of ["http://grayboard.example.com/mcp", "https://user:pw@grayboard.example.com/mcp", "https://grayboard.example.com/mcp?x=1", "https://grayboard.example.com/mcp#f"])
     expect(() => proxy({ token: async () => undefined }, { wire: { ...wire, url } })).toThrow("Grayboard MCP URL must be canonical HTTPS (or HTTP loopback)");
   expect(proxy({ token: async () => undefined }, { wire: { ...wire, url: "https://grayboard.example.com/mcp" } }).tools()).toEqual(hostTools(snapshotTools()));
@@ -561,7 +562,7 @@ test("uploads are checked against the server's published caps; a server that pub
     return fetch0(input, init);
   }) as typeof fetch;
   // hosted-core resolves its own copy of the SDK: patch the Client its wire uses.
-  const HostedClient = Object.getPrototypeOf(new NativeWire({ url: `${srv.base}/mcp`, sessionKey: GRAYBOARD_SESSION_META, client: { name: CLIENT, version: "1.0.0" } }, { token: async () => undefined }, AbortSignal.abort()).client) as Client;
+  const HostedClient = Object.getPrototypeOf(new NativeWire({ url: `${srv.base}/mcp`, client: { name: CLIENT, version: "1.0.0" } }, { token: async () => undefined }, AbortSignal.abort()).client) as Client;
   const capabilities = HostedClient.getServerCapabilities;
   try {
     // Published: the 16-byte cap refuses the file before any byte leaves the host.
@@ -645,7 +646,9 @@ test("a call cut off after its request left reports its outcome unknown and is s
   const deadPort = await listening(closed);
   await new Promise(resolve => closed.close(resolve));
   const { token } = await issue();
-  const p = proxy({ token: async () => token });
+  // One session store across this test's proxies: each later one acts as the session the first one's bind minted.
+  const sessions = memorySessions();
+  const p = proxy({ token: async () => token }, { sessions });
   const list = NativeWire.prototype.listTools, fetch0 = globalThis.fetch;
   const probe0 = { ...connectProbe };
   // The probe is skipped behind a proxy: none here, whatever this machine sets.
@@ -749,7 +752,7 @@ test("a call cut off after its request left reports its outcome unknown and is s
     const refreshing = proxy({ token: async () => {
       if (armed && ++fetches === 2) throw new ServerUnreachable(new Error("token endpoint down"));
       return current;
-    }, onUnauthorized: async () => { throw new ServerUnreachable(new Error("token endpoint down")); } });
+    }, onUnauthorized: async () => { throw new ServerUnreachable(new Error("token endpoint down")); } }, { sessions });
     // Each refresh outage drops the shared connection, so each case first opens a new one with a good token.
     const opened = async () => expect(JSON.parse(textOf(await refreshing.call("whoami", {}, "pi-root")))).toMatchObject({ primary: "alice@example.com/proxy-outage" });
     await opened();
@@ -769,7 +772,7 @@ test("a call cut off after its request left reports its outcome unknown and is s
     expect(await bodies()).toEqual(["landed"]);
 
     // A call in flight when its proxy closes: the wire's own abort is a stop, never an outage (reachable()'s rule).
-    const closing = proxy({ token: async () => token });
+    const closing = proxy({ token: async () => token }, { sessions });
     expect(JSON.parse(textOf(await closing.call("whoami", {}, "pi-root")))).toMatchObject({ primary: "alice@example.com/proxy-outage" });
     mode = "hold";
     const inFlight = closing.call("board_post", { board: "outage", body: "held" }, "pi-root").then(() => undefined, (error: unknown) => error);
@@ -781,7 +784,7 @@ test("a call cut off after its request left reports its outcome unknown and is s
     mode = "pass";
 
     // A shared connect that can't open its socket: unreachable, as before.
-    const dead = proxy({ token: async () => token }, { wire: { url: `http://127.0.0.1:${deadPort}/mcp`, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-pi", version: "1.0.0" } } });
+    const dead = proxy({ token: async () => token }, { wire: { url: `http://127.0.0.1:${deadPort}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } } });
     const down = await dead.call("board_post", { board: "outage", body: "down" }, "pi-root").then(() => undefined, (error: unknown) => error);
     expect(down).toBeInstanceOf(ServerUnreachable);
     expect(down).not.toBeInstanceOf(OutcomeUnknown);

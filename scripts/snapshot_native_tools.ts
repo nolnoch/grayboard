@@ -15,7 +15,6 @@ import { dirname, resolve } from "node:path";
 import type { Tool } from "@modelcontextprotocol/client";
 import { nativeTool, type NativeTool } from "../adapters/hosted-core/src/proxy.ts";
 import { NativeWire, Wire, type WireOptions } from "../adapters/hosted-core/src/wire.ts";
-import { GRAYBOARD_SESSION_META } from "../src/shared/session_meta.ts";
 import { issueOAuth } from "../tests/helpers/oauth.ts";
 import { TestServer } from "../tests/support/server.ts";
 
@@ -31,7 +30,7 @@ export async function liveToolLists(): Promise<ToolLists> {
   const signal = new AbortController();
   try {
     const { token } = await issueOAuth(server.app.repo, server.app.oauth.resource, "you@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), "grayboard-pi");
-    const options: WireOptions = { url: `${server.base}/mcp`, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-snapshot", version: "1" } };
+    const options: WireOptions = { url: `${server.base}/mcp`, client: { name: "grayboard-snapshot", version: "1" } };
     const auth = { token: async () => token };
     const native = new NativeWire(options, auth, signal.signal);
     const subscriber = new Wire(options, auth, signal.signal, "snapshot");

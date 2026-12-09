@@ -1,10 +1,11 @@
 // hosted-core's wire (#430) against a real in-process server, for the
 // built-in pi client: the inbox listen acknowledgment on the 2026-07-28
-// revision, the server's own status and body for a refusal at initialize, and
-// a scope refusal classified for a new sign-in.
+// revision, the server's own status and body for a refusal at initialize, a
+// scope refusal classified for a new sign-in, and a session's facts sent by
+// session_update over the subscriber wire carrying its handle (#1690 §3).
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { abortOf, ConnectRefused, DELIVERY_META, EFFORT_META, InsufficientScope, LAUNCHER_META, LISTEN_CAPACITY, listenCapacity, MODEL_META, NativeWire, SERVER_TEXT_LIMIT, ServerBusy, SUGGESTED_META, Wire, type WireOptions } from "../../adapters/hosted-core/src/wire.ts";
-import { GRAYBOARD_DELIVERY_META, GRAYBOARD_EFFORT_META, GRAYBOARD_LAUNCHER_META, GRAYBOARD_MODEL_META, GRAYBOARD_SESSION_META, GRAYBOARD_SUGGESTED_META } from "../../src/shared/session_meta.ts";
+import { FactsSync, type FactsSource } from "../../adapters/hosted-core/src/handles.ts";
+import { abortOf, ConnectRefused, InsufficientScope, LISTEN_CAPACITY, listenCapacity, NativeWire, SERVER_TEXT_LIMIT, ServerBusy, Wire, type WireOptions } from "../../adapters/hosted-core/src/wire.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { TestServer } from "../support/server.ts";
@@ -19,24 +20,24 @@ afterEach(async () => {
   await Promise.all(wires.splice(0).map(w => w.close().catch(() => {})));
   await srv.stop();
 });
-const options = (delivery: unknown = { mode: "push", source: "grayboard-pi" }): WireOptions =>
-  ({ url: `${srv.base}/mcp`, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-pi", version: "1.0.0" }, delivery: delivery as WireOptions["delivery"] });
+const options = (): WireOptions => ({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } });
 const issue = async (scopes = ["grayboard:tools", "grayboard:delivery"]) => (await issueOAuth(srv.app.repo, srv.app.oauth.resource, "alice@example.com", scopes, Date.now(), CLIENT)).token;
-function subscriber(token: string, wireOptions = options(), sessionID = "raw-root") {
-  const wire = new Wire(wireOptions, { token: async () => token }, new AbortController().signal, sessionID);
+// A subscriber wire carrying `handle`; none until its first bind mints one, which the wire keeps.
+function subscriber(token: string, wireOptions = options(), handle?: string) {
+  const wire = new Wire(wireOptions, { token: async () => token }, new AbortController().signal, handle);
   wires.push(wire);
   return wire;
 }
-
-// The wire is vendored to OpenCode V2, which can't import the repo's src/, so
-// it keeps its own copy of the key the server reads (#444).
-test("the wire's delivery key is the one the server reads", () => {
-  expect(DELIVERY_META).toBe(GRAYBOARD_DELIVERY_META);
-  expect(LAUNCHER_META).toBe(GRAYBOARD_LAUNCHER_META);
-  expect(MODEL_META).toBe(GRAYBOARD_MODEL_META);
-  expect(EFFORT_META).toBe(GRAYBOARD_EFFORT_META);
-  expect(SUGGESTED_META).toBe(GRAYBOARD_SUGGESTED_META);
-});
+function native(token: string, wireOptions = options()) {
+  const wire = new NativeWire(wireOptions, { token: async () => token }, new AbortController().signal);
+  wires.push(wire);
+  return wire;
+}
+// A native bind that mints a session: its handle.
+async function mint(wire: NativeWire, name: string): Promise<string> {
+  const bound = await wire.callTool("bind", { name, create: true }, undefined);
+  return (bound.structuredContent as { session: string }).session;
+}
 
 // Pins that the 2026-07-28 stream isn't held back like the legacy GET (#431).
 test("subscriptions/listen acknowledges the leased inbox within 1 s", async () => {
@@ -51,108 +52,97 @@ test("subscriptions/listen acknowledges the leased inbox within 1 s", async () =
   expect(elapsed).toBeLessThan(1000);
 });
 
-// The SDK reports a 400 at initialize only as "Version negotiation failed".
-// The server checks the declaration on the native role only.
+// The SDK reports a 400 at initialize only as "Version negotiation failed". A server answering the connect with a
+// refusal (here a stand-in in front of the real one) reaches the caller with its own status and body.
 test("a refusal at initialize surfaces the server's HTTP status and body", async () => {
-  const token = await issue();
-  const wire = new NativeWire(options({ mode: "shout", source: "grayboard-pi" }), { token: async () => token }, new AbortController().signal, "raw-root");
-  wires.push(wire);
-  const error = await wire.connect().then(() => undefined, e => e);
-  expect(error).toBeInstanceOf(ConnectRefused);
-  expect(error.status).toBe(400);
-  expect(error.code).toBe("bad_request");
-  expect(error.body).toContain("bad_request");
-  expect(error.message).toBe(`Server refused the connection (HTTP 400): ${error.body}`);
+  const body = JSON.stringify({ code: "bad_request", message: "refused at initialize" });
+  const refusing = Bun.serve({ port: 0, fetch: () => new Response(body, { status: 400, headers: { "Content-Type": "application/json" } }) });
+  try {
+    const wire = native(await issue(), { ...options(), url: `http://127.0.0.1:${refusing.port}/mcp` });
+    const error = await wire.connect().then(() => undefined, e => e);
+    expect(error).toBeInstanceOf(ConnectRefused);
+    expect(error.status).toBe(400);
+    expect(error.code).toBe("bad_request");
+    expect(error.body).toContain("bad_request");
+    expect(error.message).toBe(`Server refused the connection (HTTP 400): ${error.body}`);
+  } finally { refusing.stop(true); }
 });
 
 test("a token without the tools scope is a scope refusal, never a refresh", async () => {
   let refreshes = 0;
-  const wire = new NativeWire(options(), { token: async () => issue(["grayboard:delivery"]), onUnauthorized: async () => { refreshes++; } }, new AbortController().signal, "raw-root");
+  const wire = new NativeWire(options(), { token: async () => issue(["grayboard:delivery"]), onUnauthorized: async () => { refreshes++; } }, new AbortController().signal);
   wires.push(wire);
-  const error = await wire.connect().then(() => wire.callTool("whoami", {}, "raw-root")).then(() => undefined, e => e);
+  const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined)).then(() => undefined, e => e);
   expect(error).toBeInstanceOf(InsufficientScope);
   expect(refreshes).toBe(0);
 });
 
-// OpenCode's native client starts a root's ownership with no plugin `_meta`; the plugin's subscriber wire declares
-// the launcher on a later request, and that turns the ownership's flag on (#520).
-test("a root's later subscriber request declares the launcher its native first request didn't", async () => {
+// A root's launcher flag and delivery are facts its subscriber wire declares by session_update under its handle, after
+// the native bind that minted it (#520, #1690 §3); a launcher-eligible client's declaration turns the flag on.
+test("FactsSync declares a root's launcher and delivery once per tuple under its handle (#520)", async () => {
   const token = await issue();
-  const native = new NativeWire(options(), { token: async () => token }, new AbortController().signal, "raw-root");
-  wires.push(native);
-  await native.connect();
-  await native.callTool("bind", { name: "lead", create: true }, "raw-root");
+  const n = native(token);
+  await n.connect();
+  const handle = await mint(n, "lead");
   const launcher = async () => (await rows<{ launcher: number }>(srv, "SELECT launcher FROM ids WHERE principal = ? AND ended_at IS NULL", "alice@example.com")).map(r => r.launcher);
   expect(await launcher()).toEqual([0]);
-  const wire = subscriber(token, { ...options(), launcher: true });
+  const failures: unknown[] = [];
+  const sync = new FactsSync({ launcher: true, delivery: { mode: "poll", source: CLIENT } }, e => failures.push(e));
+  const wire = subscriber(token, options(), handle);
   await wire.connect();
-  await wire.call("whoami");
+  expect(sync.pending("raw-root", handle, true)).toBe(true);
+  await sync.sync("raw-root", wire, true);
   expect(await launcher()).toEqual([1]);
+  // Sent: the same tuple is not due again; a child (not a root) sends neither fact, so nothing is due for it.
+  expect(sync.pending("raw-root", handle, true)).toBe(false);
+  expect(sync.pending("raw-child", handle, false)).toBe(false);
+  expect(failures).toEqual([]);
 });
 
-// The facts provider is read per request for the session the request names (#364): the native wire, shared across
-// sessions, sends each call's own session's facts; a change reaches the server on the next request; a provider that
-// throws or answers nothing sends no keys, which never clears what the server holds.
-test("each request carries its session's current model and effort, and a provider that fails sends none (#364)", async () => {
+// A session's model and effort go by session_update when they differ from what its handle last sent (#364): a change
+// reaches the server on the next sync; a provider's null clears the server's (#558) and an absent key keeps it.
+test("FactsSync sends each session's current model and effort, and only a change (#364, #558)", async () => {
   const token = await issue();
+  const n = native(token);
+  await n.connect();
+  const a = await mint(n, "a"), b = await mint(n, "b");
   const facts = new Map<string, { model?: string | null; effort?: string | null }>([["raw-a", { model: "anthropic/claude-opus-5-5", effort: "high" }], ["raw-b", { model: "openai/gpt-6" }]]);
-  let broken = false;
-  const native = new NativeWire({ ...options(), facts: id => { if (broken) throw new Error("gone"); return facts.get(id); } }, { token: async () => token }, new AbortController().signal);
-  wires.push(native);
-  await native.connect();
-  await native.callTool("bind", { name: "a", create: true }, "raw-a");
-  await native.callTool("bind", { name: "b", create: true }, "raw-b");
-  // peer_list's own request carries raw-a's facts too, so the check reads them as the latest request left them.
+  const source: FactsSource = { facts: id => facts.get(id) };
+  const sync = new FactsSync(source, e => { throw e; });
+  const [wa, wb] = [subscriber(token, options(), a), subscriber(token, options(), b)];
+  await Promise.all([wa.connect(), wb.connect()]);
   const row = async (name: string) => {
-    const result = await native.callTool("peer_list", { include_offline: true }, "raw-a");
+    const result = await n.callTool("peer_list", { include_offline: true }, a);
     const { peers } = JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as { peers: Array<{ handle: string; model?: string | null; effort?: string | null }> };
     const peer = peers.find(p => p.handle === `alice@example.com/${name}`); if (!peer) throw new Error(JSON.stringify(peers));
     return { model: peer.model ?? null, effort: peer.effort ?? null };
   };
+  await sync.sync("raw-a", wa, false);
+  await sync.sync("raw-b", wb, false);
   expect(await row("a")).toEqual({ model: "anthropic/claude-opus-5-5", effort: "high" });
   expect(await row("b")).toEqual({ model: "openai/gpt-6", effort: null });
-  facts.set("raw-a", { model: "anthropic/claude-sonnet-5-5", effort: "" });
-  await native.callTool("whoami", {}, "raw-a");
+  expect(sync.pending("raw-a", a, false)).toBe(false);
+  facts.set("raw-a", { model: "anthropic/claude-sonnet-5-5" });
+  expect(sync.pending("raw-a", a, false)).toBe(true);
+  await sync.sync("raw-a", wa, false);
   expect(await row("a")).toEqual({ model: "anthropic/claude-sonnet-5-5", effort: "high" });
-  broken = true;
-  await native.callTool("whoami", {}, "raw-a");
-  expect(await row("a")).toEqual({ model: "anthropic/claude-sonnet-5-5", effort: "high" });
-  // The subscriber wire, bound to one session, sends that session's facts.
-  broken = false;
   facts.set("raw-b", { model: "openai/gpt-6", effort: "low" });
-  const wire = new Wire({ ...options(), facts: id => facts.get(id) }, { token: async () => token }, new AbortController().signal, "raw-b");
-  wires.push(wire);
-  await wire.connect();
-  await wire.call("whoami");
+  await sync.sync("raw-b", wb, false);
   expect(await row("b")).toEqual({ model: "openai/gpt-6", effort: "low" });
-  // A provider's null is "none": it clears the server's (#558), on either wire; absent keeps it.
   facts.set("raw-b", { model: "openai/gpt-6", effort: null });
-  await wire.call("whoami");
+  await sync.sync("raw-b", wb, false);
   expect(await row("b")).toEqual({ model: "openai/gpt-6", effort: null });
-  facts.set("raw-a", { model: null });
-  await native.callTool("whoami", {}, "raw-a");
-  expect(await row("a")).toEqual({ model: null, effort: "high" });
 });
 
-// The suggested name rides every request of the session it names (#522): the subscriber wire's first request fixes the
-// ownership's, so a native request that never names a suggestion still sees it offered; a provider that throws sends none.
-test("a wire's suggested name reaches the server and is offered first while unbound (#522)", async () => {
-  const token = await issue();
-  const native = new NativeWire({ ...options(), suggested: id => { if (id === "raw-x") throw new Error("gone"); return id === "raw-s" ? "repo-name" : undefined; } }, { token: async () => token }, new AbortController().signal);
-  wires.push(native);
-  await native.connect();
-  const candidates = async (raw: string) => (JSON.parse(((await native.callTool("whoami", {}, raw)).content as Array<{ text: string }>)[0]!.text) as { candidates?: Array<Record<string, unknown> & { name: string; suggested?: true }> }).candidates ?? [];
-  // A name that has never existed says so in the structure, not only the instruction text (#1640): bind needs create.
-  expect((await candidates("raw-s"))[0]).toEqual({ name: "repo-name", queued: 0, claims: 0, where: null, suggested: true, fresh: true, create: true });
-  expect((await candidates("raw-x")).some(c => c.suggested)).toBe(false);
-  const wire = new Wire({ ...options(), suggested: () => "from-subscriber" }, { token: async () => token }, new AbortController().signal, "raw-w");
-  wires.push(wire);
+// The harness's suggested name rides the subscriber whoami (#522, #1690 §3): offered first while the session is unbound.
+test("a suggested name on the subscriber whoami is offered first (#522)", async () => {
+  const wire = subscriber(await issue());
   await wire.connect();
-  await wire.call("whoami");
-  const plain = new NativeWire(options(), { token: async () => token }, new AbortController().signal);
-  wires.push(plain);
-  await plain.connect();
-  expect((JSON.parse(((await plain.callTool("whoami", {}, "raw-w")).content as Array<{ text: string }>)[0]!.text) as { candidates: Array<{ name: string }> }).candidates[0]).toMatchObject({ name: "from-subscriber", suggested: true });
+  const { candidates } = await wire.call("whoami", { suggested: "repo-name" }) as { candidates: Array<Record<string, unknown> & { name: string }> };
+  // A name that has never existed says so in the structure, not only the instruction text (#1640): bind needs create.
+  expect(candidates[0]).toEqual({ name: "repo-name", queued: 0, claims: 0, where: null, suggested: true, fresh: true, create: true });
+  const plain = await wire.call("whoami") as { candidates?: Array<{ suggested?: true }> };
+  expect((plain.candidates ?? []).some(c => c.suggested)).toBe(false);
 });
 
 // A proxy's error page reaches the agent only capped (#276): at connect (the refusal capture) and on a later
@@ -170,11 +160,10 @@ test("server-supplied error text is capped at connect and on a call", async () =
   try {
     const token = await issue();
     const proxied = { ...options(), url: `http://127.0.0.1:${proxy.port}/mcp` };
-    const wire = new NativeWire(proxied, { token: async () => token }, new AbortController().signal, "raw-root");
-    wires.push(wire);
+    const wire = native(token, proxied);
     await wire.connect();
     failCalls = true;
-    const error = await wire.callTool("whoami", {}, "raw-root").then(() => undefined, e => e);
+    const error = await wire.callTool("whoami", {}, undefined).then(() => undefined, e => e);
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toContain("more characters cut");
     expect(error.message.length).toBeLessThan(SERVER_TEXT_LIMIT + 100);
@@ -188,7 +177,7 @@ test("server-supplied error text is capped at connect and on a call", async () =
 // the reason's text, so the Controller's abortOf must still read it as that stop. Pins the restatement on the real SDK.
 test.each(["whoami", "bind"] as const)("an aborted %s on a real wire is its stop's abort (#1309)", async name => {
   const token = await issue(), stop = new AbortController();
-  const wire = new Wire(options(), { token: async () => token }, AbortSignal.any([AbortSignal.timeout(10_000), stop.signal]), "raw-root");
+  const wire = new Wire(options(), { token: async () => token }, AbortSignal.any([AbortSignal.timeout(10_000), stop.signal]));
   wires.push(wire);
   await wire.connect();
   const pending = wire.call(name, name === "bind" ? { name: "be", create: true } : {}).then(() => undefined, e => e);
@@ -206,14 +195,14 @@ test("a listen past the per-user listen cap is the refusal listenCapacity matche
   await srv.stop();
   srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 1 } } });
   const token = await issue();
-  const open = async (sessionID: string, name: string) => {
-    const wire = subscriber(token, options(), sessionID);
+  const open = async (name: string) => {
+    const wire = subscriber(token);
     await wire.connect();
     await wire.call("bind", { name, create: true });
     wire.capability = (await wire.call("delivery_open") as { capability: string }).capability;
     return wire;
   };
-  const first = await open("raw-root", "be"), second = await open("raw-root-2", "fe");
+  const first = await open("be"), second = await open("fe");
   const held = await first.listen();
   const refused = await second.listen().then(() => undefined, e => e);
   expect(listenCapacity(refused)).toBe(true);

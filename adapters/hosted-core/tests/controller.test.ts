@@ -8,13 +8,16 @@ import { AccessExpired, Refusal, RefreshInProgress, same, type AccessReason, typ
 import type { ApprovalPort, CredentialPort, Enrollment, HostPort } from "../src/port.js";
 import { resolveRoot } from "../src/sessions.js";
 import { SdkError, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
-import { LeaseUnavailable, OutcomeUnknown, ServerBusy, ServerUnreachable, SubscriberError, subscriberError, Wire, type WireOptions } from "../src/wire.js";
+import { LeaseUnavailable, OutcomeUnknown, SessionEnded, ServerBusy, ServerUnreachable, SubscriberError, subscriberError, Wire, type WireOptions } from "../src/wire.js";
 
 type Mode = "adapter" | "approval";
 type Row = { held: string[]; ownership: number; generation: number; capability?: string };
 type Call = { sessionID: string; name: string; args: Record<string, unknown> };
-const SESSION_KEY = "io.github.nolnoch.grayboard/sessionID";
 const DELIVERY = { mode: "push" as const, source: "grayboard" };
+
+// A handle of the server's shape (gbs_ + 43) that carries the host session ID it was minted for, hex-encoded.
+const fakeHandle = (sessionID: string, n: number) => `gbs_${`${Buffer.from(sessionID).toString("hex")}_${n}_`.padEnd(43, "-")}`;
+const fakeSession = (handle: string) => Buffer.from(handle.slice(4).split("_")[0]!, "hex").toString();
 
 function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
   const rows = new Map<string, Row>(), storage = new Map<string, unknown>(), batches = new Map<string, Item[]>();
@@ -25,7 +28,7 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
   // Holds the server took (#453), per session: the subscriber whoami reports them, and the next delivery_open
   // takes the reported ones, as the server does.
   const lost = new Map<string, { alias: string; reason: string; reported: boolean }[]>();
-  let ownership = 0, grant = 1, failReceipt = 0, renews = 0, receipts = 0, refreshBusy = 0, serverBusy = 0, busyRetryMs = 0, leaseLostAfter = Infinity, signedOut = false;
+  let minted = 0, ownership = 0, grant = 1, failReceipt = 0, renews = 0, receipts = 0, refreshBusy = 0, serverBusy = 0, busyRetryMs = 0, leaseLostAfter = Infinity, signedOut = false;
   let receiptFault: { at: number; error: () => Error; then?: () => void } | undefined, receiptsLost = false;
   // Whether the fake server's delivery_open lists `context` (#854); an older server's doesn't.
   let takesContext = true;
@@ -52,6 +55,13 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
   // The host's receipt hook (#441), when a test sets one.
   let receiptHook: ((sessionID: string, ids: readonly string[]) => void) | undefined;
   const loops: FakeWire[] = [];
+  // Every handle the fake minted, with the root handle a child's was registered under; the handles it ended (#1690 §2):
+  // a call naming one is refused session_ended. A root's end ends its children's handles with it (§4).
+  const handles = new Map<string, { id: string; root?: string }>(), endedHandles = new Set<string>();
+  const endHandle = (handle: string) => {
+    endedHandles.add(handle);
+    for (const [h, m] of handles) if (m.root === handle) endedHandles.add(h);
+  };
   // The credential's token-change listeners (#1379); every listen the run loop opened, in order, while `open`;
   // the most listens one session had open at once; the next listen waits on `listenHold` (released by its gate,
   // or refused by its wire's abort); the next `failListen` listens throw (an outage), then the next `refuseListen.n`
@@ -68,7 +78,13 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
     capability?: string;
     admissionRetryAfterMs?: number;
     client = { setNotificationHandler: () => {} };
-    constructor(options: WireOptions, readonly auth: { token(): Promise<string> }, readonly signal: AbortSignal, readonly sessionID: string, readonly beforeRetry?: () => Promise<void>) { wires.push(options); if (beforeRetry) loops.push(this); }
+    // The fake names a session by its host ID: a handle carries it (`fakeHandle`); a wire naming none learns it
+    // from its access token (`access:<id>`), and its first bind mints a handle for it (#1690 §2).
+    sessionID = "";
+    constructor(options: WireOptions, readonly auth: { token(): Promise<string> }, readonly signal: AbortSignal, public handle: string | undefined, readonly beforeRetry?: () => Promise<void>) {
+      wires.push(options); if (beforeRetry) loops.push(this);
+      if (handle) this.sessionID = fakeSession(handle);
+    }
     // Only the run loop's wire has beforeRetry. The SDK reads the token while
     // connecting and wraps a token() failure in its version-negotiation error.
     async connect() {
@@ -78,7 +94,7 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
       }
       if (this.beforeRetry && refreshBusy > 0) { refreshBusy--; throw new Error("Version negotiation probe failed", { cause: new RefreshInProgress("pi") }); }
       if (this.beforeRetry && serverBusy > 0) { serverBusy--; throw new ServerBusy(busyRetryMs); }
-      try { await this.auth.token(); } catch (error) {
+      try { const token = await this.auth.token(); if (!this.handle) this.sessionID = token.slice("access:".length); } catch (error) {
         if (onRefused) { const hook = onRefused; onRefused = undefined; hook(); }
         throw new Error("Version negotiation probe failed", { cause: error });
       }
@@ -86,6 +102,7 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
     async close() {}
     async call(name: string, args: Record<string, unknown> = {}) {
       calls.push({ sessionID: this.sessionID, name, args });
+      if (this.handle && endedHandles.has(this.handle)) throw new SessionEnded("session_ended");
       let row = rows.get(this.sessionID);
       if (name === "whoami") {
         if (!this.beforeRetry && prepareHold) await prepareHold;
@@ -100,14 +117,27 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
         if (!args.create && !rows.get(this.sessionID) && !["you@example.com/be", "you@example.com/fe"].includes(address(args.name as string))) throw new Error("identity_unknown");
         bind(this.sessionID, args.name as string); row = rows.get(this.sessionID)!;
         lost.set(this.sessionID, (lost.get(this.sessionID) ?? []).filter(l => l.alias !== address(args.name as string)));
-        return { name: row.held[0]!.split("/")[1], ownership: row.ownership, instructions: ["bound"] };
+        if (!this.handle) { this.handle = fakeHandle(this.sessionID, ++minted); handles.set(this.handle, { id: this.sessionID }); }
+        return { name: row.held[0]!.split("/")[1], ownership: row.ownership, instructions: ["bound"], session: this.handle };
       }
       if (name === "unbind") {
         if (row) { row.held = row.held.filter(h => h !== address(args.name as string)); row.generation++; }
         return { name: row?.held[0]?.split("/")[1] ?? null, ownership: row?.ownership, instructions: ["unbound"] };
       }
-      if (name === "session_register") { await registerHold; return { registered: true }; }
-      if (name === "session_end" || name === "delivery_release") { rows.delete(this.sessionID); return { ok: true }; }
+      if (name === "session_register") {
+        await registerHold;
+        const session = fakeHandle(args.child as string, ++minted);
+        handles.set(session, { id: args.child as string, root: this.handle! });
+        return { child: args.child, session, instructions: "registered" };
+      }
+      if (name === "session_end") {
+        const child = args.child as string | undefined;
+        if (child) { for (const [h, m] of handles) if (m.id === child && m.root === this.handle) endHandle(h); }
+        else if (this.handle) endHandle(this.handle);
+        rows.delete(child ?? this.sessionID);
+        return { ok: true };
+      }
+      if (name === "delivery_release") { rows.delete(this.sessionID); return { ok: true }; }
       if (name === "delivery_open") {
         if (beforeOpen) { const hook = beforeOpen; beforeOpen = undefined; hook(); row = rows.get(this.sessionID); }
         if (!row?.held.length) throw new Error("unbound");
@@ -158,7 +188,7 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
       if (checkFault) throw checkFault();
     },
     watch: async (_e, drift) => { watchers.add(drift); drifts.push(drift); return { dispose: async () => { watchers.delete(drift); } }; },
-    token: async () => { if (accessFault) throw new AccessExpired("pi", "run /grayboard login", accessFault); return "access"; },
+    token: async e => { if (accessFault) throw new AccessExpired("pi", "run /grayboard login", accessFault); return `access:${e.sessionID}`; },
     unauthorized: async () => { throw new Refusal("auth", "unauthorized"); },
     refresh: async () => { refreshes++; return true; },
     ...(options.rotates === false ? {} : { rotated: (_e: Enrollment, changed: () => void) => { const fn = () => changed(); rotations.add(fn); return { dispose: () => { rotations.delete(fn); } }; } }),
@@ -171,7 +201,7 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
     drop: async sessionID => { approvals.delete(sessionID); },
   } : null;
   const port: HostPort<Enrollment> = {
-    harness: "pi", resumeHint: "run /grayboard resume", loginAction: "run /grayboard login", sessionKey: SESSION_KEY,
+    harness: "pi", resumeHint: "run /grayboard resume", loginAction: "run /grayboard login",
     client: { name: "grayboard-test", version: "1.0.0" }, delivery: DELIVERY,
     storage: { get: async key => storage.get(key), set: async (key, value) => { storage.set(key, structuredClone(value)); } },
     place: () => "/work",
@@ -185,8 +215,10 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
   // The item a fresh root's first bind of `be` will be issued (ownership 1, generation 1).
   const item = (id: string): Item => ({ id, actionable: true, event: {}, ownership: 1, bind_gen: 1, address: "you@example.com/be" });
   const named = (name: string) => calls.filter(c => c.name === name);
+  // The session each session_end ended: a child's goes over its root's handle naming the child (#1690 §4).
+  const endedSessions = () => named("session_end").map(c => (c.args.child as string | undefined) ?? c.sessionID);
   return {
-    controller, make, rows, storage, batches, calls, admits, wires, nodes, approvals, item, named, drifts, loops, ancestries,
+    controller, make, rows, storage, batches, calls, admits, wires, nodes, approvals, item, named, endedSessions, drifts, loops, ancestries,
     holdRegister: (gate?: Promise<void>) => { registerHold = gate; },
     // Every prepare's whoami waits on `gate` from now on.
     holdPrepare: (gate: Promise<void>) => { prepareHold = gate; },
@@ -206,6 +238,14 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
     // The grant changes before any watch's next tick; the server then closes `id`'s stream.
     revoke: (id: string) => { grant++; streams.get(id)?.(); },
     closeStream: (id: string) => { streams.get(id)?.(); },
+    // The server ends `id`'s live session (an idle sweep, a lapsed lease): its handle and its children's answer
+    // session_ended from now on, its row goes and its stream closes.
+    endSession: (id: string) => {
+      for (const [h, m] of handles) if (m.id === id && !m.root && !endedHandles.has(h)) endHandle(h);
+      rows.delete(id); streams.get(id)?.();
+    },
+    // The server ends one handle (a child's eviction).
+    endHandle,
     // The server takes a hold (#453, a revoked access): released, the generation bumped, the stream closed,
     // and whoami reports it until the next delivery_open.
     loseHold: (id: string, name: string, reason: string) => {
@@ -261,7 +301,7 @@ const modes: Mode[] = ["adapter", "approval"];
 const plain429 = (text: string) => new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, `Error POSTing to endpoint: ${text}`, { status: 429, statusText: "Too Many Requests", text });
 const listenCapacityRefusal = () => plain429("MCP listen capacity reached");
 
-test.each(modes)("enroll binds, opens delivery with the port's session key and delivery declaration, admits and receipts (%s)", async mode => {
+test.each(modes)("enroll binds, declares delivery on the minted session, opens delivery, admits and receipts (%s)", async mode => {
   const r = runtime(mode);
   try {
     r.batches.set("R", [r.item("direct:1")]);
@@ -271,7 +311,12 @@ test.each(modes)("enroll binds, opens delivery with the port's session key and d
     expect(r.admits[0]!.id).toMatch(/^msg_[a-f0-9]{64}$/);
     expect(r.root(r.controller)).toMatchObject({ state: "active", held: ["you@example.com/be"] });
     expect(r.named("bind")[0]!.args).toEqual({ name: "be", create: true, where: "/work" });
-    expect(r.wires.every(w => w.sessionKey === SESSION_KEY && same(w.delivery, DELIVERY) && w.client.name === "grayboard-test")).toBe(true);
+    expect(r.wires.every(w => w.client.name === "grayboard-test")).toBe(true);
+    // The bind minted the session; its delivery declaration rides session_update, before delivery_open (#1690 §3).
+    const order = r.calls.map(c => c.name);
+    expect(r.named("session_update")[0]!.args).toMatchObject({ delivery: DELIVERY });
+    expect(order.indexOf("bind")).toBeLessThan(order.indexOf("session_update"));
+    expect(order.indexOf("session_update")).toBeLessThan(order.indexOf("delivery_open"));
     if (mode === "approval") expect(r.approvals.get("R")?.enabled).toBe(true);
     else expect(r.approvals.size).toBe(0);
   } finally { await r.controller.close(); }
@@ -563,7 +608,8 @@ test.each(modes)("a recovery check that finds the token refresh in another proce
   } finally { await o.c.close(); await o.r.controller.close(); }
 });
 // #1294 audit M-1: pi, omp and the Claude Code plugin stop through RootDelivery, which shuts the session down
-// (queued behind the start) before it closes: the shutdown itself ends the start's wire, and its release still runs.
+// (queued behind the start) before it closes: the shutdown itself ends the start's wire, and its release still runs
+// for a root with a minted session.
 test.each(modes.flatMap(mode => (["enroll", "enroll with a name", "resume"] as const).map(how => [mode, how] as const)))("shutdown then close ends a start's wire still connecting at once and still releases (#1294, %s, %s)", async (mode, how) => {
   const r = runtime(mode);
   if (how === "resume") { await r.controller.enroll("R", ["be"], true); await until(() => r.root(r.controller)?.state === "active"); await r.controller.close(); }
@@ -576,7 +622,9 @@ test.each(modes.flatMap(mode => (["enroll", "enroll with a name", "resume"] as c
   await c.close();
   expect(performance.now() - began).toBeLessThan(1000);
   expect((await starting).state).not.toBe("retrying");
-  expect(r.named("session_end").length).toBe(1);
+  // An enroll's start hung before its bind, so no session was minted and there is nothing to end (#1690 §2);
+  // a resume's root holds the handle its first run minted, and its release ends that session.
+  expect(r.named("session_end").length).toBe(how === "resume" ? 1 : 0);
   expect(r.named("delivery_open")).toHaveLength(how === "resume" ? 1 : 0);
 });
 
@@ -632,7 +680,7 @@ test.each(modes)("pause releases ownership and keeps every root paused (%s)", as
     await until(() => r.root(r.controller)?.state === "active");
     await r.controller.pause();
     expect(r.named("delivery_release").map(c => c.sessionID)).toEqual(["R"]);
-    expect(r.named("session_end").map(c => c.sessionID)).toEqual(["R"]);
+    expect(r.endedSessions()).toEqual(["R"]);
     expect(r.root(r.controller)).toMatchObject({ state: "paused", message: "Ownership ended; run /grayboard resume" });
     expect(r.rows.has("R")).toBe(false);
     if (mode === "approval") expect(r.approvals.get("R")?.enabled).toBe(false);
@@ -746,12 +794,12 @@ test.each(modes)("an ended root releases ownership; an ended child ends only its
   try {
     await r.controller.enroll("R", ["be"], true);
     await until(() => r.root(r.controller)?.state === "active");
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    await r.controller.handle("C", "dm_send");
     await r.controller.ended("C");
-    expect(r.named("session_end").map(c => c.sessionID)).toEqual(["C"]);
+    expect(r.endedSessions()).toEqual(["C"]);
     expect(r.root(r.controller)).toMatchObject({ state: "active" });
     await r.controller.ended("R");
-    expect(r.named("session_end").map(c => c.sessionID)).toEqual(["C", "R"]);
+    expect(r.endedSessions()).toEqual(["C", "R"]);
     expect(r.named("delivery_release").map(c => c.sessionID)).toEqual(["R"]);
     expect(r.root(r.controller)).toMatchObject({ state: "paused", message: "Root ended; ownership released" });
     expect(r.storage.get("paused:R")).toBe(true);
@@ -760,19 +808,22 @@ test.each(modes)("an ended root releases ownership; an ended child ends only its
   } finally { await r.controller.close(); }
 });
 
-test.each(modes)("child registration runs on the root's wire before the child's call, with via only below a direct child (%s)", async mode => {
+test.each(modes)("child registration runs on the root's handle before the child's call, with via only below a direct child; a root with no handle has no children (%s)", async mode => {
   const r = runtime(mode);
   try {
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
-    await r.controller.beforeCall({ sessionID: "G", tool: "dm_send" });
+    // No root session minted yet (#1690 §4): a child's call goes without a session, and its bind is refused here.
+    expect(await r.controller.handle("C", "dm_send")).toBeUndefined();
+    await expect(r.controller.handle("C", "bind")).rejects.toThrow("bind in the root session");
+    expect(r.named("session_register")).toEqual([]);
+    await r.controller.enroll("R", ["be"], true);
+    await until(() => r.root(r.controller)?.state === "active");
+    const c = await r.controller.handle("C", "dm_send"), g = await r.controller.handle("G", "dm_send");
     expect(r.named("session_register")).toEqual([
       { sessionID: "R", name: "session_register", args: { child: "C" } },
       { sessionID: "R", name: "session_register", args: { child: "G", via: ["C"] } },
     ]);
-    r.nodes.delete("C");
-    await expect(r.controller.beforeCall({ sessionID: "G", tool: "dm_send" })).rejects.toThrow("ancestry");
-    expect(r.named("session_register")).toHaveLength(2);
-    await r.controller.beforeCall({ sessionID: "R", tool: "dm_send" });
+    expect(c).not.toBe(g);
+    expect(await r.controller.handle("R", "dm_send")).toBe(await r.storage.get("handle:R") as string);
     expect(r.named("session_register")).toHaveLength(2);
   } finally { await r.controller.close(); }
 });
@@ -807,23 +858,28 @@ test.each(modes)("a descendant that ends while its registration is in flight end
     await r.controller.ended("C");
     await expect(enlisting).rejects.toThrow("ended during registration");
     expect(r.named("session_register").map(c => c.args)).toEqual([{ child: "C" }]);
-    expect(r.named("session_end").map(c => c.sessionID)).toEqual(["C"]);
+    expect(r.endedSessions()).toEqual(["C"]);
     expect(await r.controller.childRoot("C")).toBeUndefined();
   } finally { await r.controller.close(); }
 });
 
 // #567: under an enrolled root, a child's calls and instructions fetches share one registration, in flight or
-// done, until the root's epoch moves (here a pause).
+// done, until the root's epoch moves (here a pause, which ends the root's session: its children go without one
+// until an enroll mints the root a new session, under which the child registers again).
 test.each(modes)("a child's calls and fetches share one registration until its root's epoch moves (#567) (%s)", async mode => {
   const r = runtime(mode);
   try {
     await r.controller.enroll("R", ["be"], true);
     await until(() => r.root(r.controller)?.state === "active");
-    await Promise.all([r.controller.beforeCall({ sessionID: "C", tool: "dm_send" }), r.controller.enlist({ sessionID: "C", root: "R", via: [] }, true)]);
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    await Promise.all([r.controller.handle("C", "dm_send"), r.controller.enlist({ sessionID: "C", root: "R", via: [] }, true)]);
+    await r.controller.handle("C", "dm_send");
     expect(r.named("session_register")).toHaveLength(1);
     await r.controller.pause();
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    expect(await r.controller.handle("C", "dm_send")).toBeUndefined();
+    expect(r.named("session_register")).toHaveLength(1);
+    await r.controller.enroll("R", ["be"], true);
+    await until(() => r.root(r.controller)?.state === "active");
+    expect(await r.controller.handle("C", "dm_send")).toBeDefined();
     expect(r.named("session_register")).toHaveLength(2);
   } finally { await r.controller.close(); }
 });
@@ -839,13 +895,13 @@ test.each(modes)("a call whose joined registration fails registers once on its o
     r.holdRegister(new Promise<void>((_, reject) => { fail = reject; }));
     const fetching = r.controller.enlist({ sessionID: "C", root: "R", via: [] }, true);
     await until(() => r.named("session_register").length === 1);
-    const calling = r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    const calling = r.controller.handle("C", "dm_send");
     r.holdRegister();
     fail(new SdkError(SdkErrorCode.RequestTimeout, "Request timed out"));
     await expect(fetching).rejects.toThrow("timed out");
     await calling;
     expect(r.named("session_register")).toHaveLength(2);
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    await r.controller.handle("C", "dm_send");
     expect(r.named("session_register")).toHaveLength(2);
   } finally { await r.controller.close(); }
 });
@@ -856,6 +912,8 @@ test.each(modes)("a call whose joined registration fails registers once on its o
 const CHILD = { sessionID: "C", root: "R", via: [] };
 // The instructions fetch starts the registration; a call joins it; the registration then fails with `error`, and
 // the call's own retry, if any, with `retry` (or succeeds).
+// A registration that succeeded settles with the child's handle.
+const FULFILLED = { status: "fulfilled", value: expect.objectContaining({ id: "C" }) };
 async function joinedFailure(r: ReturnType<typeof runtime>, c: Controller, error: unknown, retry?: Error) {
   let fail!: (error: unknown) => void;
   r.holdRegister(new Promise<void>((_, reject) => { fail = reject; }));
@@ -870,7 +928,7 @@ async function joinedFailure(r: ReturnType<typeof runtime>, c: Controller, error
 }
 const deterministic: [string, () => unknown][] = [
   // The server's session_register refusals, as the wire makes them: each keeps its own code (#1349).
-  ...["child_bound", "child_registered_elsewhere", "has_children", "root_is_child", "invalid_registration"].map(code => [code, () => subscriberError({ code }, false)] as [string, () => unknown]),
+  ...["root_is_child", "invalid_registration"].map(code => [code, () => subscriberError({ code }, false)] as [string, () => unknown]),
   ["forbidden", () => subscriberError({ code: "forbidden" }, false)],
   ["AccessExpired", () => new AccessExpired("pi", "run /grayboard login", "login_required")],
   ["AccessExpired, wrapped by connect", () => new Error("Version negotiation probe failed", { cause: new AccessExpired("pi", "run /grayboard login", "expired") })],
@@ -896,7 +954,7 @@ test.each(modes)("a joined registration's refusal stands; its transient failure 
         const error = make();
         const [fetching, calling] = await joinedFailure(r, r.controller, error);
         expect([name, fetching]).toEqual([name, { status: "rejected", reason: error }]);
-        expect([name, calling]).toEqual([name, kind === "deterministic" ? { status: "rejected", reason: error } : { status: "fulfilled", value: undefined }]);
+        expect([name, calling]).toEqual([name, kind === "deterministic" ? { status: "rejected", reason: error } : FULFILLED]);
         expect([name, r.named("session_register").length]).toEqual([name, kind === "deterministic" ? 1 : 2]);
       } finally { await r.controller.close(); }
     }
@@ -916,7 +974,7 @@ test.each(modes)("a joined registration's retry reports one failure when it fail
       const first = new ServerUnreachable(new Error("reset")), second = new ServerUnreachable(new Error("reset again"));
       const [fetching, calling] = await joinedFailure(r, c, first, outcome === "fails" ? second : undefined);
       expect(fetching).toEqual({ status: "rejected", reason: first });
-      expect(calling).toEqual(outcome === "fails" ? { status: "rejected", reason: second } : { status: "fulfilled", value: undefined });
+      expect(calling).toEqual(outcome === "fails" ? { status: "rejected", reason: second } : FULFILLED);
       expect(r.named("session_register")).toHaveLength(2);
       await c.flushDiagnostics();
       expect(records.filter(x => x.operation === "child_register")).toEqual(outcome === "fails" ? [{ state: "degraded", operation: "child_register" }] : []);
@@ -940,7 +998,7 @@ test.each(modes)("two calls whose joined registration fails share one retry (#11
     r.holdRegister();
     const timeout = new SdkError(SdkErrorCode.RequestTimeout, "Request timed out");
     fail(timeout);
-    expect(await Promise.allSettled([fetching, ...calls])).toEqual([{ status: "rejected", reason: timeout }, { status: "fulfilled", value: undefined }, { status: "fulfilled", value: undefined }]);
+    expect(await Promise.allSettled([fetching, ...calls])).toEqual([{ status: "rejected", reason: timeout }, FULFILLED, FULFILLED]);
     expect(r.named("session_register")).toHaveLength(2);
   } finally { await r.controller.close(); }
 });
@@ -970,30 +1028,34 @@ test.each(modes)("a call whose joined registration fails after its root paused o
   }
 });
 
-// #567 audit: the server's end of a root's ownership (a lapsed lease, an idle sweep) deletes its child rows without
-// moving the root's epoch: a run loop that reopens under a new ownership invalidates the remembered registration,
-// as does a child call the server answers unbound.
-test.each(modes)("a child registers again after its root's ownership changes under it, or after a call answered unbound (#567) (%s)", async mode => {
+// #567 under handles (#1690 §4, §9): the server's end of a root's session (a lapsed lease, an idle sweep) ends its
+// children with it. The run loop rebinds the root under a new handle, and the child's next call registers again
+// under that one; a child handle the server ended on its own (an eviction) is recovered by registering once more.
+test.each(modes)("a child registers again after its root's session ends and rebinds, or after its own handle ends (#567) (%s)", async mode => {
   const r = runtime(mode);
   try {
     await r.controller.enroll("R", ["be"], true);
     await until(() => r.root(r.controller)?.state === "active");
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
-    const before = r.root(r.controller)?.ownership;
-    r.rows.delete("R"); r.closeStream("R");
-    await until(() => r.root(r.controller)?.state === "active" && r.root(r.controller)?.ownership !== before);
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    const first = await r.controller.handle("C", "dm_send");
+    const rootBefore = r.storage.get("handle:R");
+    r.endSession("R");
+    await until(() => r.root(r.controller)?.state === "active" && !!r.storage.get("handle:R") && r.storage.get("handle:R") !== rootBefore);
+    expect(r.named("bind").at(-1)!.args).toMatchObject({ name: "you@example.com/be", create: false });
+    const second = await r.controller.handle("C", "dm_send");
+    expect(second).not.toBe(first);
     expect(r.named("session_register")).toHaveLength(2);
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    expect(await r.controller.handle("C", "dm_send")).toBe(second);
     expect(r.named("session_register")).toHaveLength(2);
-    await r.controller.afterCall({ sessionID: "C", tool: "dm_send", result: { status: "completed", output: { unbound: true } } });
-    await r.controller.beforeCall({ sessionID: "C", tool: "dm_send" });
+    r.endHandle(second!);
+    const third = await r.controller.recover("C", second!);
+    expect(third).toBeDefined();
+    expect(third).not.toBe(second);
     expect(r.named("session_register")).toHaveLength(3);
   } finally { await r.controller.close(); }
 });
 
-// #567: a pause whose release lands before a fetch's registration: that registration started the root's key a
-// new ownership, so the fetch ends it and the child's row, and gives up.
+// #567 under handles: a pause whose release ends the root's session while a fetch registers: the server ends the
+// child with its root, so the fetch drops the child's handle, sends nothing more and gives up.
 test.each(modes)("an instructions fetch whose root pauses while it registers ends the rows it made (#567) (%s)", async mode => {
   const r = runtime(mode);
   try {
@@ -1004,10 +1066,11 @@ test.each(modes)("an instructions fetch whose root pauses while it registers end
     const enlisting = r.controller.enlist({ sessionID: "C", root: "R", via: [] }, true);
     await until(() => r.named("session_register").length === 1);
     await r.controller.pause();
-    expect(r.named("session_end").map(c => c.sessionID)).toEqual(["R"]);
+    expect(r.endedSessions()).toEqual(["R"]);
     release();
-    await expect(enlisting).rejects.toThrow("paused during registration");
-    expect(r.named("session_end").map(c => c.sessionID)).toEqual(["R", "C", "R"]);
+    await expect(enlisting).rejects.toThrow("root session ended during registration");
+    expect(r.endedSessions()).toEqual(["R"]);
+    expect(r.storage.get("child:C")).toBeUndefined();
     expect(await r.controller.childRoot("C")).toBeUndefined();
   } finally { await r.controller.close(); }
 });
@@ -1853,12 +1916,17 @@ test.each(modes)("a release with no live root (its start never reached the queue
   } finally { await c.close(); }
 });
 
-test.each(modes)("a release with no live root while signed out records its failed session_end (%s)", async mode => {
+// A release with no live root ends the session its stored handle names (#1690 §2): none stored, nothing is sent and
+// nothing fails; one stored while signed out, the end can't connect and is recorded as failed.
+test.each(modes)("a release with no live root sends nothing without a handle, and while signed out records its failed session_end (%s)", async mode => {
   const r = runtime(mode);
   const records: { state: string; operation?: string; sessionID?: string }[] = [];
   const c = r.make({ sink: record => { records.push({ ...record }); } });
   try {
     r.signOut();
+    await c.shutdown("R", "release");
+    expect(records.filter(x => x.operation === "session_end")).toEqual([]);
+    r.storage.set("handle:R", fakeHandle("R", 99));
     await c.shutdown("R", "release");
     await until(() => records.some(x => x.operation === "session_end"));
     expect(records.filter(x => x.operation === "session_end")).toEqual([expect.objectContaining({ state: "degraded", sessionID: "R", message: expect.stringMatching(/^session_end failed \(/) })]);

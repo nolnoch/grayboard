@@ -1,7 +1,7 @@
 // The hosted grayboard extension shared by pi (#279) and omp (#280): an
-// adapter-owned grant (hosted-core Login), the server's tools proxied with the
-// raw session id in `_meta` (hosted-core's HostedClient), and a root's
-// delivery lease held by hosted-core's RootDelivery. An entry file
+// adapter-owned grant (hosted-core Login), the server's tools proxied under
+// each session's handle (hosted-core's HostedClient), and a root's delivery
+// lease held by hosted-core's RootDelivery. An entry file
 // (entry-pi.ts, entry-omp.ts) adapts the harness's events, tool registration
 // and message API to `Harness`.
 //
@@ -11,14 +11,13 @@
 // What outlives a session (the name a /new carries, the registry of live
 // session files, the items a root admitted) sits on globalThis under a
 // registered symbol. A root's delivery is RootDelivery's; this keeps the
-// session's role (root, subagent child, unattributed subagent), a child's
-// registration under its root, the system prompt's instructions and
-// `/grayboard`.
+// session's role (root, subagent child, unattributed subagent), the system
+// prompt's instructions and `/grayboard`. A non-root session's handle (a
+// child's registration under its root's) is hosted-core's StoredSessions'.
 import { join } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import { channelParams, render, wakes } from "../hosted-core/src/channel.ts";
-import { end, register } from "../hosted-core/src/children.ts";
-import { endFailedText, failureText, HostedClient, message, type Disposable, type Level } from "../hosted-core/src/client.ts";
+import { failureText, HostedClient, message, type Disposable, type Level } from "../hosted-core/src/client.ts";
 import { readHostedConfig } from "../hosted-core/src/config.ts";
 import { DRIFTED, type Status } from "../hosted-core/src/controller.ts";
 import { Login, type SignIn } from "../hosted-core/src/login.ts";
@@ -26,9 +25,11 @@ import * as signIns from "../hosted-core/src/offer.ts";
 import type { Flow, Last, Origin, Outcome, SignInState } from "../hosted-core/src/offer.ts";
 import type { SessionFacts } from "../hosted-core/src/port.ts";
 import { AccessExpired, accessExpiry, Refusal } from "../hosted-core/src/model.ts";
-import { CallAborted, failure, hostTools, signOutCause, snapshotTools, type CallHooks, type NativeTool, type ToolProxy } from "../hosted-core/src/proxy.ts";
-import { outputOf } from "../hosted-core/src/results.ts";
+import { Handles } from "../hosted-core/src/handles.ts";
+import { CallAborted, failure, hostTools, signOutCause, snapshotTools, type NativeTool, type ToolProxy } from "../hosted-core/src/proxy.ts";
 import { NotStarted, RootDelivery } from "../hosted-core/src/root.ts";
+import { FileStorage, sessionPath } from "../hosted-core/src/storage.ts";
+import { StoredSessions } from "../hosted-core/src/stored.ts";
 import { NEW_RUN, StaticLogin, staticMode } from "../hosted-core/src/static.ts";
 import { openBrowser } from "../../src/shared/browser.ts";
 import { configuredIdentity, describeLocation, sessionIdentity } from "../../src/shared/identity.ts";
@@ -186,12 +187,9 @@ export function createGrayboard(h: Harness): Grayboard {
   let logoutWarnings: string[] | undefined; // a running logout's warnings, which its own line says
   let root: RootDelivery | undefined; // a root session's delivery
   let proxy: ToolProxy | undefined;   // a child's or unattributed session's connection
+  let stored: StoredSessions | undefined; // its handles, in its root's state file
   let watcher: Disposable | undefined; // its credential watch
-  let registration: Promise<void> | undefined; // a child's register under its root, until it fails
-  let releasing: Promise<void> | undefined;    // an idle child's end, which its next register waits behind
-  let registered = false;             // that register succeeded
-  let attempted = false;              // a register went out (a timed-out one may have committed)
-  let used = false;                   // a call went out under this (non-root) session's id
+  let releasing: Promise<void> | undefined;    // an idle child's end, which its next call waits behind
   const inflight = new Set<Promise<unknown>>(); // calls and instructions fetches running now, which an end lands after
   // An explicit BUS_IDENTITY: each new root binds it at its first start (#443),
   // which also says one the naming rule refuses (the host has no UI at load).
@@ -316,81 +314,41 @@ export function createGrayboard(h: Harness): Grayboard {
     if ("error" in config) return failure(config.error);
     if (root) return root.call(tool, args, offer, { signal });
     if (!proxy || !session) return failure(`the ${h.name} session hasn't started yet`);
-    used = true;
     const p = proxy, id = session.id;
     const note = await offer();
-    const result = await client!.call({ call: (name, a, sid, s) => attributed(p, name, a, sid, s) }, tool, args, id, signal);
+    // An idle end still landing goes first: a call on the handle it ends would be refused.
+    await releasing;
+    // Not after a shutdown began: its end and this call would race, and the
+    // call would register the child again after it (#1160).
+    if (closed) return failure(`the ${h.name} session closed`);
+    const result = await client!.call(p, tool, args, id, signal);
     return note ? { ...result, content: [{ type: "text", text: `grayboard: ${note}` }, ...result.content] } : result;
-  };
-  // The server refuses an unattributed child's call before running it, so
-  // one retry after registering again never repeats a write. The client's
-  // error wrapper sits outside it: a converted failure never probes.
-  const attributed = async (p: ToolProxy, tool: string, args: Record<string, unknown>, id: string, signal?: AbortSignal): Promise<CallToolResult> => {
-    let result = await p.call(tool, args, id, signal);
-    if (role.kind === "child" && registered && !closed && result.isError && await unattributed(p, id, signal)) {
-      registered = false; registration = undefined;
-      result = await p.call(tool, args, id, signal);
-    }
-    return result;
   };
   h.register(hostTools(snapshotTools()), call);
 
   // ---- children ----
 
-  // A child registers under its root before its first call or instructions
-  // fetch (the server's instructions for an unregistered session tell it to
-  // bind, which a child can't); a failed registration fails that call and is
-  // retried by the next. Concurrent calls share one register. The server ends
-  // the registration with the root's ownership (a lapsed lease the root then
-  // rebinds), so a refused call checks whether it still holds.
-  const unattributed = async (p: ToolProxy, id: string, signal?: AbortSignal) => {
-    const who = outputOf(await p.call("whoami", {}, id, signal));
-    return !!who && typeof who === "object" && "unbound" in who && who.unbound === true && !("child" in who && who.child === true);
-  };
   // A child's root and the subagents between, as the harness says at each
-  // register: omp's main session can change under a live subagent (a /new
-  // while it sits idle), and a revived one registers under the new root.
+  // call: omp's main session can change under a live subagent (a /new while
+  // it sits idle), and a revived one registers under the new root. A child
+  // registers under its root's handle at its first call or instructions fetch
+  // and again whenever that handle changes (StoredSessions).
   const placement = (fixed: { root: string; via: string[] }) => {
     const marker = h.marker();
     return marker.child && marker.root ? { root: marker.root, via: marker.via ?? [] } : fixed;
   };
-  // After shutdown begins none starts: shutdown ends only a register it saw.
-  // One after an idle end goes out once that end has landed.
-  const enlist = (fixed: { root: string; via: string[] }, child: string): Promise<void> => {
-    if (registration) return registration;
-    if (closed) return Promise.reject(new Error(`the ${h.name} session closed`));
-    attempted = true;
-    const pending: Promise<void> = (releasing ?? Promise.resolve()).then(() => register(client!.temporary, { ...placement(fixed), child })).then(
-      () => { if (registration === pending) { registered = true; proxy?.forget(child); } },
-      error => { if (registration === pending) registration = undefined; throw error; });
-    return registration = pending;
-  };
-  // A call that waited on the register goes out only if the session is still
-  // open: once shutdown began, its end (sent when the register settles) and
-  // this call would race, and a call the server saw after the end would start
-  // the ID again as an unregistered root (#1160).
-  const childHooks = (fixed: { root: string; via: string[] }, child: string): CallHooks => ({
-    beforeCall: async () => {
-      await enlist(fixed, child);
-      if (closed) throw new Error(`the ${h.name} session closed`);
-    },
-    afterCall: async () => {},
-  });
-  const endFailed = (id: string) => (error: unknown) =>
-    log(endFailedText(id, error), "warning");
   // omp keeps a finished subagent live (revivable) for its idle TTL, so a
   // child released only at shutdown would hold a slot long after its run: a
   // fan-out of 128 within that TTL would fill the root's cap. An idle child
   // ends once the calls already running land (omp may start the next run
   // before this one's agent_end reaches us); its next call registers it again.
+  // A child that never registered has nothing stored, so nothing ends.
   const idle = async (): Promise<void> => {
-    if (closed || role.kind !== "child" || !session || !attempted) return;
-    const id = session.id, pending = registration, sure = registered, running = [...inflight];
-    registration = undefined; registered = false; attempted = false;
+    if (closed || role.kind !== "child" || !session || !stored) return;
+    const id = session.id, s = stored, running = [...inflight];
     const run = (async () => {
       await Promise.allSettled(running);
-      const committed = sure || (pending ? await pending.then(() => true, () => false) : false);
-      await end(client!.temporary, { child: id }).catch(committed ? endFailed(id) : () => {});
+      await s.end(id);
     })();
     releasing = run;
     await run;
@@ -419,7 +377,12 @@ export function createGrayboard(h: Harness): Grayboard {
       // Grandchildren of this child map to the same top root.
       if (role.kind === "child") state.live.set(s.file ?? `id:${s.id}`, role.root);
       watcher = client!.watch();
-      proxy = client!.proxy("poll", { ...(role.kind === "child" ? { hooks: childHooks(role, s.id) } : {}), onTools: tools => { if (!closed) h.register(tools, call); } });
+      const r = role, files = login!;
+      // A loose session is its own root: it speaks for its own facts, which no delivery holder sends.
+      stored = new StoredSessions(client!, () => r.kind === "child" ? placement(r) : { root: s.id, via: [] },
+        at => new Handles(new FileStorage(sessionPath(stateDir, files.resource, files.stateKey, at))),
+        { ...(h.facts ? { facts: client!.facts } : {}), delivery: { mode: "poll", source: SOURCE } }, () => r.kind === "loose");
+      proxy = client!.proxy("poll", { sessions: stored, onTools: tools => { if (!closed) h.register(tools, call); } });
       void client!.connect(proxy);
       return;
     }
@@ -481,18 +444,11 @@ export function createGrayboard(h: Harness): Grayboard {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = new Promise<void>(resolve => { timer = setTimeout(resolve, SHUTDOWN_CALLS_WAIT_MS); });
       await Promise.race([Promise.allSettled([...inflight]), late]).finally(() => clearTimeout(timer));
-      if (id && reason !== "reload") {
-        // A register still in flight, or one that failed after the server
-        // committed it (a timeout), may have registered this child: it ends
-        // either way, and says so only when the end of a sure one fails.
-        if (role.kind === "child" && attempted) {
-          await registration?.catch(() => {});
-          await end(client!.temporary, { child: id }).catch(registered ? endFailed(id) : () => {});
-        }
-        // An unattributed child is its own unleased root: ending it frees what
-        // its calls bound now, not at the server's idle timeout.
-        else if (role.kind === "loose" && used) await client!.endSession(id);
-      }
+      // A child's registration ends under its root's handle (a register
+      // still in flight lands first); an unattributed child is its own
+      // unleased root, and ending it frees what its calls bound now, not at
+      // the server's idle sweep. Nothing stored: nothing to end.
+      if (id && reason !== "reload" && stored) await stored.end(id, true);
       if (proxy) await client!.close(proxy);
     }
     if (id && reason !== "reload") state.admitted.delete(id);
@@ -500,8 +456,8 @@ export function createGrayboard(h: Harness): Grayboard {
   };
 
   // System-prompt section: the server's instructions for this session. A
-  // child registers first: the text an unregistered session gets tells it to
-  // bind, which the server refuses a child.
+  // child's fetch registers it first (StoredSessions): the text a session
+  // with no handle gets tells it to bind, which the server refuses a child.
   // Bounded by INSTRUCTIONS_WAIT_MS; a timeout or failure is said once until a
   // fetch succeeds, and starts INSTRUCTIONS_BACKOFF_MS without fetching, which
   // a timed-out fetch that then lands ends (its text is cached). A sign-out
@@ -515,7 +471,6 @@ export function createGrayboard(h: Harness): Grayboard {
     const fetching = (async () => {
       if (root) return await root.instructions();
       if (!proxy) return undefined;
-      if (role.kind === "child") await enlist(role, s.id);
       // Not after a shutdown began: its end and this fetch's connect would race (#1160).
       if (closed) return undefined;
       return await proxy.instructions(s.id);

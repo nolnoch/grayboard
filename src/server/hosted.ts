@@ -15,7 +15,7 @@ import type { AuthedUser } from "./auth.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, harnessFor } from "./oauth-config.ts";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
-import { validSourceId } from "../shared/session_meta.ts";
+import { PASS_SESSION, validSourceId } from "../shared/session_meta.ts";
 import { sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
@@ -86,9 +86,6 @@ const POLL_NOTE = "No pushes reach this session; check dm_inbox and board_read y
 // A hosted session with no name reads and nothing else (master's model; see
 // UNBOUND_READS): its instructions say so, unlike the removed WSS session's, which
 // acted as its ID (#284 S13).
-// The connect sentence every native client is told (#1690 §3). First-party adapters inject `session` themselves and
-// replace exactly this sentence in the text they hand their model.
-export const PASS_SESSION = "Call bind with a task name; pass the returned session to every tool.";
 // A native connect's instructions (#1690 §3): principal-only, since no connect names a session. `candidates`: the
 // principal's free names.
 export function hostedConnectInstruction(candidates: Candidate[]): string {

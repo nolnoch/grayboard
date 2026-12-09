@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Enrollment, HostPort } from "./port.js";
-import { abortOf, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SubscriberError, SubscriptionClosed, unreachable, Wire, type WireOptions } from "./wire.js";
+import { abortOf, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError, SubscriptionClosed, unreachable, Wire } from "./wire.js";
 import { AccessExpired, Refusal, RefreshInProgress, accessExpiry, admitPrefix, bindingOf, itemsOf, leaseOf, sameHeld, shortOf, stableID, validHeld, type BindingState, type Lease } from "./model.js";
 import { AncestryError, SessionRoutes, type SessionPath } from "./sessions.js";
 import { end, register, type Temporary } from "./children.js";
+import { FactsSync, Handles, type ChildHandle, type SessionSource } from "./handles.js";
 import { Diagnostics, DeliveryStopped, failureCode, failureMessage, type DiagnosticSink, type Operation, type Status } from "./diagnostics.js";
 export type { Status } from "./diagnostics.js";
 // Every root's pause message after a credential change (a login or logout in any process) starts with this.
@@ -45,7 +46,7 @@ export type CallOutcome = { status: "completed"; output: unknown } | { status: "
 // recovery whose delivery expires again before it opens never starts over.
 // `binding` counts the root's own native binds and unbinds between beforeCall
 // and afterCall: the recovery never resumes under one, whose completion sets the holds.
-type Root<E extends Enrollment> = { e: E; approval: E; epoch: number; paused: boolean; status: Status; admitted: Set<string>; abort?: AbortController; task?: Promise<void>; lease?: Lease; awaiting?: object; recovery?: { attempt: number; spent: number }; binding?: number; released?: number };
+type Root<E extends Enrollment> = { e: E; approval: E; epoch: number; paused: boolean; status: Status; admitted: Set<string>; abort?: AbortController; task?: Promise<void>; lease?: Lease; awaiting?: object; recovery?: { attempt: number; spent: number }; binding?: number };
 // Time left in `grace`: its own budget less what it spent, and never past the protected lease's deadline.
 function graceLeft(grace: Grace): number {
   const lease = grace.lease?.();
@@ -108,7 +109,7 @@ function causeOf<T>(error: unknown, type: abstract new (...args: never[]) => T):
 // deadline, however the SDK or a wire's own timeout signal surfaced it (a ServerUnreachable, an
 // SdkError RequestTimeout or ConnectionClosed, a gateway status, a network code, an abort's TimeoutError), a token
 // refresh another process held, or the server's `unbound` (the root's binding moved while it waited at the gate).
-// A refusal (child_bound, child_registered_elsewhere, has_children, root_is_child, invalid_registration, each a
+// A refusal (root_is_child, invalid_registration, each a
 // SubscriberError with its own code), a malformed answer, or a sign-in's is the same for every request.
 function transient(error: unknown): boolean {
   if (unreachable(error) || causeOf(error, RefreshInProgress)) return true;
@@ -125,12 +126,19 @@ function fingerprint(e: Enrollment) {
 // An address as a status line writes it: the name without its scope (its user's, or a team's).
 const display = (address: string) => shortOf(address.slice(0, address.lastIndexOf("/")), address);
 
-export class Controller<E extends Enrollment = Enrollment> {
+// A root's handle-less binding state: nothing minted, so nothing held (#1690 §2).
+const UNMINTED: BindingState = { held: [], primary: null, ownership: null };
+
+export class Controller<E extends Enrollment = Enrollment> implements SessionSource {
   readonly routes = new SessionRoutes();
   private readonly lookups = new Map<string, SessionPath>();
-  // A descendant's registration under its enrolled root (#567): shared while in flight, and once done kept only
-  // while the root keeps its epoch and its lease's server ownership (whose end deletes child rows server-side).
-  private readonly registered = new Map<string, { r: Root<E>; epoch: number; ownership?: number; settled: boolean; done: Promise<void> }>();
+  // Every root's and registered child's session handle (#1690 §2), in the port's storage.
+  readonly handles: Handles;
+  // A child's registration in flight, shared by its concurrent calls: a repeat register under the same root
+  // replaces the earlier child server-side. Keyed by raw child id, with the root handle it registers under.
+  private readonly registering = new Map<string, { root: string; done: Promise<ChildHandle> }>();
+  // session_update, sent per handle only when the tuple differs (#1690 §3); a refusal is recorded apart from the root.
+  private readonly factsSync: FactsSync;
   readonly Transport: typeof Wire;
   protected roots = new Map<string, Root<E>>();
   private watches = new Map<string, { dispose(): Promise<void> }>();
@@ -179,6 +187,8 @@ export class Controller<E extends Enrollment = Enrollment> {
     this.configured = options.configured;
     if (options.context === false) this.context = false;
     this.place = port.place();
+    this.handles = new Handles(port.storage);
+    this.factsSync = new FactsSync(port, error => this.failure("session_update", error));
     const idle = port.approval ? "Approve an active root; approval does not bind a name" : "No active root";
     this.state = { state: "unenrolled", message: idle, roots: [] };
     this.diagnostics = new Diagnostics(port.storage, options.sink, { idle, ...(options.knownRoot ? { knownRoot: options.knownRoot } : {}) });
@@ -244,69 +254,140 @@ export class Controller<E extends Enrollment = Enrollment> {
     const r = this.roots.get(path.root);
     return path.root !== sessionID && r && !r.paused ? path : undefined;
   }
-  // A descendant registers under its root: before its first native call, and
-  // before a native wire names it, which unregistered would start an ownership
-  // of its own (#535). One that ended while registering may have sent its end
-  // before this registration landed, so it ends the row it made. A refusal is
-  // the root's `child_register` failure unless this is an instructions `fetch`,
-  // which reports its own, without degrading the root. Under an enrolled root,
-  // calls and fetches share a registration in flight; a done one serves while
-  // the root keeps its epoch (a stop, pause or re-enroll moves it) and the
-  // server ownership its lease names: any end of that ownership (a release, a
-  // lapsed lease the run loop reopens, an idle sweep) deletes child rows (#567).
-  async enlist(path: SessionPath, fetch = false): Promise<void> {
-    const r = this.roots.get(path.root), live = !!r && !r.paused, releases = r?.released ?? 0, epoch = r?.epoch;
+  // A descendant's handle under its root (#1690 §4): the stored one while it was registered under the root's
+  // current handle, else a registration under that handle, stored. A root whose handle ended (its own end, an idle
+  // sweep, a release) ended its children with it, so the comparison alone retires a child's handle. Concurrent
+  // calls share a registration in flight. A root with no handle yet has no children: undefined, and the call goes
+  // without a session. One that ended while registering may have sent its end before this registration landed, so
+  // it ends the row it made. A refusal is the root's `child_register` failure unless this is an instructions
+  // `fetch`, which reports its own, without degrading the root.
+  async enlist(path: SessionPath, fetch = false): Promise<ChildHandle | undefined> {
+    const r = this.roots.get(path.root);
     const e = r?.e ?? await this.port.credential.capture(path.root);
-    const call: Temporary = (sessionID, c, ending) => this.temporary(e, c, sessionID, undefined, ending);
-    const shared = () => {
-      const known = r && this.registered.get(path.sessionID);
-      return known && known.r === r && known.epoch === r.epoch && (!known.settled || known.ownership !== undefined && known.ownership === r.lease?.ownership) ? known.done : undefined;
+    const call: Temporary = (handle, c) => this.temporary(e, c, handle);
+    let rootHandle = await this.handles.get(path.root);
+    if (!rootHandle) return undefined;
+    const stored = await this.handles.child(path.sessionID);
+    if (stored && stored.root === rootHandle) { this.routes.remember(path); return stored; }
+    const start = (under: string) => {
+      const done = register(call, under, { via: path.via, child: path.sessionID }).then(async registered => {
+        const child = { handle: registered.handle, id: registered.id, root: under };
+        await this.handles.setChild(path.sessionID, child);
+        return child;
+      });
+      const entry = { root: under, done };
+      this.registering.set(path.sessionID, entry);
+      if (this.registering.size > LOOKUPS) this.registering.delete(this.registering.keys().next().value!);
+      const settled = () => { if (this.registering.get(path.sessionID) === entry) this.registering.delete(path.sessionID); };
+      done.then(settled, settled);
+      return done;
     };
-    const start = () => {
-      const started = register(call, { root: path.root, via: path.via, child: path.sessionID });
-      if (r) {
-        const entry = { r, epoch: r.epoch, ...(r.lease ? { ownership: r.lease.ownership } : {}), settled: false, done: started };
-        this.registered.set(path.sessionID, entry);
-        if (this.registered.size > LOOKUPS) this.registered.delete(this.registered.keys().next().value!);
-        started.then(() => { entry.settled = true; }, () => {});
-      }
-      started.catch(() => { if (this.registered.get(path.sessionID)?.done === started) this.registered.delete(path.sessionID); });
-      return started;
-    };
-    // A joined registration that fails may have failed on an older request's deadline (one held at the bind
-    // gate, its 10s spent before this call began): this call then registers once on its own, as it would have
-    // unshared, joining instead any newer one a peer started first (#567). Only on a failure that request's own
-    // fault may explain (`transient`: an outage, a deadline, a busy refresh, `unbound`); a refusal or a sign-in
-    // would refuse the retry too, so it stands (#1176). And only while nothing it registers under has moved
-    // since it began: a root stopped, paused, re-enrolled or ended, or a child ended, would have the retry
-    // start an ownership nothing then ends, so the joined failure stands.
-    const unmoved = () => !this.stopped && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root)
-      && this.roots.get(path.root) === r && !!r && !r.paused && r.epoch === epoch;
-    let done = shared(), joined = !!done;
+    // A joined registration that fails may have failed on an older request's deadline (#1176): this call then
+    // registers once on its own, as it would have unshared, joining a retry another such call already started. Only
+    // on a failure that request's own fault may explain (`transient`), and only while nothing it registers under has
+    // moved (its child or root ended, the root's handle gone or replaced, #567); a refusal or a sign-in would refuse
+    // the retry too. A root handle the server ended is recovered once (its holds rebound under a new one) and the
+    // registration tried again under it.
+    const shared = this.registering.get(path.sessionID);
+    const join = (under: string) => { const s = this.registering.get(path.sessionID); return s?.root === under ? s.done : start(under); };
+    let done = shared?.root === rootHandle ? shared.done : start(rootHandle), joined = done === shared?.done, recovered = false;
+    let child: ChildHandle;
     for (;;) {
-      done ??= start();
-      const error = await done.then(() => undefined, (error: unknown) => ({ error }));
-      if (!error) break;
-      if (joined && transient(error.error) && unmoved()) { joined = false; done = shared(); continue; }
-      if (!fetch) this.failure("child_register", error.error, r);
-      throw error.error;
+      const outcome = await done.then(value => ({ value }), (error: unknown) => ({ error }));
+      if ("value" in outcome) { child = outcome.value; break; }
+      const error = outcome.error;
+      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.get(path.root) === rootHandle) { joined = false; done = join(rootHandle); continue; }
+      if (error instanceof SessionEnded && !recovered) {
+        recovered = true;
+        const next = await this.recoverRoot(path.root, rootHandle);
+        if (next) { rootHandle = next; joined = false; done = start(next); continue; }
+      }
+      if (!fetch) this.failure("child_register", error, r);
+      throw error;
     }
     if (this.routes.isEnded(path.sessionID) || this.routes.isEnded(path.root)) {
-      await end(call, { child: path.sessionID }).catch(error => this.failure("child_end", error, r));
+      await end(call, child.root, child.id).catch(error => this.failure("child_end", error, r));
+      await this.handles.dropChild(path.sessionID, child.handle);
       throw new AncestryError("Grayboard session ended during registration");
     }
-    // A fetch whose root released its ownership while it registered: the release may have landed first, and
-    // the registration then started the root's key a new ownership. A root still paused ends it again, with
-    // the child's row; one a re-enroll replaced, or a resume restarted, owns its key, so its rows stand (#567).
-    if (fetch && live && (this.roots.get(path.root) !== r || (r!.released ?? 0) !== releases)) {
-      if (this.registered.get(path.sessionID)?.done === done) this.registered.delete(path.sessionID);
-      if (this.roots.get(path.root) === r && r!.paused) {
-        await end(call, { child: path.sessionID }).catch(error => this.failure("child_end", error, r));
-        await end(call, { child: path.root }).catch(error => this.failure("session_end", error, r));
-      }
-      throw new AncestryError("Grayboard root paused during registration");
+    // The root's handle moved while this registered (a pause or release ended its session, and the child with it):
+    // the child's handle is dead. A root that went on under a new handle registers the child again under it.
+    const current = await this.handles.get(path.root);
+    if (current !== child.root) {
+      await this.handles.dropChild(path.sessionID, child.handle);
+      if (!current) throw new AncestryError("Grayboard root session ended during registration");
+      return this.enlist(path, fetch);
     }
     this.routes.remember(path);
+    await this.temporary(e, wire => this.syncFacts(path.sessionID, wire, false), child.handle).catch(error => this.failure("session_update", error));
+    return child;
+  }
+  // SessionSource (#1690 §9). A root's stored handle; a descendant's, registering it first. A descendant whose root
+  // has no handle reads as the principal, and its bind or unbind is refused here: the server refuses a child's anyway.
+  // `fetch`: an instructions fetch, whose registration refusal is its own, never the root's (enlist).
+  async handle(sessionID: string, tool: string, fetch = false): Promise<string | undefined> {
+    const path = await this.path(sessionID);
+    if (path.root === sessionID) {
+      const handle = await this.handles.get(sessionID);
+      if (handle) await this.factsDue(sessionID, handle, true);
+      return handle;
+    }
+    const child = await this.enlist(path, fetch);
+    if (!child && (tool === "bind" || tool === "unbind")) throw new Refusal("root", "A subagent acts under its root's names; bind in the root session");
+    if (child) await this.factsDue(sessionID, child.handle, false);
+    return child?.handle;
+  }
+  // A model or effort switch since the last session_update goes before the call it precedes (#364). An ended handle
+  // is the call's to recover: its own dispatch is refused the same way.
+  private async factsDue(sessionID: string, handle: string, root: boolean): Promise<void> {
+    if (!this.factsSync.pending(sessionID, handle, root)) return;
+    const path = await this.path(sessionID);
+    const e = this.roots.get(path.root)?.e ?? await this.port.credential.capture(path.root);
+    await this.temporary(e, wire => this.syncFacts(sessionID, wire, root), handle)
+      .catch(error => { if (!(error instanceof SessionEnded)) this.failure("session_update", error); });
+  }
+  // A root's bind the proxy forwarded minted its session: kept, and its facts and delivery declared.
+  async minted(sessionID: string, handle: string): Promise<void> {
+    const path = await this.path(sessionID);
+    if (path.root !== sessionID) return;
+    await this.handles.set(sessionID, handle);
+    const e = this.roots.get(sessionID)?.e ?? await this.port.credential.capture(sessionID);
+    await this.temporary(e, wire => this.syncFacts(sessionID, wire, true), handle).catch(error => this.failure("session_update", error));
+  }
+  // `handle` was refused as ended or unknown. A root's is recovered (recoverRoot); a descendant's is dropped and
+  // registered once more, under its root's current handle.
+  async recover(sessionID: string, handle: string): Promise<string | undefined> {
+    const path = await this.path(sessionID);
+    if (path.root === sessionID) return this.recoverRoot(sessionID, handle);
+    await this.handles.dropChild(sessionID, handle);
+    const child = await this.enlist(path);
+    return child && child.handle !== handle ? child.handle : undefined;
+  }
+  // A root handle the server ended or doesn't know: dropped, and the root's recorded holds rebound under a new one
+  // (create:false), delivery reopening under it. One recovery at a time: a caller whose handle another already
+  // replaced gets the replacement. Undefined when there is nothing to rebind (no live root, or no holds).
+  private recoverRoot(sessionID: string, handle: string): Promise<string | undefined> {
+    return this.serial(async () => {
+      const stored = await this.handles.get(sessionID);
+      if (stored !== handle) return stored;
+      await this.handles.drop(sessionID, handle);
+      const r = this.roots.get(sessionID);
+      if (!r || r.paused || this.stopped || this.ending.has(sessionID) || !r.e.held?.length) return undefined;
+      await this.stop(r); r.lease = undefined;
+      await this.rotated({ spent: 0 }, () => this.prepare(r, true));
+      return this.handles.get(sessionID);
+    });
+  }
+  private syncFacts(sessionID: string, wire: Wire, root: boolean): Promise<void> { return this.factsSync.sync(sessionID, wire, root); }
+  // A bind on a Controller wire: one that minted the root's session keeps its handle and declares its facts.
+  private async bind(e: E, wire: Wire, args: Record<string, unknown>) {
+    const before = wire.handle;
+    const result = await wire.call("bind", args);
+    if (wire.handle && wire.handle !== before) {
+      await this.handles.set(e.sessionID, wire.handle);
+      await this.syncFacts(e.sessionID, wire, true);
+    }
+    return result;
   }
   protected async activeRoot(sessionID: string) {
     const path = await this.path(sessionID);
@@ -355,23 +436,38 @@ export class Controller<E extends Enrollment = Enrollment> {
     if (this.port.approval && !await this.port.approval.approved(e, r.approval)) { r.paused = true; throw new Refusal("root", `Root approval changed; ${this.hint}`); }
     check();
   }
-  private wireOptions(e: E): WireOptions {
-    return { url: e.configuration.url, sessionKey: this.port.sessionKey, client: this.port.client, ...(this.port.delivery ? { delivery: this.port.delivery } : {}), ...(this.port.launcher ? { launcher: true as const } : {}), ...(this.port.facts ? { facts: (id: string) => this.port.facts!(id) } : {}), ...(this.port.suggested ? { suggested: (id: string) => this.port.suggested!(id) } : {}) };
-  }
-  private async wire(e: E, sessionID = e.sessionID, signal = AbortSignal.timeout(10_000), beforeRetry?: () => Promise<void>, ending = false) {
+  // A subscriber wire naming `handle` (none: its first bind mints one, which then names it).
+  private async wire(e: E, handle: string | undefined, signal = AbortSignal.timeout(10_000), beforeRetry?: () => Promise<void>) {
     let current: string | undefined;
-    const wire = new this.Transport({ ...this.wireOptions(e), ...(ending ? { ending: true as const } : {}) }, {
+    const wire = new this.Transport({ url: e.configuration.url, client: this.port.client }, {
       token: async () => (current = await this.port.credential.token(e)),
       onUnauthorized: async () => this.port.credential.unauthorized(e, current ?? ""),
-    }, signal, sessionID, beforeRetry);
+    }, signal, handle, beforeRetry);
     await wire.connect();
     return wire;
   }
   // `stop` ends the wire before its timeout: close, for a start's wire; a release's or session end's has none.
-  // `ending`: the wire only ends its session (a release, a session end), so its connect admits nothing (#1099).
-  private async temporary<T>(e: E, call: (wire: Wire) => Promise<T>, sessionID = e.sessionID, stop?: AbortSignal, ending = false) {
-    const wire = await this.wire(e, sessionID, stop && AbortSignal.any([AbortSignal.timeout(10_000), stop]), undefined, ending);
+  private async temporary<T>(e: E, call: (wire: Wire) => Promise<T>, handle: string | undefined, stop?: AbortSignal) {
+    const wire = await this.wire(e, handle, stop && AbortSignal.any([AbortSignal.timeout(10_000), stop]));
     try { return await call(wire); } finally { await wire.close().catch(error => this.failure("wire_close", error)); }
+  }
+  // Runs `call` on a wire naming the root's stored handle. A handle the server ended or doesn't know is dropped and
+  // `call` runs once more on a wire naming none (`fresh`), whose first bind mints the root a new session (#1690 §9).
+  private async rooted<T>(e: E, call: (wire: Wire, fresh: boolean) => Promise<T>, stop?: AbortSignal): Promise<T> {
+    const handle = await this.handles.get(e.sessionID);
+    try { return await this.temporary(e, wire => call(wire, false), handle, stop); }
+    catch (error) {
+      if (!(error instanceof SessionEnded) || !handle) throw error;
+      await this.handles.drop(e.sessionID, handle);
+      return this.temporary(e, wire => call(wire, true), undefined, stop);
+    }
+  }
+  // The subscriber whoami: the root's binding, sending the harness's suggested name (#522). A wire naming no
+  // session has nothing bound.
+  private async whoami(wire: Wire, sessionID: string): Promise<BindingState> {
+    if (!wire.handle) return UNMINTED;
+    const suggested = this.port.suggested?.(sessionID);
+    return bindingOf(await wire.call("whoami", suggested ? { suggested } : {}));
   }
   // A start's failure that only a sign-in (or, in static mode, a new run) fixes pauses its root, as the run loop's
   // and restore's do (#1312); `expired`, a token the host rotates itself, isn't one.
@@ -415,11 +511,11 @@ export class Controller<E extends Enrollment = Enrollment> {
     try {
       if (names.length) {
         const epoch = r.epoch, signal = new AbortController().signal;
-        await this.temporary(e, async w => {
+        await this.rooted(e, async w => {
           await this.guard(r, epoch, signal);
-          for (const name of names) await w.call("bind", { name, create, where: this.port.place() });
+          for (const name of names) await this.bind(e, w, { name, create, where: this.port.place() });
           await this.guard(r, epoch, signal);
-        }, sessionID, this.startStop(sessionID));
+        }, this.startStop(sessionID));
         bound = true;
       }
       await this.rotated({ spent: 0 }, () => this.prepare(r, !!previous?.paused && !names.length));
@@ -519,7 +615,7 @@ export class Controller<E extends Enrollment = Enrollment> {
     const refused: SubscriberError[] = [];
     for (const address of held) {
       if (have.includes(address)) continue;
-      try { await wire.call("bind", { name: address, create: false, where: this.port.place() }); }
+      try { await this.bind(r.e, wire, { name: address, create: false, where: this.port.place() }); }
       catch (error) {
         if (!(tolerant && error instanceof SubscriberError && ["alias_held", "identity_unknown", "forbidden", "not_found"].includes(error.code))) throw error;
         refused.push(error);
@@ -532,21 +628,23 @@ export class Controller<E extends Enrollment = Enrollment> {
     // A shutdown that began while this start waited (on the approval, the
     // watch) refuses it before it connects.
     if (this.stopped || this.ending.has(r.e.sessionID)) throw new Refusal("paused", "Grayboard is stopping");
-    await this.temporary(r.e, async wire => {
+    // A root handle the server ended rebinds the recorded holds under a new one, as a resume does.
+    await this.rooted(r.e, async (wire, fresh) => {
       await this.guard(r, epoch, signal);
-      let current = bindingOf(await wire.call("whoami"));
+      let current = await this.whoami(wire, r.e.sessionID);
       await this.guard(r, epoch, signal);
       if (await this.dropLost(r, current)) await this.guard(r, epoch, signal);
-      if (r.e.held?.some(address => !current.held.includes(address)) && resume) {
+      if (r.e.held?.some(address => !current.held.includes(address)) && (resume || fresh)) {
         const refused = await this.bindAll(r, wire, r.e.held, current.held, true);
         await this.guard(r, epoch, signal);
-        current = bindingOf(await wire.call("whoami"));
+        current = await this.whoami(wire, r.e.sessionID);
         await this.guard(r, epoch, signal);
         if (refused[0] && !current.held.length) throw refused[0];
         for (const error of refused) this.diagnostics.record({ state: "degraded", message: `Could not resume a held name (${error.code}); it is no longer held`, operation: "prepare", sessionID: r.e.sessionID, code: error.code });
       }
       if (r.epoch !== epoch || r.paused || this.stopped) return;
       if (!current.held.length) { this.set(r, "unbound", `Root approved, unbound${this.lostNote(current)}; bind(name) to take one`); return; }
+      await this.syncFacts(r.e.sessionID, wire, true);
       await this.guard(r, epoch, signal);
       r.e = { ...r.e, held: current.held };
       await this.port.storage.set(`rememberedHeld:${r.e.sessionID}`, { approval: this.approvalKey(r.approval), held: current.held });
@@ -556,7 +654,7 @@ export class Controller<E extends Enrollment = Enrollment> {
         const started = this.start(r);
         if (waitForStart) await started;
       }
-    }, r.e.sessionID, this.startStop(r.e.sessionID));
+    }, this.startStop(r.e.sessionID));
   }
   private start(r: Root<E>) {
     if (r.task || r.paused || this.stopped || this.ending.has(r.e.sessionID)) return;
@@ -595,9 +693,10 @@ export class Controller<E extends Enrollment = Enrollment> {
       const began = performance.now(), attempt = grace;
       try {
         await this.guard(r, epoch, signal);
-        wire = await this.wire(e, e.sessionID, signal, () => this.guard(r, epoch, signal));
+        wire = await this.wire(e, await this.handles.get(e.sessionID), signal, () => this.guard(r, epoch, signal));
         await this.guard(r, epoch, signal);
-        const current = bindingOf(await wire.call("whoami"));
+        // No handle (none minted, or an ended one dropped): the rebind below mints one.
+        const current = await this.whoami(wire, e.sessionID);
         outage = false; grace = { spent: 0, lease: () => r.lease };
         await this.guard(r, epoch, signal);
         if (await this.dropLost(r, current)) {
@@ -610,6 +709,7 @@ export class Controller<E extends Enrollment = Enrollment> {
           await this.bindAll(r, wire, e.held ?? [], []);
           await this.guard(r, epoch, signal);
         } else if (!sameHeld(current.held, e.held)) throw new Refusal("identity", `Root holds changed without a native completion; ${this.hint}`);
+        await this.syncFacts(e.sessionID, wire, true);
         let lease: Lease;
         try { lease = leaseOf(await wire.call("delivery_open", this.context === false && await wire.takes("delivery_open", "context") ? { context: false } : {}), e); }
         catch (error) {
@@ -703,6 +803,7 @@ export class Controller<E extends Enrollment = Enrollment> {
             if (closed) throw new SubscriptionClosed();
             if (Date.now() >= renewal) {
               await this.guard(r, epoch, signal); renewed(lease, await wire.call("delivery_renew"));
+              await this.syncFacts(e.sessionID, wire, true);
               renewal = Date.now() + RENEW_MS; dirty = true; recoveries = 0; unreachable = 0;
             }
             if (dirty || tokenChanged) continue;
@@ -742,7 +843,9 @@ export class Controller<E extends Enrollment = Enrollment> {
           continue;
         }
         if (error instanceof Refusal || error instanceof DeliveryStopped) throw error;
-        if (error instanceof LeaseUnavailable) {
+        if (error instanceof LeaseUnavailable || error instanceof SessionEnded) {
+          // An ended root session (#1690 §9): its handle goes, and the next pass rebinds the holds under a new one.
+          if (error instanceof SessionEnded && wire?.handle) await this.handles.drop(e.sessionID, wire.handle);
           r.lease = undefined;
           if (!inItem && ++recoveries > 3) throw new Refusal("paused", `Lease recovery limit reached; ${this.hint}`);
         } else if (error instanceof SubscriberError && ["alias_held", "identity_unknown"].includes(error.code)) throw error;
@@ -767,12 +870,17 @@ export class Controller<E extends Enrollment = Enrollment> {
     if (failures >= 8) throw new DeliveryStopped(pendingItem);
   }
   private async stop(r: Root<E>) { r.epoch++; r.abort?.abort(); await r.task; r.task = undefined; r.abort = undefined; }
+  // Ends the root's session over its handle (none: nothing was minted, so nothing to end), then drops the handle.
+  // A session the server already ended is as good as this end.
   private async release(r: Root<E>) {
-    const lease = r.lease; r.lease = undefined; r.released = (r.released ?? 0) + 1;
+    const lease = r.lease; r.lease = undefined;
+    const handle = await this.handles.get(r.e.sessionID);
+    if (!handle) return;
     await this.temporary(r.e, async wire => {
       if (lease) { wire.capability = lease.capability; await wire.call("delivery_release").catch(error => this.failure("delivery_release", error, r)); }
       await wire.call("session_end");
-    }, r.e.sessionID, undefined, true);
+    }, handle).catch(error => { if (!(error instanceof SessionEnded)) throw error; });
+    await this.handles.drop(r.e.sessionID, handle);
   }
   async pause(message = `Ownership ended; ${this.hint}`) { return this.serial(async () => {
     for (const r of this.roots.values()) {
@@ -813,10 +921,15 @@ export class Controller<E extends Enrollment = Enrollment> {
       return carried;
     });
   }
+  // A state file that can't be read names no handle to end: its read failure was said where the start met it, and no
+  // process can present a handle from it.
   private async endUnowned(sessionID: string) {
     try {
+      const handle = await this.handles.get(sessionID).catch(() => undefined);
+      if (!handle) return;
       const e = await this.port.credential.capture(sessionID);
-      await this.temporary(e, wire => wire.call("session_end"), e.sessionID, undefined, true);
+      await this.temporary(e, wire => wire.call("session_end"), handle).catch(error => { if (!(error instanceof SessionEnded)) throw error; });
+      await this.handles.drop(sessionID, handle);
     } catch (error) {
       this.diagnostics.record({ state: "degraded", message: `session_end failed (${failureCode(error)})`, operation: "session_end", sessionID, code: failureCode(error) });
     }
@@ -1038,7 +1151,6 @@ export class Controller<E extends Enrollment = Enrollment> {
   // own bind stops delivery until afterCall reconciles it.
   async beforeCall(event: { sessionID: string; tool: string }): Promise<void> {
     const path = await this.path(event.sessionID);
-    if (path.root !== event.sessionID) await this.enlist(path);
     if ((event.tool === "bind" || event.tool === "unbind") && path.root === event.sessionID) await this.serial(async () => {
       const current = this.roots.get(path.root);
       if (current) { current.binding = (current.binding ?? 0) + 1; this.set(current, "rebinding", "Delivery stopped before native bind", "before_bind"); await this.stop(current); }
@@ -1048,9 +1160,6 @@ export class Controller<E extends Enrollment = Enrollment> {
   // After a native call: a bind or unbind result restarts delivery under the new
   // hold set; an `unbound` result from any tool rebinds the remembered holds.
   async afterCall(event: { sessionID: string; tool: string; result: CallOutcome }): Promise<void> {
-    // A descendant's call the server answered unbound found no child row (one evicted, or its root's ownership
-    // ended unseen): its next call registers again (#567).
-    if (!this.roots.has(event.sessionID) && event.result.status === "completed" && (event.result.output as { unbound?: unknown } | undefined)?.unbound === true) this.registered.delete(event.sessionID);
     return this.serial(async () => {
       const r = this.roots.get(event.sessionID);
       const own = event.tool === "bind" || event.tool === "unbind";
@@ -1106,7 +1215,7 @@ export class Controller<E extends Enrollment = Enrollment> {
     if (path.root !== sessionID) return;
     try {
       const e = await this.port.credential.capture(sessionID);
-      await this.temporary(e, w => w.call("bind", { name: this.configured!.name, create: this.configured!.create, where: this.port.place() }));
+      await this.rooted(e, w => this.bind(e, w, { name: this.configured!.name, create: this.configured!.create, where: this.port.place() }));
       this.diagnostics.record({ state: "unenrolled", sessionID, message: this.port.approval ? "Configured binding completed; receiving still requires human approval" : "Configured binding completed", operation: "configured_bind" });
     } catch (error) { this.diagnostics.record({ state: "unbound", sessionID, message: failureMessage(this.expired(error), this.hint), operation: "configured_bind", code: failureCode(this.expired(error)) }); }
   }
@@ -1114,7 +1223,7 @@ export class Controller<E extends Enrollment = Enrollment> {
   // ownership; a descendant ends its registration without ending its root.
   async ended(sessionID: string) {
     if (this.stopped) return;
-    this.lookups.delete(sessionID); this.registered.delete(sessionID);
+    this.lookups.delete(sessionID);
     const path = this.routes.end(sessionID);
     if (!path) return;
     const r = this.roots.get(path.root);
@@ -1125,8 +1234,14 @@ export class Controller<E extends Enrollment = Enrollment> {
         await this.port.storage.set(`paused:${sessionID}`, true); this.set(r, "paused", "Root ended; ownership released", "session_end");
       });
     } else {
-      const e = r?.e ?? await this.port.credential.capture(path.root);
-      await end((id, call, ending) => this.temporary(e, call, id, undefined, ending), { child: sessionID }).catch(error => this.failure("child_end", error, r));
+      // A child registered under an earlier root handle ended with that root session: only its handle goes.
+      const child = await this.handles.child(sessionID);
+      if (!child) return;
+      if (child.root === await this.handles.get(path.root)) {
+        const e = r?.e ?? await this.port.credential.capture(path.root);
+        await end((handle, call) => this.temporary(e, call, handle), child.root, child.id).catch(error => this.failure("child_end", error, r));
+      }
+      await this.handles.dropChild(sessionID, child.handle);
     }
   }
   // A host's failure outside any call result (the tool proxy's `report`).

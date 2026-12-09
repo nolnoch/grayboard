@@ -6,7 +6,7 @@ import { Wire, SubscriberError, LeaseUnavailable, ServerUnreachable, subscriberE
 import { failureMessage as failureMessageWith } from "../src/core/diagnostics.js";
 import { METADATA, enrollmentHash, type OpenCodeEnrollment as Enrollment } from "../src/approval.js";
 import { admitPrefix, identityOf, itemsOf, leaseOf, render, stableID } from "../src/core/model.js";
-import { attachmentTools } from "../src/transfer-tools.js";
+import { nativeTools } from "../src/native-tools.js";
 import type { Info } from "@opencode/plugin/promise/tool";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
@@ -26,14 +26,15 @@ test("attachment tools extend only the configured native namespace and declare s
     apply({ list: () => tools, update: (id: string, mutate: (tool: Info) => void) => mutate(tools.find(t => t.id === id)!), add: (tool: Info) => tools.push({ ...tool, id: `${tool.options!.namespace}_${tool.name}` }) });
     return { dispose: async () => {} };
   } } } as unknown as Context;
-  await attachmentTools(ctx, { options: { mcpName: "bus" } } as Controller);
+  await nativeTools(ctx, { options: { mcpName: "bus" } } as Controller);
   for (const name of ["dm_send", "board_post"]) {
     const tool = tools.find(t => t.id === `bus_${name}`)!;
     expect(tool.input).toMatchObject({ required: ["body"], properties: { attachment_ids: { type: "array" }, attachments: { type: "array", items: { type: "string" } } } });
     expect(tool.description).not.toContain("uploaded IDs, not paths");
     expect(tool.description).toContain("attachments takes local file paths");
     expect(tools.find(t => t.id === `other_${name}`)!.execute).toBe(invoke);
-    await expect(tool.execute({ attachment_ids: [1] }, {} as never)).resolves.toEqual({ content: "native result" });
+    // Every native tool of the namespace is replaced (#1690 §9): it checks permission before it calls.
+    await expect(tool.execute({ attachment_ids: [1] }, {} as never)).rejects.toThrow("Permission denied");
     await expect(tool.execute({ attachments: [], attachment_ids: [] }, {} as never)).rejects.toThrow("not both");
     await expect(tool.execute({ attachments: ["report.txt"] }, {} as never)).rejects.toThrow("Permission denied");
   }
@@ -42,7 +43,7 @@ test("attachment tools extend only the configured native namespace and declare s
   expect(get.input).toMatchObject({ required: ["id"] });
   expect((get.output as z.ZodType).safeParse({ path: "/work/1-file.txt", filename: "file.txt", type: "text/plain", size: 2, sha256: "hash" }).success).toBe(true);
   await expect(get.execute({ id: 1 }, {} as never)).rejects.toThrow("Permission denied");
-  expect(permissionActions).toEqual(["bus_dm_send", "bus_board_post", "bus_attachment_get"]);
+  expect(permissionActions).toEqual(["bus_dm_send", "bus_dm_send", "bus_board_post", "bus_board_post", "bus_attachment_get"]);
   expect(nativeDescriptions.find(t => t.name === "dm_send")!.description).toContain("attachment_ids?");
   expect(nativeDescriptions.find(t => t.name === "board_post")!.description).toContain("attachment_ids?");
   expect(tools.find(t => t.id === "bus_dm_send")!.description).toContain("attachments?, attachment_ids?");
@@ -51,7 +52,7 @@ test("attachment tools extend only the configured native namespace and declare s
 
 test("V2 transfers reuse the native connection and published limits, check permission once and retain each caller's source", async () => {
   let connected = 0, permissionChecks = 0, originalExecutions = 0;
-  const calls: { name: string; args: Record<string, unknown>; sessionID: string }[] = [];
+  const calls: { name: string; args: Record<string, unknown>; handle: string }[] = [];
   const tools = [{ id: "grayboard_dm_send", name: "dm_send", description: nativeDescriptions.find(t => t.name === "dm_send")!.description,
     options: { namespace: "grayboard" }, input: { type: "object", properties: {} }, output: {},
     execute: async () => { originalExecutions++; return { content: "native execute" }; },
@@ -60,8 +61,8 @@ test("V2 transfers reuse the native connection and published limits, check permi
     client = { getServerCapabilities: () => ({ experimental: { "io.github.nolnoch.grayboard/attachments": { file: 16, total: 32 } } }) };
     async connect() { connected++; }
     async close() {}
-    async callTool(name: string, args: Record<string, unknown>, sessionID: string) {
-      calls.push({ name, args, sessionID });
+    async callTool(name: string, args: Record<string, unknown>, handle: string) {
+      calls.push({ name, args, handle });
       return { content: [{ type: "text", text: JSON.stringify({ message_id: calls.length }) }] };
     }
   }
@@ -72,9 +73,9 @@ test("V2 transfers reuse the native connection and published limits, check permi
     } },
   } as unknown as Context;
   const controller = { options: { mcpName: "grayboard" }, port: { sessionKey: "ai.opencode/sessionID", client: { name: "test", version: "1" } },
-    childRoot: async () => undefined, enrollment: () => enrollment, binding: { token: async () => "access" }, backgroundFailure: () => {},
+    childRoot: async () => undefined, enrollment: () => enrollment, handle: async (sessionID: string) => `handle-${sessionID}`, binding: { token: async () => "access" }, backgroundFailure: () => {},
   } as unknown as Controller;
-  const registration = await attachmentTools(ctx, controller, Connection as unknown as typeof NativeWire);
+  const registration = await nativeTools(ctx, controller, Connection as unknown as typeof NativeWire);
   try {
     for (const sessionID of ["root-a", "root-b"]) {
       const result = await tools[0]!.execute({ to: "fe", body: sessionID, attachments: [] }, { sessionID, signal: new AbortController().signal } as ToolContext);
@@ -83,7 +84,8 @@ test("V2 transfers reuse the native connection and published limits, check permi
     expect(connected).toBe(1);
     expect(permissionChecks).toBe(2);
     expect(originalExecutions).toBe(0);
-    expect(calls).toEqual(["root-a", "root-b"].map(sessionID => ({ name: "dm_send", args: { to: "fe", body: sessionID }, sessionID })));
+    // Each call carries its own session's handle, never the OpenCode session ID.
+    expect(calls).toEqual(["root-a", "root-b"].map(sessionID => ({ name: "dm_send", args: { to: "fe", body: sessionID }, handle: `handle-${sessionID}` })));
   } finally { await registration.dispose(); }
 });
 test("typed unknown-name suggestions are bounded validated account names, not arbitrary error data", () => {

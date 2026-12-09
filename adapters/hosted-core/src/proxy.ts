@@ -1,6 +1,6 @@
 // The agent-facing grayboard tools a harness adapter (pi, omp, Claude Code)
 // registers: the server's native tools/list (the committed snapshot before
-// login, the live list after), calls forwarded with the session's `_meta`,
+// login, the live list after), calls forwarded with the session's handle,
 // local attachments, and each session's instructions. Every `/mcp` request
 // needs a bearer (src/server/mcp.ts), so before login the snapshot is all an
 // adapter can register, and a call returns one error naming the login action.
@@ -19,6 +19,7 @@ import {
 } from "../../../src/shared/attachments.ts";
 import { canonicalEndpoint } from "../../../src/shared/endpoint.ts";
 import { GRAYBOARD_ALIAS_LOST_META } from "../../../src/shared/session_meta.ts";
+import { sessionCall, sessionInstructions, withoutSession, type SessionSource } from "./handles.js";
 
 const NativeToolSchema = z.strictObject({
   name: z.string().min(1),
@@ -32,9 +33,10 @@ export type NativeTool = z.infer<typeof NativeToolSchema>;
 // unbind and `unbound` results drive its stop/prepare exactly as in OpenCode.
 export type CallHooks = Pick<Controller, "beforeCall" | "afterCall">;
 export type ProxyOptions = {
-  // The hosted MCP endpoint (`url`), this harness's session key, client and
-  // delivery declaration; NativeWire sends the last two in every `_meta`.
+  // The hosted MCP endpoint (`url`) and this harness's client.
   wire: WireOptions;
+  // Each session's handle, the one a bind minted, and a refused handle's replacement (#1690 §9).
+  sessions: SessionSource;
   harness: string;      // "pi" | "omp" | "Claude Code", for the login error
   loginAction: string;  // how this harness signs in, e.g. "run /grayboard login"
   // The adapter's credential: token() is undefined (or throws AccessExpired)
@@ -68,8 +70,13 @@ const ATTACHMENT_GET = NativeToolSchema.parse(ATTACHMENT_GET_TOOL);
 // The tools a host registers: dm_send and board_post take local file paths
 // (`attachments`) where the server takes uploaded ids, plus a local
 // attachment_get, as server mode serves them.
+// The proxy names the session itself, so no tool offers the model a `session` argument (#1690 §3).
 export function hostTools(native: NativeTool[]): NativeTool[] {
-  return [...native.map(tool => tool.name === "dm_send" || tool.name === "board_post" ? withPaths(tool) : tool), ATTACHMENT_GET];
+  return [...native.map(withoutSessionArg).map(tool => tool.name === "dm_send" || tool.name === "board_post" ? withPaths(tool) : tool), ATTACHMENT_GET];
+}
+function withoutSessionArg(tool: NativeTool): NativeTool {
+  const inputSchema = withoutSession(tool.inputSchema);
+  return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
 }
 function withPaths(tool: NativeTool): NativeTool {
   const properties = Object.fromEntries(Object.entries(tool.inputSchema.properties ?? {}).map(([key, value]) => key === "attachment_ids" ? ["attachments", ATTACHMENTS_PARAM] : [key, value]));
@@ -226,7 +233,7 @@ export class ToolProxy {
     let outcome: CallOutcome = { status: "error" }, lost = false;
     try {
       if (signal?.aborted) throw new CallAborted();
-      const result = await this.dispatch(name, args, sessionID, signal);
+      const result = await sessionCall(this.options.sessions, sessionID, name, handle => this.dispatch(name, args, handle, signal), () => !!signal?.aborted);
       // Recorded before the abort check: a call that completed is recorded so
       // (afterCall, a lost hold's instructions) even when nobody reads it.
       lost = result._meta?.[GRAYBOARD_ALIAS_LOST_META] === true;
@@ -249,22 +256,30 @@ export class ToolProxy {
     }
   }
 
+  // A session's instructions come from whoami naming its handle, on the shared connection (a connect names no
+  // session, #1690 §3); a session with none gets the connect's principal text, its PASS_SESSION sentence replaced.
   private async fetchInstructions(sessionID: string): Promise<string | undefined> {
     const signedOut = await this.signedOut();
     if (signedOut) throw signedOut;
-    const wire = new NativeWire(this.options.wire, this.options.auth, this.closing.signal, sessionID);
     try {
-      await wire.connect();
-      return wire.instructions();
+      const handle = await this.options.sessions.handle(sessionID, "whoami");
+      const native = this.native ?? this.open();
+      native.users++;
+      try {
+        const wire = await native.ready;
+        return await sessionInstructions(wire, handle);
+      } finally {
+        if (--native.users === 0 && native.retired) this.shut(native);
+      }
     } catch (error) {
       throw this.loginNeeded(error) ?? error;
-    } finally { await wire.close(); }
+    }
   }
 
-  private async dispatch(name: string, args: Record<string, unknown>, sessionID: string, signal?: AbortSignal): Promise<CallToolResult> {
-    if (name === ATTACHMENT_GET_TOOL.name) return this.attachmentGet(args, sessionID, signal);
-    if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined) return this.withUploads(name, args, sessionID, signal);
-    return this.forward(name, args, sessionID, signal);
+  private async dispatch(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
+    if (name === ATTACHMENT_GET_TOOL.name) return this.attachmentGet(args, handle, signal);
+    if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined) return this.withUploads(name, args, handle, signal);
+    return this.forward(name, args, handle, signal);
   }
 
   // Only a broken transport closes the shared connection at once, and only
@@ -273,7 +288,7 @@ export class ToolProxy {
   // which closing it would abort (a committed dm_send would then read as
   // unreachable). A connection connect() replaced closes after its last call.
   // The connect is shared, so a call's abort ends only its own request.
-  private async forward(name: string, args: Record<string, unknown>, sessionID: string, signal?: AbortSignal): Promise<CallToolResult> {
+  private async forward(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
     if (signal?.aborted) throw new CallAborted();
     const native = this.native ?? this.open();
     native.users++;
@@ -281,7 +296,7 @@ export class ToolProxy {
       // A connect still in flight (connect timeouts, 429 backoff) is shared, so
       // an abort stops only this call's wait for it.
       const wire = await unlessAborted(native.ready, signal);
-      try { return await wire.callTool(name, args, sessionID, signal); }
+      try { return await wire.callTool(name, args, handle, signal); }
       catch (error) {
         if (!signal?.aborted && broken(error)) this.drop(native);
         throw error;
@@ -302,11 +317,11 @@ export class ToolProxy {
 
   // Reads and checks the files an agent named (all before any is sent), then
   // uploads them for this session and calls the tool with their ids.
-  private async withUploads(name: string, args: Record<string, unknown>, sessionID: string, signal?: AbortSignal): Promise<CallToolResult> {
+  private async withUploads(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
     const { attachments, ...rest } = args;
     try {
-      return await this.attachments.send(attachments, sessionID, async ids => {
-        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, sessionID, signal);
+      return await this.attachments.send(attachments, handle, async ids => {
+        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, handle, signal);
         if (result.isError) throw new Refused(result);
         return result;
       }, signal);
@@ -320,9 +335,9 @@ export class ToolProxy {
 
   // attachment_get(id, dir?): saves under the same roots and default
   // directory as server mode, after checking the server's sha256.
-  private async attachmentGet(args: Record<string, unknown>, sessionID: string, signal?: AbortSignal): Promise<CallToolResult> {
+  private async attachmentGet(args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
     try {
-      return text(await this.attachments.get(args, sessionID, signal));
+      return text(await this.attachments.get(args, handle, signal));
     } catch (error) {
       if (this.transportFailure(error)) throw error;
       return failure((error as Error).message);

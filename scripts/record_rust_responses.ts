@@ -20,11 +20,13 @@ export type Recorded = Record<string, unknown>;
 const EMAIL = "you@example.com";
 const ISO_TIME = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?Z?/g;
 const SESSION_ID = /id:[0-9a-z]{13}/g;
+// A session handle (#1690 §2): random per mint, so one stand-in of the same shape.
+const HANDLE = /gbs_[A-Za-z0-9_-]{43}/g;
 // A fixed epoch-ms stand-in: still a number, so the Rust readers see the type the server sends.
 const EPOCH_MS = 1_700_000_000_000;
 
 // What varies per run becomes a stable stand-in of the same JSON type: wall-clock times (ISO text or epoch ms),
-// session IDs (numbered by first appearance, as `id:#n`, which SESSION_ID can't match again) and the server's
+// session handles (`gbs_<handle>`), session IDs (numbered by first appearance, as `id:#n`, which SESSION_ID can't match again) and the server's
 // version. bind's and unbind's instruction lines and prose are the server's instruction text, which edits move
 // freely: each string line becomes a placeholder (anything else is walked, so a line turned object is drift) and
 // the prose one placeholder, so only their shape is pinned. Each value is walked once.
@@ -35,7 +37,7 @@ function normalizer() {
     return ids.get(raw)!;
   };
   const walk = (value: unknown, key?: string): unknown => {
-    if (typeof value === "string") return key === "version" ? "<version>" : value.replace(ISO_TIME, "<time>").replace(SESSION_ID, id);
+    if (typeof value === "string") return key === "version" ? "<version>" : value.replace(ISO_TIME, "<time>").replace(SESSION_ID, id).replace(HANDLE, "gbs_<handle>");
     if (typeof value === "number") return value > 1_000_000_000_000 ? EPOCH_MS : value;
     if (Array.isArray(value) && key === "instructions") {
       // A run of string lines is one placeholder, so adding an instruction sentence isn't drift but a line's type changing is.
@@ -80,7 +82,10 @@ export async function recordResponses(): Promise<Recorded> {
       out[tool] = { arguments: args, result: normalize(tool, result) };
       return result;
     };
-    await rec("bind", { name: "rec-a", create: true });
+    // The bind mints a's session (#1690 §2): its later calls pass the handle it returned.
+    const bound = (await rec("bind", { name: "rec-a", create: true })).structuredContent as { session: string; id: string };
+    a.handle = bound.session;
+    a.id = bound.id;
     await rec("whoami", {});
     await rec("peer_status", { text: "recording" });
     await rec("peer_list", {});

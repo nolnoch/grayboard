@@ -49,11 +49,18 @@ struct Bus {
     alias_lost: Vec<String>,
     /// The next N renews are refused `not_found` (a lost lease).
     renew_refusals: u32,
+    /// Handles whose session ended (#1690 §2): a call naming one is refused `session_ended`.
+    ended: Vec<String>,
     /// A held-open native response: its request ID and the stream to answer it on.
     parked: Option<(Value, mpsc::UnboundedSender<Vec<u8>>)>,
     script: HashMap<String, VecDeque<Script>>,
     streams: Vec<mpsc::UnboundedSender<Vec<u8>>>,
     log: Vec<Call>,
+}
+
+/// The handle a bind mints for an ownership, shaped as the server's.
+fn handle_of(ownership: u64) -> String {
+    format!("gbs_{ownership:043}")
 }
 
 fn refusal(req: &Req, code: &str) -> Reply {
@@ -185,6 +192,12 @@ impl Bus {
             return script(req, self);
         }
         let args = &req.body["params"]["arguments"];
+        if args["session"]
+            .as_str()
+            .is_some_and(|h| self.ended.iter().any(|e| e == h))
+        {
+            return refusal(req, "session_ended");
+        }
         match op.as_str() {
             "sub:whoami" => value(req, self.whoami()),
             "native:whoami" => value(req, self.whoami()),
@@ -193,7 +206,7 @@ impl Bus {
                 self.bind(&name);
                 Reply::result(
                     req,
-                    json!({"content": [{"type": "text", "text": "bound"}], "structuredContent": {"name": name, "instructions": ["line"], "ownership": self.ownership}}),
+                    json!({"content": [{"type": "text", "text": "bound"}], "structuredContent": {"name": name, "instructions": ["line"], "ownership": self.ownership, "session": handle_of(self.ownership)}}),
                 )
             }
             "native:unbind" => {
@@ -253,7 +266,8 @@ impl Bus {
                 if !self.leased(req) {
                     return refusal(req, "not_found");
                 }
-                // Release ends the session; the same ID's next request starts a new ownership, unbound.
+                // Release ends the session; the next bind mints a new one, a new ownership.
+                self.ended.push(handle_of(self.ownership));
                 self.lease = None;
                 self.held.clear();
                 self.ownership += 1;
@@ -262,6 +276,7 @@ impl Bus {
                 value(req, json!({"ok": true}))
             }
             "sub:session_end" => value(req, json!({"ended": true})),
+            "sub:session_update" => value(req, json!({"updated": ["delivery"]})),
             "read" => {
                 if !self.leased(req) {
                     return Reply::json(
@@ -442,15 +457,68 @@ async fn open_binds_the_remembered_holds_with_create_false_when_nothing_is_held(
         binds.iter().map(|c| c.args.clone()).collect::<Vec<_>>(),
         vec![
             json!({"name": addr("a"), "create": false}),
-            json!({"name": addr("b"), "create": false})
+            // The first bind minted the session (#1690 §2); the second binds into it.
+            json!({"name": addr("b"), "create": false, "session": handle_of(2)})
         ]
     );
-    // The first lease's one read, then the reopen.
+    // The first lease's one read, then the reopen: the minted session declares its delivery before the lease opens.
     let tail = after(&w.ops(), "read", 1);
     assert_eq!(
-        &tail[..4],
-        ["sub:whoami", "sub:bind", "sub:bind", "sub:delivery_open"]
+        &tail[..5],
+        [
+            "sub:whoami",
+            "sub:bind",
+            "sub:bind",
+            "sub:session_update",
+            "sub:delivery_open"
+        ]
     );
+    drop(stream);
+}
+
+// Row (#1690 §9): the session ended under the stream (a lapsed lease, an idle end): the refused renew drops the handle, the reopen's whoami finds nothing held, the remembered holds rebind with create: false (minting a new session), which declares its delivery before the lease opens on the new handle.
+#[tokio::test]
+async fn a_session_ended_under_the_stream_rebinds_and_reopens_on_a_new_handle() {
+    let w = World::start(Bus::new(&[])).await;
+    w.s()
+        .call_raw("bind", json!({"name": addr("a"), "create": true}))
+        .await
+        .unwrap();
+    let stream = w.s().deliveries();
+    w.until("the first lease listens", |b| ops_count(b, "listen") == 1)
+        .await;
+    let first = handle_of(w.bus().ownership);
+    {
+        let mut b = w.bus();
+        b.ended.push(first.clone());
+        b.held.clear();
+        b.lease = None;
+        b.ownership += 1;
+        b.close_streams();
+    }
+    w.until("the second lease listens", |b| ops_count(b, "listen") == 2)
+        .await;
+    let second = handle_of(w.bus().ownership);
+    let binds = w.calls("sub:bind");
+    assert_eq!(
+        binds.last().unwrap().args,
+        json!({"name": addr("a"), "create": false})
+    );
+    let tail = after(&w.ops(), "listen", 1);
+    let rebind = tail.iter().position(|o| o == "sub:bind").expect("rebound");
+    assert_eq!(
+        &tail[rebind..rebind + 3],
+        ["sub:bind", "sub:session_update", "sub:delivery_open"],
+        "{tail:?}"
+    );
+    let update = w.calls("sub:session_update");
+    assert_eq!(
+        update.last().unwrap().args,
+        json!({"session": second, "delivery": {"mode": "push", "source": "rust-sdk-test"}})
+    );
+    let opens = w.calls("sub:delivery_open");
+    assert_eq!(opens.first().unwrap().args["session"], first);
+    assert_eq!(opens.last().unwrap().args["session"], second);
     drop(stream);
 }
 
@@ -963,12 +1031,13 @@ async fn receipt_capacity_releases_then_rebinds_and_reopens() {
         .await;
     let tail = after(&w.ops(), "read", 1);
     assert_eq!(
-        &tail[..5],
+        &tail[..6],
         [
             "cancel",
             "sub:delivery_release",
             "sub:whoami",
             "sub:bind",
+            "sub:session_update",
             "sub:delivery_open"
         ]
     );
@@ -1006,9 +1075,9 @@ fn throttled(req: &Req) -> Reply {
     .with_status(429)
 }
 
-// Row: close or cancel: delivery_release, then session_end.
+// Row: close or cancel: delivery_release, which ends the session on the server (#1690), so no session_end follows.
 #[tokio::test]
-async fn end_releases_the_lease_then_ends_the_session() {
+async fn end_releases_the_lease_which_ends_the_session() {
     let mut w = World::start(Bus::new(&["a"])).await;
     let mut stream = w.s().deliveries();
     w.until("the first read (the listen acknowledged)", |b| {
@@ -1021,22 +1090,13 @@ async fn end_releases_the_lease_then_ends_the_session() {
         .iter()
         .position(|o| o == "sub:delivery_release")
         .expect("released");
-    let end = tail
-        .iter()
-        .position(|o| o == "sub:session_end")
-        .expect("ended");
-    assert!(release < end, "{tail:?}");
-    // The listen stream's cancel went out before the release: nothing follows session_end, which would start a new session under the ID.
+    // The listen stream's cancel went out before the release: nothing follows the release, whose end a later call would only be refused for.
     let cancel = tail
         .iter()
         .position(|o| o == "cancel")
         .expect("the listen stream was cancelled");
     assert!(cancel < release, "{tail:?}");
-    assert_eq!(
-        tail.last().map(String::as_str),
-        Some("sub:session_end"),
-        "{tail:?}"
-    );
+    assert_eq!(release, tail.len() - 1, "{tail:?}");
     assert_eq!(
         w.calls("sub:delivery_release")[0].lease.as_deref(),
         Some(format!("c{:042}", 1).as_str())
@@ -1894,12 +1954,7 @@ async fn a_stop_during_the_listen_cap_backoff_ends_the_stream_at_once() {
         .unwrap();
     assert_eq!(w.count("listen"), 2, "{:?}", w.ops());
     let tail = after(&w.ops(), "listen", 2);
-    assert_eq!(
-        tail,
-        ["sub:delivery_release", "sub:session_end"],
-        "{:?}",
-        w.ops()
-    );
+    assert_eq!(tail, ["sub:delivery_release"], "{:?}", w.ops());
     assert_eq!(
         w.calls("sub:delivery_release")[0].lease.as_deref(),
         Some(format!("c{:042}", 1).as_str())
