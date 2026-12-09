@@ -188,6 +188,10 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       const [g] = await sql`SELECT revoked_at IS NULL AND expires_at > ${now} AS live, expires_at FROM oauth_grants WHERE id = ${grantId} FOR SHARE`;
       return g?.live === true ? int8(g.expires_at) : undefined;
     },
+    async actorLive(tx, actorId) {
+      const [a] = await lockOn(tx)`SELECT revoked_at IS NULL AS live FROM oauth_actors WHERE id = ${actorId} FOR SHARE`;
+      return a?.live === true;
+    },
     async owned(r, id) {
       const [row] = await pgOf(r)`SELECT EXISTS (SELECT 1 FROM hosted_ownerships WHERE session_id = ${id})
         OR EXISTS (SELECT 1 FROM hosted_sessions WHERE session_id = ${id}) AS n`;

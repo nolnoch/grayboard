@@ -149,3 +149,25 @@ test("a delivery lease opened under an actor is the opener's alone: another acto
     await expect(delivery.pending(b, root, lease.capability)).rejects.toHaveProperty("code");
   } finally { delivery.close(); }
 });
+
+test("spec test 2: revoking an actor ends its root and child with actor_revoked, not another's; its principal can't mint until the restore, which keeps the ID", async () => {
+  const a = await as("a"), b = await as("b");
+  const root = await mint(hosted, a, "rv-a");
+  const sub = await child(hosted, a, root, "rv-sub");
+  const other = await mint(hosted, b, "rv-b");
+  const revoked = await seed(database.repo, tx => database.repo.oauth.revokeActor(tx, userId, a.actor.id, "you@example.com", now));
+  expect(revoked).toMatchObject({ status: "ok", value: { id: a.actor.id, revokedAt: now, revokedBy: "you@example.com" } });
+  const handles = (actor: string) => database.db.query<{ session_id: string; end_reason: string | null }, [string]>(
+    "SELECT session_id, end_reason FROM hosted_handles WHERE actor_id = ? ORDER BY session_id").all(actor);
+  expect(handles(a.actor.id)).toEqual([root.id, sub.id].sort().map(session_id => ({ session_id, end_reason: "actor_revoked" })));
+  expect(handles(b.actor.id)).toEqual([{ session_id: other.id, end_reason: null }]);
+  expect(liveRoots()).toEqual([{ session_id: other.id }]);
+  expect(await hosted.resolve(a, root.session, "board_post").then(() => undefined, (e: unknown) => e)).toMatchObject({ code: "session_ended", extra: { session: { id: root.id, reason: "actor_revoked" } } });
+  // A principal that resolved its actor before the revoke still can't mint under it.
+  await expect(hosted.bind(a, UNBOUND, { name: "rv-again", create: true })).rejects.toMatchObject({ code: "forbidden", message: "agent revoked" });
+  expect(liveRoots()).toEqual([{ session_id: other.id }]);
+  // The restore keeps the actor: the same ID mints again.
+  expect(await seed(database.repo, tx => database.repo.oauth.restoreActor(tx, userId, a.actor.id))).toMatchObject({ status: "ok", value: { id: a.actor.id, revokedAt: null } });
+  const again = await mint(hosted, a, "rv-again");
+  expect(database.db.query("SELECT actor_id FROM hosted_handles WHERE session_id = ?").get(again.id)).toEqual({ actor_id: a.actor.id });
+});

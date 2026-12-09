@@ -342,6 +342,19 @@ const VIEWS = {
         { h: "id", f: g => h("td", { class: "mono dim wrap" }, g.id) },
       ],
     });
+    const actors = listView({
+      route: "user-actors", params: { email: p.email }, cursor: () => ({}), key: a => a.id, cmp: (a, b) => b.last_used_at - a.last_used_at,
+      empty: "No agents.",
+      columns: [
+        { h: "agent", f: a => h("td", { class: "mono ink" }, a.label) },
+        { h: "client", f: a => h("td", { class: "mono" }, a.client_id) },
+        { h: "state", f: a => a.revoked_at ? h("span", { title: `revoked ${when(a.revoked_at)} by ${a.revoked_by ?? ""}` }, chip("revoked", "bad"))
+          : a.session ? h("td", { class: "mono" }, chip("live", "ok"), " ", a.session) : h("td", { class: "dim" }, "no session") },
+        { h: "last used", f: a => h("td", { class: "time", title: when(a.last_used_at) }, ago(a.last_used_at)) },
+        { h: "created", f: a => timeCell(a.created_at) },
+        { h: "id", f: a => h("td", { class: "mono dim wrap" }, a.id) },
+      ],
+    });
     const names = listView({
       route: "user-names", params: { email: p.email }, cursor: () => ({}), key: n => n.address,
       cmp: (a, b) => (b.last_seen ?? 0) - (a.last_seen ?? 0), empty: "No bound names.",
@@ -355,8 +368,8 @@ const VIEWS = {
     return {
       title: p.email, nav: "users", crumbs: [link(hashOf("users"), "users")],
       controls: h("div", { class: "filters" }, link(hashOf("audit", { actor: p.email }), "audit rows by this user →")),
-      note: "Bound names and the unended sessions holding them, sign-ins and roles.",
-      model: composite([{ title: "Bound names", model: names }, { title: "Grants and CLI tokens", model: grants }, { title: "Role bindings", model: bindingsView({ principal: p.email }) }]),
+      note: "Bound names and the unended sessions holding them, sign-ins, agents and roles.",
+      model: composite([{ title: "Bound names", model: names }, { title: "Grants and CLI tokens", model: grants }, { title: "Agents", model: actors }, { title: "Role bindings", model: bindingsView({ principal: p.email }) }]),
     };
   },
 

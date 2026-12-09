@@ -591,6 +591,24 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       const sql = pgOf(tx);
       return (await sql`DELETE FROM oauth_actors a WHERE a.revoked_at IS NULL AND NOT (${activeActor(sql, activeSince)}) RETURNING 1`).length;
     },
+    async revokeActor(tx, userId, actorId, by, now) {
+      if (!Number.isSafeInteger(userId) || !isActorId(actorId) || typeof by !== "string" || by === "" || !time(now)) return invalid;
+      const sql = pgOf(tx);
+      // The UPDATE holds the actor row until commit: a mint under it reads it FOR SHARE first (hosted actorLive), so it
+      // either committed before (its root is ended here) or waits and then reads the actor revoked. A second revoke
+      // waits, then matches nothing (one revoke, one audit row).
+      const [row] = await sql`UPDATE oauth_actors SET revoked_at = ${now}, revoked_by = ${by}
+        WHERE id = ${actorId} AND user_id = ${userId} AND revoked_at IS NULL RETURNING *`;
+      if (!row) return missing;
+      await hosted.endForActor(tx, actorId, now);
+      return ok(actorOf(row));
+    },
+    async restoreActor(tx, userId, actorId) {
+      if (!Number.isSafeInteger(userId) || !isActorId(actorId)) return invalid;
+      const [row] = await pgOf(tx)`UPDATE oauth_actors SET revoked_at = NULL, revoked_by = NULL
+        WHERE id = ${actorId} AND user_id = ${userId} AND revoked_at IS NOT NULL RETURNING *`;
+      return row ? ok(actorOf(row)) : missing;
+    },
   };
 }
 

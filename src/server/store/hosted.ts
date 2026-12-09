@@ -21,7 +21,7 @@ export interface HostedStore {
   // The rows of `ids` that exist, parked ones too, in one statement whatever the count (#1572: the backstop reconcile's
   // read of every watched row); in no particular order, each once however often its ID repeats. No IDs, no statement.
   getMany(r: Read, ids: readonly string[]): Promise<HostedSession[]>;
-  // Lock order (#807 P3 C8, amended by the C8a audit): grant (`grantLive`), then a root's row, then a child's, then the
+  // Lock order (#807 P3 C8, amended by the C8a audit): grant (`grantLive`), then the actor (`actorLive`), then a root's row, then a child's, then the
   // capacity lock, which is taken last and held the shortest. `lock(child)` locks its root first, so a body that locks
   // a child has its root too. register locks its root before the child; a parked child's wake locks it (settle) before
   // unpark's admit; a create takes only the capacity lock. The nested sweep inside `full()` runs while holding the
@@ -43,6 +43,9 @@ export interface HostedStore {
   // this body for the revoke, then reads it revoked): a session written under it can't outlive the revoke's end. What
   // a row written under it records as grant_expires_at (#1683 B). Undefined for a missing or ended grant.
   grantLive(tx: Tx, grantId: string, now: number): Promise<number | undefined>;
+  // Whether the actor is unrevoked (#1691 §2), read so that its revoke waits for this body (or this body for the
+  // revoke, then reads it revoked), as grantLive: a root minted under it can't outlive the revoke's end.
+  actorLive(tx: Tx, actorId: string): Promise<boolean>;
   // Whether the session ID is a hosted session's: a root's ownership row
   // stays after it ends; a child's row only while it is registered.
   owned(r: Read, id: string): Promise<boolean>;

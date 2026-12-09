@@ -27,7 +27,6 @@ export const sqliteOAuthBackend: OAuthBackend = {
         SELECT printf('fill-%d', n), ?2, ?3, json_object('sessionHash', printf('fill-%d', n), 'userId', ?2, 'createdAt', 0, 'expiresAt', ?3) FROM i`, [n, userId, expiresAt]),
       handle: r => run(`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at, ended_at, end_reason)
         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`, [r.hash, r.sessionId, r.rootSessionId, r.userId, r.clientId, r.actorId, r.endedAt, r.endedAt === null ? null : "ended"]),
-      revokeActor: (actorId, at) => run("UPDATE oauth_actors SET revoked_at = ?, revoked_by = 'you@example.com' WHERE id = ?", [at, actorId]),
       dropGrantBit: grantId => run("UPDATE oauth_grants SET data = json_remove(data, '$.writeCapable') WHERE id = ?", [grantId]),
       async rows(table) {
         const extra = WITH_DATA.has(table) ? ", json_type(data) AS data_type" : "";

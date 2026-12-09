@@ -8,7 +8,7 @@ import { pgOf } from "../../src/server/store/pg/tx.ts";
 // The hosted port as a recorder: each call checks, on the Tx it was handed, that it runs inside the body after the
 // statement that ended what it ends (the grant revoked, the users row written or locked by this transaction), then
 // records it. `fail` makes the next call throw, for the rollback row.
-type Ended = { kind: "grant"; grantId: string } | { kind: "user"; userId: number; reason: string };
+type Ended = { kind: "grant"; grantId: string } | { kind: "user"; userId: number; reason: string } | { kind: "actor"; actorId: string };
 export type HostedRecorder = ReturnType<typeof hostedRecorder>;
 export function hostedRecorder() {
   const ended: Ended[] = [];
@@ -37,6 +37,13 @@ export function hostedRecorder() {
       void now;
       if (fail) { fail = false; throw new Error("hosted end failed"); }
       ended.push({ kind: "user", userId, reason });
+    },
+    async endForActor(tx: Tx, actorId: string, now: number) {
+      const [a] = await pgOf(tx)`SELECT revoked_at FROM oauth_actors WHERE id = ${actorId}`;
+      if (a?.revoked_at === null || a?.revoked_at === undefined) problems.push(`endForActor(${actorId}) before its actor was revoked`);
+      void now;
+      if (fail) { fail = false; throw new Error("hosted end failed"); }
+      ended.push({ kind: "actor", actorId });
     },
   };
   return { port, ended, problems, failNext() { fail = true; } };

@@ -9,7 +9,6 @@ import { join } from "node:path";
 import { openDatabase, USER_BY_ID_SQL } from "../db.ts";
 import { scratchDbPath } from "../../../tests/support/scratch_db.ts";
 import type { AuthCacheBackend, AuthCacheHarness } from "./auth_cache.contract.ts";
-import { sqliteOf } from "./tx.ts";
 
 export const sqliteAuthCacheBackend: AuthCacheBackend = {
   kind: "sqlite",
@@ -27,7 +26,6 @@ export const sqliteAuthCacheBackend: AuthCacheBackend = {
       read: repo.read,
       now: () => repo.now(),
       touchOther: tx => repo.cursors.advance(tx, "a@example.com/fe", "direct", "a@example.com/fe", ++advanced),
-      revokeActor: async (tx, actorId, at) => { sqliteOf(tx).run("UPDATE oauth_actors SET revoked_at = ?, revoked_by = 'a@example.com' WHERE id = ?", [at, actorId]); },
       async outsideDisable(userId) {
         const outside = new Database(path);
         try { outside.run("PRAGMA busy_timeout = 5000"); outside.run("UPDATE users SET disabled_at = ? WHERE id = ?", [repo.now(), userId]); }

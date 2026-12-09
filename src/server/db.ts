@@ -1197,7 +1197,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       // notice (each null notice is a full hosted re-check pass, and mints come per run, #270 audit M-1). The
       // generation trigger on oauth_tokens still clears the access cache. Only the revokes notify.
       revokeServiceCredential: change(oauth.revokeServiceCredential), revokeServiceSecret: change(oauth.revokeServiceSecret),
-      revokeUserGrant: change(oauth.revokeUserGrant) },
+      revokeUserGrant: change(oauth.revokeUserGrant), revokeActor: change(oauth.revokeActor) },
     hosted: { ...hostedStore, insert: marks(hosted.insert, (_tx, row) => row.session_id), update: marks(hosted.update, (_tx, id) => id),
       end: marks(hosted.end, (_tx, session) => session), childEnd: marks(hosted.childEnd, (_tx, session) => session),
       park: marks(hosted.park, (_tx, session) => session), unpark: marks(hosted.unpark, (_tx, session) => session),
@@ -2162,6 +2162,8 @@ function insertSession(db: Database, userId: number, tokenHash: string, label: s
 // An actor row (#1691 §2) under OAuthActor's names, from `oauth_actors a`.
 const ACTOR_COLS = `a.id, a.user_id AS userId, a.client_id AS clientId, a.label, a.created_at AS createdAt, a.last_used_at AS lastUsedAt,
   a.revoked_at AS revokedAt, a.revoked_by AS revokedBy`;
+// The same, for an UPDATE's RETURNING, which SQLite reads unqualified.
+const ACTOR_RETURNING = ACTOR_COLS.replaceAll("a.", "");
 // Whether actor `a` is active (§2): unrevoked, and either used at or after `since` (a placeholder) or holding a live
 // handle. The cap's count and the prune's complement.
 const activeActor = (since: string) =>
@@ -2210,6 +2212,8 @@ function makeOAuthStore(hosted: HostedStoreOf): OAuthStore {
     touchActor: async (tx, ...a) => on(tx).touchActor(...a),
     listActors: async (r, ...a) => on(r).listActors(...a),
     pruneActors: async (tx, ...a) => on(tx).pruneActors(...a),
+    revokeActor: (tx, ...a) => settledOn(() => on(tx).revokeActor(tx, ...a)),
+    restoreActor: async (tx, ...a) => on(tx).restoreActor(...a),
   };
 }
 
@@ -2223,7 +2227,7 @@ function settledOn<T>(f: () => Promise<T>): Promise<T> {
 // Synchronous: the store wraps each async method's result in a promise. The ones that can revoke a grant are the
 // store's own async methods, on the caller's Tx: a revoked grant ends its hosted sessions, whose released children's
 // IDs end through the async session-end port (#807 P3 C10d2-a).
-type OAuthRevokes = "redeemCode" | "rotateRefresh" | "revokeToken" | "revokePreBuiltinGrants" | "revokeServiceCredential" | "revokeUserGrant";
+type OAuthRevokes = "redeemCode" | "rotateRefresh" | "revokeToken" | "revokePreBuiltinGrants" | "revokeServiceCredential" | "revokeUserGrant" | "revokeActor";
 type OAuthOps = { [K in Exclude<keyof OAuthStore, OAuthRevokes>]: OAuthStore[K] extends (h: never, ...a: infer A) => infer R ? (...a: A) => Awaited<R> : never }
   & Pick<OAuthStore, OAuthRevokes>;
 function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
@@ -2743,6 +2747,24 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       if (!Number.isSafeInteger(activeSince)) throw new RangeError("invalid actor prune time");
       return db.query(`DELETE FROM oauth_actors AS a WHERE a.revoked_at IS NULL AND NOT (${activeActor("?1")})`).run(activeSince).changes;
     },
+    async revokeActor(tx, userId, id, by, now) {
+      if (!Number.isSafeInteger(userId) || !actorId(id) || typeof by !== "string" || by === "" || !time(now)) return invalid;
+      const actor = db.query<OAuthActor, [number, string, string, number]>(`UPDATE oauth_actors SET revoked_at = ?4, revoked_by = ?3
+        WHERE id = ?2 AND user_id = ?1 AND revoked_at IS NULL RETURNING ${ACTOR_RETURNING}`).get(userId, id, by, now) ?? undefined;
+      if (!actor) return missing;
+      // The actor's live roots (one, by the one-root index; a child's handle names its root's actor) end here, in this
+      // transaction, as a grant's revoke ends its sessions.
+      const roots = db.query<{ session_id: string }, [string]>(`SELECT session_id FROM hosted_handles
+        WHERE actor_id = ? AND ended_at IS NULL AND root_session_id IS NULL ORDER BY session_id`).all(id);
+      for (const { session_id } of roots) await hosted.ends.end(tx, session_id, "actor_revoked", now);
+      return ok(actor);
+    },
+    restoreActor(userId, id) {
+      if (!Number.isSafeInteger(userId) || !actorId(id)) return invalid;
+      const actor = db.query<OAuthActor, [number, string]>(`UPDATE oauth_actors SET revoked_at = NULL, revoked_by = NULL
+        WHERE id = ?2 AND user_id = ?1 AND revoked_at IS NOT NULL RETURNING ${ACTOR_RETURNING}`).get(userId, id) ?? undefined;
+      return actor ? ok(actor) : missing;
+    },
   };
 }
 
@@ -2780,6 +2802,7 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     async lockCapacity(tx) { lockOn(tx); },
     grantLive: async (tx, grantId, now) => lockOn(tx).query<{ expires_at: number }, [string, number]>(
       "SELECT expires_at FROM oauth_grants WHERE id = ? AND revoked_at IS NULL AND expires_at > ?").get(grantId, now)?.expires_at,
+    actorLive: async (tx, actorId) => lockOn(tx).query("SELECT 1 FROM oauth_actors WHERE id = ? AND revoked_at IS NULL").get(actorId) !== null,
     owned: async (r, id) => sqliteOf(r).query<{ n: number }, [string, string]>(
       "SELECT 1 AS n WHERE EXISTS (SELECT 1 FROM hosted_ownerships WHERE session_id = ?1) OR EXISTS (SELECT 1 FROM hosted_sessions WHERE session_id = ?2)",
     ).get(id, id) !== null,

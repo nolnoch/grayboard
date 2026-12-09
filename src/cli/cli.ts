@@ -1121,31 +1121,52 @@ type GrantRow = { id: string; kind: "oauth" | "credential" | "cli"; client_id?: 
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const grantLine = (g: GrantRow) => [g.id, g.kind === "cli" ? `cli${g.label ? ` (${g.label})` : ""}` : g.kind === "credential" ? `service credential ${g.client_id}` : g.client_id,
   `created ${day(g.created_at)}`, `last used ${day(g.last_used_at)}`, ...(g.expires_at ? [`expires ${day(g.expires_at)}`] : []), ...(g.current ? ["(this CLI)"] : [])].join("  ");
-const grantsCmd = program.command("grants").description("List and revoke your sign-ins one at a time: each harness's OAuth grant and each CLI token (server mode)");
+// An actor (#1691 §2): one agent its harness named under one sign-in's client, with its live session if it has one.
+type ActorRow = { id: string; client_id: string; label: string; created_at: number; last_used_at: number; revoked_at: number | null; revoked_by: string | null; session: string | null };
+const actorLine = (a: ActorRow) => [a.id, `agent ${a.label}`, a.client_id, `last used ${day(a.last_used_at)}`,
+  a.revoked_at ? `revoked ${day(a.revoked_at)}${a.revoked_by ? ` by ${a.revoked_by}` : ""}` : a.session ? `session ${a.session}` : "no session"].join("  ");
+const grantsCmd = program.command("grants").description("List and revoke your sign-ins one at a time (each harness's OAuth grant and each CLI token) and the agents your harnesses named (server mode)");
 
 grantsCmd
   .command("list")
-  .description("List your live sign-ins, newest use first")
+  .description("List your live sign-ins, then your agents, revoked ones included; newest use first")
   .option("--user <email>", "Another user's (org admins)")
   .action(async (opts: { user?: string }) => {
     try {
-      const res = await makeClient().get(opts.user ? `/api/admin/grants?email=${encodeURIComponent(opts.user)}` : "/api/grants") as { grants: GrantRow[] };
+      const res = await makeClient().get(opts.user ? `/api/admin/grants?email=${encodeURIComponent(opts.user)}` : "/api/grants") as { grants: GrantRow[]; actors: ActorRow[] };
       if (globalJson()) { output(res, true); return; }
-      if (res.grants.length === 0) { console.log("No live sign-ins."); return; }
+      if (res.grants.length === 0) console.log("No live sign-ins.");
       for (const g of res.grants) console.log(grantLine(g));
+      for (const a of res.actors) console.log(actorLine(a));
     } catch (e) { handleApiError(e); }
   });
 
 grantsCmd
-  .command("revoke <id>")
-  .description("Revoke one sign-in by its id from `grants list`; that harness or CLI must sign in again, the others keep working")
+  .command("revoke [id]")
+  .description("Revoke one sign-in by its id from `grants list`; that harness or CLI must sign in again, the others keep working. "
+    + "With --actor, revoke one agent instead: its session ends, and its harness can't use its name again until `grants restore`")
+  .option("--actor <id>", "An agent's act_ id from `grants list`, instead of a sign-in")
   .option("--user <email>", "Another user's (org admins)")
   // One id per call: a second operand is refused, not dropped, so `revoke <dash-id> <id>`, whose dash id the argv
   // rewrite moves behind `--`, can't revoke the other grant (#1583).
   .allowExcessArguments(false)
-  .action(async (id: string, opts: { user?: string }) => {
+  .action(async (id: string | undefined, opts: { actor?: string; user?: string }) => {
+    if ((id === undefined) === (opts.actor === undefined)) { console.error("Name one sign-in id or one --actor id."); process.exit(1); }
+    const target = opts.actor !== undefined ? { actor: opts.actor } : { id };
     try {
-      output(await makeClient().post(opts.user ? "/api/admin/grants/revoke" : "/api/grants/revoke", opts.user ? { email: opts.user, id } : { id }), globalJson());
+      output(await makeClient().post(opts.user ? "/api/admin/grants/revoke" : "/api/grants/revoke", opts.user ? { email: opts.user, ...target } : target), globalJson());
+    } catch (e) { handleApiError(e); }
+  });
+
+grantsCmd
+  .command("restore")
+  .description("Restore a revoked agent: its harness's requests under its name work again, under the same act_ id")
+  .requiredOption("--actor <id>", "The agent's act_ id from `grants list`")
+  .option("--user <email>", "Another user's (org admins)")
+  .allowExcessArguments(false)
+  .action(async (opts: { actor: string; user?: string }) => {
+    try {
+      output(await makeClient().post(opts.user ? "/api/admin/grants/restore" : "/api/grants/restore", opts.user ? { email: opts.user, actor: opts.actor } : { actor: opts.actor }), globalJson());
     } catch (e) { handleApiError(e); }
   });
 

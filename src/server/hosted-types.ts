@@ -31,7 +31,7 @@ export const REQUEST_DEADLINE_MS = (IDLE_TIMEOUT_S - 5) * 1000;
 // `unconfirmed` (#1690 §2): a root whose handle was never presented, displaced within a request deadline of its mint by a
 // bind of one of its names from its own authContext (a retried bind whose answer was lost; change note 13). `upgrade` (#1690 §10): the 4.0.0 cutover's end of a root with no
 // handle, which an older release wrote.
-export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired" | "unconfirmed" | "upgrade";
+export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired" | "unconfirmed" | "upgrade" | "actor_revoked";
 // A session's handle row (#1690 §2), without its hash: the session it names (a root, or a child with its root), the
 // authContext that minted it (with its actor, #1691 §4, or null for an actor-less mint), when it was minted and first
 // presented, and when and why its session ended.

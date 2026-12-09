@@ -47,8 +47,6 @@ export type OAuthHarness = {
   dropGrantBit(grantId: string): Promise<void>;
   // A hosted_handles row as the hosted store mints one (#1691 §2's live-handle rule), with ended_at set when ended.
   handle(row: { hash: string; sessionId: string; rootSessionId: string | null; userId: number; clientId: string; actorId: string | null; endedAt: number | null }): Promise<void>;
-  // revoked_at/revoked_by set on an actor, as the revoke (commit 4) will.
-  revokeActor(actorId: string, at: number): Promise<void>;
   // Raw reads: a table's rows (any order); an action's access_log rows in write order, detail parsed.
   rows(table: OAuthTable): Promise<Row[]>;
   audits(action: string): Promise<{ actor: string | null; target: string | null; detail: unknown; detail_type: string | null }[]>;
@@ -1003,7 +1001,9 @@ function userGrants(it: It): void {
   });
 }
 
-// Actors (#1691 §2): get-or-create per (user, client, label), the active cap, the hourly touch, the list and the prune.
+// Actors (#1691 §2): get-or-create per (user, client, label), the active cap, the hourly touch, the list, the prune,
+// and the revoke and restore (their ends of sessions are each backend's own rows: the hosted port's on Postgres,
+// hosted-actors.test.ts on SQLite).
 function actors(it: It): void {
   const CLIENT = binding.clientId;
   let n = 0;
@@ -1023,7 +1023,9 @@ function actors(it: It): void {
       const sessionId = `sess-${++handles}`;
       return h.handle({ hash: sha(`handle-${handles}`), sessionId, rootSessionId: root, userId, clientId: CLIENT, actorId, endedAt }).then(() => sessionId);
     };
-    return { userId, create, made, handle };
+    const revoke = (actorId: string, now: number, user = userId) => h.write(tx => h.oauth.revokeActor(tx, user, actorId, EMAIL, now));
+    const revoked = async (actorId: string, now: number) => expect(await status(revoke(actorId, now))).toBe("ok");
+    return { userId, create, made, handle, revoke, revoked };
   };
 
   it("createActor gets or creates one actor per (user, client, label), and audits only a creation", async h => {
@@ -1071,7 +1073,7 @@ function actors(it: It): void {
   });
 
   it("the cap counts active, unrevoked actors of the (user, client): recent use or a live handle; revoked, stale and ended-only don't", async h => {
-    const { create, made, handle } = await setup(h);
+    const { create, made, handle, revoked } = await setup(h);
     const a = await made("a", { cap: 2 });
     const b = await made("b", { cap: 2 });
     expect(await status(create("c", { cap: 2 }))).toBe("capacity");
@@ -1083,7 +1085,7 @@ function actors(it: It): void {
     expect(await status(create("c", { cap: 2, user: other }))).toBe("ok");
     expect((await h.rows("oauth_actors")).map(r => r.label).sort()).toEqual(["a", "b", "c", "c"]);
     // A revoked actor doesn't count.
-    await h.revokeActor(b.id, start + 1);
+    await revoked(b.id, start + 1);
     const c = await made("c", { cap: 2 });
     // Last used before activeSince: a and c are inactive, so d fits a cap of 1.
     const later = start + 10;
@@ -1112,7 +1114,7 @@ function actors(it: It): void {
   });
 
   it("listActors lists the user's actors, revoked ones included, newest use first, with each one's live root session", async h => {
-    const { userId, made, handle } = await setup(h);
+    const { userId, made, handle, revoked } = await setup(h);
     const a = await made("a");
     const b = await made("b", { now: start + 2 });
     const c = await made("c", { now: start + 1, clientId: "other-client" });
@@ -1122,7 +1124,7 @@ function actors(it: It): void {
     const root = await handle(a.id);
     await handle(a.id, { root });
     await handle(b.id, { endedAt: start + 3 });
-    await h.revokeActor(c.id, start + 4);
+    await revoked(c.id, start + 4);
     const listed = await h.oauth.listActors(h.read, userId);
     expect(listed.map(x => [x.label, x.clientId, x.session, x.revokedAt])).toEqual([
       ["b", CLIENT, null, null], ["c", "other-client", null, start + 4], ["a", CLIENT, root, null],
@@ -1133,13 +1135,13 @@ function actors(it: It): void {
   });
 
   it("pruneActors deletes unrevoked inactive actors only; the label then creates a new actor and the audit keeps the old one", async h => {
-    const { made, handle } = await setup(h);
+    const { made, handle, revoked: revokedAt } = await setup(h);
     const stale = await made("stale");
     const revoked = await made("revoked");
     const held = await made("held");
     const ended = await made("ended");
     const recent = await made("recent", { now: start + 10 });
-    await h.revokeActor(revoked.id, start + 1);
+    await revokedAt(revoked.id, start + 1);
     await handle(held.id);
     await handle(ended.id, { endedAt: start + 2 });
     expect(await h.write(tx => h.oauth.pruneActors(tx, start + 10))).toBe(2);
@@ -1149,5 +1151,36 @@ function actors(it: It): void {
     expect(again.id).not.toBe(stale.id);
     expect((await h.audits("oauth.actor_created")).map(r => r.target)).toEqual([stale.id, revoked.id, held.id, ended.id, recent.id, again.id]);
     expect(await h.write(tx => h.oauth.pruneActors(tx, 1.5)).catch((e: Error) => e.name)).toBe("RangeError");
+  });
+
+  it("revokeActor marks one of the user's unrevoked actors, restoreActor clears it: not_found otherwise, invalid on bad input, no audit", async h => {
+    const { userId, made, revoke } = await setup(h);
+    const a = await made("a");
+    const other = (await h.write(tx => h.users.upsertByEmail(tx, "other@example.com", null))).id;
+    const restore = (actorId: string, user = userId) => h.write(tx => h.oauth.restoreActor(tx, user, actorId));
+    // Restoring an unrevoked actor, and another user's revoke or restore, find nothing.
+    expect(await status(restore(a.id))).toBe("not_found");
+    expect(await status(revoke(a.id, start + 1, other))).toBe("not_found");
+    expect(await status(revoke("act_ffffffffffffffff", start + 1))).toBe("not_found");
+    expect(await revoke(a.id, start + 1)).toEqual({ status: "ok", value: { ...a, revokedAt: start + 1, revokedBy: EMAIL } });
+    // A second revoke finds nothing and moves nothing.
+    expect(await status(revoke(a.id, start + 2))).toBe("not_found");
+    expect(await h.oauth.findActor(h.read, userId, CLIENT, "a")).toEqual({ ...a, revokedAt: start + 1, revokedBy: EMAIL });
+    expect(await status(restore(a.id, other))).toBe("not_found");
+    // The restore keeps the actor's ID: the same row, unrevoked.
+    expect(await restore(a.id)).toEqual({ status: "ok", value: a });
+    expect(await status(restore(a.id))).toBe("not_found");
+    expect(await h.oauth.findActor(h.read, userId, CLIENT, "a")).toEqual(a);
+    // Bad input is invalid and writes nothing.
+    const bad: ((tx: Tx) => Promise<{ status: string }>)[] = [
+      tx => h.oauth.revokeActor(tx, 1.5, a.id, EMAIL, start), tx => h.oauth.revokeActor(tx, userId, "nope", EMAIL, start),
+      tx => h.oauth.revokeActor(tx, userId, a.id, "", start), tx => h.oauth.revokeActor(tx, userId, a.id, EMAIL, -1),
+      tx => h.oauth.restoreActor(tx, 1.5, a.id), tx => h.oauth.restoreActor(tx, userId, "act_0123"),
+    ];
+    for (const f of bad) expect(await status(h.write(f))).toBe("invalid");
+    expect(await h.oauth.findActor(h.read, userId, CLIENT, "a")).toEqual(a);
+    // The caller audits (it knows who acted); the store writes none.
+    expect(await h.audits("oauth.actor_revoked")).toEqual([]);
+    expect(await h.audits("oauth.actor_restored")).toEqual([]);
   });
 }

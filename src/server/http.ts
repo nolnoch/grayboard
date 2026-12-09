@@ -13,7 +13,8 @@ import { releaseStored, requestAttachment, storeUpload, type Guard } from "./att
 import type { Read, Tx } from "./store/tx.ts";
 import { UploadTimeout, readUploadBody, type UploadGate } from "./uploads.ts";
 import { writeAudit } from "./audit.ts";
-import { adminReadRoute, adminRows, grantRows, serveAdminRead, type AdminContext } from "./admin_api.ts";
+import { actorId } from "./oauth-rules.ts";
+import { actorRows, adminReadRoute, adminRows, grantRows, serveAdminRead, type AdminContext } from "./admin_api.ts";
 import { isLoopbackIp } from "./client_addr.ts";
 import { DEFAULT_LAG_GATE, lagSampler, lagVerdict, lagWindows, type LagGate, type LagSampler, type LagWindow } from "./metrics.ts";
 import { ROLES, authorize, byAdmin, decidePure, isRole, recordDecision, type AuthzRequest, type Decision, type PureRequest } from "./policy.ts";
@@ -1026,7 +1027,28 @@ async function adminServiceCredentialRevoke(req: Request, authed: AuthedUser, re
 // routes act on the caller; the admin routes, behind the org_admin gate, on `email`.
 const CLI_GRANT = /^cli:(\d{1,15})$/;
 async function grantList(target: { id: number }, current: number | null, repo: Repo, idleDays: number): Promise<Response> {
-  return json({ grants: await grantRows(repo, target.id, idleDays, Date.now(), current) });
+  const [grants, actors] = await Promise.all([grantRows(repo, target.id, idleDays, Date.now(), current), actorRows(repo, target.id)]);
+  return json({ grants, actors });
+}
+// An actor's revoke and restore (#1691 §2), by its public ID from the list: the revoke ends its sessions with reason
+// actor_revoked in the transaction that marks it, and its label is refused ("agent revoked") until the restore. Each
+// is audited with the actor, its label, client and user, and who acted; not_found unless the actor is the target's and in the other state.
+async function actorChange(target: { id: number; email: string }, actor: unknown, restore: boolean, authed: AuthedUser, repo: Repo): Promise<Response> {
+  if (!actorId(actor)) return badRequest("actor required: its act_ id from grants list");
+  return repo.write(async tx => {
+    const r = restore ? await repo.oauth.restoreActor(tx, target.id, actor) : await repo.oauth.revokeActor(tx, target.id, actor, authed.user_email, Date.now());
+    if (r.status !== "ok") return jsonErr("not_found", `no ${restore ? "revoked" : "unrevoked"} agent ${actor}`, 404);
+    const { id, label, clientId } = r.value;
+    // Targeted at the actor, as oauth.actor_created is, so one filter reads its history.
+    writeAudit(repo, tx, restore ? "oauth.actor_restored" : "oauth.actor_revoked", authed.user_email, id,
+      { actor: id, label, client: clientId, user: target.email, by: authed.user_email });
+    return json({ ok: true, actor: id });
+  });
+}
+// A revoke names a grant (`id`) or an actor (`actor`), never both.
+async function grantOrActorRevoke(target: { id: number; email: string }, body: { id?: unknown; actor?: unknown } | null, authed: AuthedUser, repo: Repo): Promise<Response> {
+  if (body?.actor !== undefined) return body.id !== undefined ? badRequest("name a grant (id) or an agent (actor), not both") : actorChange(target, body.actor, false, authed, repo);
+  return grantRevoke(target, body?.id, authed, repo);
 }
 async function grantRevoke(target: { id: number; email: string }, id: unknown, authed: AuthedUser, repo: Repo): Promise<Response> {
   if (typeof id !== "string" || id === "" || id.length > 200) return badRequest("id required (from grants list)");
@@ -1114,8 +1136,12 @@ export async function handleHttp(
   const idleDays = config.cliTokenIdleDays ?? DEFAULT_CLI_TOKEN_IDLE_DAYS;
   if (path === "/api/grants" && method === "GET") return grantList({ id: authed.user_id }, authed.session_id, repo, idleDays);
   if (path === "/api/grants/revoke" && method === "POST") {
-    const body = await parseBody<{ id?: unknown }>(req);
-    return grantRevoke({ id: authed.user_id, email: authed.user_email }, body?.id, authed, repo);
+    const body = await parseBody<{ id?: unknown; actor?: unknown }>(req);
+    return grantOrActorRevoke({ id: authed.user_id, email: authed.user_email }, body, authed, repo);
+  }
+  if (path === "/api/grants/restore" && method === "POST") {
+    const body = await parseBody<{ actor?: unknown }>(req);
+    return actorChange({ id: authed.user_id, email: authed.user_email }, body?.actor, true, authed, repo);
   }
 
   if (path.startsWith("/api/slack/") && !slack) {
@@ -1173,9 +1199,14 @@ export async function handleHttp(
     return target instanceof Response ? target : grantList(target, null, repo, idleDays);
   }
   if (path === "/api/admin/grants/revoke" && method === "POST") {
-    const body = await parseBody<{ email?: unknown; id?: unknown }>(req);
+    const body = await parseBody<{ email?: unknown; id?: unknown; actor?: unknown }>(req);
     const target = await adminGrantTarget(body?.email, repo);
-    return target instanceof Response ? target : grantRevoke(target, body?.id, authed, repo);
+    return target instanceof Response ? target : grantOrActorRevoke(target, body, authed, repo);
+  }
+  if (path === "/api/admin/grants/restore" && method === "POST") {
+    const body = await parseBody<{ email?: unknown; actor?: unknown }>(req);
+    const target = await adminGrantTarget(body?.email, repo);
+    return target instanceof Response ? target : actorChange(target, body?.actor, true, authed, repo);
   }
   if (path === "/api/admin/services"       && method === "GET")  return adminServiceList(url, repo);
   if (path === "/api/admin/services"       && method === "POST") return adminServiceCreate(req, authed, repo, gate!);

@@ -62,7 +62,9 @@ async function audits(action: string) {
   return store.db.query<{ actor: string | null; target: string | null; detail: string | null }, [string]>("SELECT actor, target, detail FROM access_log WHERE action = ? ORDER BY id").all(action)
     .map(r => ({ ...r, detail: r.detail === null ? null : JSON.parse(r.detail) as Record<string, unknown> }));
 }
-const revoke = (id: string) => exec(store.repo, "UPDATE oauth_actors SET revoked_at = ?, revoked_by = 'alice@example.com' WHERE id = ?", now, id);
+const revoke = async (id: string) =>
+  expect((await store.repo.write(tx => store.repo.oauth.revokeActor(tx, issued.authed.user_id, id, "alice@example.com", now))).status).toBe("ok");
+const restore = async (id: string) => expect((await store.repo.write(tx => store.repo.oauth.restoreActor(tx, issued.authed.user_id, id))).status).toBe("ok");
 
 test("a request without the header is actor-less and creates nothing", async () => {
   const p = await principal();
@@ -117,7 +119,7 @@ test("a read-only grant can't name an agent: 403 forbidden; its actor-less calls
   expect(actorRows()).toEqual([]);
 });
 
-test("a revoked actor refuses its label (403 agent revoked), and a principal resolved before the revoke stops authorizing", async () => {
+test("a revoked actor refuses its label (403 agent revoked), under a new grant too, and a principal resolved before the revoke stops authorizing until the restore", async () => {
   const p = await principal("run-1");
   expect(await oauth.isAuthorized(p)).toBe(true);
   expect(oauth.peekAuthorized(p, store.repo.authPeek()!)).not.toBe(false);
@@ -130,6 +132,15 @@ test("a revoked actor refuses its label (403 agent revoked), and a principal res
   // The credential's actor-less calls and other labels are unaffected.
   expect((await principal()).actor).toBeNull();
   expect((await principal("run-2")).actor!.label).toBe("run-2");
+  // A new grant of the same client is the same (user, client): the label stays refused under it.
+  const regranted = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now, OPENCODE_CLIENT);
+  expect(await refused(auth(["run-1"], regranted.token))).toEqual({ status: 403, body: { code: "forbidden", message: "agent revoked" } });
+  // The restore brings back the same actor: the old principal authorizes again and the label resolves to its ID.
+  await restore(p.actor!.id);
+  expect(await oauth.isAuthorized(p)).toBe(true);
+  expect((await auth(["run-1"], regranted.token) as OAuthPrincipal).actor).toEqual(p.actor!);
+  expect(actorRows().find(a => a.label === "run-1")).toEqual({ id: p.actor!.id, label: "run-1", revoked_at: null });
+  expect(actorRows()).toHaveLength(2);
 });
 
 test("an actor pruned and recreated under its label isn't the principal's actor", async () => {

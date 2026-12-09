@@ -7,6 +7,7 @@ import { until } from "../support/until.ts";
 import { accessAudits } from "../support/audit.ts";
 import { drained, exec, row } from "../support/repo_sql.ts";
 import { AdminRows, adminReadRoute, serveAdminRead } from "../../src/server/admin_api.ts";
+import { seed } from "../support/seed.ts";
 import pkg from "../../package.json" with { type: "json" };
 
 const A = "alice@example.com";
@@ -214,6 +215,25 @@ describe("reads", () => {
     expect((await grants()).filter(g => g.kind === "cli").length).toBe(1);
     expect((await srv.api(root, "GET", "/api/admin/user-grants?email=nobody@example.com")).body.rows).toEqual([]);
     expect((await srv.api(root, "GET", "/api/admin/user-grants")).status).toBe(400);
+  });
+
+  test("user-actors lists a user's actors, revoked ones included, with their revoker and live session", async () => {
+    const root = await srv.login(ROOT);
+    await srv.login(A);
+    const user = await srv.app.repo.users.findByEmail(srv.app.repo.read, A);
+    const made = await seed(srv.app.repo, async tx => [
+      await srv.app.repo.oauth.createActor(tx, { id: "act_00000000000000a1", userId: user!.id, clientId: "grayboard-pi", label: "run-1", limits: { cap: 8, activeSince: 0 } }, 1),
+      await srv.app.repo.oauth.createActor(tx, { id: "act_00000000000000a2", userId: user!.id, clientId: "grayboard-pi", label: "run-2", limits: { cap: 8, activeSince: 0 } }, 2),
+    ]);
+    expect(made.map(r => r.status)).toEqual(["ok", "ok"]);
+    await seed(srv.app.repo, tx => srv.app.repo.oauth.revokeActor(tx, user!.id, "act_00000000000000a1", ROOT, 3));
+    const rows = (await srv.api(root, "GET", `/api/admin/user-actors?email=${A}`)).body.rows as Record<string, unknown>[];
+    expect(rows).toEqual([
+      { id: "act_00000000000000a2", client_id: "grayboard-pi", label: "run-2", created_at: 2, last_used_at: 2, revoked_at: null, revoked_by: null, session: null },
+      { id: "act_00000000000000a1", client_id: "grayboard-pi", label: "run-1", created_at: 1, last_used_at: 1, revoked_at: 3, revoked_by: ROOT, session: null },
+    ]);
+    expect((await srv.api(root, "GET", "/api/admin/user-actors?email=nobody@example.com")).body.rows).toEqual([]);
+    expect((await srv.api(root, "GET", "/api/admin/user-actors")).status).toBe(400);
   });
 
   test("overview is a 501 where the server serves no overview getters", async () => {

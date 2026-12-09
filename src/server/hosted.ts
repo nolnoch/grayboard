@@ -323,6 +323,9 @@ export function createHostedSessions(application: Application, options: { now?: 
     // An actor holds one live root (#1691 §4). Under the capacity lock, which every mint takes, a concurrent bind's root
     // is visible here: this bind then adds its name to that root (bind catches RootRaced) instead of minting a second.
     if (p.actor && (await store.actorRoot(tx, p.actor.id))?.session) throw new RootRaced();
+    // A revoke that committed since this request resolved its actor ended the actor's root; reading the actor here makes
+    // a revoke racing this mint wait for it (and end the root it minted) or be seen (#1691 §2).
+    if (p.actor && !await store.actorLive(tx, p.actor.id)) throw new ApplicationError("forbidden", "agent revoked");
     await admit(tx, p, []);
     let id = asSessionId(randomBytes(8).toString("hex"));
     while (await store.get(tx, id)) id = asSessionId(randomBytes(8).toString("hex"));

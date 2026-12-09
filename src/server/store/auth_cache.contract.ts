@@ -35,8 +35,6 @@ export type AuthCacheHarness = {
   now(): number;
   // A committed write to a table the generation doesn't cover.
   touchOther(tx: Tx): Promise<void>;
-  // Sets an actor's revoked_at in the caller's transaction, as the revoke (#1691 §2) will.
-  revokeActor(tx: Tx, actorId: string, at: number): Promise<void>;
   // Sets the user's disabled_at from another connection, committed when it resolves.
   outsideDisable(userId: number): Promise<void>;
   // Resolves once every notification this store's generation source will get for writes committed before the call
@@ -477,7 +475,7 @@ export function authCacheContract(backend: AuthCacheBackend): void {
   });
 
   // A11 (#1691 §3).
-  it("A11: an actor's found row is held per generation and a miss isn't; a creation and a touch keep the generation, a revoke moves it", async h => {
+  it("A11: an actor's found row is held per generation and a miss isn't; a creation and a touch keep the generation, a revoke and a restore move it", async h => {
     const user = await seedUser(h, "a@example.com");
     const at = h.now();
     const find = () => h.auth.findActor(h.read, user, "native", "a");
@@ -506,12 +504,19 @@ export function authCacheContract(backend: AuthCacheBackend): void {
       expect((await find())?.lastUsedAt).toBe(at + ACTOR_TOUCH_MS);
       expect(reads.actors()).toBe(base + 1);
       // A revoke moves the generation, so the next find reads the revoked row.
-      await h.write(tx => h.revokeActor(tx, row!.id, at + 1));
+      expect((await h.write(tx => h.oauth.revokeActor(tx, user, row!.id, "a@example.com", at + 1))).status).toBe("ok");
       await h.settle();
-      expect(h.auth.authGeneration()).not.toBe(before);
+      const revoked = h.auth.authGeneration();
+      expect(revoked).not.toBe(before);
       expect(h.auth.authPeek()!.actor(user, "native", "a")).toBeUndefined();
       expect((await find())?.revokedAt).toBe(at + 1);
       expect(reads.actors()).toBe(base + 2);
+      // And the restore, so the next find reads it unrevoked.
+      expect((await h.write(tx => h.oauth.restoreActor(tx, user, row!.id))).status).toBe("ok");
+      await h.settle();
+      expect(h.auth.authGeneration()).not.toBe(revoked);
+      expect((await find())?.revokedAt).toBeNull();
+      expect(reads.actors()).toBe(base + 3);
     } finally { reads.restore(); }
   });
 }
