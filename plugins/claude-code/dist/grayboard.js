@@ -36305,9 +36305,12 @@ async function forward(sessions, sessionID, tool, dispatch, stopped) {
     if (next) {
       handle = next;
       result = await dispatch(handle);
-    } else if (tool === "bind") {
-      handle = await sessions.handle(sessionID, tool);
-      result = await dispatch(handle);
+    } else {
+      const now = await sessions.handle(sessionID, tool);
+      if (now !== handle) {
+        handle = now;
+        result = await dispatch(handle);
+      }
     }
   }
   const minted = (tool === "bind" || tool === "session_register") && !result.isError ? result.structuredContent?.session : undefined;
