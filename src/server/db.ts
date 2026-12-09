@@ -2727,8 +2727,8 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     disabled: async (r) => sqliteOf(r).query<HostedSession, []>(
       "SELECT * FROM hosted_sessions WHERE user_id IN (SELECT id FROM users WHERE disabled_at IS NOT NULL) AND +root_session_id IS NULL").all(),
     // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).
-    grantExpired: async (r, now, cutoff) => sqliteOf(r).query<HostedSession, [number, number]>(`SELECT * FROM hosted_sessions
-      WHERE grant_expires_at <= ? AND +root_session_id IS NULL AND last_seen_at < ?`).all(now, cutoff),
+    grantExpired: async (r, now) => sqliteOf(r).query<HostedSession, [number]>(`SELECT * FROM hosted_sessions
+      WHERE grant_expires_at <= ? AND +root_session_id IS NULL`).all(now),
     mintHandle: async (tx, hash, h) => {
       sqliteOf(tx).query("INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(hash, h.session_id, h.root_session_id, h.user_id, h.client_id, h.created_at);
@@ -2829,8 +2829,8 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       const row = hostedRow(db, session);
       if (!row || row.root_session_id || (deadline !== undefined && row.lease_deadline !== deadline)) return false;
       // An idle end re-checks idleness on the row it ends: a touch since the sweep's read keeps it (#807 P3 C8). A
-      // grant_expired end re-checks its rule, so an attach or a touch since the read keeps a keyed root (#1683 B).
-      if (reason === "grant_expired" ? !grantExpiredDue(row, now, idleBefore ?? -Infinity) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      // grant_expired end re-checks its rule, so an attach since the read keeps the root (#1683 B, #1690 §2).
+      if (reason === "grant_expired" ? !grantExpiredDue(row, now) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
       testPause(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       // The children in start order, whatever order the DELETE returns them in.
       const children = db.query<HostedSession, [number]>("DELETE FROM hosted_sessions WHERE ownership_id = ? RETURNING *").all(row.ownership_id)

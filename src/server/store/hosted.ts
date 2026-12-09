@@ -6,10 +6,10 @@
 import type { ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
-// grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose grant expired by
-// `now` and that was last seen before `cutoff`.
-export const grantExpiredDue = (row: HostedSession, now: number, cutoff: number): boolean =>
-  !row.root_session_id && row.grant_expires_at !== null && row.grant_expires_at <= now && row.last_seen_at < cutoff;
+// grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose attached grant
+// expired by `now`, however recently seen (#1690 §2: every call attaches its grant, so an attach since the read keeps it).
+export const grantExpiredDue = (row: HostedSession, now: number): boolean =>
+  !row.root_session_id && row.grant_expires_at !== null && row.grant_expires_at <= now;
 
 // The columns a row's `update` may change, each written only when the patch names it (#807 P3 C8 decision 2): a caller
 // writes what it means to change, so a write from a row read earlier can't undo another writer's column.
@@ -74,7 +74,7 @@ export interface HostedStore {
   // Roots whose grant expired by `now` and that were last seen before `cutoff` (#1683 B, idx_hosted_grant_expiry): a
   // root's row keeps the old grant until its next attach while its calls run under the caller's live grant, so only an
   // idle one is gone.
-  grantExpired(r: Read, now: number, cutoff: number): Promise<HostedSession[]>;
+  grantExpired(r: Read, now: number): Promise<HostedSession[]>;
   start(tx: Tx, session: string, user: number, client: string, now: number): Promise<number>;
   // Session handles (#1690 §2), keyed by the SHA-256 of the secret (`hash`, hex). `mintHandle` records a new one, never
   // ended or presented; `handle` reads one with its session's row (absent once the session ended) in one indexed
@@ -87,7 +87,7 @@ export interface HostedStore {
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
   // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
   // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still
-  // grantExpired's candidate at `now` (with `idleBefore` as its cutoff). Every end audits hosted.session_ended and ends
+  // grantExpired's candidate at `now`. Every end audits hosted.session_ended and ends
   // the handles of the root and its children with its reason.
   end(tx: Tx, session: string, reason: HostedEnd, now: number, deadline?: number, idleBefore?: number): Promise<boolean>;
   // A child's release, or a root's end (each of its children), ends the child's ID and its handle in the same

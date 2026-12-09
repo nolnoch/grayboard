@@ -21,6 +21,7 @@ import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
 import { countGate, countRefusal, type GateMethod, TOOL_METHODS } from "./metrics.ts";
+import { RateLimiter } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
 
@@ -184,6 +185,8 @@ export function createHostedSessions(application: Application, options: { now?: 
   if (!Number.isSafeInteger(rawIdle) || rawIdle < 1) throw new Error("hosted idle seconds must be a positive integer");
   const idle = rawIdle * 1000;
   const touchEvery = Math.min(TOUCH_EVERY_MS, Math.floor(idle / 10));
+  // attachGrant's audit budget: one hosted.grant_attached per (root, from, to) per ten seconds.
+  const attachAudits = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
   // Returns the row's last_seen_at after the touch.
   const touchRow = async (tx: Tx, r: HostedSession, t: number): Promise<number> => {
     if (t - r.last_seen_at < touchEvery) return r.last_seen_at;
@@ -505,8 +508,9 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (full) for (const row of await store.disabled(tx)) await store.end(tx, row.session_id, "disabled", t);
       for (const row of await store.expired(tx, t)) await store.end(tx, row.session_id, "expired", t, row.lease_deadline!);
       if (!full) return;
-      // A root whose grant expired and that is idle too (#1683 B); the end re-checks it.
-      for (const row of await store.grantExpired(tx, t, t - idle)) if (!busy(row.session_id)) await store.end(tx, row.session_id, "grant_expired", t, undefined, t - idle);
+      // A root whose attached grant expired, however recently seen (#1690 §2); the end re-checks it. A call in flight
+      // defers it to the next full sweep.
+      for (const row of await store.grantExpired(tx, t)) if (!busy(row.session_id)) await store.end(tx, row.session_id, "grant_expired", t);
       for (const row of await store.idle(tx, t - idle)) if (!row.root_session_id && !busy(row.session_id)) await store.end(tx, row.session_id, "idle", t, undefined, t - idle);
       // A child idle past the window is parked (#566): it stops counting against its root's capacity and the
       // user's rows, and its next request makes it active again. Roots ended above took their children with them.
@@ -539,7 +543,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       const t = now();
       if ((await store.expired(repo.read, t)).length) return true;
       if (!full) return false;
-      return (await store.disabled(repo.read)).length > 0 || (await store.grantExpired(repo.read, t, t - idle)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
+      return (await store.disabled(repo.read)).length > 0 || (await store.grantExpired(repo.read, t)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
     } catch (e) { hostedFailure("hosted.sweep", e); return true; }
   }
   // The store parks it only if it is still idle (#807 P3 C8 R6): a touch committed since the read keeps it active.
@@ -701,7 +705,8 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (found === MISS) return MISS;
       const { row, root } = found, t = now();
       const seen = await touchRow(tx, root, t);
-      return { r: row, seen: row.session_id === root.session_id ? seen : Math.min(seen, await touchRow(tx, row, t)) };
+      const at = row.session_id === root.session_id ? seen : Math.min(seen, await touchRow(tx, row, t));
+      return { r: attached(row, await attachGrant(tx, p, root)), seen: at };
     })));
   }
   // `endTouch`: whether the call's end is touched (`touchAfter`); an exchange's selection for a tool call leaves it
@@ -757,7 +762,14 @@ export function createHostedSessions(application: Application, options: { now?: 
             await grantLive(tx, p);
             // authorized(p) passed with no commit to the auth tables since: settle skips p's own disabled read (#881).
             const settled = await settle(tx, context.id, p.authed.user_id);
-            try { return { row: await tx.savepoint(async sp => { const r = await rowFor(sp, p, context, later.defer, wake, settled); return r && { r, seen: await touch(sp, r) }; }) }; }
+            try {
+              return { row: await tx.savepoint(async sp => {
+                const r = await rowFor(sp, p, context, later.defer, wake, settled);
+                if (!r) return r;
+                const seen = await touch(sp, r);
+                return { r: attached(r, await attachGrant(sp, p, await rootOf(sp, r))), seen };
+              }) };
+            }
             catch (error) { await later.flush(tx); return { error }; }
           })));
           waited = true;
@@ -829,7 +841,8 @@ export function createHostedSessions(application: Application, options: { now?: 
           || root.session_id !== id || root.ownership_id !== prior.root.ownership_id || root.bind_gen !== prior.root.bind_gen || root.root_session_id
           || (root.lease_deadline !== null && root.lease_deadline <= t) || idleAt(fresh) || idleAt(root)) return undefined;
         const seen = await touchRow(tx, root, t);
-        return { row: fresh, seen: fresh === root ? seen : Math.min(seen, await touchRow(tx, fresh, t)) };
+        const at = fresh === root ? seen : Math.min(seen, await touchRow(tx, fresh, t));
+        return { row: attached(fresh, await attachGrant(tx, p, root)), seen: at };
       };
       const pending = abandonable(signal, () => atSite("prior", () => keyedFast ? store.writeKeyed([`root:${id}`], body) : store.write(body)));
       waited = true;
@@ -855,16 +868,34 @@ export function createHostedSessions(application: Application, options: { now?: 
     rootOnly(fresh);
     await fence(tx, p, row, row);
     if (fresh.grant_id === p.grantId) return fresh;
-    testPause("hosted:attach:in-txn");
     await authorized(p, tx);
-    // Its callers read the grant before the root's lock (grantLive), so this read is re-entrant.
-    const expires = await grantLive(tx, p);
-    for (const child of await store.ofOwnership(tx, fresh.ownership_id)) await store.update(tx, child.session_id, { grant_id: p.grantId, grant_expires_at: expires });
-    await audit(tx, row.session_id, "hosted.grant_attached", { from: fresh.grant_id, to: p.grantId, ownership: fresh.ownership_id });
-    // The lease is tied to the grant (delivery.ts), so a reattach closes one only if it was open.
-    if (fresh.lease_deadline !== null) await audit(tx, row.session_id, "hosted.lease_closed", { reason: "reattached" });
-    return { ...fresh, grant_id: p.grantId, grant_expires_at: expires };
+    return attachGrant(tx, p, fresh);
   }
+  // #1690 §2: a valid call under a writable grant other than its root's moves the ownership's active rows to the
+  // caller's grant in the call's transaction (a parked child takes its root's grant when it unparks). Every call's gate
+  // body runs it after its touch, an owning call's `attach` after its checks; a read-only grant reaches no owning
+  // call. hosted.grant_attached is audited at most once per (root, from, to) per ten seconds (attachAudits, #1688's
+  // writeRefusals budget), so two live grants alternating on one handle can't write a row per call. An open lease is
+  // the old grant's (delivery.ts), so the move closes it, clearing its deadline so a move back can't revive it, and
+  // audits that close every time: it happens once per lease. Its callers read the grant before the root's lock
+  // (grantLive), so this read is re-entrant. Returns the root as moved.
+  async function attachGrant(tx: Tx, p: OAuthPrincipal, root: HostedSession): Promise<HostedSession> {
+    if (root.grant_id === p.grantId || !p.writable) return root;
+    testPause("hosted:attach:in-txn");
+    const expires = await grantLive(tx, p), leased = root.lease_deadline !== null;
+    for (const row of await store.ofOwnership(tx, root.ownership_id)) {
+      await store.update(tx, row.session_id, { grant_id: p.grantId, grant_expires_at: expires, ...(leased && row.session_id === root.session_id ? { lease_deadline: null } : {}) });
+    }
+    attachAudits.sweep();
+    if (attachAudits.size < 4096 && attachAudits.take(`${root.session_id} ${root.grant_id} ${p.grantId}`).ok) {
+      await audit(tx, root.session_id, "hosted.grant_attached", { from: root.grant_id, to: p.grantId, ownership: root.ownership_id });
+    }
+    if (leased) await audit(tx, root.session_id, "hosted.lease_closed", { reason: "reattached" });
+    return { ...root, grant_id: p.grantId, grant_expires_at: expires, ...(leased ? { lease_deadline: null } : {}) };
+  }
+  // A call's row after its root's attach: the root as moved, or a child (moved with it) with the root's grant.
+  const attached = (row: HostedSession, root: HostedSession): HostedSession =>
+    row.session_id === root.session_id ? root : { ...row, grant_id: root.grant_id, grant_expires_at: root.grant_expires_at };
   // `held`: the root's holds, when the caller read them for this row with no await since (#902).
   // `known`: row's root, when the caller just read it.
   // The stamp keeps whether the root held a name (#807 P3 B1b), read after the root: mcp.ts's `bindingLive` judges it

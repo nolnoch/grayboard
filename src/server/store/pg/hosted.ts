@@ -226,10 +226,9 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE user_id IN (SELECT id FROM users WHERE disabled_at IS NOT NULL) AND root_session_id IS NULL`);
     },
     // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).
-    grantExpired: (r, now, cutoff) => {
+    grantExpired: (r, now) => {
       const sql = pgOf(r);
-      return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE grant_expires_at <= ${now} AND root_session_id IS NULL
-        AND last_seen_at < ${cutoff}`);
+      return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE grant_expires_at <= ${now} AND root_session_id IS NULL`);
     },
     // §2.7 of the C8 scope, as db.ts hostedWrites' end.
     async end(tx, session, reason, now, deadline, idleBefore) {
@@ -238,7 +237,7 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       const row = await lockRow(sql, tx, session);
       if (!row || row.root_session_id || (deadline !== undefined && row.lease_deadline !== deadline)) return false;
       // A grant_expired end re-checks its rule on the locked row (#1683 B), as an idle end re-checks idleness.
-      if (reason === "grant_expired" ? !grantExpiredDue(row, now, idleBefore ?? -Infinity) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      if (reason === "grant_expired" ? !grantExpiredDue(row, now) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
       if (capped.has(tx) && !(await dependentsFree(sql, [session], { id: row.ownership_id, holder: session }))) return false;
       await testPauseAsync(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       const children = (await sessions(sql`DELETE FROM hosted_sessions WHERE ownership_id = ${row.ownership_id} RETURNING ${cols(sql)}`)).sort(byStart);

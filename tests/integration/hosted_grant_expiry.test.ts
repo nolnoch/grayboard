@@ -1,5 +1,6 @@
-// A keyed hosted root whose grant expired (#1683 B §7 item 7): the sweep ends it `grant_expired` once it is also idle,
-// never while it keeps calling, and audits the end `hosted.session_ended`. Its names are released; what its address
+// A keyed hosted root whose attached grant expired (#1683 B §7 item 7, #1690 §8 test 7): the next full sweep ends it
+// `grant_expired` however recently it called, and audits the end `hosted.session_ended`; a call under a newer grant
+// attaches the root to it first, so a re-consented harness keeps its session. Its names are released; what its address
 // owns (a claim, a queued DM) stays with the address.
 import { afterEach, expect, test } from "bun:test";
 import { issueOAuth } from "../helpers/oauth.ts";
@@ -18,7 +19,7 @@ afterEach(async () => {
   srv = undefined;
 });
 
-test("a never-leased keyed root whose grant expired stays while it keeps calling and ends grant_expired once idle", async () => {
+test("a never-leased keyed root whose grant expired ends grant_expired at the next full sweep, even while recently active", async () => {
   const clock = { t: Date.now() };
   srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, { now: () => clock.t });
   await srv.app.ready;
@@ -37,14 +38,13 @@ test("a never-leased keyed root whose grant expired stays while it keeps calling
   await bob.call("dm_send", { to: `${A}/be`, body: "while you were out" });
 
   const live = async () => (await srv!.app.repo.hosted.all(srv!.app.repo.read)).some(r => r.session_id === root!.session_id);
-  // A call just before the expiry; just after it, the root was seen inside the idle window, so the sweep keeps it.
+  // A call just before the expiry; the sweep before it keeps the root, the first full sweep after it ends it, though
+  // the root was seen well inside the idle window.
   clock.t = expiresAt - 1_000;
   await be.call("whoami");
-  clock.t = expiresAt + 1_000;
   await srv.app.mcp.sessions.sweep();
   expect(await live()).toBe(true);
-  // Idle past the window too: the grantExpired pass ends it, before the idle pass would.
-  clock.t = expiresAt - 1_000 + IDLE_MS + 1;
+  clock.t = expiresAt + 1_000;
   await srv.app.mcp.sessions.sweep();
   expect(await live()).toBe(false);
   await drained(srv);
@@ -60,7 +60,7 @@ test("a never-leased keyed root whose grant expired stays while it keeps calling
   expect(inbox.unanswered.map(m => m.body)).toEqual(["while you were out"]);
 });
 
-test("a keyed root that keeps calling under a re-consented grant outlives its first grant's expiry", async () => {
+test("a keyed root that keeps calling under a re-consented grant attaches to it and outlives its first grant's expiry", async () => {
   const clock = { t: Date.now() };
   srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, { now: () => clock.t });
   await srv.app.ready;
@@ -88,9 +88,15 @@ test("a keyed root that keeps calling under a re-consented grant outlives its fi
     await srv.app.mcp.sessions.sweep();
     expect(await live()).toBe(true);
   }
-  // Its row still records the first grant (only bind and delivery_open attach), so once it goes idle the sweep ends it.
-  expect((await srv.app.repo.hosted.all(srv.app.repo.read)).find(r => r.session_id === root!.session_id)).toMatchObject({ grant_id: first.grantId });
+  // Its first call under the new grant attached the root to it (#1690 §2), audited once; the first grant's expiry no
+  // longer concerns it, so once it goes idle the sweep ends it idle, under the second grant.
+  expect((await srv.app.repo.hosted.all(srv.app.repo.read)).find(r => r.session_id === root!.session_id)).toMatchObject({ grant_id: second.grantId });
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.grant_attached")).map(a => [a.target, a.detail.from, a.detail.to])).toEqual([[root!.session_id, first.grantId, second.grantId]]);
   clock.t += IDLE_MS + 1;
   await srv.app.mcp.sessions.sweep();
   expect(await live()).toBe(false);
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === root!.session_id).map(a => [a.detail.reason, a.detail.grant]))
+    .toEqual([["idle", second.grantId]]);
 });

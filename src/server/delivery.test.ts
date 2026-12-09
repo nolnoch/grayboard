@@ -298,10 +298,9 @@ test("board receipt is issued and scoped, not an arbitrary high-water cursor", a
   expect(await delivery.pending(bob, root, lease.capability)).toEqual([]);
 });
 
-test("failed rebind preserves lease and original grant attachment", async () => {
+test("failed rebind preserves the lease", async () => {
   const lease = await delivery.open(bob, root);
-  const second = { ...bob, grantId: "G2" };
-  await expect(hosted.bind(second, root, { name: "missing" })).rejects.toHaveProperty("code", "identity_unknown");
+  await expect(hosted.bind(bob, root, { name: "missing" })).rejects.toHaveProperty("code", "identity_unknown");
   expect(delivery.describe(bob, root, lease.capability, await checked(root)).capability).toBe(lease.capability);
 });
 
@@ -320,7 +319,7 @@ test("receipt storage failure rolls back direct admission and keeps the issued b
   expect(await delivery.pending(bob, root, lease.capability)).toEqual([]);
 });
 
-test("per-user delivery capacity refuses without attaching another grant or dropping owners", async () => {
+test("per-user delivery capacity refuses without dropping owners", async () => {
   const first = await delivery.open(bob, root);
   for (let i = 1; i < 32; i++) {
     const c = await mint(hosted, bob, `worker-${i}`);
@@ -329,7 +328,8 @@ test("per-user delivery capacity refuses without attaching another grant or drop
   const contender = await mint(hosted, bob, "contender");
   await expect(delivery.open({ ...bob, grantId: "G2" }, contender)).rejects.toHaveProperty("code", "bad_request");
   expect(delivery.activeLeaseCount).toBe(32);
-  expect((await hosted.readRow(contender.id))?.grant_id).toBe(bob.grantId);
+  // Its gate attached the contender to G2 before the open refused (#1690 §2); no other owner's grant or lease moved.
+  expect((await hosted.readRow(contender.id))?.grant_id).toBe("G2");
   expect(delivery.describe(bob, root, first.capability, await checked(root)).capability).toBe(first.capability);
 });
 

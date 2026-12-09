@@ -181,16 +181,16 @@ function counting(it: It): void {
     expect(sorted(await h.hosted.disabled(h.read))).toEqual(["off-root"]);
   });
 
-  it("grantExpired selects roots past their grant's expiry that are also idle (#1683 B)", async h => {
+  it("grantExpired selects roots past their grant's expiry, however recently seen (#1683 B, #1690 §2)", async h => {
     const u = await h.seedUser(ME);
-    // Due only when also last seen before the cutoff; an expiry after `now` is not due however idle.
-    const idle = await root(h, "k-idle", u, { grant_expires_at: T0 + 10, last_seen_at: T0 + 49 });
-    await root(h, "k-active", u, { grant_expires_at: T0 + 5, last_seen_at: T0 + 50 });
+    // Due at or past the expiry whether idle or just seen; an expiry after `now` is not due however idle.
+    const idle = await root(h, "k-idle", u, { grant_expires_at: T0 + 10, last_seen_at: T0 + 1 });
+    await root(h, "k-active", u, { grant_expires_at: T0 + 5, last_seen_at: T0 + 10 });
     await root(h, "k-later", u, { grant_expires_at: T0 + 11, last_seen_at: T0 });
     // Null (a row an older release inserted): never a candidate. A child, whatever its expiry: its root's end takes it.
     await root(h, "unknown", u, { grant_expires_at: null, last_seen_at: T0 });
     await child(h, "c", idle, { grant_expires_at: T0, last_seen_at: T0 });
-    expect(sorted(await h.hosted.grantExpired(h.read, T0 + 10, T0 + 50))).toEqual(["k-idle"]);
+    expect(sorted(await h.hosted.grantExpired(h.read, T0 + 10))).toEqual(["k-active", "k-idle"]);
     // The column round-trips through insert and get.
     expect((await get(h, "k-idle"))?.grant_expires_at).toBe(T0 + 10);
   });
@@ -325,18 +325,15 @@ function ends(it: It): void {
 
   it("a grant_expired end re-checks grantExpired's rule on the row it locked (#1683 B)", async h => {
     const u = await h.seedUser(ME);
-    const ended = (id: string, now: number, cutoff?: number) => h.write(tx => h.hosted.end(tx, id, "grant_expired", now, undefined, cutoff));
-    // A keyed root seen at or after the cutoff stays (a touch since the read), as does one attached since (a later expiry).
-    await root(h, "k", u, { grant_expires_at: T0 + 10, last_seen_at: T0 + 5 });
-    expect(await ended("k", T0 + 20, T0 + 5)).toBe(false);
-    expect(await ended("k", T0 + 9, T0 + 6)).toBe(false);
-    // No cutoff: a keyed root is never idle enough.
-    expect(await ended("k", T0 + 20)).toBe(false);
+    const ended = (id: string, now: number) => h.write(tx => h.hosted.end(tx, id, "grant_expired", now));
+    // A root attached since the read (a later expiry) stays; one just seen goes once its grant has expired.
+    await root(h, "k", u, { grant_expires_at: T0 + 10, last_seen_at: T0 + 20 });
+    expect(await ended("k", T0 + 9)).toBe(false);
     expect(await get(h, "k")).toBeDefined();
-    expect(await ended("k", T0 + 20, T0 + 6)).toBe(true);
+    expect(await ended("k", T0 + 20)).toBe(true);
     // A null expiry never goes, however idle.
     await root(h, "null", u, { grant_expires_at: null, last_seen_at: T0 });
-    expect(await ended("null", T0 + 99, T0 + 50)).toBe(false);
+    expect(await ended("null", T0 + 99)).toBe(false);
     expect(await h.ownership((await get(h, "null"))!.ownership_id)).toMatchObject({ ended_at: null });
   });
 }
@@ -665,7 +662,7 @@ function seams(it: It): void {
       ["get", () => h.hosted.get(kept, "r")], ["getMany", () => h.hosted.getMany(kept, ["r", "c"])], ["owned", () => h.hosted.owned(kept, "r")], ["all", () => h.hosted.all(kept)],
       ["counts", () => h.hosted.counts(kept, u)], ["ofOwnership", () => h.hosted.ofOwnership(kept, r.ownership_id)],
       ["children", () => h.hosted.children(kept, "r")], ["roots", () => h.hosted.roots(kept, u)], ["expired", () => h.hosted.expired(kept, T0 + 9)],
-      ["idle", () => h.hosted.idle(kept, T0 + 9)], ["disabled", () => h.hosted.disabled(kept)], ["grantExpired", () => h.hosted.grantExpired(kept, T0 + 9, T0 + 9)], ["lost", () => h.hosted.lost(kept, "r", "agent")],
+      ["idle", () => h.hosted.idle(kept, T0 + 9)], ["disabled", () => h.hosted.disabled(kept)], ["grantExpired", () => h.hosted.grantExpired(kept, T0 + 9)], ["lost", () => h.hosted.lost(kept, "r", "agent")],
       ["aliveAt", () => h.hosted.aliveAt(kept)], ["launcher", () => h.hosted.launcher(kept, "r")], ["holds", () => h.hosted.holds(kept)],
       ["heldSight", () => h.hosted.heldSight(kept, ["a/b"])],
     ];

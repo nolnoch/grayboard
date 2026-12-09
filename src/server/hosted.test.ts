@@ -620,16 +620,15 @@ test("unbound row quota survives service restart, idle cleanup frees rows and ga
   expect(hostedRowCount(database.db)).toBe(0);
 });
 
-test("child quota refusal leaves grant, lease and graph unchanged; ending a child frees capacity", async () => {
+test("child quota refusal leaves lease and graph unchanged; ending a child frees capacity", async () => {
   const root = await mint(hosted, principal, "be");
   const children: Minted[] = [];
   for (let i = 0; i < hosted.limits.children; i++) children.push(await child(hosted, principal, root, `child-${i}`));
   const lease = await delivery.open(principal, root);
-  const otherGrant = { ...principal, grantId: "G2" };
   const counted = refusalCount("hosted_child");
-  await expect(hosted.register(otherGrant, root, "overflow")).rejects.toHaveProperty("code", "bad_request");
+  await expect(hosted.register(principal, root, "overflow")).rejects.toHaveProperty("code", "bad_request");
   expect(refusalCount("hosted_child")).toBe(counted + 1);
-  expect((await database.repo.hosted.all(database.repo.read)).every(row => row.grant_id === "G1")).toBe(true);
+  expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(1 + hosted.limits.children);
   expect(delivery.describe(principal, root, lease.capability, { row: await database.repo.hosted.get(database.repo.read, root.id) }).capability).toBe(lease.capability);
   await hosted.end(principal, children[0]!);
   await hosted.register(principal, root, "overflow");
@@ -896,15 +895,34 @@ test("registration rejects invalid ownership graphs without moving an existing c
   await expect(hosted.resolve(wrongClient, root.session)).rejects.toHaveProperty("code", "session_unknown");
 });
 
-test("a second grant write does not attach; successful owning call does", async () => {
+test("#1690 §2: any call under another writable grant attaches the ownership, audited once per grant pair per window", async () => {
   const root = await mint(hosted, principal, "fe");
+  const kid = await child(hosted, principal, root, "kid");
+  await delivery.open(principal, root);
   const second = { ...principal, grantId: "G2" };
+  const grants = async () => (await database.repo.hosted.all(database.repo.read)).map(r => r.grant_id);
+  // A plain call, from the child: the root and its child move together, and the open lease closes.
+  await hosted.run(second, kid, "peer_status", () => true);
+  expect(await grants()).toEqual(["G2", "G2"]);
+  expect(delivery.activeLeaseCount).toBe(0);
+  expect(childAudits("hosted.grant_attached")).toEqual([{ target: root.id, from: "G1", to: "G2", client_id: OPENCODE_CLIENT, ownership: (await hosted.readRow(root.id))!.ownership_id }]);
+  expect(childAudits("hosted.lease_closed").map(a => a.reason)).toEqual(["reattached"]);
+  // Back and forth inside the window: each pair is audited once, every move still lands.
+  await hosted.run(principal, root, "peer_status", () => true);
   await hosted.run(second, root, "peer_status", () => true);
-  expect((await hosted.readRow(root.id))?.grant_id).toBe("G1");
-  await expect(hosted.bind(second, root, { name: "missing" })).rejects.toHaveProperty("code", "identity_unknown");
-  expect((await hosted.readRow(root.id))?.grant_id).toBe("G1");
-  await hosted.register(second, root, "child");
-  expect((await hosted.readRow(root.id))?.grant_id).toBe("G2");
+  await hosted.run(principal, root, "peer_status", () => true);
+  expect(await grants()).toEqual(["G1", "G1"]);
+  expect(childAudits("hosted.grant_attached").map(a => `${a.from}>${a.to}`)).toEqual(["G1>G2", "G2>G1"]);
+  // Past the window the next move is audited again.
+  now += 10_001;
+  await hosted.run(second, root, "peer_status", () => true);
+  expect(childAudits("hosted.grant_attached").map(a => `${a.from}>${a.to}`)).toEqual(["G1>G2", "G2>G1", "G1>G2"]);
+  // The gate attaches with its touch, before the tool runs: a refused tool leaves the attach in place.
+  await expect(hosted.bind(principal, root, { name: "missing" })).rejects.toHaveProperty("code", "identity_unknown");
+  expect(await grants()).toEqual(["G1", "G1"]);
+  // A read-only grant attaches nothing.
+  await hosted.run({ ...principal, grantId: "G3", writable: false }, root, "whoami", () => true).catch(() => {});
+  expect(await grants()).toEqual(["G1", "G1"]);
 });
 
 test("durable lease deadline expires once without a contender", async () => {

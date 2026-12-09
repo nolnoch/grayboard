@@ -207,10 +207,11 @@ test("successful new and repeat registration refresh activity but refusals do no
   expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(2);
   expect(await database.repo.hosted.children(database.repo.read, root.id)).toHaveLength(2);
   await expect(hosted.resolve(p, sub.session)).rejects.toMatchObject({ code: "session_ended" });
-  // A refused registration, under another grant of the same authContext: neither renews nor attaches.
+  // A refused registration, under another grant of the same authContext: it doesn't renew, but its gate attached the
+  // ownership to that grant before the registration refused (#1690 §2: the valid handle is the proof).
   await expect(hosted.register(second.principal, current, "blocked")).rejects.toMatchObject({ code: "root_is_child" });
   expect((await database.repo.hosted.get(database.repo.read, root.id))?.last_seen_at).toBe(active);
-  expect((await database.repo.hosted.get(database.repo.read, root.id))?.grant_id).toBe(first.grantId);
+  expect((await database.repo.hosted.get(database.repo.read, root.id))?.grant_id).toBe(second.grantId);
   now = active + 900_001;
   await hosted.sweep();
   expect(hostedRowCount(database.db)).toBe(0);
@@ -281,20 +282,24 @@ test("two restarts retain ownership and deadline; downtime is credited; expiry r
   expect(releases()).toEqual([{ detail: "expired" }]);
 });
 
-test("G2 ordinary writes do not attach, G1 revoke releases atomically including children", async () => {
+test("a G2 ordinary write attaches; G1 revoke leaves it live, G2 revoke releases atomically including children", async () => {
   const first = await issue(), second = await issue();
   const root = await mint(hosted, first.principal, "fe");
   const sub = await child(hosted, first.principal, root, "child");
   await hosted.run(second.principal, root, "peer_status", () => true);
   await seed(database.repo, tx => database.repo.oauth.revokeToken(tx, hashToken(first.refreshToken), OPENCODE_CLIENT, now));
+  expect(hostedRowCount(database.db)).toBe(2);
+  expect(releases()).toEqual([]);
+  await seed(database.repo, tx => database.repo.oauth.revokeToken(tx, hashToken(second.refreshToken), OPENCODE_CLIENT, now));
   expect(hostedRowCount(database.db)).toBe(0);
   expect(releases()).toEqual([{ detail: "revoked" }]);
   expect(await application.aliasHolderId(application.repo.read, "you@example.com/fe")).toBeNull();
   // The revoked sessions' handles stay ended: the name is a new session's.
-  await expect(hosted.resolve(second.principal, root.session)).rejects.toMatchObject({ code: "session_ended" });
-  await expect(hosted.resolve(second.principal, sub.session)).rejects.toMatchObject({ code: "session_ended" });
-  const rebound = await mint(hosted, second.principal, "fe", { create: false });
-  expect(await hosted.whoami(second.principal, rebound)).toHaveProperty("primary", "you@example.com/fe");
+  const third = await issue();
+  await expect(hosted.resolve(third.principal, root.session)).rejects.toMatchObject({ code: "session_ended" });
+  await expect(hosted.resolve(third.principal, sub.session)).rejects.toMatchObject({ code: "session_ended" });
+  const rebound = await mint(hosted, third.principal, "fe", { create: false });
+  expect(await hosted.whoami(third.principal, rebound)).toHaveProperty("primary", "you@example.com/fe");
 });
 
 test("a reattach with no open lease audits no lease_closed (#387 item 15)", async () => {
@@ -313,7 +318,8 @@ test("successful G2 root registration reattaches once; G1 revoke cannot end it, 
   const lease = await delivery.open(first.principal, root);
   await hosted.register(second.principal, root, "child");
   expect(delivery.activeLeaseCount).toBe(0);
-  await expect(delivery.renew(first.principal, root, lease.capability)).rejects.toHaveProperty("code", "not_found");
+  // The old lease can't be renewed. Under G2: a call under G1 would attach the ownership back to it (#1690 §2).
+  await expect(delivery.renew(second.principal, root, lease.capability)).rejects.toHaveProperty("code", "not_found");
   // The repeat registration replaces the first child (#1690 §4).
   expect(database.db.query<{ count: number }, []>("SELECT count(*) AS count FROM access_log WHERE action='hosted.child_registered'").get()?.count).toBe(2);
   expect(database.db.query<{ count: number }, []>("SELECT count(*) AS count FROM access_log WHERE action='hosted.child_replaced'").get()?.count).toBe(1);
