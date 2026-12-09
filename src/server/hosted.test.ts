@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { ApplicationError, createApplication } from "./application.ts";
 import { openDatabase, USER_BY_ID_SQL } from "./db.ts";
 import { CLIENT_INFO_META_KEY } from "@modelcontextprotocol/server";
-import { createHostedSessions, DELIVERY, hostedBoundInstruction, OTHER_USER_NOTE, requestFacts, SESSION_HANDLE } from "./hosted.ts";
+import { authContext, createHostedSessions, DELIVERY, hostedBoundInstruction, OTHER_USER_NOTE, requestFacts, SESSION_HANDLE } from "./hosted.ts";
 import { child, mint, resolved, UNBOUND, type Minted } from "../../tests/support/hosted_mint.ts";
 import { cleanFact } from "../core/boards.ts";
 import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
@@ -603,8 +603,8 @@ test("hosted source IDs attribute child writes and release only the root alias h
 
 test("unbound row quota survives service restart, idle cleanup frees rows and gates", async () => {
   await roomy();
-  for (let i = 0; i < hosted.limits.user; i++) await mint(hosted, principal, `unbound-${i}`);
-  expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(hosted.limits.user);
+  for (let i = 0; i < hosted.limits.context; i++) await mint(hosted, principal, `unbound-${i}`);
+  expect(await database.repo.hosted.all(database.repo.read)).toHaveLength(hosted.limits.context);
   expect(hosted.gateCount).toBe(0);
   const before = database.db.query<{ count: number }, []>("SELECT count(*) AS count FROM hosted_ownerships").get()?.count;
   await expect(mint(hosted, principal, "overflow")).rejects.toHaveProperty("code", "bad_request");
@@ -618,6 +618,16 @@ test("unbound row quota survives service restart, idle cleanup frees rows and ga
   expect(hosted.gateCount).toBe(0);
   await hosted.end(principal, overflow);
   expect(hostedRowCount(database.db)).toBe(0);
+});
+
+test("the session cap counts per authContext: another client of the same user has its own share (#1690 §2)", async () => {
+  await roomy({ global: 8, perContext: 2 });
+  const other: OAuthPrincipal = { ...principal, clientId: "grayboard-pi" };
+  for (let i = 0; i < 2; i++) await mint(hosted, principal, `mine-${i}`);
+  await expect(mint(hosted, principal, "mine-2")).rejects.toHaveProperty("code", "bad_request");
+  for (let i = 0; i < 2; i++) await mint(hosted, other, `other-${i}`);
+  await expect(mint(hosted, other, "other-2")).rejects.toHaveProperty("code", "bad_request");
+  expect(await database.repo.hosted.counts(database.repo.read, authContext(principal))).toEqual({ total: 4, context: 2 });
 });
 
 test("child quota refusal leaves lease and graph unchanged; ending a child frees capacity", async () => {
@@ -641,9 +651,9 @@ test("global quota applies across users transactionally without creating an over
   const template = (await database.repo.hosted.all(database.repo.read))[0]!;
   await hosted.end(principal, templateRoot);
   await seed(database.repo, async tx => {
-    for (let userIndex = 0; userIndex < hosted.limits.global / hosted.limits.user; userIndex++) {
+    for (let userIndex = 0; userIndex < hosted.limits.global / hosted.limits.context; userIndex++) {
       const user = await database.repo.users.upsertByEmail(tx, `user${userIndex}@example.com`, null);
-      for (let i = 0; i < hosted.limits.user; i++) {
+      for (let i = 0; i < hosted.limits.context; i++) {
         const id = `seed-${userIndex}-${i}`;
         const ownership = await database.repo.hosted.start(tx, id, user.id, OPENCODE_CLIENT, now);
         await database.repo.hosted.insert(tx, { ...template, session_id: id, ownership_id: ownership, user_id: user.id });
@@ -1765,7 +1775,7 @@ test("a refused unpark and a refused new register each say local mode's child-ca
 });
 
 // A service whose bind limiter admits the many mints a capacity test makes; `caps`, its session caps.
-async function roomy(caps?: { global: number; perUser: number }) {
+async function roomy(caps?: { global: number; perContext: number }) {
   delivery.close(); await hosted.close(); await application.stopExpiry();
   application = createApplication(database.repo, { helloLimit: { burst: 10_000, perSec: 10_000 } });
   hosted = createHostedSessions(application, { now: () => now, isAuthorized: () => authorized, ...(caps ? { caps } : {}) }); await hosted.ready;
@@ -1984,7 +1994,7 @@ test("admitting a new session reads the same rows however many other sessions ex
 // tick) and is admitted when the sweep freed a row.
 test("a user at capacity with idle rows is admitted after the refusal's re-sweep, at most once per tick (#399)", async () => {
   await roomy();
-  for (let i = 0; i < hosted.limits.user; i++) await mint(hosted, principal, `unbound-${i}`);
+  for (let i = 0; i < hosted.limits.context; i++) await mint(hosted, principal, `unbound-${i}`);
   const idle = spyOn(database.repo.hosted, "idle");
   try {
     now += 1_000;
@@ -2002,9 +2012,9 @@ test("a user at capacity with idle rows is admitted after the refusal's re-sweep
   } finally { idle.mockRestore(); }
 });
 
-test("a configured per-user session cap admits past the default and refuses at its size (#805 F-06)", async () => {
-  await roomy({ global: 4096, perUser: 300 });
-  expect(hosted.limits).toMatchObject({ user: 300, global: 4096 });
+test("a configured per-context session cap admits past the default and refuses at its size (#805 F-06)", async () => {
+  await roomy({ global: 4096, perContext: 300 });
+  expect(hosted.limits).toMatchObject({ context: 300, global: 4096 });
   for (let i = 0; i < 300; i++) await mint(hosted, principal, `bound-${i}`);
   expect(hostedRowCount(database.db)).toBe(300);
   await expect(mint(hosted, principal, "overflow")).rejects.toHaveProperty("code", "bad_request");

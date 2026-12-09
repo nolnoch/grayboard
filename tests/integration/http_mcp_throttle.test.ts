@@ -98,7 +98,9 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: hosted admission 
     expect(error).toMatchObject({ code: -32000, data: { code: "rate_limited" } });
     expect(last!.body).not.toContain(user.email);
     expect(srv.app.mcp.activeContexts).toBe(srv.app.mcp.activeGetStreams);
-    expect(() => srv.app.application.admitHosted(authed, null, "native")).toThrow(expect.objectContaining({ code: "rate_limited" }));
+    // The bucket is the authContext's (#1690 §2): the same user and client is throttled; another client of the user is not.
+    expect(() => srv.app.application.admitHosted(authed, "test-native", null, "native")).toThrow(expect.objectContaining({ code: "rate_limited" }));
+    expect(() => srv.app.application.admitHosted(authed, OPENCODE_CLIENT, null, "native")).not.toThrow();
     expect(await hostedRowCount(srv)).toBe(0);
     const before = await boards(srv);
     await expect(client.callTool({ name: "board_create", arguments: { name: "refused", purpose: "must not dispatch" } })).rejects.toThrow();

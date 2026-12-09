@@ -402,9 +402,9 @@ export function slope(points: [number, number][]): number {
 export const POSTS_PER_SESSION = 4;
 export function capsEnv(o: Options): Record<string, string> {
   const n = Math.ceil(o.sessions * 1.25), perUser = Math.ceil(Math.ceil(userSessions(o) / o.users) * 1.25);
-  const pair = (prefix: string, d: { global: number; perUser: number }, scoped = perUser, wanted = n) => {
+  const pair = (prefix: string, d: { global: number; perContext: number }, scoped = perUser, wanted = n) => {
     const global = Math.max(wanted, d.global);
-    return { [`${prefix}_GLOBAL`]: String(global), [`${prefix}_PER_USER`]: String(Math.min(global, Math.max(scoped, d.perUser))) };
+    return { [`${prefix}_GLOBAL`]: String(global), [`${prefix}_PER_CONTEXT`]: String(Math.min(global, Math.max(scoped, d.perContext))) };
   };
   return {
     ...pair("GRAYBOARD_HOSTED_SESSIONS", DEFAULT_HOSTED_CAPS.sessions), ...pair("GRAYBOARD_DELIVERY_LEASES", DEFAULT_HOSTED_CAPS.leases),

@@ -16,8 +16,8 @@ import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
-import { createHostedSessions, hostedConnectInstruction, requestFacts, sessionRequired, UNBOUND_HINT, type RequestFacts, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
-import type { HostedSession } from "./hosted-types.ts";
+import { authContext, createHostedSessions, hostedConnectInstruction, requestFacts, sessionRequired, UNBOUND_HINT, type RequestFacts, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
+import { contextKey, type HostedSession } from "./hosted-types.ts";
 import { domainData, HOSTED_BIND_INPUT, HOSTED_UNBIND_INPUT, hostedRole, roleScopes, registerHostedResources, type HostedRole } from "./mcp-resources.ts";
 import { forwardMcpStream, readMcpBody, type OwnedStream } from "./mcp-streams.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -114,25 +114,26 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const limits = opts.limits ?? DEFAULT_MCP_LIMITS, caps = opts.caps ?? DEFAULT_HOSTED_CAPS;
   // Dormant legacy sessions hold no admission; their own bound reuses the legacy limits (#476).
   type CapacityKind = keyof McpLimits | "dormant";
-  const capacity: Record<CapacityKind, Map<number, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
+  // Counted per authContext (#1690 §2), under each kind's global count.
+  const capacity: Record<CapacityKind, Map<string, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
   const used: Record<CapacityKind, number> = { listen: 0, legacy: 0, post: 0, dormant: 0 };
   // `detail` adds to the refusal row; a dormant session's rehydration names its `ref` (#494).
   function reserve(kind: CapacityKind, principal: OAuthPrincipal, detail: Record<string, unknown> = {}): (() => void) | undefined {
-    const counts = capacity[kind], user = principal.authed.user_id, limit = limits[kind === "dormant" ? "legacy" : kind];
-    const count = counts.get(user) ?? 0;
-    const scope = used[kind] >= limit.global ? "global" : count >= limit.perUser ? "user" : undefined;
+    const counts = capacity[kind], key = contextKey(authContext(principal)), limit = limits[kind === "dormant" ? "legacy" : kind];
+    const count = counts.get(key) ?? 0;
+    const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context" : undefined;
     if (scope) {
       countRefusal(`mcp_${kind}`);
       writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...detail });
       return undefined;
     }
-    used[kind]++; counts.set(user, count + 1);
+    used[kind]++; counts.set(key, count + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true; used[kind]--;
-      const remaining = counts.get(user)! - 1;
-      if (remaining) counts.set(user, remaining); else counts.delete(user);
+      const remaining = counts.get(key)! - 1;
+      if (remaining) counts.set(key, remaining); else counts.delete(key);
     };
   }
   function isolatedBus(): ServerEventBus {
@@ -369,7 +370,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const routing = await route(request, principal, role, requestFacts(principal, exchanges.getStore()?.meta));
     let selected: Awaited<ReturnType<typeof hosted.snapshot>>;
     try {
-      if (admit) application.admitHosted(principal.authed, "id" in routing ? routing.id : null, role);
+      if (admit) application.admitHosted(principal.authed, principal.clientId, "id" in routing ? routing.id : null, role);
       // A native tool call's end is touched by its tool's gate, which also reuses this selection's verdict (#907). A
       // subscriber's ending call admits no unknown ID (#1097): ending must never start a session.
       const exchange = exchanges.getStore();

@@ -5,7 +5,7 @@ import { testPause, testPauseAsync, testPaused } from "../shared/testpause.ts";
 import { ApplicationError, type ApplicationSession, type DeliveryEvent, type IdentityInfo } from "./application.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import type { HostedSessions, SessionContext, Verdict } from "./hosted.ts";
-import type { HostedSession } from "./hosted-types.ts";
+import { contextKey, type HostedSession } from "./hosted-types.ts";
 import type { Board } from "./store/boards.ts";
 import { ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { atSite } from "./store/queue.ts";
@@ -115,12 +115,13 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
     return queue.sort();
   }
   // A session holds at most one lease (a reopen finishes the previous first): looked up and counted without a
-  // scan (#805).
-  const bySession = new Map<string, Lease>(), perUser = new Map<number, number>();
+  // scan (#805), per authContext (#1690 §2).
+  const bySession = new Map<string, Lease>(), perContext = new Map<string, number>();
+  const keyOf = (p: DeliveryPrincipal) => contextKey({ user_id: p.authed.user_id, client_id: p.clientId });
   function track(lease: Lease) {
     leases.set(lease.capability, lease); bySession.set(lease.sessionId, lease);
-    const user = lease.principal.authed.user_id;
-    perUser.set(user, (perUser.get(user) ?? 0) + 1);
+    const key = keyOf(lease.principal);
+    perContext.set(key, (perContext.get(key) ?? 0) + 1);
   }
   const attempts = new WeakMap<DeliveryLease, { lease: Lease; version: number; created: boolean; hooks: DeliveryHooks }>();
   function opened(lease: Lease, created: boolean, hooks: DeliveryHooks) {
@@ -141,8 +142,8 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
     if (!leases.delete(lease.capability)) return;
     if (lease.row?.ownership_id !== lease.ownership) drained.delete(drainKey(lease));
     if (bySession.get(lease.sessionId) === lease) bySession.delete(lease.sessionId);
-    const user = lease.principal.authed.user_id, n = (perUser.get(user) ?? 1) - 1;
-    if (n) perUser.set(user, n); else perUser.delete(user);
+    const key = keyOf(lease.principal), n = (perContext.get(key) ?? 1) - 1;
+    if (n) perContext.set(key, n); else perContext.delete(key);
     application.close(lease.session);
     lease.issued.clear(); lease.acknowledged.clear(); notify("delivery.closed", lease.hooks.closed);
   }
@@ -236,11 +237,11 @@ export function createDelivery(hosted: HostedSessions, options: DeliveryOptions)
         const again = reuse();
         if (again) return again;
         // A lease this open replaces (another grant's) frees its slot here, not after the check; a
-        // session is one user's, so that slot is this user's.
+        // session is one authContext's, so that slot is this caller's.
         const replaced = previous ? 1 : 0;
-        // A service's tier (#270 D4) in place of the per-user cap, never above the global one.
-        const mine = p.authed.kind === "service" ? Math.min(caps.perService ?? caps.perUser, caps.global) : caps.perUser;
-        if (leases.size - replaced >= caps.global || (perUser.get(p.authed.user_id) ?? 0) - replaced >= mine) { countRefusal("delivery_lease"); throw new ApplicationError("bad_request", "delivery lease capacity reached"); }
+        // A service's tier (#270 D4) in place of the per-authContext cap, never above the global one.
+        const mine = p.authed.kind === "service" ? Math.min(caps.perService ?? caps.perContext, caps.global) : caps.perContext;
+        if (leases.size - replaced >= caps.global || (perContext.get(keyOf(p)) ?? 0) - replaced >= mine) { countRefusal("delivery_lease"); throw new ApplicationError("bad_request", "delivery lease capacity reached"); }
         const expiresAt = now() + ttl;
         const opened = { ...row, lease_deadline: expiresAt, last_seen_at: now() };
         // The lease's columns only (#807 P3 C8 decision 2); attach locked the row.

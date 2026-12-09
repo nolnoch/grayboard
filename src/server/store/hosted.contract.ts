@@ -141,19 +141,22 @@ function basics(it: It): void {
 
 function counting(it: It): void {
   // H2.
-  it("counts count unparked rows per user and in total; roots are a user's roots by (created_at, session_id)", async h => {
+  it("counts count unparked rows per authContext and in total; roots are a user's roots by (created_at, session_id)", async h => {
     const u = await h.seedUser(ME), v = await h.seedUser("them@example.com");
     const r = await root(h, "r-b", u, { created_at: T0 + 5 });
     await root(h, "r-a", u, { created_at: T0 + 5 });
     await root(h, "r-z", u, { created_at: T0 + 1 });
+    await root(h, "r-o", u, { created_at: T0 + 2, client_id: "other" });
     await root(h, "v-1", v, { created_at: T0 });
     await child(h, "c1", r, { created_at: T0 });
     await child(h, "c2", r, { created_at: T0 });
-    expect(await h.hosted.counts(h.read, u)).toEqual({ total: 6, user: 5 });
+    const mine = { user_id: u, client_id: "client" };
+    expect(await h.hosted.counts(h.read, mine)).toEqual({ total: 7, context: 5 });
+    expect(await h.hosted.counts(h.read, { user_id: u, client_id: "other" })).toEqual({ total: 7, context: 1 });
     await h.write(tx => h.hosted.park(tx, "c2", T0 + 9, T0 + 1));
-    expect(await h.hosted.counts(h.read, u)).toEqual({ total: 5, user: 4 });
-    expect(await h.hosted.counts(h.read, v)).toEqual({ total: 5, user: 1 });
-    expect(ids(await h.hosted.roots(h.read, u))).toEqual(["r-z", "r-a", "r-b"]);
+    expect(await h.hosted.counts(h.read, mine)).toEqual({ total: 6, context: 4 });
+    expect(await h.hosted.counts(h.read, { user_id: v, client_id: "client" })).toEqual({ total: 6, context: 1 });
+    expect(ids(await h.hosted.roots(h.read, u))).toEqual(["r-z", "r-o", "r-a", "r-b"]);
     expect(ids(await h.hosted.roots(h.read, v))).toEqual(["v-1"]);
   });
 
@@ -690,7 +693,7 @@ function seams(it: It): void {
       ["forgetLost", () => h.hosted.forgetLost(kept, "r", lost.alias)], ["heartbeat", () => h.hosted.heartbeat(kept, T0 + 9)],
       ["setRoot", () => h.hosted.setRoot(kept, "c", "r")], ["declareLauncher", () => h.hosted.declareLauncher(kept, "r")],
       ["get", () => h.hosted.get(kept, "r")], ["getMany", () => h.hosted.getMany(kept, ["r", "c"])], ["owned", () => h.hosted.owned(kept, "r")], ["all", () => h.hosted.all(kept)],
-      ["counts", () => h.hosted.counts(kept, u)], ["ofOwnership", () => h.hosted.ofOwnership(kept, r.ownership_id)],
+      ["counts", () => h.hosted.counts(kept, { user_id: u, client_id: "client" })], ["ofOwnership", () => h.hosted.ofOwnership(kept, r.ownership_id)],
       ["children", () => h.hosted.children(kept, "r")], ["roots", () => h.hosted.roots(kept, u)], ["expired", () => h.hosted.expired(kept, T0 + 9)],
       ["idle", () => h.hosted.idle(kept, T0 + 9)], ["disabled", () => h.hosted.disabled(kept)], ["grantExpired", () => h.hosted.grantExpired(kept, T0 + 9)], ["lost", () => h.hosted.lost(kept, "r", "agent")],
       ["aliveAt", () => h.hosted.aliveAt(kept)], ["launcher", () => h.hosted.launcher(kept, "r")], ["holds", () => h.hosted.holds(kept)],

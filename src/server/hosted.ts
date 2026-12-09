@@ -202,8 +202,9 @@ export function createHostedSessions(application: Application, options: { now?: 
   // `parked`: a root's parked children past it are evicted, oldest first (#584); with `children` a root has at most
   // twice MAX_CHILDREN child rows.
   const caps = options.caps ?? DEFAULT_HOSTED_CAPS.sessions;
-  // service: a service principal's tier (#270 D4), picked by the principal's kind at admission; never above global.
-  const limits = { user: caps.perUser, service: Math.min(caps.perService ?? caps.perUser, caps.global), global: caps.global, children: MAX_CHILDREN, parked: MAX_CHILDREN };
+  // Per authContext (#1690 §2); service: a service principal's tier (#270 D4), picked by the principal's kind at
+  // admission; never above global.
+  const limits = { context: caps.perContext, service: Math.min(caps.perService ?? caps.perContext, caps.global), global: caps.global, children: MAX_CHILDREN, parked: MAX_CHILDREN };
   // Calls running per session ID (#584): a row with one is never idle-ended or parked. A child's call counts for
   // its root too, since ending a root deletes its children.
   const inflight = new Map<string, number>();
@@ -230,10 +231,10 @@ export function createHostedSessions(application: Application, options: { now?: 
     await store.lockCapacity(tx);
     if (await full(tx, async () => (await store.children(tx, root)).filter(r => r.parked_at === null).length >= limits.children, own)) { countRefusal("hosted_child"); throw new ApplicationError("bad_request", childCapacity(root)); }
   }
-  async function admit(tx: Tx, authed: AuthedUser, own: string[], root?: string) {
+  async function admit(tx: Tx, p: OAuthPrincipal, own: string[], root?: string) {
     await store.lockCapacity(tx);
-    const mine = authed.kind === "service" ? limits.service : limits.user;
-    if (await full(tx, async () => { const n = await store.counts(tx, authed.user_id); return n.total >= limits.global || n.user >= mine; }, own)) {
+    const mine = p.authed.kind === "service" ? limits.service : limits.context;
+    if (await full(tx, async () => { const n = await store.counts(tx, authContext(p)); return n.total >= limits.global || n.context >= mine; }, own)) {
       countRefusal("hosted_session");
       throw new ApplicationError("bad_request", "hosted session capacity reached; end unused sessions first");
     }
@@ -317,7 +318,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // the row's source_session_id) and a handle, stored only as its hash. `later`: a refusal's row (rowFor).
   async function mintRoot(tx: Tx, p: OAuthPrincipal, context: SessionContext, name: string, later: (write: RefusalRow) => void): Promise<{ row: HostedSession; handle: string }> {
     await store.lockCapacity(tx);
-    await admit(tx, p.authed, []);
+    await admit(tx, p, []);
     let id = asSessionId(randomBytes(8).toString("hex"));
     while (await store.get(tx, id)) id = asSessionId(randomBytes(8).toString("hex"));
     const t = now();
@@ -373,7 +374,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // as a registration is (a refusal leaves it parked), under the root's grant, which `attach` moved past it.
   async function unpark(tx: Tx, p: OAuthPrincipal, row: HostedSession): Promise<HostedSession> {
     const root = await rootOf(tx, row), t = now();
-    await admit(tx, p.authed, [root.session_id, row.session_id], root.session_id);
+    await admit(tx, p, [root.session_id, row.session_id], root.session_id);
     await store.unpark(tx, row.session_id, root.grant_id, root.grant_expires_at, t);
     await audit(tx, root.session_id, "hosted.child_unparked", { child: row.session_id, ownership: row.ownership_id, parked_ms: t - row.parked_at! }, p);
     return { ...row, parked_at: null, grant_id: root.grant_id, grant_expires_at: root.grant_expires_at, last_seen_at: t };
@@ -1415,7 +1416,7 @@ export function createHostedSessions(application: Application, options: { now?: 
             await store.childEnd(tx, prior.session_id, now(), "replaced");
             await audit(tx, root.session_id, "hosted.child_replaced", { child: prior.session_id, ownership: root.ownership_id, source_session_id: child }, p);
           }
-          await admit(tx, p.authed, [root.session_id], root.session_id);
+          await admit(tx, p, [root.session_id], root.session_id);
           let childId = asSessionId(randomBytes(8).toString("hex"));
           while (await store.get(tx, childId)) childId = asSessionId(randomBytes(8).toString("hex"));
           const t = now();

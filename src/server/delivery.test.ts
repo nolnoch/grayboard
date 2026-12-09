@@ -495,7 +495,7 @@ test("reattachment on successful open invalidates old grant capabilities", async
 
 test("a configured per-user lease cap admits past the default and refuses at its size (#805 F-06)", async () => {
   delivery.close();
-  delivery = createDelivery(hosted, { isAuthorized: () => authorized, caps: { global: 256, perUser: 40 } });
+  delivery = createDelivery(hosted, { isAuthorized: () => authorized, caps: { global: 256, perContext: 40 } });
   await delivery.open(bob, root);
   for (let i = 1; i < 40; i++) {
     const c = await mint(hosted, bob, `worker-${i}`);
@@ -504,6 +504,19 @@ test("a configured per-user lease cap admits past the default and refuses at its
   expect(delivery.activeLeaseCount).toBe(40);
   const contender = await mint(hosted, bob, "contender");
   await expect(delivery.open(bob, contender)).rejects.toThrow("delivery lease capacity reached");
+});
+
+// #1690 §2: the per-context lease cap counts one authContext (user + OAuth client); the user's other client has its
+// own count. Mutation: keyOf by user_id alone (the other client's open is refused).
+test("the lease cap counts per authContext: a full client refuses, the same user's other client opens", async () => {
+  delivery.close();
+  delivery = createDelivery(hosted, { isAuthorized: () => authorized, caps: { global: 256, perContext: 2 } });
+  await delivery.open(bob, root);
+  await delivery.open(bob, await mint(hosted, bob, "second"));
+  await expect(delivery.open(bob, await mint(hosted, bob, "third"))).rejects.toThrow("delivery lease capacity reached");
+  const other: DeliveryPrincipal = { ...bob, clientId: "grayboard-pi" };
+  await delivery.open(other, await mint(hosted, other, "other-root"));
+  expect(delivery.activeLeaseCount).toBe(3);
 });
 
 // The lease body awaits its lease_opened audit, whose actor read awaits: the row lands in the body's transaction, not

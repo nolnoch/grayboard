@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 test("the Rust SDK's listen-cap fixture is the response a real server sends past the per-user listen cap", async () => {
-  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perUser: 1 } } });
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 1 } } });
   const token = (await issueOAuth(srv.app.repo, srv.app.oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), "grayboard-pi")).token;
   // One listen holds the user's only slot.
   const wire = new Wire({ url: `${srv.base}/mcp`, sessionKey: GRAYBOARD_SESSION_META, client: { name: "grayboard-pi", version: "1.0.0" }, delivery: { mode: "push", source: "grayboard-pi" } }, { token: async () => token }, new AbortController().signal, "cap-holder");

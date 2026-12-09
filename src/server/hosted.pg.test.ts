@@ -387,7 +387,7 @@ const RESOURCE = `${ORIGIN}/hosted/mcp`;
 // reconcile) waits on it before it queues, so a test's clock moves reach its own requests first. `beforePrior`: run once
 // as the next prior body (withPrior's keyed body) is queued, after its checks outside the body. `priorHold`: a keyed
 // prior body waits on it at its first row read, after its authorization and grant reads.
-async function gateInstance(url: string, opts: { oauth?: boolean; keyedGate?: false; side?: string; idleSeconds?: number; caps?: { perUser: number; global: number } } = {}) {
+async function gateInstance(url: string, opts: { oauth?: boolean; keyedGate?: false; side?: string; idleSeconds?: number; caps?: { perContext: number; global: number } } = {}) {
   const blobDir = mkdtempSync(join(tmpdir(), "gb-pg-blobs-"));
   let clock = T0;
   const repo: PgRepo = await makePgRepo(url, { blobDir, applicationName: `gb-test-gate-${opts.side ?? "a"}`, max: 4, now: () => clock });
@@ -2925,7 +2925,7 @@ describePg("timer bodies (Postgres)", () => {
     x.repo.hosted.expired = (r, t) => { if (!isTx(r)) ticks++; return expired(r, t); };
     await until(() => poolChecks >= 1, 15_000, "a full pass's pool check (every IDLE_EVERY ticks)");
     expect(nested).toEqual([]);
-    x.repo.hosted.counts = async () => ({ total: Number.MAX_SAFE_INTEGER, user: Number.MAX_SAFE_INTEGER });
+    x.repo.hosted.counts = async () => ({ total: Number.MAX_SAFE_INTEGER, context: Number.MAX_SAFE_INTEGER });
     // A new session's minting bind, admitted under the caps (#1690 §2).
     const refused = (name: string) => mint(x.hosted, p, name).then(() => "ok", (e: { message?: string }) => e.message);
     const CAPACITY = "hosted session capacity reached; end unused sessions first";

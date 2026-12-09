@@ -17,6 +17,8 @@ export type HostedSession = {
 // The key every per-caller rule uses (#1690 §2): today the user and the OAuth client. A session carries its own.
 export type AuthContext = { user_id: number; client_id: string };
 export const sameAuthContext = (a: AuthContext, b: AuthContext): boolean => a.user_id === b.user_id && a.client_id === b.client_id;
+// An authContext as a map key, for the in-memory caps (leases, listens) that count per caller.
+export const contextKey = (c: AuthContext): string => `${c.user_id}\u0000${c.client_id}`;
 // `unconfirmed` (#1690 §2): a root whose handle was never presented, displaced by a bind of one of its names from its
 // own authContext (a retried bind whose answer was lost). `upgrade` (#1690 §10): the 4.0.0 cutover's end of a root with no
 // handle, which an older release wrote.

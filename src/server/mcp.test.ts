@@ -773,7 +773,7 @@ async function fairCapacity(limits: McpLimits) {
   await hosted.close();
   hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits });
 }
-const fairLimits: McpLimits = { listen: { global: 3, perUser: 1 }, legacy: { global: 3, perUser: 1 }, post: { global: 8, perUser: 4 } };
+const fairLimits: McpLimits = { listen: { global: 3, perContext: 1 }, legacy: { global: 3, perContext: 1 }, post: { global: 8, perContext: 4 } };
 async function otherClient(version = "2026-07-28") {
   const original = token;
   token = (await issuedOAuth(store.repo, oauth.resource, "bob@example.com")).token;
@@ -796,7 +796,7 @@ test("one authenticated user cannot consume another user's modern listen share",
   const other = await second.listen({ resourceSubscriptions: ["grayboard://boards/other"] });
   expect(hosted.activeListens).toBe(2);
   expect((await capacityRows())).toEqual([{ actor: "alice@example.com", detail: expect.any(String) }]);
-  expect(JSON.parse((await capacityRows())[0]!.detail)).toEqual({ kind: "listen", scope: "user", client_id: OPENCODE_CLIENT });
+  expect(JSON.parse((await capacityRows())[0]!.detail)).toEqual({ kind: "listen", scope: "context", client_id: OPENCODE_CLIENT });
   await held.close();
   const replacement = await first.listen(filter);
   await replacement.close(); await other.close();
@@ -810,7 +810,7 @@ test("legacy admission is fair and releases its reservation on protocol session 
   await expect(connect("2025-11-25")).rejects.toThrow();
   const other = await otherClient("2025-11-25");
   expect(hosted.activeLegacySessions).toBe(2);
-  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "legacy", scope: "user" });
+  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "legacy", scope: "context" });
   const deleted = await hosted.fetch(new Request("http://localhost/mcp", { method: "DELETE", headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": sid, "Mcp-Protocol-Version": "2025-11-25" } }));
   expect(deleted.status).toBe(200);
   await first.close();
@@ -820,7 +820,7 @@ test("legacy admission is fair and releases its reservation on protocol session 
 });
 
 for (const ending of ["end", "error", "cancel", "shutdown"] as const) test(`POST fair shares release exactly once after body ${ending}`, async () => {
-  await fairCapacity({ ...fairLimits, post: { global: 2, perUser: 1 } });
+  await fairCapacity({ ...fairLimits, post: { global: 2, perContext: 1 } });
   const first = await connect(), other = await otherClient();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   let entered!: () => void;
@@ -834,7 +834,7 @@ for (const ending of ["end", "error", "cancel", "shutdown"] as const) test(`POST
   await untilHosted(() => hosted.activePosts === 1);
   await expect(first.listResources()).rejects.toThrow();
   await other.listResources();
-  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "post", scope: "user" });
+  expect(JSON.parse((await capacityRows())[0]!.detail)).toMatchObject({ kind: "post", scope: "context" });
   expect((await capacityRows())[0]!.actor).toBe("alice@example.com");
   if (ending === "end") { controller.enqueue(new TextEncoder().encode("{}")); controller.close(); }
   else if (ending === "error") controller.error(new Error("fixture body error"));
@@ -846,7 +846,7 @@ for (const ending of ["end", "error", "cancel", "shutdown"] as const) test(`POST
 });
 
 test("global POST admission remains bounded across distinct authenticated users", async () => {
-  await fairCapacity({ ...fairLimits, post: { global: 2, perUser: 1 } });
+  await fairCapacity({ ...fairLimits, post: { global: 2, perContext: 1 } });
   const held = [token, (await issuedOAuth(store.repo, oauth.resource, "bob@example.com")).token].map(access => {
     const abort = new AbortController();
     const body = new ReadableStream<Uint8Array>({ pull() { return new Promise<void>(() => {}); } });
@@ -1023,7 +1023,7 @@ for (const ending of ["idle", "grant_ended", "deleted", "shutdown"] as const) te
 });
 
 test("a full legacy limit refuses rehydration with the session's ref, keeps it dormant, and still lets DELETE drop it (#494 items 1, 3, 7)", async () => {
-  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perUser: 1 } });
+  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perContext: 1 } });
   f.time.now += OAUTH_TTL.access + 1;
   await f.tick();
   expect(hosted.dormantLegacySessions).toBe(1);
@@ -1044,7 +1044,7 @@ test("a full legacy limit refuses rehydration with the session's ref, keeps it d
 });
 
 test("the dormant registry is bounded by the legacy limits", async () => {
-  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perUser: 1 } });
+  const f = await dormantFixture({ ...DEFAULT_MCP_LIMITS, legacy: { global: 1, perContext: 1 } });
   f.time.now += OAUTH_TTL.access + 1;
   await f.tick();
   expect(hosted.dormantLegacySessions).toBe(1);
@@ -1068,7 +1068,7 @@ test("the dormant registry is bounded by the legacy limits", async () => {
 
 test("modern listen capacity is reserved and reusable after cancellation", async () => {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perUser: 128 }, post: { global: 256, perUser: 256 } } });
+  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 128 }, post: { global: 256, perContext: 256 } } });
   const client = await connect();
   await client.callTool({ name: "board_create", arguments: { name: "bounded", purpose: "listen quota" } });
   const filter = { resourceSubscriptions: ["grayboard://boards/bounded"] };
@@ -1086,7 +1086,7 @@ test("modern listen capacity is reserved and reusable after cancellation", async
 test("legacy registry is bounded and idle disconnected sessions are reclaimed", async () => {
   await hosted.close();
   let clock = Date.now();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => clock, limits: { ...DEFAULT_MCP_LIMITS, legacy: { global: 256, perUser: 256 } } });
+  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => clock, limits: { ...DEFAULT_MCP_LIMITS, legacy: { global: 256, perContext: 256 } } });
   for (let i = 0; i < 256; i++) await connect("2025-11-25");
   expect(hosted.activeLegacySessions).toBe(256);
   await expect(connect("2025-11-25")).rejects.toThrow();

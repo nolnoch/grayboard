@@ -21,13 +21,15 @@ import { oktaOrgUrl, parseOktaDirectoryKey, type OktaDirectoryConfig } from "./i
 import { describeCredentials, type AwsCredentialSpec } from "./aws_credentials.ts";
 import type { RecheckConfig } from "./idp_recheck.ts";
 
-export type McpLimits = Record<"listen" | "legacy" | "post", { global: number; perUser: number }>;
-export const DEFAULT_MCP_LIMITS: McpLimits = { listen: { global: 128, perUser: 32 }, legacy: { global: 256, perUser: 32 }, post: { global: 256, perUser: 64 } };
+// perContext (#1690 §2): one authContext's share, a user's client; a user's ceiling is that times its write-capable clients.
+export type McpLimits = Record<"listen" | "legacy" | "post", { global: number; perContext: number }>;
+export const DEFAULT_MCP_LIMITS: McpLimits = { listen: { global: 128, perContext: 32 }, legacy: { global: 256, perContext: 32 }, post: { global: 256, perContext: 64 } };
 // Hosted session rows, delivery leases and resource watches (#805, F-06); docs/guide/server.md §Sizing the caps.
-// perService (#270 D4): the tier a service principal's sessions and leases count against in place of perUser, clamped
-// under global like it; absent (a caller's own caps), a service gets perUser.
-export type HostedCaps = { sessions: { global: number; perUser: number; perService?: number }; leases: { global: number; perUser: number; perService?: number }; watches: { global: number; perSession: number } };
-export const DEFAULT_HOSTED_CAPS: HostedCaps = { sessions: { global: 4096, perUser: 256, perService: 1024 }, leases: { global: 256, perUser: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } };
+// perContext (#1690 §2): one authContext's (a person's client's) sessions and leases. perService (#270 D4): the tier a
+// service principal's authContext counts against in place of perContext, clamped under global like it; absent (a
+// caller's own caps), a service gets perContext.
+export type HostedCaps = { sessions: { global: number; perContext: number; perService?: number }; leases: { global: number; perContext: number; perService?: number }; watches: { global: number; perSession: number } };
+export const DEFAULT_HOSTED_CAPS: HostedCaps = { sessions: { global: 4096, perContext: 256, perService: 1024 }, leases: { global: 256, perContext: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } };
 // A service principal's buckets (#270 D4), in place of the per-user ones: hosted tool calls and delivery upkeep, and
 // binds. Keyed by the service's name as the user buckets are by email.
 export type ServiceLimits = { hostedRequest: RateLimit; hostedSubscriber: RateLimit; bind: RateLimit };
@@ -281,8 +283,8 @@ function parseMcpLimits(env: Record<string, string | undefined>): McpLimits {
   for (const kind of ["listen", "legacy", "post"] as const) {
     const prefix = `GRAYBOARD_MCP_${kind.toUpperCase()}`;
     const defaults = DEFAULT_MCP_LIMITS[kind];
-    const { global, scoped } = globalAndScoped(env, prefix, "PER_USER", defaults.global, defaults.perUser, "requests");
-    limits[kind] = { global, perUser: scoped };
+    const { global, scoped } = globalAndScoped(env, prefix, "PER_CONTEXT", defaults.global, defaults.perContext, "requests");
+    limits[kind] = { global, perContext: scoped };
   }
   return limits;
 }
@@ -296,19 +298,21 @@ function serviceTokenCeiling(env: Record<string, string | undefined>): number {
 
 function parseHostedCaps(env: Record<string, string | undefined>): HostedCaps {
   const d = DEFAULT_HOSTED_CAPS;
-  const sessions = globalAndScoped(env, "GRAYBOARD_HOSTED_SESSIONS", "PER_USER", d.sessions.global, d.sessions.perUser, "sessions");
-  const leases = globalAndScoped(env, "GRAYBOARD_DELIVERY_LEASES", "PER_USER", d.leases.global, d.leases.perUser, "leases");
+  const sessions = globalAndScoped(env, "GRAYBOARD_HOSTED_SESSIONS", "PER_CONTEXT", d.sessions.global, d.sessions.perContext, "sessions");
+  const leases = globalAndScoped(env, "GRAYBOARD_DELIVERY_LEASES", "PER_CONTEXT", d.leases.global, d.leases.perContext, "leases");
   const watches = globalAndScoped(env, "GRAYBOARD_RESOURCE_WATCHES", "PER_SESSION", d.watches.global, d.watches.perSession, "watches");
-  // The service tier (#270 D4), clamped under the same global as the per-user value.
+  // The service tier (#270 D4), clamped under the same global as the per-context value.
   const sessionsPerService = globalAndScoped(env, "GRAYBOARD_HOSTED_SESSIONS", "PER_SERVICE", d.sessions.global, d.sessions.perService!, "sessions").scoped;
   const leasesPerService = globalAndScoped(env, "GRAYBOARD_DELIVERY_LEASES", "PER_SERVICE", d.leases.global, d.leases.perService!, "leases").scoped;
-  return { sessions: { global: sessions.global, perUser: sessions.scoped, perService: sessionsPerService }, leases: { global: leases.global, perUser: leases.scoped, perService: leasesPerService },
+  return { sessions: { global: sessions.global, perContext: sessions.scoped, perService: sessionsPerService }, leases: { global: leases.global, perContext: leases.scoped, perService: leasesPerService },
     watches: { global: watches.global, perSession: watches.scoped } };
 }
 
 // A server-wide cap and a narrower one (per user or per session), which can't exceed it. An unset narrower cap
 // keeps its default, lowered to the server-wide one when that is set below it.
 function globalAndScoped(env: Record<string, string | undefined>, prefix: string, scope: string, global0: number, scoped0: number, unit: string) {
+  // 4.0.0 (#1690 §2) counts these per authContext, not per user: a value set under the old name is refused, not ignored.
+  if (scope === "PER_CONTEXT" && env[`${prefix}_PER_USER`] !== undefined) throw new Error(`${prefix}_PER_USER was renamed ${prefix}_PER_CONTEXT in 4.0.0: it now caps one user's client (an authContext), not the user`);
   const global = positiveInt(env, `${prefix}_GLOBAL`, global0, CAP_CEILING, unit);
   const scoped = positiveInt(env, `${prefix}_${scope}`, Math.min(scoped0, global), global, unit);
   return { global, scoped };

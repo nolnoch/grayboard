@@ -3,7 +3,7 @@
 // composes with its write queue and change notices (`write`, `subscribe`) and the Postgres store (pg/) implements. The
 // row types stay in hosted-types.ts, which re-exports this interface. Type-only imports, so a module under pg/ may
 // import it (pg/isolation.test.ts).
-import type { ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
+import type { AuthContext, ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 // grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose attached grant
@@ -49,9 +49,10 @@ export interface HostedStore {
   // Every row but parked children (#566): the row set the limits count (`counts`) and the sweeps scan. `get` still returns a
   // parked row, and `children` lists a root's children, parked or not.
   all(r: Read): Promise<HostedSession[]>;
-  // What admission counts, without loading rows (#805): unparked rows on the server and the user's. The user's is
-  // O(own rows) on idx_hosted_user; the server's walks idx_hosted_parked, bounded by the global row cap.
-  counts(r: Read, user: number): Promise<{ total: number; user: number }>;
+  // What admission counts, without loading rows (#805): unparked rows on the server and the authContext's (#1690 §2).
+  // The authContext's is O(the user's rows) on idx_hosted_user; the server's walks idx_hosted_parked, bounded by the
+  // global row cap.
+  counts(r: Read, context: AuthContext): Promise<{ total: number; context: number }>;
   // An ownership's unparked rows (idx_hosted_ownership): what a grant re-attach moves.
   ofOwnership(r: Read, ownership: number): Promise<HostedSession[]>;
   children(r: Read, root: string): Promise<HostedSession[]>;

@@ -6,7 +6,7 @@
 // hosted store's lease, not a connection's grace.
 import type { BindRequest, DelegateRequest, DelegateResult, ErrorCode, Replayed, SendResult as WireSendResult, WriteRef } from "../shared/protocol.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_SERVICE_LIMITS, type ServiceLimits } from "./config.ts";
-import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, RateLimiter, retrySecs, type RateLimit, type Take } from "./rate_limit.ts";
+import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, callerKey, callerOf, clientDetail, RateLimiter, retrySecs, type RateLimit, type Take } from "./rate_limit.ts";
 import { dedupWrite, type DedupOutcome, type DedupTool, type Written } from "./write_dedup.ts";
 import { testPause, testPauseAsync, testPaused } from "../shared/testpause.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
@@ -174,6 +174,8 @@ export class ApplicationSession {
   // dm_ack are refused (childInbox).
   via?: string;
   transport: "bridge" | "hosted" = "bridge";
+  // A hosted session's OAuth client: with its user, the authContext its binds are limited under (#1690 §2).
+  clientId: string | null = null;
   // The address the session writes as by default (#284 S1, S8): its oldest
   // hold, else its ID.
   primary = "";
@@ -654,13 +656,15 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     write(streakAt.tx); streakAt.afterRollback?.(write);
   };
   const bindLimiter = (limit: RateLimit) => new RateLimiter(limit, {
-    start: (email, ctx, retryAfterMs) => {
-      console.error(`[grayboard] rate-limiting hellos from ${email}`);
-      streakRow(w => writeAudit(repo, w, "bind.rate_limited", email, null, { ...ctx, retry_after_ms: retryAfterMs }));
+    start: (key, ctx, retryAfterMs) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] rate-limiting hellos from ${email}${client === null ? "" : ` (client ${client})`}`);
+      streakRow(w => writeAudit(repo, w, "bind.rate_limited", email, null, { ...ctx, ...clientDetail(client), retry_after_ms: retryAfterMs }));
     },
-    end: (email, refused) => {
-      console.error(`[grayboard] hellos from ${email} no longer rate-limited; ${refused} refused`);
-      streakRow(w => writeAudit(repo, w, "bind.rate_limit_ended", email, null, { refused }));
+    end: (key, refused) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] hellos from ${email}${client === null ? "" : ` (client ${client})`} no longer rate-limited; ${refused} refused`);
+      streakRow(w => writeAudit(repo, w, "bind.rate_limit_ended", email, null, { ...clientDetail(client), refused }));
     },
   }, opts.now);
   const delegateRow = (write: SyncRow) => { if (hub.delegateRows) hub.delegateRows.push(write); else atSite("limiter", () => repo.post(write, undefined, "delegation throttle row")); };
@@ -674,7 +678,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     now,
     background,
     // Logged and audited once per run of refusals, so a loop floods neither.
-    // Keyed by email, which is unique per user. A bind spends from the same
+    // Keyed by callerKey: a hosted session's authContext (#1690 §2), else the
+    // user's email, which is unique per user. A bind spends from the same
     // bucket (S2).
     helloLimiter: bindLimiter(opts.helloLimit ?? DEFAULT_HELLO_LIMIT),
     serviceHelloLimiter: bindLimiter(opts.serviceLimits?.bind ?? DEFAULT_SERVICE_LIMITS.bind),
@@ -701,16 +706,18 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       });
     },
   };
-  // One per-user bucket per role: tool calls (native) and delivery upkeep (subscriber), so one user's
-  // delivery fan-out can't throttle that user's tool calls (#845). Each keeps its own refusal streak.
+  // One per-authContext bucket per role (#1690 §2): tool calls (native) and delivery upkeep (subscriber), so one
+  // caller's delivery fan-out can't throttle its tool calls (#845). Each keeps its own refusal streak.
   const hostedLimiter = (bucket: "native" | "subscriber", limit: RateLimit) => new RateLimiter(limit, {
-    start: (email, _ctx, retryAfterMs) => {
-      console.error(`[grayboard] rate-limiting hosted ${bucket} requests from ${email}`);
-      writeAudit(repo, repo.read, "hosted.rate_limited", email, null, { bucket, retry_after_ms: retryAfterMs });
+    start: (key, _ctx, retryAfterMs) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] rate-limiting hosted ${bucket} requests from ${email} (client ${client})`);
+      writeAudit(repo, repo.read, "hosted.rate_limited", email, null, { bucket, ...clientDetail(client), retry_after_ms: retryAfterMs });
     },
-    end: (email, refused) => {
-      console.error(`[grayboard] hosted ${bucket} requests from ${email} no longer rate-limited; ${refused} refused`);
-      writeAudit(repo, repo.read, "hosted.rate_limit_ended", email, null, { bucket, refused });
+    end: (key, refused) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] hosted ${bucket} requests from ${email} (client ${client}) no longer rate-limited; ${refused} refused`);
+      writeAudit(repo, repo.read, "hosted.rate_limit_ended", email, null, { bucket, ...clientDetail(client), refused });
     },
   }, opts.now);
   const hostedRequestLimiter = hostedLimiter("native", opts.hostedRequestLimit ?? DEFAULT_HOSTED_REQUEST_LIMIT);
@@ -897,11 +904,12 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     }
     if (session.readOnly && !allowUnbound) fail("unbound", UNBOUND_ERROR);
   }
-  function admitHosted(authed: AuthedUser, sessionId: string | null, role: "native" | "subscriber") {
+  // `clientId`: the request's OAuth client; with the user it is the authContext the bucket is keyed on (#1690 §2).
+  function admitHosted(authed: AuthedUser, clientId: string, sessionId: string | null, role: "native" | "subscriber") {
     const service = authed.kind === "service";
     const limiter = role === "subscriber" ? (service ? serviceSubscriberLimiter : hostedSubscriberLimiter) : (service ? serviceRequestLimiter : hostedRequestLimiter);
-    const t = limiter.take(authed.user_email, { session_id: sessionId, read_only: true, place: null });
-    if (!t.ok) fail("rate_limited", `too many connections for this user; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
+    const t = limiter.take(callerKey(authed.user_email, clientId), { session_id: sessionId, read_only: true, place: null });
+    if (!t.ok) fail("rate_limited", `too many connections for this client; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
   }
 
   // Ends sessions in one write, each end its own savepoint inside it (bounces, claim releases, holds released; #807
@@ -1131,8 +1139,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // re-bind loop spends it too.
     streakAt = { tx, afterRollback: session.afterRollback };
     let t: Take;
-    try { t = (authed.kind === "service" ? hub.serviceHelloLimiter : hub.helloLimiter).take(authed.user_email, { session_id: id, bind: m.alias }); } finally { streakAt = undefined; }
-    if (!t.ok) fail("rate_limited", `too many binds for this user; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
+    try { t = (authed.kind === "service" ? hub.serviceHelloLimiter : hub.helloLimiter).take(callerKey(authed.user_email, session.clientId), { session_id: id, bind: m.alias }); } finally { streakAt = undefined; }
+    if (!t.ok) fail("rate_limited", `too many binds for this ${session.clientId === null ? "user" : "client"}; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
     const target = await bindTarget(hub, tx, authed, m.alias);
     await testPauseAsync("bind:target:decided");
     if ("error" in target) {
@@ -1280,9 +1288,10 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       const readOnly = shape.holds.length === 0;
       return { own, hello, ...(readOnly && !(shape.root !== null && own) ? { candidates: await candidates(hub, r, authed, null) } : {}) };
     },
-    hostedBuild(authed: AuthedUser, id: string, holds: string[], row: { place: string | null } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
+    hostedBuild(authed: AuthedUser, id: string, holds: string[], row: { place: string | null; client_id?: string } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
       const session = new ApplicationSession(authed, sink, false, push);
       session.transport = "hosted";
+      session.clientId = row?.client_id ?? null;
       session.sessionId = id;
       session.hostedRoot = root ?? id;
       session.place = row?.place ?? null;
@@ -1306,7 +1315,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return { session, info };
     },
     // Both, on `r`: a build that may await between its reads and its registration.
-    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], row: { place: string | null } | null, sink: DeliverySink, push = false, root: string | null = null) {
+    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], row: { place: string | null; client_id?: string } | null, sink: DeliverySink, push = false, root: string | null = null) {
       const facts = await application.hostedBuildFacts(r, authed, id, { holds, root });
       return application.hostedBuild(authed, id, holds, row, sink, facts, push, root);
     },

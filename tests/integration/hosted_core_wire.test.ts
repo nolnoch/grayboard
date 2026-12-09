@@ -204,7 +204,7 @@ test.each(["whoami", "bind"] as const)("an aborted %s on a real wire is its stop
 // and SDK, is exactly what listenCapacity matches, and the first listen's slot is held until it closes.
 test("a listen past the per-user listen cap is the refusal listenCapacity matches", async () => {
   await srv.stop();
-  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perUser: 1 } } });
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 1 } } });
   const token = await issue();
   const open = async (sessionID: string, name: string) => {
     const wire = subscriber(token, options(), sessionID);
@@ -231,7 +231,7 @@ test("a listen past the per-user listen cap is the refusal listenCapacity matche
 // reached the SDK's `server/discover` probe as a legacy server, a causeless ERA_NEGOTIATION_FAILED nothing retried.
 test("a connect past the per-user request cap retries the server's rate_limited 429 and connects", async () => {
   await srv.stop();
-  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, post: { global: 256, perUser: 1 } } });
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, post: { global: 256, perContext: 1 } } });
   const token = await issue();
   // Hold the user's one POST slot: the server reserves it once the headers authenticate, and keeps it while the body is unread.
   const url = new URL(srv.base);
@@ -258,7 +258,7 @@ test("a connect past the per-user request cap retries the server's rate_limited 
 // ERA_NEGOTIATION_FAILED the last 429 would read as.
 test("a connect the request cap refuses on every try fails as ServerBusy", async () => {
   await srv.stop();
-  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, post: { global: 256, perUser: 1 } } });
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, post: { global: 256, perContext: 1 } } });
   const token = await issue();
   const url = new URL(srv.base);
   const held = await Bun.connect({ hostname: url.hostname, port: Number(url.port), socket: { data() {} } });

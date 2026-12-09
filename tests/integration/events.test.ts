@@ -20,7 +20,7 @@ const LISTENS = 3;
 let srv: TestServer, app: TestServer["app"], base: string;
 const streams: Stream[] = [];
 beforeEach(async () => {
-  srv = await TestServer.open({ publicUrl: "https://grayboard.example.com", mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perUser: LISTENS } } }, { hostname: "127.0.0.1", eventsHeartbeat: { min: 50, max: 60_000, default: 30_000 } });
+  srv = await TestServer.open({ publicUrl: "https://grayboard.example.com", mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: LISTENS } } }, { hostname: "127.0.0.1", eventsHeartbeat: { min: 50, max: 60_000, default: 30_000 } });
   app = srv.app;
   base = `http://127.0.0.1:${app.server.port}`;
 });

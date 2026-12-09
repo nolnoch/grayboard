@@ -56,17 +56,17 @@ describe("loadtest sizing", () => {
     expect(Number(capsEnv(quick).GRAYBOARD_DELIVERY_LEASES_GLOBAL)).toBe(256);
   });
 
-  test("capsEnv never lowers a shipped default, and no per-user cap exceeds its global", () => {
-    const floors: Record<string, { global: number; perUser: number }> = {
+  test("capsEnv never lowers a shipped default, and no per-context cap exceeds its global", () => {
+    const floors: Record<string, { global: number; perContext: number }> = {
       GRAYBOARD_HOSTED_SESSIONS: DEFAULT_HOSTED_CAPS.sessions, GRAYBOARD_DELIVERY_LEASES: DEFAULT_HOSTED_CAPS.leases,
       GRAYBOARD_MCP_LISTEN: DEFAULT_MCP_LIMITS.listen, GRAYBOARD_MCP_POST: DEFAULT_MCP_LIMITS.post,
     };
     for (const argv of [[], ["--quick"], ["--users", "1", "--sessions", "400"], ["--sessions", "2", "--users", "2", "--drivers", "1", "--service-workers", "0"]]) {
       const env = capsEnv(options(argv));
       for (const [prefix, d] of Object.entries(floors)) {
-        const global = Number(env[`${prefix}_GLOBAL`]), perUser = Number(env[`${prefix}_PER_USER`]);
-        expect({ argv, prefix, global: global >= d.global, perUser: perUser >= Math.min(d.perUser, global), within: perUser <= global })
-          .toEqual({ argv, prefix, global: true, perUser: true, within: true });
+        const global = Number(env[`${prefix}_GLOBAL`]), perContext = Number(env[`${prefix}_PER_CONTEXT`]);
+        expect({ argv, prefix, global: global >= d.global, perContext: perContext >= Math.min(d.perContext, global), within: perContext <= global })
+          .toEqual({ argv, prefix, global: true, perContext: true, within: true });
       }
     }
   });
@@ -531,7 +531,7 @@ describe("loadtest run", () => {
   }, 90_000);
 
   test("a lease cap below the fleet fails the run and names why", async () => {
-    const r = await run(["--env", "GRAYBOARD_DELIVERY_LEASES_PER_USER=2"]);
+    const r = await run(["--env", "GRAYBOARD_DELIVERY_LEASES_PER_CONTEXT=2"]);
     expect(r.code, r.out).toBe(1);
     expect(r.summary.failures.join("\n")).toMatch(/only \d+ of 8 sessions connected/);
     expect(r.summary.failures.join("\n")).toMatch(/capacity refusals/);

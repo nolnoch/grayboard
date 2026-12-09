@@ -2706,8 +2706,8 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
       "SELECT 1 AS n WHERE EXISTS (SELECT 1 FROM hosted_ownerships WHERE session_id = ?1) OR EXISTS (SELECT 1 FROM hosted_sessions WHERE session_id = ?2)",
     ).get(id, id) !== null,
     all: async (r) => sqliteOf(r).query<HostedSession, []>("SELECT * FROM hosted_sessions WHERE parked_at IS NULL").all(),
-    counts: async (r, user) => sqliteOf(r).query<{ total: number; user: number }, [number]>(
-      "SELECT (SELECT count(*) FROM hosted_sessions WHERE parked_at IS NULL) AS total, (SELECT count(*) FROM hosted_sessions WHERE user_id = ?1 AND parked_at IS NULL) AS user").get(user)!,
+    counts: async (r, c) => sqliteOf(r).query<{ total: number; context: number }, [number, string]>(
+      "SELECT (SELECT count(*) FROM hosted_sessions WHERE parked_at IS NULL) AS total, (SELECT count(*) FROM hosted_sessions WHERE user_id = ?1 AND client_id = ?2 AND parked_at IS NULL) AS context").get(c.user_id, c.client_id)!,
     ofOwnership: async (r, ownership) => sqliteOf(r).query<HostedSession, [number]>("SELECT * FROM hosted_sessions WHERE ownership_id = ? AND parked_at IS NULL").all(ownership),
     children: async (r, root) => sqliteOf(r).query<HostedSession, [string]>("SELECT * FROM hosted_sessions WHERE root_session_id = ?").all(root),
     roots: async (r, user) => sqliteOf(r).query<HostedSession, [number]>(

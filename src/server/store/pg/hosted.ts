@@ -171,10 +171,10 @@ export function makePgHosted({ sessionEnd }: { sessionEnd: PgSessionEndPort }): 
       return row.n === true;
     },
     all: r => { const sql = pgOf(r); return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE parked_at IS NULL`); },
-    async counts(r, user) {
+    async counts(r, c) {
       const [row] = await pgOf(r)`SELECT (SELECT count(*) FROM hosted_sessions WHERE parked_at IS NULL) AS total,
-        (SELECT count(*) FROM hosted_sessions WHERE user_id = ${user} AND parked_at IS NULL) AS user`;
-      return { total: int8(row.total), user: int8(row.user) };
+        (SELECT count(*) FROM hosted_sessions WHERE user_id = ${c.user_id} AND client_id = ${c.client_id} AND parked_at IS NULL) AS context`;
+      return { total: int8(row.total), context: int8(row.context) };
     },
     ofOwnership: (r, ownership) => { const sql = pgOf(r); return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE ownership_id = ${ownership} AND parked_at IS NULL`); },
     children: (r, root) => { const sql = pgOf(r); return sessions(sql`SELECT ${cols(sql)} FROM hosted_sessions WHERE root_session_id = ${root}`); },

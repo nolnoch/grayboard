@@ -67,7 +67,7 @@ describePg("hosted store races (Postgres)", () => {
   // admit's shape: the capacity lock, then the count, then the insert unless full. A cap of 2 with one root seeded.
   const admit = (h: HostedStore, w: World, id: string) => async (tx: Tx) => {
     await h.lockCapacity(tx);
-    const n = await h.counts(tx, w.user);
+    const n = await h.counts(tx, { user_id: w.user, client_id: "client" });
     if (n.total >= 2) return "refused";
     await createRoot(h, tx, id, w.user);
     return "admitted";
@@ -80,7 +80,7 @@ describePg("hosted store races (Postgres)", () => {
     await root(w, "r0");
     const r = await race(p, admit(w.ha, w, "a"), admit(w.hb, w, "b"));
     expect([outcome(r.a), outcome(r.b)]).toEqual(["admitted", "refused"]);
-    expect(await w.ha.counts(p.a.read, w.user)).toEqual({ total: 2, user: 2 });
+    expect(await w.ha.counts(p.a.read, { user_id: w.user, client_id: "client" })).toEqual({ total: 2, context: 2 });
     expect(r.waitEvent).toBe("advisory");
   });
 

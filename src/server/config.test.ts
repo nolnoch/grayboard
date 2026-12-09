@@ -21,8 +21,8 @@ const KEYS = [
   "GRAYBOARD_KEYCLOAK_DIRECTORY_CLIENT_ID", "GRAYBOARD_KEYCLOAK_DIRECTORY_CLIENT_SECRET", "GRAYBOARD_KEYCLOAK_DIRECTORY_URL",
   "GRAYBOARD_GOOGLE_DIRECTORY_SERVICE_ACCOUNT", "GRAYBOARD_OKTA_DIRECTORY_CLIENT_ID", "GRAYBOARD_OKTA_DIRECTORY_KEY", "GRAYBOARD_OKTA_DIRECTORY_KEY_ID", "GRAYBOARD_OKTA_DIRECTORY_URL",
   "GRAYBOARD_DELEGATE_BURST", "GRAYBOARD_DELEGATE_PER_SEC", "GRAYBOARD_DELEGATE_OPEN_CAP", "GRAYBOARD_ALIAS_SCOPE_CAP",
-  ...["LISTEN", "LEGACY", "POST"].flatMap(kind => [`GRAYBOARD_MCP_${kind}_GLOBAL`, `GRAYBOARD_MCP_${kind}_PER_USER`]),
-  "GRAYBOARD_HOSTED_SESSIONS_GLOBAL", "GRAYBOARD_HOSTED_SESSIONS_PER_USER", "GRAYBOARD_DELIVERY_LEASES_GLOBAL", "GRAYBOARD_DELIVERY_LEASES_PER_USER",
+  ...["LISTEN", "LEGACY", "POST"].flatMap(kind => [`GRAYBOARD_MCP_${kind}_GLOBAL`, `GRAYBOARD_MCP_${kind}_PER_CONTEXT`]),
+  "GRAYBOARD_HOSTED_SESSIONS_GLOBAL", "GRAYBOARD_HOSTED_SESSIONS_PER_CONTEXT", "GRAYBOARD_DELIVERY_LEASES_GLOBAL", "GRAYBOARD_DELIVERY_LEASES_PER_CONTEXT",
   "GRAYBOARD_RESOURCE_WATCHES_GLOBAL", "GRAYBOARD_RESOURCE_WATCHES_PER_SESSION",
   "GRAYBOARD_HEALTHZ_LAG_P99_MS", "GRAYBOARD_HEALTHZ_LAG_WINDOWS",
   "GRAYBOARD_HOSTED_SESSIONS_PER_SERVICE", "GRAYBOARD_DELIVERY_LEASES_PER_SERVICE",
@@ -90,12 +90,12 @@ describe("loadConfig", () => {
   test("capacity caps are configurable upward, with each narrower cap beneath its server-wide one", () => {
     primary();
     const config = loadConfig();
-    expect(config.mcpLimits).toEqual({ listen: { global: 128, perUser: 32 }, legacy: { global: 256, perUser: 32 }, post: { global: 256, perUser: 64 } });
-    expect(config.hostedCaps).toEqual({ sessions: { global: 4096, perUser: 256, perService: 1024 }, leases: { global: 256, perUser: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } });
+    expect(config.mcpLimits).toEqual({ listen: { global: 128, perContext: 32 }, legacy: { global: 256, perContext: 32 }, post: { global: 256, perContext: 64 } });
+    expect(config.hostedCaps).toEqual({ sessions: { global: 4096, perContext: 256, perService: 1024 }, leases: { global: 256, perContext: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } });
     const families: [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }][] = [
-      ...(["listen", "legacy", "post"] as const).map(kind => [`GRAYBOARD_MCP_${kind.toUpperCase()}`, "PER_USER", (c: ReturnType<typeof loadConfig>) => ({ global: c.mcpLimits![kind].global, scoped: c.mcpLimits![kind].perUser })] as [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }]),
-      ["GRAYBOARD_HOSTED_SESSIONS", "PER_USER", c => ({ global: c.hostedCaps!.sessions.global, scoped: c.hostedCaps!.sessions.perUser })],
-      ["GRAYBOARD_DELIVERY_LEASES", "PER_USER", c => ({ global: c.hostedCaps!.leases.global, scoped: c.hostedCaps!.leases.perUser })],
+      ...(["listen", "legacy", "post"] as const).map(kind => [`GRAYBOARD_MCP_${kind.toUpperCase()}`, "PER_CONTEXT", (c: ReturnType<typeof loadConfig>) => ({ global: c.mcpLimits![kind].global, scoped: c.mcpLimits![kind].perContext })] as [string, string, (c: ReturnType<typeof loadConfig>) => { global: number; scoped: number }]),
+      ["GRAYBOARD_HOSTED_SESSIONS", "PER_CONTEXT", c => ({ global: c.hostedCaps!.sessions.global, scoped: c.hostedCaps!.sessions.perContext })],
+      ["GRAYBOARD_DELIVERY_LEASES", "PER_CONTEXT", c => ({ global: c.hostedCaps!.leases.global, scoped: c.hostedCaps!.leases.perContext })],
       // The service tier (#270 D4): clamped under the same global.
       ["GRAYBOARD_HOSTED_SESSIONS", "PER_SERVICE", c => ({ global: c.hostedCaps!.sessions.global, scoped: c.hostedCaps!.sessions.perService! })],
       ["GRAYBOARD_DELIVERY_LEASES", "PER_SERVICE", c => ({ global: c.hostedCaps!.leases.global, scoped: c.hostedCaps!.leases.perService! })],
@@ -121,6 +121,17 @@ describe("loadConfig", () => {
       }
       delete process.env[`${prefix}_GLOBAL`];
     }
+  });
+
+  // #1690 §2: the per-authContext caps' old per-user names are refused at start, never silently ignored.
+  test("a cap set under its pre-4.0.0 _PER_USER name refuses to start, naming the _PER_CONTEXT one", () => {
+    primary();
+    for (const prefix of ["GRAYBOARD_MCP_LISTEN", "GRAYBOARD_MCP_LEGACY", "GRAYBOARD_MCP_POST", "GRAYBOARD_HOSTED_SESSIONS", "GRAYBOARD_DELIVERY_LEASES"]) {
+      process.env[`${prefix}_PER_USER`] = "8";
+      expect(() => loadConfig()).toThrow(`${prefix}_PER_USER was renamed ${prefix}_PER_CONTEXT`);
+      delete process.env[`${prefix}_PER_USER`];
+    }
+    expect(loadConfig().hostedCaps!.sessions.perContext).toBe(256);
   });
 
   test("OAuth address and global rates use the shared configurable token-bucket bounds", () => {

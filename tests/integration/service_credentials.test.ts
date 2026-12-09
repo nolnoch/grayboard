@@ -748,7 +748,7 @@ describe("sessions", () => {
 describe("the caps tier (D4)", () => {
   test("a service's session cap is its own tier, and the global cap still bounds it", async () => {
     // A refused admission answers the exchange's generic 400; the row count says which sessions stand.
-    await fresh({ hostedCaps: { ...DEFAULT_HOSTED_CAPS, sessions: { global: 4, perUser: 1, perService: 2 } } });
+    await fresh({ hostedCaps: { ...DEFAULT_HOSTED_CAPS, sessions: { global: 4, perContext: 1, perService: 2 } } });
     await service();
     await srv.hosted(SVC, "w-1", { delivery: false });
     // A second service session: past perUser, inside perService.
@@ -759,7 +759,7 @@ describe("the caps tier (D4)", () => {
     await refused(srv.hosted(A, "be", { delivery: false }));
     expect(await hostedRowCount(srv)).toBe(3);
 
-    await fresh({ hostedCaps: { ...DEFAULT_HOSTED_CAPS, sessions: { global: 2, perUser: 1, perService: 10 } } });
+    await fresh({ hostedCaps: { ...DEFAULT_HOSTED_CAPS, sessions: { global: 2, perContext: 1, perService: 10 } } });
     await service();
     await srv.hosted(SVC, "w-1", { delivery: false });
     await srv.hosted(SVC, "w-2", { delivery: false });
@@ -768,7 +768,7 @@ describe("the caps tier (D4)", () => {
   });
 
   test("a service's delivery-lease cap is its own tier", async () => {
-    await fresh({ hostedCaps: { ...DEFAULT_HOSTED_CAPS, leases: { global: 10, perUser: 1, perService: 2 } } });
+    await fresh({ hostedCaps: { ...DEFAULT_HOSTED_CAPS, leases: { global: 10, perContext: 1, perService: 2 } } });
     await service();
     await srv.hosted(SVC, "w-1");
     // A second lease: past perUser, inside perService.
