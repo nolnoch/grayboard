@@ -17,7 +17,7 @@ import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
 import { authContext, createHostedSessions, hostedConnectInstruction, requestFacts, sessionRequired, UNBOUND_HINT, type RequestFacts, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
-import { contextKey, type HostedSession } from "./hosted-types.ts";
+import { contextKey, REQUEST_DEADLINE_MS, type HostedSession } from "./hosted-types.ts";
 import { domainData, HOSTED_BIND_INPUT, HOSTED_UNBIND_INPUT, hostedRole, roleScopes, registerHostedResources, type HostedRole } from "./mcp-resources.ts";
 import { forwardMcpStream, readMcpBody, type OwnedStream } from "./mcp-streams.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -60,10 +60,6 @@ export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"];
 class EndpointClosedError extends Error { override name = "EndpointClosedError"; }
 // A request the closing endpoint refused before dispatch (closedError): a server cut, whatever its signal says.
 class RequestClosedError extends Error { override name = "RequestClosedError"; constructor() { super("MCP request is closed"); } }
-// The listener's idle timeout (app.ts `idleTimeout`): Bun closes a connection silent this long. A handler that hasn't
-// answered is silent, so the request deadline below fires first and the cut is the server's, logged as such (#1591).
-export const IDLE_TIMEOUT_S = 75;
-const REQUEST_DEADLINE_MS = (IDLE_TIMEOUT_S - 5) * 1000;
 // The reason a request's signal carries when its deadline passed before its handler answered (#1591).
 class RequestDeadlineError extends Error { override name = "RequestDeadlineError"; constructor() { super("MCP request passed the server's deadline"); } }
 type CallToolResult = z.infer<typeof CallToolResultSchema>;
@@ -193,12 +189,12 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const principal = resourcePrincipal(session);
     return !!principal && await oauth.isAuthorized(principal, r) && !closed;
   } });
-  const hosted = createHostedSessions(application, { now, caps: caps.sessions, ...(opts.idleSeconds ? { idleSeconds: opts.idleSeconds } : {}), isAuthorized: (principal, r) => oauth.isAuthorized(principal, r) });
+  const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
+  const hosted = createHostedSessions(application, { now, caps: caps.sessions, requestDeadlineMs: deadlineMs, ...(opts.idleSeconds ? { idleSeconds: opts.idleSeconds } : {}), isAuthorized: (principal, r) => oauth.isAuthorized(principal, r) });
   const delivery = createDelivery(hosted, { isAuthorized: (principal, r) => oauth.isAuthorized(principal, r), now, caps: caps.leases });
   type Exchange = { request: Request; address: string; live?: Live; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; handle?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
   const exchanges = new AsyncLocalStorage<Exchange>();
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
-  const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
   const refusalLogs = rowBudget(now), writeRefusals = rowBudget(now), eventRefusals = rowBudget(now);
   // A request its client abandoned (#1535: it aborted while the request waited, in the write queue or in `select`) is
   // the client's timeout, i.e. server latency, not a server failure: its own line and category, at warn. A request the

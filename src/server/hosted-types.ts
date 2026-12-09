@@ -19,8 +19,12 @@ export type AuthContext = { user_id: number; client_id: string };
 export const sameAuthContext = (a: AuthContext, b: AuthContext): boolean => a.user_id === b.user_id && a.client_id === b.client_id;
 // An authContext as a map key, for the in-memory caps (leases, listens) that count per caller.
 export const contextKey = (c: AuthContext): string => `${c.user_id}\u0000${c.client_id}`;
-// `unconfirmed` (#1690 §2): a root whose handle was never presented, displaced by a bind of one of its names from its
-// own authContext (a retried bind whose answer was lost). `upgrade` (#1690 §10): the 4.0.0 cutover's end of a root with no
+// The listener's idle timeout (app.ts `idleTimeout`): Bun closes a connection silent this long. A handler that hasn't
+// answered is silent, so the request deadline (mcp.ts) fires first and the cut is the server's, logged as such (#1591).
+export const IDLE_TIMEOUT_S = 75;
+export const REQUEST_DEADLINE_MS = (IDLE_TIMEOUT_S - 5) * 1000;
+// `unconfirmed` (#1690 §2): a root whose handle was never presented, displaced within a request deadline of its mint by a
+// bind of one of its names from its own authContext (a retried bind whose answer was lost; change note 13). `upgrade` (#1690 §10): the 4.0.0 cutover's end of a root with no
 // handle, which an older release wrote.
 export type HostedEnd = "idle" | "closed" | "revoked" | "disabled" | "expired" | "grant_expired" | "unconfirmed" | "upgrade";
 // A session's handle row (#1690 §2), without its hash: the session it names (a root, or a child with its root), the

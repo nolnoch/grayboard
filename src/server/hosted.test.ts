@@ -29,6 +29,7 @@ import { sessionEndPort } from "./session_end.ts";
 import { seed } from "../../tests/support/seed.ts";
 import { liveGrants } from "../../tests/support/grants.ts";
 import { NO_MEMBER_AUTHORITY } from "./store/identity.ts";
+import { REQUEST_DEADLINE_MS } from "./hosted-types.ts";
 
 let database: ReturnType<typeof openDatabase>;
 let application: ReturnType<typeof createApplication>;
@@ -1164,6 +1165,41 @@ test("bind publishes its new hold before the after-commit pause and the first ho
   });
   const lease = await delivery.open(principal, root);
   expect(await delivery.pending(principal, root, lease.capability)).toHaveLength(1);
+});
+
+// #1690 change note 13: a bind from the holder's own authContext takes its name `unconfirmed` only while the holder is
+// unpresented and younger than a request deadline, the window a lost bind answer's retry lands in. Past it, the holder
+// may be another agent of the same grant mid-turn: its name, claims and mail stay its own. Mutation: dropping the age
+// bound takes the name in the second test.
+const takeovers = () => database.db.prepare("SELECT target, detail FROM access_log WHERE action = 'hosted.name_taken'").all() as { target: string; detail: string }[];
+const holderOf = (name: string) => application.aliasHolderId(application.repo.read, `you@example.com/${name}`);
+test("#1690 note 13: a retried bind within the request deadline takes an unpresented holder's name unconfirmed", async () => {
+  const lost = (await hosted.bind(principal, UNBOUND, { name: "fe", create: true })).structuredContent;
+  now += REQUEST_DEADLINE_MS - 1;
+  const retry = await mint(hosted, principal, "fe", { create: false });
+  expect(await holderOf("fe")).toBe(retry.id);
+  expect(takeovers().map(r => ({ target: r.target, ...JSON.parse(r.detail) }))).toEqual([{ target: retry.id, name: "you@example.com/fe", from: lost.id, to: retry.id, reason: "unconfirmed", client_id: OPENCODE_CLIENT }]);
+  await expect(hosted.resolve(principal, lost.session!, "whoami")).rejects.toMatchObject({ code: "session_ended", extra: { session: { id: lost.id, reason: "unconfirmed" } } });
+});
+
+test("#1690 note 13: a second agent's bind once the unpresented holder is a request deadline old is alias_held, and ends nothing", async () => {
+  const first = (await hosted.bind(principal, UNBOUND, { name: "fe", create: true })).structuredContent;
+  now += REQUEST_DEADLINE_MS;
+  await expect(hosted.bind(principal, UNBOUND, { name: "fe" })).rejects.toHaveProperty("code", "alias_held");
+  expect(await holderOf("fe")).toBe(first.id!);
+  expect(takeovers()).toEqual([]);
+  // The holder's first call, however late, finds its session and its name.
+  expect(await resolved(hosted, principal, first.session!)).toMatchObject({ id: first.id });
+});
+
+test("#1690 note 13: a presented holder's name is alias_held to its own authContext at any age", async () => {
+  const held = await mint(hosted, principal, "fe");
+  for (const age of [0, REQUEST_DEADLINE_MS]) {
+    now += age;
+    await expect(hosted.bind(principal, UNBOUND, { name: "fe" })).rejects.toHaveProperty("code", "alias_held");
+  }
+  expect(await holderOf("fe")).toBe(held.id);
+  expect(takeovers()).toEqual([]);
 });
 
 test("a hosted contender releases a never-leased hosted owner only after the idle window", async () => {

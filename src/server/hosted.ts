@@ -15,7 +15,7 @@ import type { OAuthPrincipal } from "./oauth.ts";
 import { BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, harnessFor } from "./oauth-config.ts";
 import { DEFAULT_HOSTED_CAPS, type HostedCaps } from "./config.ts";
 import { handleLine, PASS_SESSION, validSourceId } from "../shared/session_meta.ts";
-import { sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
+import { REQUEST_DEADLINE_MS, sameAuthContext, type AuthContext, type HostedEnd, type HostedHandle, type HostedLost, type HostedSession, type LostReader } from "./hosted-types.ts";
 import { writeAudit, type AuditAction } from "./audit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
@@ -173,13 +173,15 @@ const TOUCH_EVERY_MS = 5_000;
 // `keyedGate: false` turns the gate's keyed fast path off (#1510): tests' reference for what the exclusive body writes.
 // `keyedTools: false` the same for keyed tool bodies (dm_send's, #1537 PR 5). The read tools' keyed bodies (#1604) also
 // need the gate's fast path, so `keyedGate: false` turns them off too.
-export function createHostedSessions(application: Application, options: { now?: () => number; idleSeconds?: number; caps?: HostedCaps["sessions"]; keyedGate?: false; keyedTools?: false; isAuthorized(principal: OAuthPrincipal, r?: Read): boolean | Promise<boolean> }) {
+export function createHostedSessions(application: Application, options: { now?: () => number; idleSeconds?: number; requestDeadlineMs?: number; caps?: HostedCaps["sessions"]; keyedGate?: false; keyedTools?: false; isAuthorized(principal: OAuthPrincipal, r?: Read): boolean | Promise<boolean> }) {
   const repo = application.repo, store = repo.hosted;
   const now = options.now ?? Date.now;
   // GRAYBOARD_HOSTED_IDLE_SECONDS is parsed strictly in config.ts and arrives here as options.idleSeconds.
   const rawIdle = options.idleSeconds ?? DEFAULT_IDLE_SECONDS;
   if (!Number.isSafeInteger(rawIdle) || rawIdle < 1) throw new Error("hosted idle seconds must be a positive integer");
   const idle = rawIdle * 1000;
+  // The unconfirmed takeover's age bound (#1690 change note 13): a bind's lost answer is retried within its request's deadline.
+  const unconfirmedWithin = options.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
   const touchEvery = Math.min(TOUCH_EVERY_MS, Math.floor(idle / 10));
   // attachGrant's audit budget, per (root, from, to); resolve's refusal rows', per grant (#1690 §7).
   const attachAudits = rowBudget(now), handleRefusals = rowBudget(now);
@@ -1311,9 +1313,12 @@ export function createHostedSessions(application: Application, options: { now?: 
         if (other && !other.root_session_id) {
           const lapsed = (other.lease_deadline !== null && other.lease_deadline <= now()) || (other.lease_deadline === null && idleAt(other));
           // The guard the end re-checks on the row it locks: the lease it saw lapse, or the idleness it saw. A live root of
-          // this authContext whose handle was never presented is a bind whose answer was lost (#1690 §2): it ends
-          // unconfirmed, the end re-checking the handle; once presented, the bind meets its hold (alias_held).
-          const reason: HostedEnd | undefined = lapsed ? (other.lease_deadline === null ? "idle" : "expired") : sameAuthContext(other, authContext(p)) ? "unconfirmed" : undefined;
+          // this authContext whose handle was never presented, minted within a request deadline, is a bind whose answer
+          // was lost (#1690 §2, change note 13): it ends unconfirmed, the end re-checking the handle. Once presented, or
+          // older (another agent of one grant binding the name before the minter's first call), the bind meets its hold
+          // (alias_held). The mint time never changes, so only the presentation needs the end's re-check.
+          const lost = sameAuthContext(other, authContext(p)) && now() - other.created_at < unconfirmedWithin;
+          const reason: HostedEnd | undefined = lapsed ? (other.lease_deadline === null ? "idle" : "expired") : lost ? "unconfirmed" : undefined;
           const ended = reason === "idle" ? await store.end(tx, other.session_id, "idle", now(), undefined, now() - idle)
             : reason === "expired" ? await store.end(tx, other.session_id, "expired", now(), other.lease_deadline!)
             : reason === "unconfirmed" ? await store.end(tx, other.session_id, "unconfirmed", now()) : false;
