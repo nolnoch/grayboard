@@ -7,12 +7,19 @@ type Call = { method: string; body: Record<string, any> };
 // Just enough Slack: auth.test, apps.connections.open, chat.postMessage,
 // reactions.add, users.info (emails), the external file upload (get URL, send bytes, complete),
 // files.info (hosted files, and uploaded ones with their shares) and file
-// downloads, and a Socket Mode WebSocket that says hello and records acks.
+// downloads, views.open, chat.postEphemeral, response_url hooks on its
+// hooks. subdomain, and a Socket Mode WebSocket that says hello and records acks.
 export class FakeSlack {
   constructor(private readonly o: { channel: string; owner: string; channelType: "group" | "im" }) {}
 
   calls: Call[] = [];
   acks: string[] = [];
+  /** Each ack's payload by envelope id; an empty ack records undefined. */
+  readonly ackPayloads = new Map<string, Record<string, any> | undefined>();
+  /** Bodies POSTed to each response_url, by its path ("/hooks/<n>"). */
+  readonly responses = new Map<string, Record<string, any>[]>();
+  /** An error views.open answers with, e.g. "expired_trigger_id". */
+  refuseViews: string | null = null;
   opens = 0;
   failPosts = 0;
   /** Called with each chat.postMessage body before it's answered. */
@@ -41,11 +48,22 @@ export class FakeSlack {
   private sockets: ServerWebSocket<unknown>[] = [];
   private ts = 1_700_000_000;
   private envelope = 0;
+  private hookN = 0;
+  private viewN = 0;
+  private readonly triggers = new Set<string>();
   readonly server = Bun.serve({
     port: 0,
     fetch: async (req, srv): Promise<Response | undefined> => {
       const url = new URL(req.url);
       if (url.pathname === "/ws") return srv.upgrade(req) ? undefined : new Response("no", { status: 400 });
+      if (url.pathname.startsWith("/hooks/")) {
+        // Slack serves response_urls from hooks.slack.com, a subdomain of the API host.
+        if (url.hostname !== "hooks.localhost" || req.method !== "POST") return new Response("no_such_hook", { status: 404 });
+        const list = this.responses.get(url.pathname) ?? [];
+        list.push((await req.json()) as Record<string, any>);
+        this.responses.set(url.pathname, list);
+        return new Response("ok");
+      }
       if (url.pathname.startsWith("/upload/")) {
         this.uploaded.set(url.pathname.slice("/upload/".length), new Uint8Array(await req.arrayBuffer()));
         return new Response("OK - 1");
@@ -79,6 +97,17 @@ export class FakeSlack {
           return Response.json({ ok: true, channel: body.channel, ts });
         case "reactions.add":
           return Response.json({ ok: true });
+        case "views.open": {
+          if (this.refuseViews) return Response.json({ ok: false, error: this.refuseViews });
+          if (!body.trigger_id || !body.view) return Response.json({ ok: false, error: "invalid_arguments" });
+          // trigger_id is single-use, as Slack's is.
+          if (this.triggers.has(String(body.trigger_id))) return Response.json({ ok: false, error: "expired_trigger_id" });
+          this.triggers.add(String(body.trigger_id));
+          return Response.json({ ok: true, view: { id: `V${++this.viewN}` } });
+        }
+        case "chat.postEphemeral":
+          if (!body.channel || !body.user) return Response.json({ ok: false, error: "invalid_arguments" });
+          return Response.json({ ok: true, message_ts: `${++this.ts}.000300` });
         case "users.info": {
           if (this.usersInfoDown) return new Response("down", { status: 500 });
           if (!this.emailScope) return Response.json({ ok: false, error: "missing_scope" });
@@ -128,7 +157,9 @@ export class FakeSlack {
       },
       message: (_ws, raw) => {
         const m = JSON.parse(String(raw));
-        if (m.envelope_id) this.acks.push(m.envelope_id);
+        if (!m.envelope_id) return;
+        this.acks.push(m.envelope_id);
+        this.ackPayloads.set(m.envelope_id, m.payload);
       },
       close: (ws) => {
         this.sockets = this.sockets.filter((s) => s !== ws);
@@ -161,6 +192,37 @@ export class FakeSlack {
 
   private fileObject(id: string, f: { name: string; data: Uint8Array }): Record<string, any> {
     return { id, name: f.name, title: f.name, size: f.data.length, mimetype: "application/octet-stream", url_private_download: `http://localhost:${this.server.port}/files/${id}` };
+  }
+
+  /** views.open calls, with the view parsed. */
+  views(): Record<string, any>[] {
+    return this.calls.filter((c) => c.method === "views.open").map((c) => ({ ...c.body, view: typeof c.body.view === "string" ? JSON.parse(c.body.view) : c.body.view }));
+  }
+
+  ephemerals(): Record<string, any>[] {
+    return this.calls.filter((c) => c.method === "chat.postEphemeral").map((c) => c.body);
+  }
+
+  /** A fresh response_url on the hooks. subdomain; responses.get(new URL(url).pathname) reads what it got. */
+  hook(): string {
+    return `http://hooks.localhost:${this.server.port}/hooks/${++this.hookN}`;
+  }
+
+  /** A slash command from Slack, as the owner by default. Returns its envelope_id and response_url. */
+  command(text: string, opts: { user?: string; channel?: string; command?: string; envelope?: string } = {}): { envelope: string; responseUrl: string; triggerId: string } {
+    const envelope = opts.envelope ?? `env-${++this.envelope}`;
+    const responseUrl = this.hook();
+    const triggerId = `trig-${envelope}`;
+    const payload = { command: opts.command ?? "/grayboard", text, user_id: opts.user ?? this.o.owner, channel_id: opts.channel ?? this.o.channel, response_url: responseUrl, trigger_id: triggerId };
+    this.send({ type: "slash_commands", envelope_id: envelope, accepts_response_payload: true, payload });
+    return { envelope, responseUrl, triggerId };
+  }
+
+  /** An interactive payload (view_submission, block_suggestion, block_actions). Returns its envelope_id. */
+  interact(payload: Record<string, any>, opts: { envelope?: string } = {}): string {
+    const envelope = opts.envelope ?? `env-${++this.envelope}`;
+    this.send({ type: "interactive", envelope_id: envelope, accepts_response_payload: true, payload: { user: { id: this.o.owner }, ...payload } });
+    return envelope;
   }
 
   reactions(): Record<string, any>[] {

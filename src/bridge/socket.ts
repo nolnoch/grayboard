@@ -6,7 +6,8 @@
 // Protocol (docs.slack.dev/apis/events-api/using-socket-mode): open() returns a
 // wss:// URL from apps.connections.open; the server sends "hello", then
 // envelopes {type, envelope_id, payload}; each envelope is acked by sending
-// {envelope_id} back. "disconnect" warns of a refresh: we connect again and
+// {envelope_id} back; a slash command or interactive envelope may carry a
+// response in the ack ({envelope_id, payload}). "disconnect" warns of a refresh: we connect again and
 // drop the old socket once the new one says hello.
 
 export type SocketLog = (msg: string) => void;
@@ -19,6 +20,15 @@ export type SocketOptions = {
    * Not awaited: a handler that needs order keeps its own queue.
    */
   onEvent: (payload: Record<string, any>) => Promise<void>;
+  /**
+   * A slash_commands or interactive payload. What it resolves to within
+   * ackBudgetMs is sent back as the ack's payload (a view, options, an
+   * ephemeral message); undefined, a rejection or a later answer acks empty.
+   * Without it these envelopes are acked empty at once.
+   */
+  onEnvelope?: (type: EnvelopeType, payload: Record<string, any>) => Promise<Record<string, unknown> | undefined>;
+  /** How long onEnvelope has before its envelope is acked empty. */
+  ackBudgetMs?: number;
   /** Socket Mode was turned off for the app (disconnect reason link_disabled). */
   onFatal: (reason: string) => void;
   log?: SocketLog;
@@ -30,6 +40,11 @@ export type SocketOptions = {
   deadMs?: number;
   maxBackoffMs?: number;
 };
+
+export type EnvelopeType = "slash_commands" | "interactive";
+
+/** Slack redelivers an envelope not acked within 3 s; this leaves room for the trip back. */
+export const ACK_BUDGET_MS = 2500;
 
 type Conn = { ws: WebSocket; lastHeard: number; hello: boolean };
 
@@ -50,12 +65,12 @@ export class SocketMode {
     this.firstHello = resolve;
     this.neverReady = reject;
   });
-  private readonly o: Required<SocketOptions>;
+  private readonly o: Required<Omit<SocketOptions, "onEnvelope">> & Pick<SocketOptions, "onEnvelope">;
 
   constructor(opts: SocketOptions) {
     // Slack pings about every 10s (measured live), so 30s of silence is three missed pings.
     // ?? rather than spread defaults: callers pass debug: undefined when it's off.
-    this.o = { pingMs: 10_000, deadMs: 30_000, maxBackoffMs: 60_000, ...opts, log: opts.log ?? (() => {}), debug: opts.debug ?? (() => {}) };
+    this.o = { pingMs: 10_000, deadMs: 30_000, maxBackoffMs: 60_000, ackBudgetMs: ACK_BUDGET_MS, ...opts, log: opts.log ?? (() => {}), debug: opts.debug ?? (() => {}) };
   }
 
   /**
@@ -179,10 +194,14 @@ export class SocketMode {
     }
     if (!msg.envelope_id) return;
     const id = String(msg.envelope_id);
+    if ((msg.type === "slash_commands" || msg.type === "interactive") && this.o.onEnvelope) {
+      this.respond(conn, id, msg.type, msg.payload ?? {});
+      return;
+    }
     // Ack first, inside Slack's 3 s window: handling can take minutes (file
     // downloads), and a late ack makes Slack redeliver. Every envelope gets
     // acked, including types we don't handle, so Slack doesn't retry them.
-    if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(JSON.stringify({ envelope_id: id }));
+    this.ack(conn, id);
     if (msg.type !== "events_api" || !msg.payload) return;
     const eventId = String(msg.payload.event_id ?? id);
     if (this.seen.has(eventId)) return;
@@ -191,8 +210,48 @@ export class SocketMode {
     this.o.onEvent(msg.payload).catch((e) => this.o.log(`socket: event handler failed: ${(e as Error).message}`));
   }
 
-  private remember(eventId: string): void {
-    this.seen.add(eventId);
+  // A command or interaction: its answer rides on the ack, so the ack waits
+  // for the handler, up to the budget. These carry no event_id; a redelivery
+  // keeps its envelope_id, and is acked empty without running the handler
+  // again (a trigger_id opens one view; a send must not go twice).
+  private respond(conn: Conn, id: string, type: EnvelopeType, payload: Record<string, any>): void {
+    const key = `envelope:${id}`;
+    if (this.seen.has(key)) {
+      this.ack(conn, id);
+      return;
+    }
+    this.remember(key);
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      this.o.log(`socket: ${type} handler took over ${this.o.ackBudgetMs}ms; acked empty`);
+      this.ack(conn, id);
+    }, this.o.ackBudgetMs);
+    const settle = (answer: Record<string, unknown> | undefined) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      this.ack(conn, id, answer);
+    };
+    this.o.onEnvelope!(type, payload).then(settle, (e) => {
+      this.o.log(`socket: ${type} handler failed: ${(e as Error).message}`);
+      settle(undefined);
+    });
+  }
+
+  // Only the connection that delivered an envelope can ack it. If it closed
+  // meanwhile the ack is lost: Slack redelivers, and the redelivery is acked.
+  private ack(conn: Conn, id: string, payload?: Record<string, unknown>): void {
+    if (conn.ws.readyState !== WebSocket.OPEN) {
+      this.o.log(`socket: envelope ${id}'s connection closed before its ack; dropped`);
+      return;
+    }
+    conn.ws.send(JSON.stringify(payload ? { envelope_id: id, payload } : { envelope_id: id }));
+  }
+
+  private remember(key: string): void {
+    this.seen.add(key);
     if (this.seen.size > SEEN_MAX) this.seen.delete(this.seen.values().next().value!);
   }
 

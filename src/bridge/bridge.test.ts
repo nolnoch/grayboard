@@ -708,3 +708,121 @@ test("socket: link_disabled is fatal; a bad app token is fatal", async () => {
   await expect(sm2.start()).rejects.toThrow(/invalid_auth/);
   expect(fatal2).toContain("invalid_auth");
 });
+
+// A Socket Mode server that says hello, sends `frames` and records each ack whole.
+function envelopeServer(frames: Record<string, unknown>[], opts: { closeAfterMs?: number } = {}) {
+  const acks: Record<string, any>[] = [];
+  let conns = 0;
+  let first: { send(s: string): unknown } | null = null;
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no")),
+    websocket: {
+      open(ws) {
+        ws.send(JSON.stringify({ type: "hello" }));
+        if (conns++) return; // only the first connection gets the frames
+        first = ws;
+        for (const f of frames) ws.send(JSON.stringify(f));
+        if (opts.closeAfterMs !== undefined) setTimeout(() => ws.close(), opts.closeAfterMs);
+      },
+      message(_ws, m) {
+        acks.push(JSON.parse(String(m)));
+      },
+    },
+  });
+  return { url: `ws://localhost:${server.port}/`, acks, conns: () => conns, send: (f: unknown) => first!.send(JSON.stringify(f)), stop: () => server.stop(true) };
+}
+
+test("socket: a command's answer rides on its ack", async () => {
+  const srv = envelopeServer([{ type: "slash_commands", envelope_id: "c1", payload: { command: "/grayboard", text: "help" } }]);
+  const seen: string[] = [];
+  const sm = new SocketMode({
+    open: async () => srv.url,
+    onEvent: async () => {},
+    onEnvelope: async (type, p) => (seen.push(`${type}:${p.text}`), { text: "usage" }),
+    onFatal: () => {},
+  });
+  await sm.start();
+  await until(() => srv.acks.length === 1);
+  sm.stop();
+  srv.stop();
+  expect(seen).toEqual(["slash_commands:help"]);
+  expect(srv.acks).toEqual([{ envelope_id: "c1", payload: { text: "usage" } }]);
+});
+
+test("socket: a handler past the ack budget, or one that fails, is acked empty and logged", async () => {
+  const srv = envelopeServer([
+    { type: "interactive", envelope_id: "i1", payload: { type: "view_submission" } },
+    { type: "slash_commands", envelope_id: "c2", payload: { text: "boom" } },
+  ]);
+  const logs: string[] = [];
+  let late: (v: Record<string, unknown>) => void = () => {};
+  const sm = new SocketMode({
+    open: async () => srv.url,
+    onEvent: async () => {},
+    onEnvelope: (type, p) => (p.type === "view_submission" ? new Promise((r) => (late = r)) : type === "interactive" ? Promise.resolve({ ok: 1 }) : Promise.reject(new Error("boom"))),
+    onFatal: () => {},
+    log: (m) => logs.push(m),
+    ackBudgetMs: 100,
+  });
+  await sm.start();
+  await until(() => srv.acks.length === 2);
+  // The answer that arrives after the budget is not sent as a second ack.
+  // A barrier envelope after it: one socket keeps order, so a stray ack would arrive first.
+  late({ text: "too late" });
+  srv.send({ type: "interactive", envelope_id: "i2", payload: { type: "block_actions" } });
+  await until(() => srv.acks.length === 3);
+  sm.stop();
+  srv.stop();
+  expect(srv.acks).toEqual([{ envelope_id: "c2" }, { envelope_id: "i1" }, { envelope_id: "i2", payload: { ok: 1 } }]);
+  expect(logs.some((l) => l.includes("interactive handler took over 100ms"))).toBe(true);
+  expect(logs.some((l) => l.includes("slash_commands handler failed: boom"))).toBe(true);
+});
+
+test("socket: a redelivered command is acked empty and never reaches the handler twice", async () => {
+  const cmd = { type: "slash_commands", envelope_id: "c3", payload: { text: "dm be hi" } };
+  const srv = envelopeServer([cmd, { ...cmd, retry_attempt: 1 }]);
+  let calls = 0;
+  const sm = new SocketMode({ open: async () => srv.url, onEvent: async () => {}, onEnvelope: async () => (calls++, { text: "sent" }), onFatal: () => {} });
+  await sm.start();
+  await until(() => srv.acks.length === 2);
+  sm.stop();
+  srv.stop();
+  expect(calls).toBe(1);
+  expect(srv.acks).toContainEqual({ envelope_id: "c3" });
+  expect(srv.acks).toContainEqual({ envelope_id: "c3", payload: { text: "sent" } });
+});
+
+test("socket: a connection that closes mid-handler drops the ack and logs it", async () => {
+  const srv = envelopeServer([{ type: "slash_commands", envelope_id: "c4", payload: {} }], { closeAfterMs: 20 });
+  const logs: string[] = [];
+  let answer: (v: Record<string, unknown>) => void = () => {};
+  const sm = new SocketMode({
+    open: async () => srv.url,
+    onEvent: async () => {},
+    onEnvelope: () => new Promise((r) => (answer = r)),
+    onFatal: () => {},
+    log: (m) => logs.push(m),
+    maxBackoffMs: 50,
+  });
+  await sm.start();
+  await until(() => srv.conns() === 2); // the first closed; the client reconnected
+  answer({ text: "done" });
+  await until(() => logs.some((l) => l.includes("c4's connection closed before its ack")));
+  sm.stop();
+  srv.stop();
+  expect(srv.acks).toEqual([]);
+});
+
+test("socket: without onEnvelope a command is acked empty at once; events_api still acks before its handler", async () => {
+  const srv = envelopeServer([
+    { type: "slash_commands", envelope_id: "c5", payload: {} },
+    { type: "events_api", envelope_id: "e5", payload: { event_id: "Ev5" } },
+  ]);
+  const sm = new SocketMode({ open: async () => srv.url, onEvent: () => new Promise(() => {}), onFatal: () => {} });
+  await sm.start();
+  await until(() => srv.acks.length === 2);
+  sm.stop();
+  srv.stop();
+  expect(srv.acks).toEqual([{ envelope_id: "c5" }, { envelope_id: "e5" }]);
+});
