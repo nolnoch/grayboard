@@ -1,4 +1,4 @@
-//! Where a request's bearer token comes from (#929; `docs/sdk-rust.md` §5): a fixed token, or a service credential that mints its own run tokens.
+//! Where a request's bearer token comes from (#929; `docs/sdk-rust-credentials.md`): a fixed token, or a service credential that mints its own run tokens.
 
 use crate::error::{AuthError, Error, server_text};
 use futures_util::future::BoxFuture;

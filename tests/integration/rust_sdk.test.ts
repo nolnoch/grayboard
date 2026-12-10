@@ -1,6 +1,6 @@
 // The Rust SDK's example (sdk/rust/grayboard/examples/roundtrip.rs) against a
 // real server over HTTP, as a service's queue worker (#929 stage 3 and
-// criterion 4; docs/sdk-rust.md §2, §5): an admin creates the service and adds a
+// criterion 4; docs/sdk-rust.md §2, docs/sdk-rust-credentials.md): an admin creates the service and adds a
 // credential through the admin routes; the example mints its own run token with
 // that credential (client_credentials, no browser), binds as the service,
 // subscribes to the service's queue board in push mode and opens its delivery
