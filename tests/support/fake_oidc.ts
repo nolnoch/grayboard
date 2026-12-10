@@ -24,7 +24,7 @@ export type FakeOidcOptions = {
 
 export type FakeOidc = {
   issuer: string;
-  hits: { discovery: number; jwks: number; authorize: number; token: number; userinfo: number; other: number };
+  hits: { discovery: number; jwks: number; authorize: number; token: number; userinfo: number; workload: number; other: number };
   // The Authorization header of each token request, as sent.
   tokenAuthorizations: (string | null)[];
   // The form fields of each token request, as sent.
@@ -47,6 +47,10 @@ export type FakeOidc = {
   // A workload token (#1691 §6b), as a CI platform issues one: iss, aud (the clientId option), sub (the user's), iat,
   // exp (+300 s) and a fresh jti, shaped by `t` as next() shapes an ID token. It doesn't touch next()'s pending shape.
   assertion(t?: NextToken): Promise<string>;
+  // A CI job's workload-token request, shaped as GitHub Actions' (ACTIONS_ID_TOKEN_REQUEST_URL, already carrying a
+  // query, and ACTIONS_ID_TOKEN_REQUEST_TOKEN): GET `${url}&audience=<aud>` with `Authorization: bearer <token>` answers
+  // `{ value }`, an assertion() whose aud is the requested audience. A wrong bearer answers 401.
+  workload: { url: string; token: string };
   stop(): void;
 };
 
@@ -71,7 +75,8 @@ export async function startFakeOidc(o: FakeOidcOptions): Promise<FakeOidc> {
   const releases: (() => void)[] = [];
   const codes = new Map<string, { nonce: string | null; challenge: string; redirectUri: string }>();
   const accessTokens = new Set<string>();
-  const hits = { discovery: 0, jwks: 0, authorize: 0, token: 0, userinfo: 0, other: 0 };
+  const hits = { discovery: 0, jwks: 0, authorize: 0, token: 0, userinfo: 0, workload: 0, other: 0 };
+  const workloadToken = randomBytes(16).toString("hex");
   const answers: Partial<Record<"discovery" | "token" | "userinfo", (issuer: string) => Response>> = {};
   const tokenAuthorizations: (string | null)[] = [];
   const tokenForms: Record<string, string>[] = [];
@@ -154,6 +159,12 @@ export async function startFakeOidc(o: FakeOidcOptions): Promise<FakeOidc> {
         if (!token || !accessTokens.has(token)) return Response.json({ error: "invalid_token" }, { status: 401 });
         return Response.json(patched({ ...o.user }, userinfoPatch ?? {}));
       }
+      if (req.method === "GET" && path === "/workload-token") {
+        hits.workload++;
+        if (req.headers.get("authorization")?.toLowerCase() !== `bearer ${workloadToken}`) return Response.json({ message: "bad credentials" }, { status: 401 });
+        const aud = u.searchParams.get("audience");
+        return Response.json({ count: 1, value: await sign({ sub: o.user.sub, jti: randomBytes(16).toString("hex"), ...(aud ? { aud } : {}) }, {}) });
+      }
       hits.other++;
       return new Response("not served by the fake OIDC issuer", { status: 404 });
     },
@@ -203,6 +214,7 @@ export async function startFakeOidc(o: FakeOidcOptions): Promise<FakeOidc> {
     discovery(patch) { discoveryPatch = patch; },
     userinfo(patch) { userinfoPatch = patch; },
     answer(endpoint, make) { if (make) answers[endpoint] = make; else delete answers[endpoint]; },
+    workload: { url: `${issuer}/workload-token?api-version=2.0`, token: workloadToken },
     assertion: (t = {}) => sign({ sub: o.user.sub, jti: randomBytes(16).toString("hex") }, t),
     async rotateKeys() { key = await newKey(`k${Number(key.kid.slice(1)) + 1}`); },
     stallJwks() {

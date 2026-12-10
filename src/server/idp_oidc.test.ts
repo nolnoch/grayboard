@@ -290,7 +290,7 @@ test("discovery is lazy: constructing the provider fetches nothing", async () =>
   provider(f);
   // A request after construction: one the provider had started would have reached the fake first (`other` counts the probe itself).
   await (await fetch(`${f.issuer}/nothing`)).text();
-  expect(f.hits).toEqual({ discovery: 0, jwks: 0, authorize: 0, token: 0, userinfo: 0, other: 1 });
+  expect(f.hits).toEqual({ discovery: 0, jwks: 0, authorize: 0, token: 0, userinfo: 0, workload: 0, other: 1 });
 });
 
 test("discovery is cached an hour: two sign-ins fetch it once", async () => {

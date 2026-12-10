@@ -1,6 +1,6 @@
-//! `ClientCredentials` against a scripted authorization server: metadata and the issuer pin, the mint's wire, the cache and 80% renewal, the `unauthorized` re-mint, `slow_down` backoff, terminal refusals, revoke, and the secret kept out of every printed form.
+//! `ClientCredentials` against a scripted authorization server: metadata and the issuer pin, the mint's wire, the cache and 80% renewal, the `unauthorized` re-mint, `slow_down` backoff, terminal refusals, revoke, and the secret kept out of every printed form. `Federated` (#1691 §6b) shares that machinery: its tests cover what differs, the JWT-bearer wire, a fresh assertion per mint, and the assertion source's failures.
 
-use crate::credential::{ClientCredentials, Credential, form_encode};
+use crate::credential::{ClientCredentials, Credential, Federated, form_encode};
 use crate::error::Error;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -201,7 +201,7 @@ fn standard(b: &str) -> Value {
         "issuer": b,
         "token_endpoint": format!("{b}/oauth/token"),
         "revocation_endpoint": format!("{b}/oauth/revoke"),
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic"],
     })
 }
@@ -1187,4 +1187,196 @@ async fn a_cancelled_answering_mint_keeps_the_rejection_mark() {
         auth.seen("/oauth/token").len()
     );
     assert_eq!(auth.seen("/oauth/token").len(), 3);
+}
+
+// #1691 §6b: `Federated` mints with the JWT-bearer grant from a workload assertion.
+
+/// A `Federated` credential whose source hands out `assertion-0`, `assertion-1`, … (or fails while `fail` is set), counting calls.
+fn federated(auth: &Auth) -> (Federated, Arc<Mutex<usize>>, Arc<Mutex<bool>>) {
+    let (calls, fail) = (Arc::new(Mutex::new(0usize)), Arc::new(Mutex::new(false)));
+    let (c, f) = (Arc::clone(&calls), Arc::clone(&fail));
+    let credential = Federated::new(&auth.endpoint(), &auth.base, ID, move || {
+        let n = {
+            let mut calls = c.lock().unwrap();
+            *calls += 1;
+            *calls - 1
+        };
+        let failing = *f.lock().unwrap();
+        async move {
+            if failing {
+                Err("the platform's token endpoint answered HTTP 502".to_string())
+            } else {
+                Ok(format!("assertion-{n}"))
+            }
+        }
+    })
+    .unwrap()
+    .with_backoff_unit(Duration::from_millis(20));
+    (credential, calls, fail)
+}
+
+fn form(body: &str) -> Vec<(String, String)> {
+    body.split('&')
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap();
+            (k.to_owned(), v.to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn federated_mints_with_a_fresh_assertion_and_no_client_authentication() {
+    let auth = Auth::start(standard, |n| issued(&format!("tok-{n}"), 3600)).await;
+    let (c, calls, _) = federated(&auth);
+    assert_eq!(c.token().await.unwrap(), "tok-0");
+    assert_eq!(c.token().await.unwrap(), "tok-0", "cached");
+    assert_eq!(*calls.lock().unwrap(), 1, "one assertion per mint");
+    let mints = auth.seen("/oauth/token");
+    assert_eq!(mints.len(), 1);
+    assert_eq!(mints[0].authorization, None, "no secret, no Basic header");
+    assert_eq!(
+        form(&mints[0].body),
+        [
+            (
+                "grant_type",
+                form_encode("urn:ietf:params:oauth:grant-type:jwt-bearer")
+            ),
+            ("client_id", ID.to_owned()),
+            ("assertion", "assertion-0".to_owned()),
+            ("resource", form_encode(&auth.endpoint())),
+        ]
+        .map(|(k, v)| (k.to_owned(), v))
+    );
+    // A rejection re-mints with the next assertion: the server refuses a replayed jti.
+    c.unauthorized("tok-0").await.unwrap();
+    assert_eq!(c.token().await.unwrap(), "tok-1");
+    assert!(
+        auth.seen("/oauth/token")[1]
+            .body
+            .contains("assertion=assertion-1")
+    );
+}
+
+#[tokio::test]
+async fn federated_needs_the_jwt_bearer_grant_but_not_basic_auth() {
+    fn no_grant(b: &str) -> Value {
+        let mut m = standard(b);
+        m["grant_types_supported"] = json!(["authorization_code", "client_credentials"]);
+        m
+    }
+    fn no_basic(b: &str) -> Value {
+        let mut m = standard(b);
+        m["token_endpoint_auth_methods_supported"] = json!(["none"]);
+        m
+    }
+    let auth = Auth::start(no_grant, |_| issued("never", 3600)).await;
+    let (c, calls, _) = federated(&auth);
+    let e = c.token().await.unwrap_err();
+    assert!(e.message.contains("JWT-bearer grant"), "{e}");
+    assert!(!e.retryable);
+    assert_eq!(*calls.lock().unwrap(), 0, "no assertion spent");
+    assert!(auth.seen("/oauth/token").is_empty());
+    let auth = Auth::start(no_basic, |_| issued("tok", 3600)).await;
+    assert_eq!(federated(&auth).0.token().await.unwrap(), "tok");
+}
+
+#[tokio::test]
+async fn federated_backs_off_an_issuer_outage_and_stops_on_invalid_grant() {
+    // The server's 503 when its federation issuer's keys are unreachable: transient, Retry-After honoured.
+    let auth = Auth::start(standard, |_| {
+        (
+            503,
+            vec![("retry-after", "30".into())],
+            json!({"error": "temporarily_unavailable"}),
+        )
+    })
+    .await;
+    let (c, _, _) = federated(&auth);
+    let e = c.token().await.unwrap_err();
+    assert!(e.retryable, "{e}");
+    let e = c.token().await.unwrap_err();
+    assert!(e.message.contains("backing off"), "{e}");
+    assert_eq!(
+        auth.seen("/oauth/token").len(),
+        1,
+        "no mint inside the backoff"
+    );
+
+    let auth = Auth::start(standard, |_| refused(400, "invalid_grant")).await;
+    let (c, calls, _) = federated(&auth);
+    let e = c.token().await.unwrap_err();
+    assert!(!e.retryable, "{e}");
+    assert!(e.message.contains("invalid_grant"), "{e}");
+    let e = c.token().await.unwrap_err();
+    assert!(!e.retryable, "{e}");
+    assert_eq!(
+        *calls.lock().unwrap(),
+        1,
+        "terminal: no assertion spent after"
+    );
+    assert_eq!(auth.seen("/oauth/token").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failing_assertion_source_backs_off_and_sends_nothing() {
+    let auth = Auth::start(standard, |n| issued(&format!("tok-{n}"), 3600)).await;
+    // Fails once: the call waits out the short backoff itself and mints with the next assertion.
+    let (c, calls, fail) = federated(&auth);
+    *fail.lock().unwrap() = true;
+    let flip = Arc::clone(&fail);
+    let unfail = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        *flip.lock().unwrap() = false;
+    });
+    assert_eq!(c.token().await.unwrap(), "tok-0");
+    unfail.await.unwrap();
+    assert!(*calls.lock().unwrap() >= 2);
+    assert_eq!(
+        auth.seen("/oauth/token").len(),
+        1,
+        "a failed source sends nothing"
+    );
+    // Failing past a short wait: the caller gets the source's failure, retryable.
+    let (c, _, fail) = federated(&auth);
+    *fail.lock().unwrap() = true;
+    let c = c.with_backoff_unit(Duration::from_secs(5));
+    let e = c.token().await.unwrap_err();
+    assert!(e.retryable, "{e}");
+    assert!(e.message.contains("workload assertion"), "{e}");
+    assert!(e.message.contains("HTTP 502"), "{e}");
+    assert_eq!(auth.seen("/oauth/token").len(), 1);
+}
+
+#[tokio::test]
+async fn federated_debug_output_carries_no_assertion() {
+    let auth = Auth::start(standard, |_| refused(400, "invalid_grant")).await;
+    let (c, _, _) = federated(&auth);
+    c.token().await.unwrap_err();
+    let debug = format!("{c:?} {c:#?}");
+    assert!(debug.contains(ID), "{debug}");
+    assert!(!debug.contains("assertion-"), "{debug}");
+}
+
+#[test]
+fn federated_new_refuses_an_empty_client_id_and_cleartext_off_loopback() {
+    let source = || async { Ok::<_, String>("a".to_owned()) };
+    assert!(Federated::new("http://127.0.0.1:1/mcp", "http://127.0.0.1:1", "", source).is_err());
+    assert!(
+        Federated::new(
+            "http://bus.example.com/mcp",
+            "http://bus.example.com",
+            ID,
+            source
+        )
+        .is_err()
+    );
+    assert!(
+        Federated::new(
+            "https://bus.example.com/mcp",
+            "https://bus.example.com",
+            ID,
+            source
+        )
+        .is_ok()
+    );
 }
