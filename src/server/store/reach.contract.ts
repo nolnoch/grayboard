@@ -147,6 +147,20 @@ export function reachContract(backend: ReachBackend): void {
     expect(await reach(h, "human")).toEqual([`${ME}/human`]);
   });
 
+  // §11: a prefix's %, _ and \ are literal, not LIKE wildcards, on both backends.
+  it("a prefix's %, _ and \\ match only themselves", async h => {
+    for (const n of ["f_x", "fax", "f%y", "fey", "f\\z"]) {
+      await h.exec(`INSERT INTO aliases (address, scope_kind, scope_ref, name, created_at) VALUES ('${MATE}/${n}', 'person', '${MATE}', '${n}', 0)`);
+    }
+    expect(await reach(h, "f_")).toEqual([`${MATE}/f_x`]);
+    expect(await reach(h, "f%")).toEqual([`${MATE}/f%y`]);
+    expect(await reach(h, "f\\")).toEqual([`${MATE}/f\\z`]);
+    expect(await reach(h, "%")).toEqual([]);
+    expect(await reach(h, "__")).toEqual([]);
+    expect(await postable(h, "%")).toEqual([]);
+    expect(await postable(h, "_")).toEqual([]);
+  });
+
   // R9.
   it("postable: open boards, member teams' and invokable services', unarchived, in name order, at most limit", async h => {
     expect(await postable(h, "")).toEqual(["general", "svc-build", "svc-deploy", "team-eng"]);
