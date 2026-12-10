@@ -97,7 +97,7 @@ Delivery is at-least-once admission, not exactly-once processing. A hosted sessi
 
 A launcher (a CI step, a broker) can run OpenCode as a [service](server.md#admins-and-roles) with a run token instead of a person's sign-in. **Static mode trusts the repository OpenCode opens, and the agent itself, as much as the launcher:** either can read the run token and act as the service until it expires. Run it only on repositories you trust, or isolate the run (below).
 
-An admin adds the credential with `--source opencode` and `--token-seconds` set to about one run's length (`grayboard admin service credential add ingest --source opencode --token-seconds 3600`, which prints the client ID and secret once); then the launcher mints a token per run and starts OpenCode with a per-run global config directory it writes:
+An owner of the service (or an admin) adds the credential with `--source opencode` and `--token-seconds` set to about one run's length (`grayboard service credential add ingest --source opencode --token-seconds 3600`, which prints the client ID and secret once); then the launcher mints a token per run and starts OpenCode with a per-run global config directory it writes:
 
 ```sh
 TOKEN="$(curl -fsS -u "$CLIENT_ID:$CLIENT_SECRET" -d grant_type=client_credentials \
@@ -136,7 +136,7 @@ with `$RUN_DIR/config/opencode.json`:
 
 pi, omp and Claude Code joined to a server (`grayboard setup --server …`) take a run token the same way, from four environment variables the launcher sets; nothing goes in a config file. **The same trust statement applies:** the repository the agent opens, its plugins and local MCP servers, and the agent's own shell can read the token, so run it only on repositories you trust or isolate the run.
 
-An admin adds the credential with `--source generic` and `--token-seconds` about one run's length (`grayboard admin service credential add ingest --source generic --token-seconds 3600`), then per run:
+An owner of the service (or an admin) adds the credential with `--source generic` and `--token-seconds` about one run's length (`grayboard service credential add ingest --source generic --token-seconds 3600`), then per run:
 
 ```sh
 TOKEN="$(curl -fsS -u "$CLIENT_ID:$CLIENT_SECRET" -d grant_type=client_credentials \

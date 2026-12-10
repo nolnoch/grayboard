@@ -132,11 +132,15 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
       return own(r, ...rest);
     }) as never);
   }));
-  // The admin re-check's read (#1695): it must run on the create's Tx.
-  const bindingOf = repo.roles.bindingOf.bind(repo.roles);
+  // The gate's binding read, and the admin re-check's hold (#1695, #1699 S2): the hold must run on the create's Tx.
+  const bindingOf = repo.roles.bindingOf.bind(repo.roles), hold = repo.roles.hold.bind(repo.roles);
   const roleSpy = spyOn(repo.roles, "bindingOf").mockImplementation((r, ...rest) => {
     checks.push({ route, op: "bindingOf", inTxn: txs.open, handle: r === repo.read ? "pool" : "tx" });
     return bindingOf(r, ...rest);
+  });
+  const holdSpy = spyOn(repo.roles, "hold").mockImplementation((tx, id) => {
+    checks.push({ route, op: "hold", inTxn: txs.open, handle: tx === repo.read ? "pool" : "tx" });
+    return hold(tx, id);
   });
   const original = repo.coreOn.bind(repo);
   const spy = spyOn(repo, "coreOn").mockImplementation(((h: Parameters<typeof original>[0]) => {
@@ -197,10 +201,10 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     expect(reads("team delete-alias")).toEqual(["bindingOf:tx", "userOf:tx", "forget:tx"]);
     // #1695: the owner check, then the new name follows the team board on the create's Tx, as a lazy bind's does.
     expect(reads("team create-alias")).toEqual(["bindingOf:tx", "ensure:tx", "isSubscribed:tx", "get:tx", "setSubscription:tx"]);
-    // The gate reads org_admin on the pool; the write re-checks it on its Tx.
-    expect(reads("service create-alias")).toEqual(["bindingOf:pool", "bindingOf:tx"]);
+    // The gate reads org_admin on the pool; the write holds that binding on its Tx (#1699 S2).
+    expect(reads("service create-alias")).toEqual(["bindingOf:pool", "hold:tx"]);
     expect(checks.filter(c => c.inTxn !== (c.handle === "tx"))).toEqual([]);
-  } finally { spy.mockRestore(); roleSpy.mockRestore(); for (const s of bindingSpies) s.mockRestore(); }
+  } finally { spy.mockRestore(); roleSpy.mockRestore(); holdSpy.mockRestore(); for (const s of bindingSpies) s.mockRestore(); }
 });
 
 // #807 P1c-15c-2: the attachment routes and retention reach the store on the handle of their context: a write body's

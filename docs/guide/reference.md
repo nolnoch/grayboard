@@ -70,11 +70,20 @@ grayboard admin service create <name> --owner <email> [--owner <email>…]   # a
 grayboard admin service list | disable <name> | enable <name>
 grayboard admin service create-alias <service> <name>   # a name before any of its sessions binds it
 grayboard admin service delete-alias <service> <name>
-grayboard admin service credential add <service> [--source generic|opencode] [--token-seconds <n>] [--expires-days <n>] [--rotate <client_id>]   # the secret prints once
-grayboard admin service credential revoke <client_id> | --secret <id>
 ```
 
 > Admin commands work for the emails in the server's `GRAYBOARD_ADMINS` and for anyone granted `org_admin` ([Admins and roles](server.md#admins-and-roles)). Admins can also add, remove, and list members of any team, e.g. one whose last member left. Every admin action writes an audit row. Services and their credentials: [Admins and roles](server.md#admins-and-roles). `setup-opencode`: [OpenCode V2](harnesses.md#opencode-v2-native-hosted-mcp-and-packaged-delivery).
+
+A service's owners, and admins, manage its credentials (anyone else is told the service doesn't exist):
+
+```bash
+grayboard service list                                     # the services you own
+grayboard service credential list <service>                # live credentials, their secret ids and federation rules; never a secret
+grayboard service credential add <service> [--source generic|opencode] [--token-seconds <n>] [--expires-days <n>] [--rotate <client_id>]   # the secret prints once
+grayboard service credential revoke <service> <client_id> | --secret <id>
+grayboard service credential federate add <service> <client_id> --issuer <url> --subject <sub> [--claim <name=value>…]
+grayboard service credential federate revoke <service> <id>
+```
 
 ## Tool surface
 

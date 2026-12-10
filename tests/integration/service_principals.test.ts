@@ -232,6 +232,24 @@ test("a service's CLI session is refused by the person identity routes and write
 });
 
 describe("owners", () => {
+  test("revoking an owner names that service's live credentials to rotate, and ends none (#1699 S4b)", async () => {
+    const root = await service(SVC, [A, B]);
+    expect((await create(root, "solo", [A])).status).toBe(201);
+    const cred = await api(root, "POST", `/api/services/${SVC}/credentials`, {});
+    expect((await api(root, "POST", "/api/services/solo/credentials", {})).status).toBe(201);
+    const rotate = [{ service: SVC, client_ids: [cred.body.client_id] }];
+    const r = await api(root, "POST", "/api/admin/roles/revoke", { role: "service_owner", principal: A, scope: SVC });
+    expect(r).toEqual({ status: 200, body: { revoked: expect.objectContaining({ role: "service_owner" }), rotate } });
+    expect((await accessAudits(srv, "role.revoked")).at(-1)).toMatchObject({ target: A, detail: { role: "service_owner", scope: SVC, rotate } });
+    expect((await api(root, "GET", `/api/services/${SVC}/credentials`)).body.credentials).toHaveLength(1);
+    // A service with no live credential answers no rotate.
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { client_id: cred.body.client_id })).status).toBe(200);
+    expect((await api(root, "POST", "/api/admin/roles/grant", { role: "service_owner", principal: A, scope: SVC })).status).toBe(201);
+    const bare = await api(root, "POST", "/api/admin/roles/revoke", { role: "service_owner", principal: A, scope: SVC });
+    expect(bare.status).toBe(200);
+    expect(bare.body).not.toHaveProperty("rotate");
+  });
+
   test("the store refuses to revoke a service's last owner", async () => {
     const root = await service(SVC, [A, B]);
     const revoke = (p: string) => api(root, "POST", "/api/admin/roles/revoke", { role: "service_owner", principal: p, scope: SVC });
@@ -256,14 +274,21 @@ describe("owners", () => {
     expect(await ownerRows()).toEqual([{ holder: A, service: SVC }]);
   });
 
-  test("disable-user names the services it leaves with no enabled owner", async () => {
+  test("disable-user names the services it leaves with no enabled owner, and every owned service's live credentials to rotate", async () => {
     const root = await service(SVC, [A, B]);
     expect((await create(root, "solo", [A])).status).toBe(201);
+    // #1699 S4b: a credential of a service A shares with B is still one A may hold a secret of; a service with none is
+    // left out.
+    const cred = await api(root, "POST", `/api/services/${SVC}/credentials`, {});
+    expect(cred.status).toBe(201);
+    const rotate = [{ service: SVC, client_ids: [cred.body.client_id] }];
     const d = await api(root, "POST", "/api/admin/disable-user", { email: A });
-    expect(d).toMatchObject({ status: 200, body: { ok: true, orphaned_services: ["solo"] } });
-    expect((await accessAudits(srv, "auth.user_disabled")).at(-1)).toMatchObject({ target: A, detail: { orphaned_services: ["solo"] } });
+    expect(d).toEqual({ status: 200, body: { ok: true, orphaned_services: ["solo"], rotate } });
+    expect((await accessAudits(srv, "auth.user_disabled")).at(-1)).toMatchObject({ target: A, detail: { orphaned_services: ["solo"], rotate } });
     const e = await api(root, "POST", "/api/admin/disable-user", { email: B });
-    expect(e.body.orphaned_services).toEqual([SVC]);
+    expect(e.body).toEqual({ ok: true, orphaned_services: [SVC], rotate });
+    // The disable ended no credential: rotation is the admin's next step.
+    expect((await api(root, "GET", `/api/services/${SVC}/credentials`)).body.credentials).toHaveLength(1);
     // The bindings stay: the owner record outlives the disable.
     expect(await ownerRows()).toHaveLength(3);
   });

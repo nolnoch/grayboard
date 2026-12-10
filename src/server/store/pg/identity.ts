@@ -27,7 +27,7 @@ import type { Principal } from "../../../core/resolver.ts";
 import { AuthorityLost, LastOwner, PrincipalTaken, TeamArchived } from "../errors.ts";
 import {
   DEV_SESSION_LABEL, TEAM_POLICIES,
-  type IdentityGroups, type IdpSignIn, type MemberAuthority, type PrincipalRow, type RoleAuthority, type RoleBinding, type RoleRevoke,
+  type IdentityGroups, type IdpSignIn, type MemberAuthority, type PrincipalRow, type RoleAuthority, type RoleBinding, type RoleRevoke, type RevokedBinding, type RotateEntry,
   type Session, type Team, type TeamMember, type TeamPolicy, type User,
 } from "../identity.ts";
 import { invitationAudit, type ActorMember, type Invitation, type InvitationDecision, type InvitationRole, type OwnedTeam, type RemovedActor, type WakeSide } from "../actor_teams.ts";
@@ -204,7 +204,7 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
   // caller holds ROLE_WRITE_LOCK, taken outside this savepoint. The savepoint is what makes LastOwner a refusal: it
   // comes after the DELETE, and the callers (revokeRole, teamLeave, member removal) catch it and commit. The lock
   // outlives the ROLLBACK TO, so a caller that goes on writing bindings still holds it.
-  const revokeBinding = (tx: Tx, principalId: number, role: string, scopeId: number | null, r: Pick<RoleRevoke, "byUser" | "byActor" | "authority" | "actor" | "audit">): Promise<RoleBinding | null> =>
+  const revokeBinding = (tx: Tx, principalId: number, role: string, scopeId: number | null, r: Pick<RoleRevoke, "byUser" | "byActor" | "authority" | "actor" | "audit">): Promise<RevokedBinding | null> =>
     tx.savepoint(async sp => {
       const sql = pgOf(sp);
       const scopeIs = (col: () => PgFragment) => scopeId === null ? sql.fragment`${col()} IS NULL` : sql.fragment`${col()} = ${scopeId}`;
@@ -224,9 +224,20 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
            FROM principals ps WHERE ps.id = ${scopeId} AND ps.kind = 'service'`;
         if (c && int8(c.owners) === 0) throw new LastOwner(str(c.name), "service");
       }
-      await insertAudit(sql, now(), r.actor, "role.revoked", before.principal, { ...bindingDetail(before), ...r.audit });
-      return before;
+      const at = now();
+      // #1699 S4b (db.ts revokeBinding). Read after the DELETE, which waited for any owner's held credential write
+      // (roles.hold's FOR SHARE): this statement's snapshot sees what that write committed.
+      const rotate = role === "service_owner" && scopeId !== null ? await serviceRotate(sql, scopeId, at) : [];
+      await insertAudit(sql, at, r.actor, "role.revoked", before.principal, { ...bindingDetail(before), ...(rotate.length ? { rotate } : {}), ...r.audit });
+      return { binding: before, rotate };
     });
+  const serviceRotate = async (sql: PgSql, serviceId: number, at: number): Promise<RotateEntry[]> => {
+    const [row] = await sql`SELECT s.name AS service, ARRAY(SELECT c.client_id FROM service_credentials c JOIN oauth_grants g ON g.id = c.grant_id
+        WHERE c.user_id = s.user_id AND g.revoked_at IS NULL AND g.expires_at > ${at} ORDER BY c.client_id) AS client_ids
+      FROM principals s WHERE s.id = ${serviceId} AND s.kind = 'service'`;
+    const ids = row ? row.client_ids as string[] : [];
+    return ids.length ? [{ service: str(row.service), client_ids: ids }] : [];
+  };
 
   // db.ts actorBindingIds.
   const actorBindingIds = async (sql: PgSql, actorId: string, teamId: number): Promise<{ pu: number; pt: number; named: boolean } | undefined> => {
@@ -414,7 +425,7 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
         const pu = int8OrNull(ids.pu), pt = int8OrNull(ids.pt);
         // An owner is a member (#927): their binding goes first, through revoke, with its row and the guard.
         const revoked = pu !== null && pt !== null
-          ? await revokeBinding(tx, pu, "team_owner", pt, { byUser: by.byUser, authority: by.authority, actor: by.actor, audit: by.audit })
+          ? (await revokeBinding(tx, pu, "team_owner", pt, { byUser: by.byUser, authority: by.authority, actor: by.actor, audit: by.audit }))?.binding ?? null
           : null;
         await sql`DELETE FROM team_members WHERE team_id = ${teamId} AND user_id = ${userId}`;
         return revoked;
@@ -497,7 +508,7 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
         if (!(await authorityHolds(sql, by, teamId))) throw new AuthorityLost();
         const ids = await actorBindingIds(sql, actorId, teamId);
         const revoked = ids?.named
-          ? await revokeBinding(tx, ids.pu, "team_owner", ids.pt, { byUser: by.byUser, byActor: by.byActor, authority: by.authority, actor: by.actor, audit: by.audit })
+          ? (await revokeBinding(tx, ids.pu, "team_owner", ids.pt, { byUser: by.byUser, byActor: by.byActor, authority: by.authority, actor: by.actor, audit: by.audit }))?.binding ?? null
           : null;
         await voidByInviter(sql, teamId, actorId, now(), by.actor);
         await sql`DELETE FROM team_actor_members WHERE team_id = ${teamId} AND actor_id = ${actorId}`;
@@ -690,9 +701,20 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
           WHERE b.role = ${role} AND ${teamId === null ? sql.fragment`b.scope_id IS NULL` : sql.fragment`b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ${teamId})`}`,
         row => int8(row.id));
       },
+      // SERVICE_OWNER_BINDING_SQL's twin (#1699 S1).
       async serviceOwnerBinding(r, userId, service) {
-        return first(pgOf(r)`SELECT b.id FROM role_bindings b JOIN principals p ON p.id = b.principal_id AND p.kind = 'user' AND p.user_id = ${userId}
-          WHERE b.role = 'service_owner' AND b.scope_id = (SELECT id FROM principals WHERE kind = 'service' AND name = ${service})`, row => int8(row.id));
+        const sql = pgOf(r);
+        return first(sql`SELECT b.id FROM principals h
+            JOIN principals s ON s.name = ${service} AND s.kind = 'service'
+            JOIN role_bindings b ON b.principal_id = h.id AND b.role = 'service_owner' AND b.scope_id = s.id
+           WHERE h.user_id = ${userId} AND h.kind = 'user'`, row => int8(row.id));
+      },
+      // FOR SHARE (#1699 S2) on the binding, then its holder's users row: a revoke's DELETE, and a disable's UPDATE of the
+      // holder, wait for the caller's commit, so their rotate reads see its writes; one committed first left no row, or
+      // a disabled holder, and the hold is false.
+      async hold(tx, bindingId) {
+        return (await pgOf(tx)`SELECT 1 FROM role_bindings b JOIN principals h ON h.id = b.principal_id JOIN users u ON u.id = h.user_id
+          WHERE b.id = ${bindingId} AND u.disabled_at IS NULL FOR SHARE OF b, u`).length > 0;
       },
       async actorRoleBinding(r, actorId, role, teamId) {
         const sql = pgOf(r);
@@ -766,6 +788,18 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
              AND NOT EXISTS (SELECT 1 FROM role_bindings o JOIN principals oh ON oh.id = o.principal_id JOIN users ou ON ou.id = oh.user_id
                               WHERE o.scope_id = b.scope_id AND o.role = 'service_owner' AND ou.disabled_at IS NULL)
            ORDER BY s.name`).map((row: Row) => str(row.name));
+      },
+      async rotateFor(r, holder, now) {
+        const sql = pgOf(r);
+        return (await sql`SELECT s.name AS service, ARRAY(SELECT c.client_id FROM service_credentials c JOIN oauth_grants g ON g.id = c.grant_id
+                  WHERE c.user_id = s.user_id AND g.revoked_at IS NULL AND g.expires_at > ${now} ORDER BY c.client_id) AS client_ids
+            FROM role_bindings b
+            JOIN principals h ON h.id = b.principal_id AND h.kind = 'user'
+            JOIN principals s ON s.id = b.scope_id AND s.kind = 'service'
+           WHERE b.role = 'service_owner' AND h.name = ${holder}
+           ORDER BY s.name`)
+          .map((row: Row) => ({ service: str(row.service), client_ids: row.client_ids as string[] }))
+          .filter((e: { client_ids: string[] }) => e.client_ids.length > 0);
       },
     },
   };

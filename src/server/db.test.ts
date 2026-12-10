@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Glob } from "bun";
-import { ACCESS_LOG_LAST_SQL, INVOKE_BINDING_SQL, openDatabase, QUEUED_TO_SQL, RETRACTABLE_SQL, SENT_PENDING_SQL, UNDELIVERED_FROM_SQL, type Repo } from "./db.ts";
+import { ACCESS_LOG_LAST_SQL, INVOKE_BINDING_SQL, SERVICE_OWNER_BINDING_SQL, openDatabase, QUEUED_TO_SQL, RETRACTABLE_SQL, SENT_PENDING_SQL, UNDELIVERED_FROM_SQL, type Repo } from "./db.ts";
 import type { Tx } from "./store/tx.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { activeAnnouncements, createBoard, openAccess, post, registerId, setAccess, subscribe } from "../core/boards.ts";
@@ -572,6 +572,19 @@ test("the service_invoke grant read probes by holder, never scans a service's ho
   expect(plan).toContain("SEARCH pt USING INDEX idx_principals_team (team_id=?)");
   expect(plan.join(" ")).not.toContain("idx_role_bindings_scope ");
   expect(plan.filter((d) => /^SCAN (b|h|s|tm|pt)\b/.test(d))).toEqual([]);
+});
+
+// #1699 S1: the service_owner read behind every owner's credential route is one probe of the unique
+// (principal_id, role, scope_id) index from the user's principal, never a pass over the service's holders.
+test("the service_owner read probes by the user's principal, never scans a service's holders", () => {
+  const { db } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
+  db.run("ANALYZE");
+  const plan = (db.prepare("EXPLAIN QUERY PLAN " + SERVICE_OWNER_BINDING_SQL).all(1, "ingest") as { detail: string }[]).map((p) => p.detail);
+  expect(plan.filter((d) => d.includes(" b "))).toEqual([
+    "SEARCH b USING COVERING INDEX idx_role_bindings_scoped (principal_id=? AND role=? AND scope_id=?)",
+  ]);
+  expect(plan.join(" ")).not.toContain("idx_role_bindings_scope ");
+  expect(plan.filter((d) => /^SCAN (b|h|s)\b/.test(d))).toEqual([]);
 });
 
 // #284 audit: queuedTo and retract read the read point by its key too.

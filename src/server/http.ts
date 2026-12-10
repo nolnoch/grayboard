@@ -13,7 +13,7 @@ import { releaseStored, requestAttachment, storeUpload, type Guard } from "./att
 import type { Read, Tx } from "./store/tx.ts";
 import { UploadTimeout, readUploadBody, type UploadGate } from "./uploads.ts";
 import { writeAudit } from "./audit.ts";
-import { actorId, FEDERATION_CLAIMS, federationClaims, federationText, LIVE_FEDERATIONS } from "./oauth-rules.ts";
+import { actorId, CREDENTIAL_PAGE_MAX, FEDERATION_CLAIMS, federationClaims, federationText, LIVE_FEDERATIONS } from "./oauth-rules.ts";
 import { actorRows, adminReadRoute, adminRows, grantRows, serveAdminRead, type AdminContext } from "./admin_api.ts";
 import { isLoopbackIp } from "./client_addr.ts";
 import { DEFAULT_LAG_GATE, lagSampler, lagVerdict, lagWindows, type LagGate, type LagSampler, type LagWindow } from "./metrics.ts";
@@ -35,6 +35,7 @@ import { claimsSeen } from "./boards.ts";
 import { SizeTally, checkFile, contentDisposition, reprDigest, sanitizeFilename } from "../shared/attachments.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
 import type { AliasTarget } from "./store/aliases.ts";
+import type { RotateEntry } from "./store/identity.ts";
 import { ensureTeamBoard, onAliasCreated, onTeamJoined, onTeamLeft } from "./teams.ts";
 import type { SlackLinker } from "./slack.ts";
 import type { IdpRecheck } from "./idp_recheck.ts";
@@ -548,13 +549,16 @@ async function adminDisableUser(
     // Their service_owner bindings stay, and the answer names the services left with no enabled owner, so the admin
     // knows whose accountability lapsed (#270 D1) and grants a replacement: the server has no basis to pick one.
     const orphaned = await repo.services.orphanedBy(tx, target.id);
-    writeAudit(repo, tx, "auth.user_disabled", authed.user_email, body.email, orphaned.length ? { orphaned_services: orphaned } : undefined);
-    return { target, orphaned };
+    // #1699 S4b: and the live credentials of every service they own, which they may still hold a secret of: rotate them.
+    const rotate = await repo.services.rotateFor(tx, target.email, Date.now());
+    const turnover = { ...(orphaned.length ? { orphaned_services: orphaned } : {}), ...(rotate.length ? { rotate } : {}) };
+    writeAudit(repo, tx, "auth.user_disabled", authed.user_email, body.email, Object.keys(turnover).length ? turnover : undefined);
+    return { target, turnover };
   }, out => { if (out && !(out instanceof Response)) disconnectUser(out.target.id); return out; });
   if (out instanceof Response) return out;
   if (!out) return notFound();
   await slack?.userChanged(out.target.id);
-  return json({ ok: true, ...(out.orphaned.length ? { orphaned_services: out.orphaned } : {}) });
+  return json({ ok: true, ...out.turnover });
 }
 
 async function adminEnableUser(req: Request, authed: AuthedUser, repo: Repo, slack?: SlackLinker): Promise<Response> {
@@ -619,9 +623,10 @@ async function adminRoleRevoke(req: Request, authed: AuthedUser, repo: Repo, con
   await testPauseAsync("http:admin-role-revoke:before-write");
   const bootstrap = bootstrapAdmins(config).includes(spec.holder);
   return repo.write(async tx => {
+    // #1699 S4b: a service_owner revoke's answer names the live credentials to rotate, read by the store after its DELETE.
     const out = await revokeRole(repo, tx, spec, { email: authed.user_email, userId: authed.user_id, authority: authorityOf(gate) }, bootstrap);
     if ("refused" in out) return refusedResponse(out);
-    const said: { note?: string; warning?: string } = {};
+    const said: { note?: string; warning?: string; rotate?: RotateEntry[] } = out.rotate ? { rotate: out.rotate } : {};
     if (spec.role === "org_admin" && bootstrap) said.note = `${spec.holder} is still an admin by the server's GRAYBOARD_ADMINS`;
     // No guard on the last org admin: the env list is the way back, and the answer says when it's needed.
     if (spec.role === "org_admin" && config.admins.length === 0 && (await repo.roles.list(tx, { role: "org_admin" }, 0, 1)).length === 0) {
@@ -753,14 +758,14 @@ async function adminServiceDeleteAlias(req: Request, authed: AuthedUser, repo: R
 }
 
 // A service's name created by an admin before any session binds it (#1695): adminServiceDeleteAlias's twin. Unlike a
-// delete, a create adds a mailbox, so the gate's authority is re-checked on the write's tx (principle 11), as a grant's
-// is (authorityHolds): an admin revoked between the gate and the write creates nothing. A disabled service gets none:
+// delete, a create adds a mailbox, so the gate's org_admin binding is held through the write's tx (authorityHeld,
+// #1699 S2; principle 11): an admin revoked between the gate and the write creates nothing. A disabled service gets none:
 // its invokers' mail would queue where no session of it can read (principle 8).
 async function adminServiceCreateAlias(req: Request, authed: AuthedUser, repo: Repo, config: Config, gate: Decision): Promise<Response> {
   const body = await parseBody<{ service?: unknown; name?: unknown }>(req);
   await testPauseAsync("http:admin-service-create-alias:before-write");
   return repo.write(async tx => {
-    if (authorityOf(gate) === "org_admin" && (await repo.roles.bindingOf(tx, authed.user_id, "org_admin", null)) === undefined) {
+    if (!(await authorityHeld(repo, tx, gate))) {
       return forbidden(`${authed.user_email} no longer holds org_admin`);
     }
     const svc = await serviceNamed(tx, repo, body?.service);
@@ -772,21 +777,137 @@ async function adminServiceCreateAlias(req: Request, authed: AuthedUser, repo: R
   });
 }
 
+// ── a service's owners (#1699) ───────────────────────────────────────────────
+
+// The routes under /api/services/: a service's owners (service_owner) and org admins manage its credentials and
+// federation rules, signed in and outside the /api/admin/ gate. Every one decides service.manage itself.
+
+// #1699 S2: the binding an allow rests on, held through the caller's transaction: Postgres FOR SHARE on its row and its
+// holder's, so a revoke's DELETE or a disable of the holder waits for this commit, and one that committed first left no
+// row or a disabled holder. admin.env rests on no row.
+async function authorityHeld(repo: Repo, tx: Tx, d: Decision): Promise<boolean> {
+  return d.allow && (d.binding === undefined || await repo.roles.hold(tx, d.binding));
+}
+
+// The service a write names in its path, decided on the write's transaction and its authority held through it (S1,
+// S2). Its final outcome is recorded: a deny, or an allow its hold confirmed and its service exists. A hold that fails
+// reads as the deny, so a revoked owner gets one answer whatever the timing; an owner who is also an org admin then
+// gets the rule once more, and its admin allow, held in turn, stands. A missing service and one the caller may not
+// manage read alike (404), and an admin's allow for a missing one is recorded as that deny.
+async function managedService(tx: Tx, name: string, authed: AuthedUser, repo: Repo, config: Config): Promise<{ svc: User; audit: { as_admin?: true } } | Response> {
+  const req = { verb: "service.manage", user: signedIn(authed), service: name.toLowerCase() } as const;
+  const ctx = { admins: config.admins };
+  const notFound = (d: Decision): Decision => ({ allow: false, code: "not_found", reason: `no service named "${req.service}"`, rule: d.rule, role: d.role, scope: d.scope });
+  let d = await authorize(repo, tx, ctx, req);
+  if (d.allow && d.binding !== undefined) {
+    await testPauseAsync("http:service-manage:before-hold");
+    if (!(await authorityHeld(repo, tx, d))) {
+      const retry = d.rule === "role.service_owner" ? await authorize(repo, tx, ctx, req) : undefined;
+      d = retry && await authorityHeld(repo, tx, retry) ? retry : notFound(d);
+    }
+  }
+  const managed = await allowedService(tx, repo, req.service, d);
+  recordDecision(repo, tx, { user: authed.user_email }, req, d.allow && managed instanceof Response ? notFound(d) : d);
+  return managed;
+}
+
+// The service behind an allow, or the 404: an org admin's allow names no service that exists.
+async function allowedService(h: Read, repo: Repo, name: string, d: Decision): Promise<{ svc: User; audit: { as_admin?: true } } | Response> {
+  const missing = jsonErr("not_found", `no service named "${name}"`, 404);
+  if (!d.allow) return missing;
+  const svc = await repo.users.findByEmail(h, name);
+  if (svc?.kind !== "service") return missing;
+  return { svc, audit: byAdmin(d) ? { as_admin: true } : {} };
+}
+
+const created = (body: unknown): Response =>
+  new Response(JSON.stringify(body), { status: 201, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+
+// The services the caller owns, by binding id, as `admin role list` pages. It reads only the caller's own bindings,
+// so it records no decision.
+async function serviceList(url: URL, authed: AuthedUser, repo: Repo): Promise<Response> {
+  const after = url.searchParams.get("after"), limit = url.searchParams.get("limit");
+  if (after !== null && !/^\d{1,15}$/.test(after)) return badRequest("after must be a binding id");
+  if (limit !== null && !/^\d{1,4}$/.test(limit)) return badRequest("limit must be a number");
+  const size = Math.min(Math.max(Number(limit ?? ROLE_PAGE), 1), ROLE_PAGE);
+  const page = await repo.roles.list(repo.read, { role: "service_owner", principal: authed.user_email }, Number(after ?? 0), size);
+  return json({ services: page.map(b => ({ name: b.scope, binding: b.id })), next: page.length === size ? page[page.length - 1]!.id : null });
+}
+
+// A service's live credentials, by client ID: their secrets' ids and their federation rules, never a hash. Recorded
+// as team.read is: denies and admins' allows, so an owner's reads are no unbounded audit writer.
+async function serviceCredentialList(name: string, url: URL, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  const after = url.searchParams.get("after"), limit = url.searchParams.get("limit");
+  const req = { verb: "service.manage", user: signedIn(authed), service: name.toLowerCase() } as const;
+  const d = await authorize(repo, repo.read, { admins: config.admins }, req);
+  const managed = await allowedService(repo.read, repo, req.service, d);
+  // An admin's allow for a missing service is recorded as the 404 it answers (managedService).
+  const final: Decision = d.allow && managed instanceof Response ? { allow: false, code: "not_found", reason: `no service named "${req.service}"`, rule: d.rule, role: d.role, scope: d.scope } : d;
+  if (!final.allow || byAdmin(final)) recordDecision(repo, repo.read, { user: authed.user_email }, req, final);
+  if (managed instanceof Response) return managed;
+  if (after !== null && !after.startsWith(SERVICE_CLIENT_PREFIX)) return badRequest("after must be a credential's client ID (svc_…)");
+  if (limit !== null && !/^\d{1,4}$/.test(limit)) return badRequest("limit must be a number");
+  const size = Math.min(Math.max(Number(limit ?? CREDENTIAL_PAGE_MAX), 1), CREDENTIAL_PAGE_MAX);
+  const page = await repo.oauth.listServiceCredentials(repo.read, managed.svc.id, after, size, Date.now());
+  const credentials = page.map(c => ({
+    client_id: c.clientId, source: c.source, token_seconds: c.tokenSeconds, created_at: c.createdAt,
+    expires_at: c.expiresAt >= CREDENTIAL_NO_EXPIRY ? null : c.expiresAt,
+    secrets: c.secrets.map(s => ({ id: s.id, created_at: s.createdAt })),
+    federations: c.federations.map(f => ({ id: f.id, issuer: f.issuer, subject: f.subject, claims: f.claims, created_at: f.createdAt })),
+  }));
+  return new Response(JSON.stringify({ service: managed.svc.email, credentials, next: page.length === size ? page[page.length - 1]!.clientId : null }),
+    { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+}
+
 // A service credential (#270 D2): an OAuth client-credentials client with its own grant. Add writes the credential,
 // its grant (expiry = the credential's) and its first secret; with `rotate` it adds a second secret to a live
 // credential instead, leaving its client ID, grant and sessions as they are. The secret is in this answer only:
-// stored as SHA-256, never in an audit row or a log.
-async function adminServiceCredentialAdd(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const body = await parseBody<{ service?: unknown; source?: unknown; token_seconds?: unknown; expires_at?: unknown; rotate?: unknown }>(req);
+// stored as SHA-256, never in an audit row or a log. The body is read before the transaction (F-02), but nothing it
+// says is answered until the decision allows: its refusals name the server's token ceiling.
+async function serviceCredentialAdd(name: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  const body = await parseBody<{ source?: unknown; token_seconds?: unknown; expires_at?: unknown; rotate?: unknown }>(req);
+  const input = credentialInput(body, config);
+  const secret = randomBytes(32).toString("base64url");
+  const out = await repo.write(async tx => {
+    const managed = await managedService(tx, name, authed, repo, config);
+    if (managed instanceof Response) return managed;
+    if (input instanceof Response) return input;
+    const { svc, audit } = managed;
+    if (svc.disabled_at !== null) return conflict(`service ${svc.email} is disabled; enable it first`);
+    const now = Date.now();
+    if ("rotate" in input) {
+      const r = await repo.oauth.rotateServiceCredential(tx, { serviceId: svc.id, clientId: input.rotate, secretHash: hashToken(secret) }, now);
+      if (r.status === "capacity") return conflict(`credential ${input.rotate} already holds two live secrets; revoke one first (service credential revoke ${svc.email} --secret <id>)`);
+      if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live credential ${input.rotate}`, 404);
+      writeAudit(repo, tx, "service.credential_added", authed.user_email, svc.email, { client_id: input.rotate, secret_id: r.value.secretId, rotation: true, ...audit });
+      return { service: svc.email, client_id: input.rotate, client_secret: secret, secret_id: r.value.secretId, source: r.value.source, token_seconds: r.value.tokenSeconds };
+    }
+    const clientId = SERVICE_CLIENT_PREFIX + randomBytes(16).toString("hex");
+    const at = input.expiresAt ?? CREDENTIAL_NO_EXPIRY;
+    const r = await repo.oauth.addServiceCredential(tx, { userId: svc.id, clientId, grantId: newGrantId(), resource: mcpResource(config.publicUrl, config.devAuth),
+      source: input.source, tokenSeconds: input.tokenSeconds, expiresAt: at, secretHash: hashToken(secret) }, now);
+    if (r.status !== "ok") return conflict(`service ${svc.email} can't take a credential now`);
+    const expiry = input.expiresAt !== undefined ? { expires_at: at } : {};
+    writeAudit(repo, tx, "service.credential_added", authed.user_email, svc.email, { client_id: clientId, secret_id: r.value.secretId, source: input.source, token_seconds: input.tokenSeconds, ...expiry, ...audit });
+    return { service: svc.email, client_id: clientId, client_secret: secret, secret_id: r.value.secretId, source: input.source, token_seconds: input.tokenSeconds, ...expiry };
+  });
+  return out instanceof Response ? out : created(out);
+}
+
+type CredentialInput = { rotate: string } | { source: CredentialSource; tokenSeconds: number; expiresAt: number | undefined };
+
+// An add's body, checked: a rotation names only the credential; a new credential's source, lifetime (default the
+// default, under a lower ceiling the ceiling, #270 audit L-2) and expiry.
+function credentialInput(body: { source?: unknown; token_seconds?: unknown; expires_at?: unknown; rotate?: unknown } | null, config: Config): CredentialInput | Response {
   const ceiling = (config.serviceTokens ?? DEFAULT_SERVICE_TOKEN_LIMITS).maxSeconds;
   const rotate = body?.rotate;
-  if (rotate !== undefined && (typeof rotate !== "string" || !rotate.startsWith(SERVICE_CLIENT_PREFIX))) return badRequest("rotate must be a credential's client ID (svc_…)");
-  if (rotate !== undefined && [body?.source, body?.token_seconds, body?.expires_at].some(v => v !== undefined)) {
-    return badRequest("a rotation keeps the credential's source, lifetime and expiry; give only service and rotate");
+  if (rotate !== undefined) {
+    if (typeof rotate !== "string" || !rotate.startsWith(SERVICE_CLIENT_PREFIX)) return badRequest("rotate must be a credential's client ID (svc_…)");
+    if ([body?.source, body?.token_seconds, body?.expires_at].some(v => v !== undefined)) return badRequest("a rotation keeps the credential's source, lifetime and expiry; give only rotate");
+    return { rotate };
   }
   const source = (body?.source ?? "generic") as CredentialSource;
   if (!(CREDENTIAL_SOURCES as readonly unknown[]).includes(source)) return badRequest(`source must be one of ${CREDENTIAL_SOURCES.join(", ")}`);
-  // No lifetime given: the default, under a lower ceiling the ceiling (#270 audit L-2).
   const tokenSeconds = body?.token_seconds ?? Math.min(OAUTH_TTL.access / 1000, ceiling);
   if (!Number.isSafeInteger(tokenSeconds) || (tokenSeconds as number) < SERVICE_TOKEN_MIN_SECONDS || (tokenSeconds as number) > ceiling) {
     return badRequest(`token_seconds must be a whole number from ${SERVICE_TOKEN_MIN_SECONDS} to ${ceiling} (GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS)`);
@@ -795,61 +916,38 @@ async function adminServiceCredentialAdd(req: Request, authed: AuthedUser, repo:
   if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || (expiresAt as number) <= Date.now() || (expiresAt as number) > CREDENTIAL_NO_EXPIRY)) {
     return badRequest("expires_at must be a future time in epoch milliseconds");
   }
-  const secret = randomBytes(32).toString("base64url");
-  const out = await repo.write(async tx => {
-    const svc = await serviceNamed(tx, repo, body?.service);
-    if (svc instanceof Response) return svc;
-    if (svc.disabled_at !== null) return conflict(`service ${svc.email} is disabled; enable it first`);
-    const now = Date.now();
-    if (typeof rotate === "string") {
-      // The credential must be this service's: a client ID names no other service's here.
-      const live = await repo.oauth.findServiceCredential(tx, rotate, now);
-      if (!live || live.userId !== svc.id) return jsonErr("not_found", `service ${svc.email} has no live credential ${rotate}`, 404);
-      const r = await repo.oauth.rotateServiceCredential(tx, { clientId: rotate, secretHash: hashToken(secret) }, now);
-      if (r.status === "capacity") return conflict(`credential ${rotate} already holds two live secrets; revoke one first (credential revoke --secret <id>)`);
-      if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live credential ${rotate}`, 404);
-      writeAudit(repo, tx, "service.credential_added", authed.user_email, svc.email, { client_id: rotate, secret_id: r.value.secretId, rotation: true });
-      return { service: svc.email, client_id: rotate, client_secret: secret, secret_id: r.value.secretId, source: live.source, token_seconds: live.tokenSeconds };
-    }
-    const clientId = SERVICE_CLIENT_PREFIX + randomBytes(16).toString("hex");
-    const at = (expiresAt as number | undefined) ?? CREDENTIAL_NO_EXPIRY;
-    const r = await repo.oauth.addServiceCredential(tx, { userId: svc.id, clientId, grantId: newGrantId(), resource: mcpResource(config.publicUrl, config.devAuth),
-      source, tokenSeconds: tokenSeconds as number, expiresAt: at, secretHash: hashToken(secret) }, now);
-    if (r.status !== "ok") return conflict(`service ${svc.email} can't take a credential now`);
-    writeAudit(repo, tx, "service.credential_added", authed.user_email, svc.email, { client_id: clientId, secret_id: r.value.secretId, source, token_seconds: tokenSeconds,
-      ...(expiresAt !== undefined ? { expires_at: at } : {}) });
-    return { service: svc.email, client_id: clientId, client_secret: secret, secret_id: r.value.secretId, source, token_seconds: tokenSeconds, ...(expiresAt !== undefined ? { expires_at: at } : {}) };
-  });
-  if (out instanceof Response) return out;
-  return new Response(JSON.stringify(out), { status: 201, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  return { source, tokenSeconds: tokenSeconds as number, expiresAt: expiresAt as number | undefined };
 }
 
 // Revoke a credential (its grant: every session attached to it ends in this transaction, D2) or, with `secret`, one
 // of its secrets and that secret's tokens, leaving the grant and the sessions that present a token from the other.
-// A credential's revoke answers the teams its actors own, `stranded_teams` (#1698 §9); a secret's keeps its actors.
-async function adminServiceCredentialRevoke(req: Request, authed: AuthedUser, repo: Repo): Promise<Response> {
+// Each store write is scoped to the path's service: another service's client ID or secret reads as none (S4). A
+// credential's revoke answers the teams its actors own, `stranded_teams` (#1698 §9); a secret's keeps its actors.
+async function serviceCredentialRevoke(name: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
   const body = await parseBody<{ client_id?: unknown; secret?: unknown }>(req);
   const byClient = typeof body?.client_id === "string" && body.client_id !== "";
-  if (byClient === (body?.secret !== undefined)) return badRequest("give client_id, or secret (a secret's id), not both");
-  if (!byClient && !Number.isSafeInteger(body?.secret)) return badRequest("secret must be a secret's id");
+  const invalid = byClient === (body?.secret !== undefined) ? badRequest("give client_id, or secret (a secret's id), not both")
+    : !byClient && !Number.isSafeInteger(body?.secret) ? badRequest("secret must be a secret's id") : null;
   return repo.write(async tx => {
+    const managed = await managedService(tx, name, authed, repo, config);
+    if (managed instanceof Response) return managed;
+    if (invalid) return invalid;
+    const { svc, audit } = managed;
     const now = Date.now();
     if (byClient) {
       const clientId = body!.client_id as string;
-      const r = await repo.oauth.revokeServiceCredential(tx, clientId, now);
-      if (r.status !== "ok") return jsonErr("not_found", `no live credential ${clientId}`, 404);
-      const svc = await repo.users.findById(tx, r.value.userId);
+      const r = await repo.oauth.revokeServiceCredential(tx, svc.id, clientId, now);
+      if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live credential ${clientId}`, 404);
       // The teams its actors own are stranded (#1698 §9): a service owner or an admin hands each over.
       const stranded = (await repo.actorTeams.ownedByClient(tx, clientId)).map(o => ({ team: o.team, actor: `actor:${o.actor_id}`, label: o.label }));
-      writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc?.email ?? null, { client_id: clientId, ...(stranded.length ? { stranded_teams: stranded } : {}) });
+      writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc.email, { client_id: clientId, ...(stranded.length ? { stranded_teams: stranded } : {}), ...audit });
       return json({ ok: true, client_id: clientId, stranded_teams: stranded });
     }
     const secretId = body!.secret as number;
-    const r = await repo.oauth.revokeServiceSecret(tx, secretId, now);
+    const r = await repo.oauth.revokeServiceSecret(tx, svc.id, secretId, now);
     if (r.status === "invalid") return conflict(`secret ${secretId} is its credential's only live secret; revoke the credential instead`);
-    if (r.status !== "ok") return jsonErr("not_found", `no live secret ${secretId}`, 404);
-    const svc = await repo.users.findById(tx, r.value.userId);
-    writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc?.email ?? null, { client_id: r.value.clientId, secret_id: secretId });
+    if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live secret ${secretId}`, 404);
+    writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc.email, { client_id: r.value.clientId, secret_id: secretId, ...audit });
     return json({ ok: true, client_id: r.value.clientId, secret_id: secretId });
   });
 }
@@ -857,9 +955,26 @@ async function adminServiceCredentialRevoke(req: Request, authed: AuthedUser, re
 // A credential's federation rule (#1691 §6b): a CI platform's token whose iss is one of the operator's configured
 // issuers, whose sub is `subject` and whose claims include every entry of `claims` (exact strings) authenticates the
 // credential in place of a secret. The issuer must be configured (GRAYBOARD_FEDERATION_ISSUERS): a rule only narrows
-// one, and the admin API never adds an issuer. At most LIVE_FEDERATIONS live rules per credential.
-async function adminServiceFederationAdd(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+// one, and no route adds an issuer. At most LIVE_FEDERATIONS live rules per credential. The body's refusals name the
+// configured issuers, so they wait for the decision's allow.
+async function serviceFederationAdd(name: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
   const body = await parseBody<{ client_id?: unknown; issuer?: unknown; subject?: unknown; claims?: unknown }>(req);
+  const input = federationInput(body, config);
+  return repo.write(async tx => {
+    const managed = await managedService(tx, name, authed, repo, config);
+    if (managed instanceof Response) return managed;
+    if (input instanceof Response) return input;
+    const { svc, audit } = managed;
+    const r = await repo.oauth.addServiceFederation(tx, { serviceId: svc.id, ...input }, Date.now());
+    if (r.status === "capacity") return conflict(`credential ${input.clientId} already holds ${LIVE_FEDERATIONS} live federation rules; revoke one first (service credential federate revoke ${svc.email} <id>)`);
+    if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live credential ${input.clientId}`, 404);
+    writeAudit(repo, tx, "service.credential_federation_added", authed.user_email, svc.email,
+      { client_id: input.clientId, federation_id: r.value.federationId, issuer: input.issuer, subject: input.subject, claims: input.claims, ...audit });
+    return created({ client_id: input.clientId, federation: r.value.federationId, issuer: input.issuer, subject: input.subject, claims: input.claims });
+  });
+}
+
+function federationInput(body: { client_id?: unknown; issuer?: unknown; subject?: unknown; claims?: unknown } | null, config: Config): { clientId: string; issuer: string; subject: string; claims: Record<string, string> } | Response {
   const clientId = body?.client_id;
   if (typeof clientId !== "string" || !clientId.startsWith(SERVICE_CLIENT_PREFIX)) return badRequest("client_id must be a credential's client ID (svc_…)");
   const issuers = config.federation?.issuers ?? [];
@@ -869,31 +984,23 @@ async function adminServiceFederationAdd(req: Request, authed: AuthedUser, repo:
   if (!federationText(body.subject, 1024)) return badRequest("subject must be the assertion's exact sub, 1 to 1024 characters");
   const claims = body.claims ?? {};
   if (!federationClaims(claims)) return badRequest(`claims must be an object of at most ${FEDERATION_CLAIMS} string values (1 to 1024 characters), keyed by claim names other than iss, sub, aud, exp, iat, nbf and jti`);
-  const input = { clientId, issuer: body.issuer, subject: body.subject, claims };
-  return repo.write(async tx => {
-    const r = await repo.oauth.addServiceFederation(tx, input, Date.now());
-    if (r.status === "capacity") return conflict(`credential ${clientId} already holds ${LIVE_FEDERATIONS} live federation rules; revoke one first (credential federate revoke <id>)`);
-    if (r.status !== "ok") return jsonErr("not_found", `no live credential ${clientId}`, 404);
-    const svc = await repo.users.findById(tx, r.value.userId);
-    writeAudit(repo, tx, "service.credential_federation_added", authed.user_email, svc?.email ?? null,
-      { client_id: clientId, federation_id: r.value.federationId, issuer: input.issuer, subject: input.subject, claims });
-    return new Response(JSON.stringify({ client_id: clientId, federation: r.value.federationId, issuer: input.issuer, subject: input.subject, claims }),
-      { status: 201, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
-  });
+  return { clientId, issuer: body.issuer, subject: body.subject as string, claims };
 }
 
 // Revoke a federation rule and the run tokens it minted, in one transaction, as a secret's revoke; the credential's
 // grant and sessions stay. Refused while it is the credential's last live method (secrets and rules together).
-async function adminServiceFederationRevoke(req: Request, authed: AuthedUser, repo: Repo): Promise<Response> {
+async function serviceFederationRevoke(name: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
   const body = await parseBody<{ federation?: unknown }>(req);
-  if (!Number.isSafeInteger(body?.federation)) return badRequest("federation must be a federation rule's id");
-  const id = body!.federation as number;
+  const id = body?.federation;
   return repo.write(async tx => {
-    const r = await repo.oauth.revokeServiceFederation(tx, id, Date.now());
+    const managed = await managedService(tx, name, authed, repo, config);
+    if (managed instanceof Response) return managed;
+    if (!Number.isSafeInteger(id)) return badRequest("federation must be a federation rule's id");
+    const { svc, audit } = managed;
+    const r = await repo.oauth.revokeServiceFederation(tx, svc.id, id as number, Date.now());
     if (r.status === "invalid") return conflict(`federation rule ${id} is its credential's last live secret or rule; revoke the credential instead`);
-    if (r.status !== "ok") return jsonErr("not_found", `no live federation rule ${id}`, 404);
-    const svc = await repo.users.findById(tx, r.value.userId);
-    writeAudit(repo, tx, "service.credential_federation_revoked", authed.user_email, svc?.email ?? null, { client_id: r.value.clientId, federation_id: id });
+    if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live federation rule ${id}`, 404);
+    writeAudit(repo, tx, "service.credential_federation_revoked", authed.user_email, svc.email, { client_id: r.value.clientId, federation_id: id, ...audit });
     return json({ ok: true, client_id: r.value.clientId, federation: id });
   });
 }
@@ -937,7 +1044,7 @@ async function grantRevoke(target: { id: number; email: string }, id: unknown, a
       return json({ ok: true, id });
     }
     const r = await repo.oauth.revokeUserGrant(tx, target.id, id, Date.now());
-    if (r.status === "invalid") return conflict(`${id} is a service credential's grant; revoke it with grayboard admin service credential revoke`);
+    if (r.status === "invalid") return conflict(`${id} is a service credential's grant; revoke it with grayboard service credential revoke ${target.email}`);
     if (r.status !== "ok") return jsonErr("not_found", `no live grant ${id}`, 404);
     writeAudit(repo, tx, "auth.grant_revoked", authed.user_email, target.email, { grant_id: id, client_id: r.value.clientId });
     return json({ ok: true, id });
@@ -1056,6 +1163,17 @@ export async function handleHttp(
     if (action === "create-alias" && method === "POST") return teamAlias(teamName, req, authed, ops, "createAlias");
   }
 
+  if (path === "/api/services" && method === "GET") return serviceList(url, authed, repo);
+  const serviceOp = path.match(/^\/api\/services\/([^/]+)\/(credentials(?:\/revoke|\/federations(?:\/revoke)?)?)$/);
+  if (serviceOp) {
+    const [, serviceName, action] = serviceOp;
+    if (action === "credentials" && method === "GET")  return serviceCredentialList(serviceName, url, authed, repo, config);
+    if (action === "credentials" && method === "POST") return serviceCredentialAdd(serviceName, req, authed, repo, config);
+    if (action === "credentials/revoke" && method === "POST") return serviceCredentialRevoke(serviceName, req, authed, repo, config);
+    if (action === "credentials/federations" && method === "POST") return serviceFederationAdd(serviceName, req, authed, repo, config);
+    if (action === "credentials/federations/revoke" && method === "POST") return serviceFederationRevoke(serviceName, req, authed, repo, config);
+  }
+
   let gate: Decision | undefined;
   if (path.startsWith("/api/admin/")) {
     const req: AuthzRequest = { verb: "admin", user: signedIn(authed) };
@@ -1099,10 +1217,6 @@ export async function handleHttp(
   if (path === "/api/admin/services/enable"  && method === "POST") return adminServiceSetDisabled(req, authed, repo, false, sessions.disconnectUser);
   if (path === "/api/admin/services/delete-alias" && method === "POST") return adminServiceDeleteAlias(req, authed, repo);
   if (path === "/api/admin/services/create-alias" && method === "POST") return adminServiceCreateAlias(req, authed, repo, config, gate!);
-  if (path === "/api/admin/services/credentials" && method === "POST") return adminServiceCredentialAdd(req, authed, repo, config);
-  if (path === "/api/admin/services/credentials/revoke" && method === "POST") return adminServiceCredentialRevoke(req, authed, repo);
-  if (path === "/api/admin/services/credentials/federations" && method === "POST") return adminServiceFederationAdd(req, authed, repo, config);
-  if (path === "/api/admin/services/credentials/federations/revoke" && method === "POST") return adminServiceFederationRevoke(req, authed, repo);
 
   return notFound();
 }

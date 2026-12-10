@@ -183,7 +183,7 @@ export function rustDriver(bin: string): Driver {
           return JSON.parse(text);
         };
         await post("/api/admin/services", { name: RUST_SERVICE, owners: [RUST_ADMIN] });
-        credential = await post("/api/admin/services/credentials", { service: RUST_SERVICE });
+        credential = await post(`/api/services/${RUST_SERVICE}/credentials`, {});
         proc = spawnDriver(bin);
       } catch (e) {
         await cleanup();
