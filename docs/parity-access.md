@@ -54,6 +54,6 @@ companions: parity.md (the matrix and the maintaining-parity rule), parity-deliv
 
 ## 16. Update
 
-- Local (all four), pi H, omp H: `grayboard update` replaces the binary and runs `refresh-adapters`, which rewrites each installed adapter for the current mode and the Claude Code hooks (`docs/guide/harnesses.md`). Proof: `tests/integration/upgrade_install.test.ts` ("update from … refreshes its adapters", "refresh-adapters disables the grayboard entry…"), `src/cli/pi-family-setup.test.ts` ("refresh-adapters installs the current mode's … adapter").
+- Local (all four), pi H, omp H: `grayboard update` replaces the binary and runs `refresh-adapters`, which rewrites each installed adapter and the Claude Code hooks; an installed hosted pi or omp extension stays on its own server whatever the CLI's mode (#1719) (`docs/guide/harnesses.md`). Proof: `tests/integration/upgrade_install.test.ts` ("update from … refreshes its adapters", "refresh-adapters disables the grayboard entry…"), `src/cli/pi-family-setup.test.ts` ("refresh-adapters keeps … hosted extension on its own server …").
 - CC H: `update` runs `claude plugin update` even when the CLI is current, then compares pin, plugin and CLI (#511). Proof: `tests/integration/upgrade_install.test.ts` ("update with the CLI already current still updates an enabled Claude Code plugin…"), `src/cli/claude-setup.test.ts`.
 - OC V2: n/a. The package is pinned to a reviewed full Git revision; `update` preserves the registration, and moving the pin is `setup-opencode --revision` (`docs/guide/harnesses.md` §OpenCode V2).

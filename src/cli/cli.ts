@@ -112,28 +112,44 @@ const OMP = piFamily("omp", OMP_DIR, { source: "OMP_LOCAL", bundle: "OMP_HOSTED"
 const hostedMcpUrl = (server: string) => new URL(server.replace(/\/+$/, "") + "/mcp").href;
 
 type FamilyInstall = { adapter: string; notes: string[]; signIn: boolean };
+
 /**
- * Install the harness's adapter for the mode: `server` set → the hosted
- * extension; else the local adapter, with `entry` as the entry's command (or
- * the existing entry kept in its local shape). Leaving a hosted install's
- * server (local mode, or another server) signs the harness out of it first,
- * revoking its grant. Returns the adapter's path, what else changed, and
- * whether the harness needs /grayboard login (a hosted install holding no
- * grant for the server).
- * Throws, before any file changes, on a server URL the hosted extension would
- * refuse or an unparseable mcp.json or config.json; throws after the entry
- * check if the sign-out does (its grant store's lock), leaving the install
- * as it was.
+ * The hosted extension's endpoint for `url` (a server URL, or with `endpoint`
+ * already its /mcp endpoint), which the extension loads with. Throws on one it
+ * would refuse, and the harness may then exit at startup. The URL isn't
+ * echoed: it may hold credentials.
  */
-async function installPiFamily(h: PiFamily, server: string | undefined, entry?: Entry): Promise<FamilyInstall> {
+function piFamilyEndpoint(h: PiFamily, url: string, endpoint = false): string {
+  let href: string | undefined;
+  try { href = canonicalEndpoint(endpoint ? url : hostedMcpUrl(url))?.href; } catch {}
+  if (!href || (endpoint && href !== url)) throw new Error(`${h.name}'s hosted extension needs a canonical HTTPS (or loopback HTTP) server URL, without credentials, query or fragment, so nothing was changed for ${h.name}`);
+  return href;
+}
+
+/**
+ * An installed hosted extension's own endpoint, from its config.json;
+ * undefined when that names none. Throws, changing nothing, on an unparseable
+ * config.json or a URL the extension would refuse.
+ */
+function hostedEndpointOf(h: PiFamily): string | undefined {
+  const url = readConfig<{ url?: unknown }>(h.hostedConfig, {}).url;
+  return typeof url === "string" ? piFamilyEndpoint(h, url, true) : undefined;
+}
+
+/**
+ * Install the harness's adapter: `url` (a {@link piFamilyEndpoint}) set → the
+ * hosted extension on it; else the local adapter, with `entry` as the entry's
+ * command (or the existing entry kept in its local shape). Leaving a hosted
+ * install's endpoint (for local, or another endpoint) signs the harness out of
+ * it first, revoking its grant; refreshing it on its own endpoint keeps the
+ * grant. Returns the adapter's path, what else changed, and whether the
+ * harness needs /grayboard login (a hosted install holding no grant for it).
+ * Throws, before any file changes, on an unparseable mcp.json or config.json;
+ * throws after the entry check if the sign-out does (its grant store's lock),
+ * leaving the install as it was.
+ */
+async function installPiFamily(h: PiFamily, url: string | undefined, entry?: Entry): Promise<FamilyInstall> {
   const notes: string[] = [];
-  let url: string | undefined;
-  if (server) {
-    // The extension refuses to load with any other URL, and the harness may
-    // then exit at startup. The URL isn't echoed: it may hold credentials.
-    try { url = canonicalEndpoint(hostedMcpUrl(server))?.href; } catch {}
-    if (!url) throw new Error(`${h.name}'s hosted extension needs a canonical HTTPS (or loopback HTTP) server URL, without credentials, query or fragment, so nothing was changed for ${h.name}`);
-  }
   // The texts, then the entry: a failed load (a macro, from source) or an
   // unparseable mcp.json throws before any file changes.
   const texts = await adapterTexts();
@@ -754,7 +770,7 @@ program
       let r: FamilyInstall;
       try {
         if (h === OMP && OMP_REFUSAL) throw new Error(OMP_REFUSAL);
-        r = await installPiFamily(h, server, { command, args });
+        r = await installPiFamily(h, server ? piFamilyEndpoint(h, server) : undefined, { command, args });
       } catch (e) {
         console.error((e as Error).message);
         failed = true;
@@ -856,8 +872,10 @@ function adapterFailed(e: unknown): void {
  * hooks, without asking, so a setup that predates one gets it (#551).
  *
  * Claude Code, server mode: a user still on the user-scope `grayboard mcp`
- * entry (setup before the plugin) moves to the hosted plugin; an installed
- * plugin updates to the marketplace's current pin (#443). Either way the pin,
+ * entry (setup before the plugin) moves to the hosted plugin (#443).
+ *
+ * An enabled plugin updates to the marketplace's current pin whatever the
+ * CLI's mode (#1719): the plugin holds its own sign-in. Either way the pin,
  * the plugin and this grayboard's version are then compared (#511). A failure
  * sets the exit code and is printed. Beside the plugin, a project's grayboard
  * entry runs a second grayboard: checked even when the update failed.
@@ -868,9 +886,9 @@ function refreshClaude(): void {
   } catch (e) { adapterFailed(e); }
   try {
     const claude = Bun.which("claude");
-    if (busMode() === "server" && claude) {
+    if (claude) {
       let r: PluginReport;
-      if (hasUserEntry()) {
+      if (busMode() === "server" && hasUserEntry()) {
         const server = process.env.GRAYBOARD_SERVER ?? loadCredentials()?.server;
         if (!server) throw new Error("Server mode with no server URL, so Claude Code wasn't moved to the grayboard plugin");
         const installed = installClaudePlugin(claudeCli(claude), server);
@@ -884,7 +902,7 @@ function refreshClaude(): void {
     }
   } catch (e) { adapterFailed(e); }
   try {
-    if (busMode() === "server" && Bun.which("claude") && pluginEnabled()) for (const w of projectEntryWarnings(process.cwd())) console.log(`[grayboard] ${w}`);
+    if (Bun.which("claude") && pluginEnabled()) for (const w of projectEntryWarnings(process.cwd())) console.log(`[grayboard] ${w}`);
   } catch (e) { adapterFailed(e); }
 }
 
@@ -959,20 +977,26 @@ program
       }
     }
     // omp and pi: where either variant is installed (and neither is a
-    // symlink), install the one the current mode uses.
-    let server: string | undefined;
+    // symlink), refresh it. A hosted extension stays hosted on its own server,
+    // keeping its grant, whatever the CLI's mode (#1719): only setup moves it.
+    // A local adapter on a signed-in machine (setup --local signs the CLI out,
+    // so an install from before the hosted extension) moves to it.
+    const signedIn = busMode() === "server" ? process.env.GRAYBOARD_SERVER ?? loadCredentials()?.server : undefined;
     for (const h of OMP_REFUSAL ? [PI] : [OMP, PI]) {
       const paths = [h.local, h.hosted].filter(p => existsSync(p));
       if (paths.length === 0 || paths.some(p => lstatSync(p).isSymbolicLink())) continue;
-      if (busMode() === "server") {
-        server ??= process.env.GRAYBOARD_SERVER ?? loadCredentials()?.server;
-        if (!server) { adapterFailed(new Error(`Server mode with no server URL, so ${h.name}'s adapter wasn't refreshed`)); continue; }
-      }
       try {
-        const r = await installPiFamily(h, server);
+        const own = existsSync(h.hosted) ? hostedEndpointOf(h) : undefined;
+        if (!own && busMode() === "server" && !signedIn) throw new Error(`Server mode with no server URL, so ${h.name}'s adapter wasn't refreshed`);
+        if (existsSync(h.hosted) && !own && !signedIn) throw new Error(`${h.name}'s hosted extension has no server URL in ${h.hostedConfig}, so it wasn't refreshed; run \`grayboard setup\``);
+        const url = own ?? (signedIn ? piFamilyEndpoint(h, signedIn) : undefined);
+        const r = await installPiFamily(h, url);
         console.log(`Refreshed ${r.adapter}`);
         for (const note of r.notes) console.log(note);
         if (r.signIn) console.log(`Run /grayboard login in ${h.name} to sign it in.`);
+        let cli: string | undefined;
+        try { cli = own && signedIn ? piFamilyEndpoint(h, signedIn) : undefined; } catch {}
+        if (cli && cli !== own) console.log(`${h.name}: its hosted extension stays on ${own}, not the team server you're signed in to (${withoutCredentials(signedIn!)}); \`grayboard setup\` moves it.`);
       } catch (e) { adapterFailed(e); }
     }
     for (const w of undeliveredEntries()) console.log(`[grayboard] ${w}`);
