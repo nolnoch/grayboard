@@ -115,7 +115,8 @@ describePg("Postgres auth generation", () => {
   // 0001's triggers: four per auth table, the three row events through a transition table, TRUNCATE without one, each
   // ENABLE ALWAYS ('A': it fires under session_replication_role = replica too). 0007's oauth_actors has no INSERT
   // trigger (a creation hides no cached answer) and an UPDATE one that compares old and new rows, so last_used_at's
-  // hourly write moves nothing (#1691 §3).
+  // hourly write moves nothing (#1691 §3). service_credential_federations carries the four too (#1691 §6b): a rule's revoke
+  // must reach a cached authentication as a secret's does.
   withPods("the auth tables carry ENABLE ALWAYS statement triggers with transition tables for INSERT, UPDATE and DELETE, and one for TRUNCATE", 0, async db => {
     const rows = await db.sql`SELECT c.relname, t.tgname, t.tgenabled::text AS enabled, pg_get_triggerdef(t.oid) AS def FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
       WHERE NOT t.tgisinternal AND t.tgname LIKE ${"%\\_auth\\_%"} ORDER BY c.relname, t.tgname`;
@@ -131,7 +132,7 @@ describePg("Postgres auth generation", () => {
       "CREATE TRIGGER oauth_actors_auth_upd AFTER UPDATE ON public.oauth_actors REFERENCING OLD TABLE AS changed_old NEW TABLE AS changed_new FOR EACH STATEMENT EXECUTE FUNCTION gb_actor_touched()",
     ];
     expect(rows.map((r: { def: string }) => r.def)).toEqual([...actors,
-      ...["oauth_grants", "oauth_tokens", "principals", "service_credential_secrets", "service_credentials", "users"].flatMap(want)]);
+      ...["oauth_grants", "oauth_tokens", "principals", "service_credential_federations", "service_credential_secrets", "service_credentials", "users"].flatMap(want)]);
     expect(rows.map((r: { enabled: string }) => r.enabled)).toEqual(Array(27).fill("A"));
   });
 
