@@ -31600,7 +31600,7 @@ function actorChecked(tool, actor, structured) {
 class ClientOutdated extends Error {
 }
 var OUTDATED_FALLBACK = "This grayboard client is older than the server supports: update it (run `grayboard update`)";
-async function clientOutdated(response) {
+async function clientOutdated(response, client) {
   if (response.status !== 426)
     return;
   const body = await response.clone().json().catch(() => {
@@ -31608,6 +31608,10 @@ async function clientOutdated(response) {
   });
   if ((body?.code ?? body?.error?.data?.code) !== "client_outdated")
     return;
+  if (client.update !== undefined) {
+    const floor = body?.min_release ?? body?.error?.data?.min_release;
+    return new ClientOutdated(`grayboard ${client.version} is older than this server supports (\u2265 ${shownText(floor) ? serverText(floor) : "a newer release"}): update it (${client.update})`);
+  }
   const message = body?.message ?? body?.error?.message;
   return new ClientOutdated(shownText(message) ? serverText(message) : OUTDATED_FALLBACK);
 }
@@ -31847,7 +31851,7 @@ class Connection {
   constructor(wireOptions, authProvider, signal, beforeRetry) {
     this.wireOptions = wireOptions;
     this.signal = signal;
-    this.client = new Client(wireOptions.client, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    this.client = new Client({ name: wireOptions.client.name, version: wireOptions.client.version }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
     const endpoint = new URL(wireOptions.url);
     const transport = new StreamableHTTPClientTransport(endpoint, {
       authProvider,
@@ -31889,7 +31893,7 @@ class Connection {
           this.answeredAt = performance.now();
           if (await agentRevoked(response))
             throw new AgentRevoked;
-          const outdated = await clientOutdated(response);
+          const outdated = await clientOutdated(response, this.wireOptions.client);
           if (outdated)
             throw outdated;
           if (connecting && !response.ok && ![401, 403, 429].includes(response.status) && !gatewayStatuses.has(response.status)) {
@@ -36247,7 +36251,7 @@ class HostedAttachments {
       }
       if (await agentRevoked(response))
         throw new AgentRevoked;
-      const outdated = await clientOutdated(response);
+      const outdated = await clientOutdated(response, { version: this.options.release, update: this.options.update });
       if (outdated)
         throw outdated;
       const refusal = object({ code: string2(), message: string2() }).safeParse(await response.json().catch(() => {
@@ -36564,6 +36568,7 @@ class ToolProxy {
       auth: options.auth,
       harness: options.harness,
       release: options.wire.client.version,
+      update: options.wire.client.update,
       loginAction: options.loginAction,
       signal: this.closing.signal,
       roots: options.roots ?? attachRoots(),

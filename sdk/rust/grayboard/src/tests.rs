@@ -1169,3 +1169,22 @@ async fn a_revoked_agents_403_is_agent_revoked() {
         Err(Error::AgentRevoked)
     ));
 }
+
+// #1735: a 426 client_outdated is its own terminal error naming the crate's remedy, on the first request and after it.
+#[tokio::test]
+async fn a_426_client_outdated_is_client_outdated() {
+    let fake = Fake::start(true, |_, _| {
+        Reply::json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "grayboard 4.0.1 is older than this server supports (≥ 4.1.0): update it (CLI, Claude Code plugin and adapters: run `grayboard update`)", "data": {"code": "client_outdated", "min_release": "4.1.0", "server_release": "4.1.0"}}})).with_status(426)
+    })
+    .await;
+    let e = session(&fake).list_tools().await.unwrap_err();
+    assert!(
+        matches!(&e, Error::ClientOutdated { min_release, .. } if min_release == "4.1.0"),
+        "{e:?}"
+    );
+    let text = e.to_string();
+    assert!(
+        text.contains("Cargo.toml") && !text.contains("grayboard update"),
+        "{text}"
+    );
+}

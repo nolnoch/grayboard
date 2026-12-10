@@ -89,6 +89,14 @@ pub enum Error {
     /// A `bind` sent with an actor was answered without one: the server predates per-agent identity and ignored the header. Terminal: there is no actor-less fallback (#1691 §10).
     #[error("this Grayboard server predates per-agent identity; upgrade it to {minimum} or later")]
     ServerTooOld { minimum: &'static str },
+    /// The server refused this crate as older than its client release floor (HTTP 426 `client_outdated`, #1735). Terminal: only moving the `grayboard` dependency to a release at or above `min_release` fixes it.
+    #[error(
+        "this grayboard crate ({release}) is older than the server supports (>= {min_release}): update the grayboard dependency in Cargo.toml"
+    )]
+    ClientOutdated {
+        release: &'static str,
+        min_release: String,
+    },
     /// The server refused the connection's first request (`server/discover`); `status` and `body` are its own (`body` capped), so a bad declaration or session key is diagnosable.
     #[error("server refused the connection (HTTP {status}): {body}")]
     ConnectRefused { status: u16, body: String },

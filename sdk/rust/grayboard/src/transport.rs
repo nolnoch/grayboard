@@ -388,6 +388,14 @@ impl Connection {
                 _ => {}
             }
             let text = limited_text(response, REFUSAL_BODY_LIMIT).await;
+            if status == StatusCode::UPGRADE_REQUIRED
+                && let Some(min_release) = client_outdated(&text)
+            {
+                return Err(Error::ClientOutdated {
+                    release: RELEASE,
+                    min_release,
+                });
+            }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let data = serde_json::from_str::<Value>(&text)
                     .ok()
@@ -680,6 +688,21 @@ fn transport_error(error: &reqwest::Error, write: bool) -> Error {
     } else {
         Error::OutcomeUnknown(text)
     }
+}
+
+// A 426 naming client_outdated, in either of the server's shapes (an MCP JSON-RPC error's data, or a byte route's body): its floor.
+fn client_outdated(text: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(text).ok()?;
+    let fields = v.pointer("/error/data").unwrap_or(&v);
+    if fields.get("code").and_then(Value::as_str) != Some("client_outdated") {
+        return None;
+    }
+    Some(server_text(
+        fields
+            .get("min_release")
+            .and_then(Value::as_str)
+            .unwrap_or("a newer release"),
+    ))
 }
 
 fn rpc_error(error: &Value) -> Error {

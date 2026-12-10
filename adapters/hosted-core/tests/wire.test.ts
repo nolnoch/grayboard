@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { SdkError, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
 import { AccessExpired, accessExpiry } from "../src/model.js";
-import { abortOf, ConnectRefused, LISTEN_CAPACITY, listenCapacity, subscriberError, unreachable, Wire } from "../src/wire.js";
+import { abortOf, clientOutdated, ConnectRefused, LISTEN_CAPACITY, listenCapacity, subscriberError, unreachable, Wire } from "../src/wire.js";
 
 // #424 item 5: a host's token() that finds its access token expired (OpenCode's native grant) throws inside the
 // MCP SDK's connect. The SDK pinned now rethrows it as is (it wraps fetch failures, not this); the Controller's
@@ -61,4 +61,22 @@ test("listenCapacity matches only the listen cap's plain-text 429", () => {
   expect(listenCapacity(http(503, LISTEN_CAPACITY))).toBe(false);
   expect(listenCapacity(new Error(LISTEN_CAPACITY))).toBe(false);
   expect(listenCapacity(undefined)).toBe(false);
+});
+
+// #1735: a 426 client_outdated in either of the server's shapes. Without its own way to update a client shows the
+// server's message (which names `grayboard update`); a client that names one (opencode-v2) shows that, with the floor.
+test("clientOutdated reads both 426 shapes and names the client's own update when it has one", async () => {
+  const message = "grayboard 4.0.1 is older than this server supports (≥ 4.1.0): update it (run `grayboard update`)";
+  const data = { code: "client_outdated", min_release: "4.1.0", server_release: "4.1.0" };
+  const mcp = () => Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message, data } }, { status: 426 });
+  const bytes = () => Response.json({ ...data, message }, { status: 426 });
+  const plain = { version: "4.0.1" }, own = { version: "4.0.1", update: "rerun setup" };
+  expect((await clientOutdated(mcp(), plain))?.message).toBe(message);
+  expect((await clientOutdated(bytes(), plain))?.message).toBe(message);
+  const mine = "grayboard 4.0.1 is older than this server supports (≥ 4.1.0): update it (rerun setup)";
+  expect((await clientOutdated(mcp(), own))?.message).toBe(mine);
+  expect((await clientOutdated(bytes(), own))?.message).toBe(mine);
+  // Another 426, or a client_outdated under another status, is not this refusal.
+  expect(await clientOutdated(Response.json({ code: "other" }, { status: 426 }), own)).toBeUndefined();
+  expect(await clientOutdated(Response.json(data, { status: 400 }), own)).toBeUndefined();
 });

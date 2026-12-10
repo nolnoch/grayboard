@@ -21,6 +21,8 @@ export type HostedAttachmentOptions = {
   harness: string;
   // The grayboard release this client was built from, sent as Grayboard-Release (#1735).
   release: string;
+  // How this client is updated when the server refuses it as outdated (`ClientInfo.update`).
+  update?: string;
   loginAction: string;
   signal: AbortSignal;
   roots: string[];
@@ -116,7 +118,7 @@ export class HostedAttachments {
         throw new AccessExpired(this.options.harness, this.options.loginAction, response.status === 401 ? "expired" : "login_required");
       }
       if (await agentRevoked(response)) throw new AgentRevoked();
-      const outdated = await clientOutdated(response);
+      const outdated = await clientOutdated(response, { version: this.options.release, update: this.options.update });
       if (outdated) throw outdated;
       const refusal = z.object({ code: z.string(), message: z.string() }).safeParse(await response.json().catch(() => undefined));
       if (refusal.success) throw new AttachmentRefused(response.status, refusal.data.code, refusal.data.message);

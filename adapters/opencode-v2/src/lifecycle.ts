@@ -92,7 +92,8 @@ export function portStorage(storage: Context["storage"]): HostPort["storage"] {
 function hostPort(ctx: Context, options: Options, binding: Binding, facts: Map<string, SessionFacts>): HostPort<OpenCodeEnrollment> {
   return {
     harness: "OpenCode", resumeHint: "explicitly enroll again", loginAction: options.static ? NEW_RUN : SIGN_IN,
-    client: { name: "grayboard-opencode", version: VERSION },
+    // Spec #1735: `grayboard update` doesn't move this plugin; its Git revision does.
+    client: { name: "grayboard-opencode", version: VERSION, update: "run `grayboard setup-opencode` again with --revision set to the server release's commit" },
     // Plugin option `launcher: true`, OpenCode's BUS_LAUNCHER=1 (#520): the Controller declares it by session_update.
     ...(options.launcher ? { launcher: true as const } : {}),
     storage: portStorage(ctx.storage),
