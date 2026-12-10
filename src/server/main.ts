@@ -5,10 +5,18 @@ import { pgTlsMode } from "./store/pg/sql.ts";
 import { startServer } from "./app.ts";
 import { DatabaseOpenError, openRepo } from "./open_repo.ts";
 import { BUILTIN_CLIENT_IDS } from "./oauth-config.ts";
+import { MIN_CLIENT_RELEASE } from "../shared/release.ts";
 
 // Before loadConfig, which refuses to run without the server's env.
 if (process.argv.includes("--version")) {
   console.log(pkg.version);
+  process.exit(0);
+}
+// The client release floor this release enforces (#1735): install.sh refuses to install a server whose floor is past
+// the Claude Code plugin pin, since `grayboard update` can't move the plugin beyond it. The compiled floor, not
+// GRAYBOARD_MIN_CLIENT_RELEASE, which is the deployment's own choice.
+if (process.argv.includes("--min-client-release")) {
+  console.log(MIN_CLIENT_RELEASE);
   process.exit(0);
 }
 

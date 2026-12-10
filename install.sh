@@ -281,6 +281,44 @@ reported="$("${tmp}/grayboard" --version 2>/dev/null)" || reported=""
 [ "$reported" = "${VERSION#v}" ] || refuse "the downloaded grayboard reports '${reported}', not ${VERSION}"
 echo "grayboard: verified ${VERSION} (SHA256SUMS signed by key ${keyid})"
 
+# version_below <a> <b>: whether release a (X.Y.Z, an optional -pre) is below b.
+# A pre-release sorts below its own X.Y.Z; two pre-releases of one X.Y.Z compare as text.
+version_below() {
+  local a="${1#v}" b="${2#v}" i x y
+  local -a ac bc
+  IFS=. read -r -a ac <<< "${a%%-*}"
+  IFS=. read -r -a bc <<< "${b%%-*}"
+  for i in 0 1 2; do
+    x="${ac[$i]:-0}" y="${bc[$i]:-0}"
+    [ "$((10#$x))" -lt "$((10#$y))" ] && return 0
+    [ "$((10#$x))" -gt "$((10#$y))" ] && return 1
+  done
+  case "$a:$b" in
+    *-*:*-*) [[ "${a#*-}" < "${b#*-}" ]] ;;
+    *-*:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A release that raises the client release floor merges its Claude Code plugin
+# pin first (#1735): `grayboard update` moves the plugin only to the pin on the
+# default branch, so a server past it would refuse plugins nobody can update.
+# Releases before 4.1.0 (and its pre-releases, hence -0) have no floor.
+if [ "$INSTALL_SERVER" = "1" ] && ! version_below "$VERSION" 4.1.0-0; then
+  floor="$("${tmp}/grayboard-server" --min-client-release 2>/dev/null)" || floor=""
+  [[ "$floor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || refuse "the downloaded grayboard-server reports no client release floor ('${floor}')"
+  pin_api="${API_BASE}/repos/${REPO}/contents/.claude-plugin/marketplace.json"
+  pin_rc=0
+  curl "${CURL_LIMITS[@]}" --max-filesize "$MAX_API" -fsSL -H "Accept: application/vnd.github.raw" "$pin_api" \
+    > "${tmp}/marketplace.json" || pin_rc=$?
+  [ "$pin_rc" -eq 0 ] || refuse "couldn't read the Claude Code plugin pin from ${pin_api} (curl exit ${pin_rc})"
+  pin="$(grep -o '"ref"[[:space:]]*:[[:space:]]*"v[^"]*"' "${tmp}/marketplace.json" | head -n 1 | sed 's/.*"\(v[^"]*\)"$/\1/')" || pin=""
+  [[ "$pin" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || refuse "the Claude Code plugin pin at ${pin_api} names no release"
+  if version_below "$pin" "$floor"; then
+    refuse "${VERSION}'s server refuses clients below ${floor}, but the Claude Code plugin is pinned to ${pin}, so \`grayboard update\` can't bring plugins up to it. Merge ${VERSION}'s plugin-pin PR first, then rerun"
+  fi
+fi
+
 # The unit and the Caddyfile are the operator's once placed (a source-mode
 # ExecStart, the real hostname), and a Caddy package ships its own Caddyfile,
 # so a file that differs from the release's is kept and said so; a replace

@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
+import { MIN_CLIENT_RELEASE } from "../../src/shared/release.ts";
 import type { Config } from "../../src/server/config.ts";
 import { ROOT } from "../support/paths.ts";
 import { TestServer } from "../support/server.ts";
@@ -311,4 +312,10 @@ test("the server reports its version: /healthz and --version", async () => {
   const p = Bun.spawnSync([process.execPath, SERVER, "--version"], { env: { PATH: process.env.PATH ?? "" } });
   expect(p.exitCode).toBe(0);
   expect(p.stdout.toString().trim()).toBe(pkg.version);
+});
+
+test("--min-client-release prints the compiled client release floor before the config loads (#1735)", () => {
+  const p = Bun.spawnSync([process.execPath, SERVER, "--min-client-release"], { env: { PATH: process.env.PATH ?? "" } });
+  expect(p.exitCode).toBe(0);
+  expect(p.stdout.toString()).toBe(`${MIN_CLIENT_RELEASE}\n`);
 });
