@@ -26,6 +26,7 @@ function relayWith(result: ToolResult, known: string[] = []) {
   const posts: Record<string, unknown>[] = [];
   const probed: string[] = [];
   const bus: Bus = { call: async () => result, attachment: async () => { throw new Error("unexpected attachment"); }, withFiles: async (_f, send) => send({}),
+    reachableById: async () => undefined, postable: async () => [],
     reachable: async (prefix) => { probed.push(prefix); return known.filter(a => a.startsWith(prefix) || prefix === "").map(reachRow); } };
   const fetch: Fetch = async (url, init) => {
     if (url.endsWith("chat.postMessage")) posts.push(JSON.parse(String(init.body)));

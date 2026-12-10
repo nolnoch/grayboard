@@ -51,6 +51,8 @@ function fixture(kind: "dm" | "board" = "dm", opts: { wrap?: (s: Store) => Relay
     attachment: async () => { throw new Error("unexpected attachment"); },
     withFiles: async (_files, send) => send({}),
     reachable: async () => [],
+    reachableById: async () => undefined,
+    postable: async () => [],
   };
   const fetch: Fetch = async (url, init) => {
     const body = JSON.parse(String(init.body));

@@ -14,7 +14,9 @@ import { boardNotification, dmNotification } from "../shared/notifications.ts";
 import { HUMAN_NAME } from "../shared/addressing.ts";
 import { DEFAULT_COMMAND } from "../bridge/commands.ts";
 import { Relay, fromSlack, type Bus, type ChannelParams, type RelayStore } from "../bridge/relay.ts";
-import { SocketMode } from "../bridge/socket.ts";
+import { SocketMode, type EnvelopeType } from "../bridge/socket.ts";
+import { ephemeralAck } from "../bridge/views.ts";
+import { auditCommand, auditMismatch, auditSubmission, auditUnlinked } from "./slack_audit.ts";
 import { SlackError, SlackWeb } from "../bridge/web.ts";
 import { releaseStored, requestAttachment, storeUpload } from "./attachments.ts";
 import { writeAudit } from "./audit.ts";
@@ -45,6 +47,12 @@ const BRIDGE_NOTIFY_DEDUP_MS = 60 * 60_000;
 
 const NOT_LINKED =
   "This Slack account isn't linked to grayboard. In a terminal signed in to grayboard, run `grayboard slack link` and send me the code it prints.";
+
+// Where a command was typed, from its channel id's prefix (D a DM, C a channel, G a private one); a submission names none.
+function channelType(channel: string | undefined): string {
+  if (!channel) return "modal";
+  return channel.startsWith("D") ? "im" : channel.startsWith("C") ? "channel" : channel.startsWith("G") ? "group" : "unknown";
+}
 
 export type SlackBridgeOptions = {
   repo: Repo;
@@ -98,6 +106,7 @@ export class SlackBridge implements SlackLinker {
     this.socket = new SocketMode({
       open: async () => (await this.app.call<{ url: string }>("apps.connections.open")).url,
       onEvent: (payload) => this.onEvent(payload),
+      onEnvelope: (type, payload) => this.onEnvelope(type, payload),
       onFatal: (reason) => {
         this.log(`stopping: ${reason}`);
         this.stop({ fatal: true, detail: reason });
@@ -491,6 +500,8 @@ export class SlackBridge implements SlackLinker {
       },
       // A read, not a tool call: it skips inWrite, so a suggestion or a picker's keystroke never queues behind writes.
       reachable: (prefix, limit) => application.reachable(link.email, prefix, limit),
+      reachableById: (id) => application.reachableById(link.email, id),
+      postable: (prefix, limit) => application.postable(link.email, prefix, limit),
     };
 
     relay = new Relay(store, bus, this.web, {
@@ -508,6 +519,13 @@ export class SlackBridge implements SlackLinker {
       command: this.o.command,
       ...(this.bot ? { bot: this.bot } : {}),
       label: (h) => (h.startsWith(prefix) ? h.slice(prefix.length) : h),
+      home: "your DM with this app",
+      // One row per command and submission, the human's session's own bus rows beside it (#1736 §8).
+      onCommandOutcome: (r) => void atSite("slack", () => repo.post(tx => {
+        const d = { verb: r.verb, ...(r.target ? { target: r.target } : {}), outcome: r.outcome, ...(r.code ? { code: r.code } : {}), slack_user: link.slack_user, channel_type: channelType(r.channel) };
+        if (r.kind === "submission" && r.callback_id) auditSubmission(repo, tx, link.email, { ...d, callback_id: r.callback_id });
+        else auditCommand(repo, tx, link.email, d);
+      }, undefined, "Slack command audit")),
       attachmentLimits: repo.attachmentLimits,
       onFileSent: (f) => void atSite("slack", () => repo.post(tx =>
         writeAudit(repo, tx, "attachment.sent_to_slack", link.email, `attachment:${f.attachment}`, {
@@ -576,6 +594,34 @@ export class SlackBridge implements SlackLinker {
     const l = link && this.linked.get(link.user_id);
     if (l) return l.relay.onEvent(payload);
     return this.say(channel, threaded ? String(e.thread_ts) : ts, link ? "Your link is offline; the server log says why." : NOT_LINKED);
+  }
+
+  // A command or a picker's interaction: routed to the linked user's relay by the link read now, not the one its relay
+  // started with, so a link revoked between a modal's open and its submit is refused (#1736 §7).
+  private async onEnvelope(type: EnvelopeType, payload: Record<string, any>): Promise<Record<string, unknown> | undefined> {
+    const { repo } = this.o;
+    const user = type === "slash_commands" ? payload.user_id : payload.user?.id;
+    if (typeof user !== "string") return undefined;
+    const command = this.o.command ?? DEFAULT_COMMAND;
+    if (type === "slash_commands" && payload.command !== command) {
+      this.log(`config: Slack sent ${String(payload.command)}, but GRAYBOARD_SLACK_COMMAND is ${command}; fix the manifest or the config`);
+      void atSite("slack", () => repo.post(tx => auditMismatch(repo, tx, String(payload.command), user), undefined, "Slack command audit"));
+      return ephemeralAck(`this bridge answers ${command}`);
+    }
+    const link = await repo.slack.linkBySlackUser(repo.read, user);
+    const l = link && this.linked.get(link.user_id);
+    if (!link || !l || l.link.slack_user !== user) {
+      // A command or a submission leaves a row; a picker's keystrokes don't, as no suggestion does.
+      if (!link && (type === "slash_commands" || payload.type === "view_submission")) {
+        void atSite("slack", () => repo.post(tx => auditUnlinked(repo, tx, user), undefined, "Slack command audit"));
+      }
+      const text = link ? "Your link is offline; the server log says why." : "link first: run `grayboard slack link`";
+      if (type === "slash_commands") return ephemeralAck(text);
+      if (payload.type === "view_submission") return { response_action: "errors", errors: { to: text } };
+      if (payload.type === "block_suggestion") return { options: [] };
+      return undefined;
+    }
+    return type === "slash_commands" ? l.relay.onCommand(payload) : l.relay.onInteraction(payload);
   }
 
   private async say(channel: string, threadTs: string | undefined, text: string): Promise<void> {

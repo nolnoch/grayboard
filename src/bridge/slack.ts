@@ -17,12 +17,13 @@ import { humanHandles } from "../core/boards.ts";
 import { declareLocalHuman } from "../local/binding.ts";
 import { deliverEnded } from "../local/wakeup.ts";
 import { localDbPath, openLocalDb } from "../local/open.ts";
-import { aliasPrefixProbes, rankReach } from "../core/reach.ts";
+import { aliasByIdIn, aliasPrefixProbes, postableBoards, rankReach } from "../core/reach.ts";
 import { openReader } from "../core/sqlite.ts";
 import { sockDir } from "../shared/sockdir.ts";
 import { ConfigError, configPath, loadConfig } from "./config.ts";
 import { Relay, type Bus, type ChannelParams } from "./relay.ts";
 import { SocketMode } from "./socket.ts";
+import { ephemeralAck } from "./views.ts";
 import { Store } from "./store.ts";
 import { SlackError, SlackWeb } from "./web.ts";
 import pkg from "../../package.json" with { type: "json" };
@@ -156,6 +157,8 @@ export async function startSlackBridge(
     // wakeup socket, which wakes it, too much for a keystroke.
     reachable: async (prefix, limit) =>
       rankReach(aliasPrefixProbes(reader, { prefix, limit }), { own: null, online: () => false, limit }),
+    reachableById: async (id) => aliasByIdIn(reader, id),
+    postable: async (prefix, limit) => postableBoards(reader, { prefix, limit }),
   };
 
   relay = new Relay(store, bus, web, {
@@ -168,6 +171,9 @@ export async function startSlackBridge(
     onFatal: (reason) => void stop(1, `stopping: ${reason}`),
     // Local mode has no audit log; the bridge's log is the trail.
     onFileSent: (f) => log(`attachment ${f.attachment} (sha256 ${f.sha256}) → Slack file ${f.slack_file} in thread ${f.thread_ts ?? "unknown"}`),
+    home: "this bridge's channel",
+    onCommandOutcome: (r) =>
+      log(`${r.kind} ${r.callback_id ?? r.verb}${r.target ? ` → ${r.target}` : ""}: ${r.outcome}${r.code ? ` (${r.code})` : ""}`),
   });
 
   // Pushes can arrive as soon as the handshake completes.
@@ -198,6 +204,17 @@ export async function startSlackBridge(
   socket = new SocketMode({
     open: async () => (await app.call<{ url: string }>("apps.connections.open")).url,
     onEvent: (payload) => relay!.onEvent(payload),
+    // Commands and pickers answer only the owner, as messages do; anyone else gets an empty ack (#1736 §7).
+    onEnvelope: async (type, payload) => {
+      const user = type === "slash_commands" ? payload.user_id : payload.user?.id;
+      if (user !== cfg.owner) return undefined;
+      if (type === "interactive") return relay!.onInteraction(payload);
+      if (payload.command !== cfg.command) {
+        log(`config: Slack sent ${String(payload.command)}, but slack.json's command is ${cfg.command}; fix the manifest or the config`);
+        return ephemeralAck(`this bridge answers ${cfg.command}`);
+      }
+      return relay!.onCommand(payload);
+    },
     onFatal: (reason) => void stop(1, `stopping: ${reason}`),
     log,
     debug,

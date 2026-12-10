@@ -143,10 +143,25 @@ test("SlackWeb sends the bot token only to the API's host or its subdomains", as
   expect(seen).toEqual(["https://files.slack.com/files-pri/T1-F1/download/a.txt Bearer xoxb-t"]);
 });
 
+test("SlackWeb answers a response_url only on Slack's hooks host, with no token and no redirects", async () => {
+  const seen: { url: string; init: RequestInit }[] = [];
+  const web = new SlackWeb("xoxb-t", "https://slack.com/api/", async (url, init) => (seen.push({ url, init }), new Response("ok")));
+  await web.respond("https://hooks.slack.com/commands/T1/1/abc", { text: "hi" });
+  for (const bad of ["https://hooks.slack.com.evil.example/commands/1", "https://hooks.slack.com@evil.example/commands/1", "http://hooks.slack.com/c", "https://evil.example/c", "nope"]) {
+    expect(await web.respond(bad, { text: "hi" }).catch((e) => e)).toMatchObject({ code: "untrusted_host" });
+  }
+  expect(seen.map((s) => s.url)).toEqual(["https://hooks.slack.com/commands/T1/1/abc"]);
+  expect((seen[0]!.init.headers as Record<string, string>).Authorization).toBeUndefined();
+  expect(seen[0]!.init.redirect).toBe("error");
+  expect(JSON.parse(String(seen[0]!.init.body))).toEqual({ text: "hi" });
+});
+
 // ── outbox ───────────────────────────────────────────────────────────────────
 
 // A bus for tests that carry no files and suggest no handles.
-const noFiles: Pick<Bus, "attachment" | "withFiles" | "reachable"> = {
+const noFiles: Pick<Bus, "attachment" | "withFiles" | "reachable" | "reachableById" | "postable"> = {
+  reachableById: async () => undefined,
+  postable: async () => [],
   reachable: async () => [],
   attachment: async () => {
     throw new Error("no attachments here");
@@ -218,6 +233,8 @@ function withAttachment(slack: { upload?: number; complete?: string | number; ag
     attachment: async (id) => ({ id, filename: "shot.png", type: "image/png", size: 3, sha256: sha256Hex(new Uint8Array([1, 2, 3])), data: new Uint8Array([1, 2, 3]) }),
     withFiles: noFiles.withFiles,
     reachable: noFiles.reachable,
+    reachableById: noFiles.reachableById,
+    postable: noFiles.postable,
   };
   const calls: string[] = [];
   const said: string[] = [];

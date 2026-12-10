@@ -13,6 +13,8 @@ for (const files of [false, true]) test(`shutdown after successful ${files ? "sh
     attachment: async id => ({ id, filename: "note.txt", type: "text/plain", size: data.length, sha256: sha256Hex(data), data }),
     withFiles: async (_files, send) => send({}),
     reachable: async () => [],
+    reachableById: async () => undefined,
+    postable: async () => [],
   };
   const web = new SlackWeb("xoxb-test", "http://slack.test/api/", async (url) => {
     calls.push(url);
