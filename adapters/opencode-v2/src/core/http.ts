@@ -17,3 +17,8 @@ export function transferTimeoutMs(bytes: number): number {
 export function describeFetchError(e: unknown, ms: number): string {
   return e instanceof Error && e.name === "TimeoutError" ? `no answer within ${Math.round(ms / 1000)}s` : (e as Error).message;
 }
+
+// The client release floor's headers (#1735, src/shared/release.ts): every first-party client names the grayboard
+// release it was built from on every request to a server, and every server answer names the server's release.
+export const RELEASE_HEADER = "Grayboard-Release";
+export const SERVER_RELEASE_HEADER = "Grayboard-Server-Release";

@@ -27,7 +27,8 @@ import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 import { createTeamOps } from "./team_ops.ts";
 import { createClientGate } from "./client_gate.ts";
-import { MIN_CLIENT_RELEASE, SERVER_RELEASE_HEADER } from "../shared/release.ts";
+import { MIN_CLIENT_RELEASE } from "../shared/release.ts";
+import { SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import type { HeartbeatBounds } from "./events.ts";
 
 // A Response built here has mutable headers; one passed through from a fetch() or Response.redirect() doesn't, so it is

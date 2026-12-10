@@ -12,9 +12,6 @@ export const MIN_CLIENT_RELEASE = "4.0.1";
 // This build's release: what a client sends as Grayboard-Release and a server answers as Grayboard-Server-Release.
 export const RELEASE: string = pkg.version;
 
-export const RELEASE_HEADER = "Grayboard-Release";
-export const SERVER_RELEASE_HEADER = "Grayboard-Server-Release";
-
 /**
  * The floor a server enforces: MIN_CLIENT_RELEASE, or GRAYBOARD_MIN_CLIENT_RELEASE when set, which may only raise it
  * and never past the server's own release (lowering it would send an old client back into a removed route's bare 404;

@@ -76,6 +76,10 @@ pub struct Discovery {
 /// The shared parts every connection of a client uses.
 /// The header naming the agent a request acts for (#1691 §7).
 pub(crate) const ACTOR_HEADER: &str = "x-grayboard-actor";
+// The grayboard release this SDK is part of (#1735): a server judges it against its client release floor and answers
+// 426 client_outdated (Error::ConnectRefused) below it. The crate version moves with the release.
+pub(crate) const RELEASE_HEADER: &str = "grayboard-release";
+const RELEASE: &str = env!("CARGO_PKG_VERSION");
 /// The first server version that resolves `X-Grayboard-Actor` (#1691 §10).
 pub const ACTOR_MIN_SERVER: &str = "4.1.0";
 
@@ -270,7 +274,8 @@ impl Connection {
             .header("accept", "application/json, text/event-stream")
             .header(CONTENT_TYPE, "application/json")
             .header(AUTHORIZATION, authorization)
-            .header("mcp-protocol-version", PROTOCOL_VERSION);
+            .header("mcp-protocol-version", PROTOCOL_VERSION)
+            .header(RELEASE_HEADER, RELEASE);
         // Requests carry Mcp-Method; a notification (no id) doesn't, as the reference client sends it (sdk/rust/schema/wire/requests.json).
         if body.get("id").is_some() {
             rb = rb.header("mcp-method", method);

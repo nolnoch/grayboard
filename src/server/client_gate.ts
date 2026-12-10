@@ -3,7 +3,8 @@ import { countRefusal } from "./metrics.ts";
 import { RateLimiter } from "./rate_limit.ts";
 import { writeAudit } from "./audit.ts";
 import type { Repo } from "./db.ts";
-import { RELEASE, RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../shared/release.ts";
+import { RELEASE } from "../shared/release.ts";
+import { RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import { VERSION, versionOrder } from "../shared/semver.ts";
 
 // The client release floor (#1735, docs/architecture.md): one answer for a first-party client too old for this server,
@@ -30,9 +31,18 @@ export function declaredRelease(req: Request): string | null {
   return raw.length <= MAX_HEADER && VERSION.test(raw) ? raw.replace(/^v/, "") : "unparsable";
 }
 
+// The first release that sends Grayboard-Release: a first-party client without it is older.
+const FIRST_DECLARING_RELEASE = "4.1.0";
+
 export function outdatedMessage(declared: string | null, floor: string): string {
-  const which = declared === null ? "a release from before the Grayboard-Release header" : declared === "unparsable" ? "an unreadable release" : declared;
-  return `This grayboard client (${which}) is older than this server supports (≥ ${floor}): update it (CLI, Claude Code plugin and adapters: run \`grayboard update\`)`;
+  const which = declared === null ? `before ${FIRST_DECLARING_RELEASE}` : declared === "unparsable" ? "(an unreadable release)" : declared;
+  return `grayboard ${which} is older than this server supports (≥ ${floor}): update it (CLI, Claude Code plugin and adapters: run \`grayboard update\`)`;
+}
+
+// A streak key's last segment is the stored release (a release version or "unparsable", never ":"), or "none".
+function streakRelease(key: string): string | null {
+  const release = key.slice(key.lastIndexOf(":") + 1);
+  return release === "none" ? null : release;
 }
 
 export type ClientGate = ReturnType<typeof createClientGate>;
@@ -43,7 +53,7 @@ export function createClientGate(repo: Repo, opts: { floor: string; release?: st
   // with the count. Past STREAK_KEYS live streaks a refusal is still answered and counted, but writes no row.
   const streaks = new RateLimiter({ burst: 1, perSec: 1 / STREAK_IDLE_SECONDS }, {
     start: (key, { email, ...detail }) => writeAudit(repo, repo.read, "client.refused", typeof email === "string" ? email : null, key, detail),
-    end: (key, refused) => writeAudit(repo, repo.read, "client.refusal_ended", null, key, { refused }),
+    end: (key, refused) => writeAudit(repo, repo.read, "client.refusal_ended", null, key, { release: streakRelease(key), refused }),
   }, opts.now, STREAK_KEYS);
 
   function refuse(req: Request, caller: GateCaller, surface: GateSurface, declared: string | null): Response {

@@ -2,12 +2,12 @@
 import type { AuthProvider } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { AccessExpired } from "./model.js";
-import { ACTOR_HEADER, AgentRevoked, agentRevoked, ServerUnreachable, serverText, unreachable } from "./wire.js";
+import { ACTOR_HEADER, AgentRevoked, agentRevoked, clientOutdated, ServerUnreachable, serverText, unreachable } from "./wire.js";
 import {
   checkAttachmentId, downloadAttachment, formatSize, readAttachmentFiles, saveTarget, sendWithUploads, serverBusDir,
   type AttachmentLimits, type AttachmentTransport, type SavedAttachment,
 } from "../../../src/shared/attachments.ts";
-import { describeFetchError, HTTP_TIMEOUT_MS, transferTimeoutMs } from "../../../src/shared/http.ts";
+import { describeFetchError, HTTP_TIMEOUT_MS, RELEASE_HEADER, transferTimeoutMs } from "../../../src/shared/http.ts";
 
 export class AttachmentRefused extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(serverText(message)); }
@@ -17,6 +17,8 @@ export type HostedAttachmentOptions = {
   resource: URL;
   auth: AuthProvider;
   harness: string;
+  // The grayboard release this client was built from, sent as Grayboard-Release (#1735).
+  release: string;
   loginAction: string;
   signal: AbortSignal;
   roots: string[];
@@ -96,7 +98,7 @@ export class HostedAttachments {
     for (let attempt = 0; ; attempt++) {
       const token = await this.options.auth.token();
       if (!token) throw new AccessExpired(this.options.harness, this.options.loginAction, "login_required");
-      const headers = new Headers({ Authorization: `Bearer ${token}`, ...(as.handle ? { "X-Grayboard-Session": as.handle } : {}), ...(as.actor !== undefined ? { [ACTOR_HEADER]: as.actor } : {}) });
+      const headers = new Headers({ Authorization: `Bearer ${token}`, ...(as.handle ? { "X-Grayboard-Session": as.handle } : {}), ...(as.actor !== undefined ? { [ACTOR_HEADER]: as.actor } : {}), [RELEASE_HEADER]: this.options.release });
       if (body) { headers.set("Content-Type", "application/octet-stream"); headers.set("Content-Length", String(body.length)); }
       let response: Response;
       try { response = await fetch(url, { method, headers, body: body ? new Uint8Array(body) : undefined, redirect: "error", signal }); }
@@ -112,6 +114,8 @@ export class HostedAttachments {
         throw new AccessExpired(this.options.harness, this.options.loginAction, response.status === 401 ? "expired" : "login_required");
       }
       if (await agentRevoked(response)) throw new AgentRevoked();
+      const outdated = await clientOutdated(response);
+      if (outdated) throw outdated;
       const refusal = z.object({ code: z.string(), message: z.string() }).safeParse(await response.json().catch(() => undefined));
       if (refusal.success) throw new AttachmentRefused(response.status, refusal.data.code, refusal.data.message);
       if ([502, 503, 504].includes(response.status)) throw new ServerUnreachable(new Error(`HTTP ${response.status}`));

@@ -57,7 +57,10 @@ export function staticMode(env: Record<string, string | undefined>, cwd: string)
   return { issuer, principal };
 }
 type Invocation = { tool: string; sessionID: string; id: string };
-const VERSION = "2.0.0";
+// The grayboard release this adapter is part of, sent as Grayboard-Release (#1735). It moves with the release, as this
+// package's package.json does (AGENTS.md §Releasing; tests/integration/opencode_version.test.ts): the build's rootDir
+// is src/, so it can't import that file.
+const VERSION = "4.0.1";
 // Sessions whose model is remembered: the most recently active ones.
 const FACTS_LIMIT = 256;
 // After a reconnect, how long a native call waits for OpenCode to list its tool again, and how often it looks.

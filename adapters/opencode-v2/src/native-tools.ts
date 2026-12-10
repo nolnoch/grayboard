@@ -65,7 +65,7 @@ export async function nativeTools(ctx: Context, controller: OpenCodeController, 
       // A new connection's first call waits for its connect: the MCP client refuses a call before it ("Not connected").
       await native.ready;
       const attachments = new HostedAttachments({
-        resource: new URL(enrollment.configuration.url), auth: native.auth, harness: "OpenCode", loginAction: SIGN_IN,
+        resource: new URL(enrollment.configuration.url), auth: native.auth, harness: "OpenCode", release: controller.port.client.version, loginAction: SIGN_IN,
         signal: AbortSignal.any([signal, closing.signal]), roots: attachRoots(process.env, ctx.location.directory), cwd: ctx.location.directory,
         limits: () => native.ready, unreleased: () => controller.backgroundFailure("release_upload"),
       });

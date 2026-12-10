@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Enrollment, HostPort } from "./port.js";
-import { abortOf, actorLabel, AgentRevoked, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError, SubscriptionClosed, ServerTooOld, unreachable, Wire } from "./wire.js";
+import { abortOf, actorLabel, AgentRevoked, ClientOutdated, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError, SubscriptionClosed, ServerTooOld, unreachable, Wire } from "./wire.js";
 import { AccessExpired, Refusal, RefreshInProgress, accessExpiry, admitPrefix, bindingOf, itemsOf, leaseOf, sameHeld, shortOf, stableID, validHeld, type BindingState, type Lease } from "./model.js";
 import { AncestryError, SessionRoutes, type SessionPath } from "./sessions.js";
 import { end, register, rootless, type Temporary } from "./children.js";
@@ -859,7 +859,7 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
           await this.wait(ROTATION_POLL_MS, signal);
           continue;
         }
-        if (error instanceof Refusal || error instanceof DeliveryStopped || error instanceof AgentRevoked || error instanceof ServerTooOld) throw error;
+        if (error instanceof Refusal || error instanceof DeliveryStopped || error instanceof AgentRevoked || error instanceof ServerTooOld || error instanceof ClientOutdated) throw error;
         if (error instanceof LeaseUnavailable || error instanceof SessionEnded) {
           // An ended root session (#1690 §9): its handle goes, and the next pass rebinds the holds under a new one.
           if (error instanceof SessionEnded && wire?.handle) await this.handles.drop(e.sessionID, wire.handle);

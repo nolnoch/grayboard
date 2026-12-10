@@ -149,7 +149,7 @@ export class ToolProxy {
     if (!resource) throw new Error("Grayboard MCP URL must be canonical HTTPS (or HTTP loopback), without credentials, query or fragment");
     this.current = hostTools(snapshotTools());
     this.attachments = new HostedAttachments({
-      resource, auth: options.auth, harness: options.harness, loginAction: options.loginAction,
+      resource, auth: options.auth, harness: options.harness, release: options.wire.client.version, loginAction: options.loginAction,
       signal: this.closing.signal, roots: options.roots ?? attachRoots(), env: options.env, limits: signal => this.limits(signal),
       unreleased: (id, error) => options.report("release_upload", new Error(`couldn't release upload ${id} (it expires in an hour): ${error.message}`, { cause: error })),
     });
