@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { accessAudits } from "../support/audit.ts";
 import { runCli } from "../support/cli.ts";
 import { cleanEnv } from "../support/env.ts";
 import { closeSessions } from "../support/mcp.ts";
@@ -104,6 +105,57 @@ test("a team owner or an admin deletes an unused team name, freeing a slot; a me
   ]);
 });
 
+const created = async () => (await accessAudits(srv, "alias.created")).map(({ actor, target, detail }) => ({ actor, target, detail }));
+
+// #1695: delete-alias's twin, a team's static address before any session binds it.
+test("a team owner or an admin creates a team name before any bind; a member, a non-member, human, a bad name, an existing name and the cap are refused", async () => {
+  const create = (token: string, name: string) => srv.api(token, "POST", "/api/teams/eng/create-alias", { name });
+  expect(await create(bob, "r")).toMatchObject({ status: 403 });
+  const carol = await srv.login("carol@example.com");
+  expect(await create(carol, "r")).toMatchObject({ status: 404 });
+  expect(await create(alice, "human")).toMatchObject({ status: 400, body: { message: expect.stringContaining("reserved") } });
+  expect(await create(alice, "x/y")).toMatchObject({ status: 400, body: { message: "invalid name" } });
+  expect(await srv.api(alice, "POST", "/api/teams/eng/create-alias", {})).toMatchObject({ status: 400, body: { message: "name required" } });
+  expect(await names("eng")).toEqual([]);
+
+  const r = await create(alice, "r");
+  expect(r).toMatchObject({ status: 201, body: { created: "eng/r", created_at: expect.any(Number) } });
+  expect(await create(alice, "r")).toMatchObject({ status: 409, body: { code: "conflict", message: 'team "eng" already has the name "r"' } });
+  // It follows its team's board, as a lazy bind's name does.
+  expect(await subs("eng/r")).toMatchObject([{ board: "eng" }]);
+  // An admin outside the team creates one; the scope is then at its cap of 2.
+  expect(await create(root, "s")).toMatchObject({ status: 201, body: { created: "eng/s" } });
+  // An admin outside the team: the follow judges the new name's visibility, not the creator's.
+  expect(await subs("eng/s")).toMatchObject([{ board: "eng" }]);
+  expect(await create(alice, "t")).toMatchObject({ status: 400, body: { message: expect.stringMatching(CAPPED) } });
+  expect(await names("eng")).toEqual(["r", "s"]);
+  expect(await created()).toEqual([
+    { actor: "alice@example.com", target: "eng/r", detail: { team: "eng" } },
+    { actor: ROOT, target: "eng/s", detail: { team: "eng", as_admin: true } },
+  ]);
+
+  // At the cap, a member binds the pre-created name: an existing name binds at any count, with no second create.
+  const s = srv.appSession(bob, "eng/r");
+  await s.connect();
+  expect(await created()).toHaveLength(2);
+});
+
+// #1695: the routine path. Mail to a pre-created team name follows alias.see: a member's DM queues for the name before
+// any session holds it, a non-member's is refused as for a name that doesn't exist, and the first binder gets it.
+test("a member's DM to a pre-created team name queues before any bind and reaches the first binder; a non-member's is refused", async () => {
+  expect((await srv.api(alice, "POST", "/api/teams/eng/create-alias", { name: "r" })).status).toBe(201);
+  const sender = await srv.hosted(B, "bob-1");
+  const sent = await sender.call("dm_send", { to: "eng/r", body: "for the routine" });
+  expect(sent).toMatchObject({ delivered_now: false, note: expect.stringContaining("eng/r has never connected") });
+  await srv.login("carol@example.com");
+  const outsider = await srv.hosted("carol@example.com", "carol-1");
+  await expect(outsider.call("dm_send", { to: "eng/r", body: "nope" })).rejects.toMatchObject({ code: "not_found" });
+
+  const routine = await srv.hosted(B, "eng/r");
+  const inbox = (await routine.call("dm_inbox", {})) as { unanswered: { body: string; from: string }[] };
+  expect(inbox.unanswered).toEqual([expect.objectContaining({ body: "for the routine", from: `${B}/bob-1` })]);
+}, 30_000);
+
 // #870: the hosted MCP bind tool, where a refused bind's binding row is deferred past the hosted transaction's rollback.
 test("over hosted MCP, a new team name at the cap is refused and its refused binding event survives", async () => {
   for (const n of ["a", "b"]) {
@@ -118,6 +170,23 @@ test("over hosted MCP, a new team name at the cap is refused and its refused bin
   // An existing name still binds over the same tool.
   expect(await s.call("bind", { name: "eng/a" })).toMatchObject({ name: "eng/a" });
 });
+
+// #1695: `grayboard team create-alias` reaches the route and prints its result or the server's refusal.
+test("grayboard team create-alias creates a team name; a member is refused", async () => {
+  const creds = (email: string, token: string) => {
+    const path = join(mkdtempSync(join(srv.dir, "gb-creds-")), "credentials");
+    writeFileSync(path, JSON.stringify({ session_token: token, server: srv.base, user_email: email }));
+    return cleanEnv({ GRAYBOARD_CREDENTIALS: path });
+  };
+  const refused = await runCli(["team", "create-alias", "eng", "r"], { env: creds(B, bob) });
+  expect(refused.code).toBe(1);
+  expect(refused.err).toContain("forbidden");
+  expect(await names("eng")).toEqual([]);
+  const ok = await runCli(["--json", "team", "create-alias", "eng", "r"], { env: creds("alice@example.com", alice) });
+  expect(ok.code).toBe(0);
+  expect(JSON.parse(ok.out)).toMatchObject({ created: "eng/r" });
+  expect(await names("eng")).toEqual(["r"]);
+}, 20_000);
 
 // #870: `grayboard team delete-alias` reaches the route and prints its result or the server's refusal.
 test("grayboard team delete-alias deletes an unused team name; a member is refused", async () => {

@@ -12,6 +12,7 @@ import { hostedPause } from "../support/hosted-pause.ts";
 import { hostedRowCount } from "../support/hosted_rows.ts";
 import { HostedToolError } from "../support/hosted_session.ts";
 import { ROOT as REPO_ROOT } from "../support/paths.ts";
+import { hashToken } from "../../src/server/auth.ts";
 import { seed } from "../support/seed.ts";
 import { ServerProcess, TestServer } from "../support/server.ts";
 import { execOn, row, rows as sqlRows } from "../support/repo_sql.ts";
@@ -151,6 +152,83 @@ describe("create, list, disable, enable: audited (acceptance 1)", () => {
     expect(await api(root, "POST", "/api/admin/services/delete-alias", { service: A, name: "x" })).toMatchObject({ status: 404 });
     expect(await accessAudits(srv, "alias.deleted")).toEqual([expect.objectContaining({ actor: ROOT, target: `${SVC}/w-2`, detail: { service: SVC } })]);
   });
+
+  // #1695: delete-alias's twin, a service's static address before any session binds it.
+  const createAlias = (token: string, service: string, name: unknown) => api(token, "POST", "/api/admin/services/create-alias", { service, name });
+  const serviceNames = async () => (await srv.app.repo.aliases.listForScope(srv.app.repo.read, "service", SVC)).map(a => a.name);
+
+  test("create-alias creates a service's name for an admin, audited; a non-admin, an unknown or disabled service, human, a bad name and an existing name are refused", async () => {
+    const root = await service();
+    const alice = await srv.login(A);
+    expect(await createAlias(alice, SVC, "w-9")).toMatchObject({ status: 403 });
+    // The service is looked up before the name is read: an unknown one is 404 whatever the name.
+    expect(await createAlias(root, "nope", "x/y")).toMatchObject({ status: 404 });
+    expect(await createAlias(root, A, "w-9")).toMatchObject({ status: 404 });
+    expect(await createAlias(root, SVC, "human")).toMatchObject({ status: 400, body: { message: expect.stringContaining("reserved") } });
+    expect(await createAlias(root, SVC, "x/y")).toMatchObject({ status: 400, body: { message: "invalid name" } });
+    expect(await createAlias(root, SVC, undefined)).toMatchObject({ status: 400, body: { message: "name required" } });
+    expect((await api(root, "POST", "/api/admin/services/disable", { name: SVC })).status).toBe(200);
+    expect(await createAlias(root, SVC, "w-9")).toMatchObject({ status: 409, body: { message: expect.stringContaining("disabled") } });
+    expect((await api(root, "POST", "/api/admin/services/enable", { name: SVC })).status).toBe(200);
+    expect(await serviceNames()).toEqual([]);
+
+    expect(await createAlias(root, SVC, "W-9")).toMatchObject({ status: 201, body: { created: `${SVC}/w-9`, created_at: expect.any(Number) } });
+    expect(await createAlias(root, SVC, "w-9")).toMatchObject({ status: 409, body: { message: `service "${SVC}" already has the name "w-9"` } });
+    expect(await serviceNames()).toEqual(["w-9"]);
+    expect(await accessAudits(srv, "alias.created")).toEqual([expect.objectContaining({ actor: ROOT, target: `${SVC}/w-9`, detail: { service: SVC } })]);
+  });
+
+  test("create-alias is refused at the scope's cap", async () => {
+    await srv.stop();
+    srv = await TestServer.open({ admins: [ROOT], aliasScopeCap: 1 });
+    const root = await service();
+    expect((await createAlias(root, SVC, "w-1")).status).toBe(201);
+    expect(await createAlias(root, SVC, "w-2")).toMatchObject({ status: 400, body: { message: expect.stringMatching(/the server's cap of 1/) } });
+    expect(await serviceNames()).toEqual(["w-1"]);
+  });
+
+  test("an org admin revoked between create-alias's gate and its write creates nothing", async () => {
+    const root = await service(), alice = await srv.login(A);
+    expect((await api(root, "POST", "/api/admin/roles/grant", { role: "org_admin", principal: A })).status).toBe(201);
+    const res = await hostedPause("http:admin-service-create-alias:before-write",
+      () => createAlias(alice, SVC, "w-9"),
+      async () => { expect((await api(root, "POST", "/api/admin/roles/revoke", { role: "org_admin", principal: A })).status).toBe(200); });
+    expect(res).toMatchObject({ status: 403, body: { message: expect.stringContaining("no longer holds org_admin") } });
+    expect(await serviceNames()).toEqual([]);
+    expect(await accessAudits(srv, "alias.created")).toEqual([]);
+  });
+
+  // The routine path: an invoker's DM to the pre-created name queues before any bind (alias.see_service), and a bare
+  // bind takes the name as an existing one, with no second create.
+  test("a service_invoke holder's DM to a pre-created name queues before any bind; the first bind of the name gets it", async () => {
+    const root = await service();
+    await srv.login(B);
+    expect((await api(root, "POST", "/api/admin/roles/grant", { role: "service_invoke", principal: B, scope: SVC })).status).toBe(201);
+    expect((await createAlias(root, SVC, "w-9")).status).toBe(201);
+    const sender = await srv.hosted(B, "bob-1");
+    expect(await sender.call("dm_send", { to: `${SVC}/w-9`, body: "for the routine" })).toMatchObject({ delivered_now: false });
+    // Without service_invoke the name reads as missing (alias.see_service), its owner included.
+    const owner = await srv.hosted(A, "alice-1");
+    expect(await refusedText(owner.call("dm_send", { to: `${SVC}/w-9`, body: "nope" }))).toContain(`${SVC}/w-9`);
+    const w = await srv.hosted(SVC, null);
+    await w.bind("w-9");
+    const inbox = (await w.call("dm_inbox", {})) as { unanswered: { body: string; from: string }[] };
+    expect(inbox.unanswered).toEqual([expect.objectContaining({ body: "for the routine", from: `${B}/bob-1` })]);
+    expect((await accessAudits(srv, "alias.created")).filter(a => a.target === `${SVC}/w-9`)).toHaveLength(1);
+  }, 30_000);
+});
+
+// #1695: the person identity routes write person scope under the caller's name, so a service's CLI session, which no
+// auth path issues today, is refused there rather than writing a person-scope row under a service's name.
+test("a service's CLI session is refused by the person identity routes and writes nothing", async () => {
+  await service();
+  const id = (await row<{ id: number }>(srv, "SELECT id FROM users WHERE email = ?", SVC))!.id;
+  const raw = "service-cli-token";
+  await seed(srv.app.repo, tx => srv.app.repo.sessions.create(tx, id, hashToken(raw), null));
+  expect(await api(raw, "POST", "/api/identities", { name: "x" })).toMatchObject({ status: 400, body: { message: expect.stringContaining("admin service create-alias") } });
+  expect(await api(raw, "DELETE", "/api/identities/x")).toMatchObject({ status: 400 });
+  expect(await srv.app.repo.aliases.listForScope(srv.app.repo.read, "person", SVC)).toEqual([]);
+  expect(await accessAudits(srv, "alias.created")).toEqual([]);
 });
 
 describe("owners", () => {
@@ -399,6 +477,12 @@ test("the CLI creates, lists, disables and enables a service against a server pr
     const none = await cli("delete-alias", SVC, "w-1");
     expect(none.code).toBe(1);
     expect(none.err).toContain("has no name");
+    const made = await cli("create-alias", SVC, "w-1");
+    expect(made.code, made.err).toBe(0);
+    expect(JSON.parse(made.out)).toMatchObject({ created: `${SVC}/w-1` });
+    expect((await cli("create-alias", SVC, "w-1")).code).toBe(1);
+    const gone = await cli("delete-alias", SVC, "w-1");
+    expect(gone.code, gone.err).toBe(0);
     const dup = await cli("create", SVC, "--owner", A);
     expect(dup.code).toBe(1);
   } finally {
