@@ -41,6 +41,7 @@ import { row as sqlRow } from "../support/repo_sql.ts";
 import { childOf, holderOf } from "../support/hosted_rows.ts";
 import { until } from "../support/until.ts";
 import { memorySessions } from "../support/sessions.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const CLIENT = "grayboard-pi";
 const EMAIL = "alice@example.com";
@@ -110,7 +111,7 @@ function instance(marker: Marker | (() => Marker) = { child: false }, onDeliver?
   const self: Instance = {
     deliveries: [], notices: [], records: [],
     ext: createGrayboard({
-      name: "pi", clientId: CLIENT, version: "1.0.0", agentDir,
+      name: "pi", clientId: CLIENT, version: RELEASE, agentDir,
       marker: typeof marker === "function" ? marker : () => marker,
       register: (list, call) => { tools = list; run = call; },
       deliver: (content, wake) => { self.deliveries.push({ content, wake }); onDeliver?.(); },
@@ -175,7 +176,7 @@ async function elsewhere(shares?: string): Promise<ToolProxy> {
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, SCOPES, Date.now(), CLIENT);
   const handle = shares ? await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, CLIENT, shares)), async () => {}).get(shares) : undefined;
   return new ToolProxy({
-    wire: { url: srv.resource, client: { name: CLIENT, version: "1.0.0" } },
+    wire: { url: srv.resource, client: { name: CLIENT, version: RELEASE } },
     sessions: memorySessions(new Map(handle ? [[shares!, handle]] : []), CLIENT),
     harness: "pi", loginAction: "run /grayboard login", auth: { token: async () => token }, report: () => {},
   });

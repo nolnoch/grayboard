@@ -24,6 +24,7 @@ import { hostedServer, seedGrant, storeLogin, tokenRequests, type HostedServer }
 import { seed } from "../support/seed.ts";
 import { serviceRun, type ServiceRun } from "../support/service_token.ts";
 import { until } from "../support/until.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const CLIENT = "grayboard-pi", ROOT = "root@example.com", EMAIL = "alice@example.com", SVC = "ingest";
 const ENDED = `Signed out of grayboard in pi; ${NEW_RUN}`;
@@ -45,7 +46,7 @@ const mode = (env: Record<string, string>): StaticMode => {
   if (!m) throw new Error("static mode off");
   return m;
 };
-const signIn = (m: StaticMode, resource = srv.resource) => new StaticLogin({ resource, clientId: CLIENT, version: "1.0.0", harness: "pi", mode: m });
+const signIn = (m: StaticMode, resource = srv.resource) => new StaticLogin({ resource, clientId: CLIENT, version: RELEASE, harness: "pi", mode: m });
 
 // Every request this process sends from now on, with whether it carried a bearer.
 function outgoing() {
@@ -217,7 +218,7 @@ type Rig = { root: RootDelivery; client: HostedClient; logs: { message: string; 
 function rig(login: SignIn, id: string, configured?: string): Rig {
   const logs: Rig["logs"] = [];
   const client = new HostedClient({
-    harness: "pi", clientId: CLIENT, version: "1.0.0", login, source: "grayboard",
+    harness: "pi", clientId: CLIENT, version: RELEASE, login, source: "grayboard",
     loginAction: NEW_RUN, resumeHint: "run /grayboard resume", retryHint: "call the tool again",
     log: (message, level) => { logs.push({ message, level }); },
   });
@@ -237,7 +238,7 @@ describe("a run on a run token", () => {
     const admitted: unknown[] = [];
     const login = signIn(mode(run.env));
     const logs: Rig["logs"] = [];
-    const client = new HostedClient({ harness: "pi", clientId: CLIENT, version: "1.0.0", login, source: "grayboard", loginAction: NEW_RUN, resumeHint: "r", retryHint: "c", log: (message, level) => { logs.push({ message, level }); } });
+    const client = new HostedClient({ harness: "pi", clientId: CLIENT, version: RELEASE, login, source: "grayboard", loginAction: NEW_RUN, resumeHint: "r", retryHint: "c", log: (message, level) => { logs.push({ message, level }); } });
     const root = new RootDelivery(client, { sessionID: "svc-root-1", stateDir: dir, place: () => "t", push: true, configured: "w-1", admit: async item => { admitted.push(item.event); }, onTools: () => {} });
     roots.push(root);
     await root.start();
@@ -248,7 +249,7 @@ describe("a run on a run token", () => {
     expect(row?.client_id).toBe(run.clientId);
     expect(row?.lease_deadline).not.toBeNull();
     const peer = await serviceRun(srv);
-    const other = new StaticLogin({ resource: srv.resource, clientId: CLIENT, version: "1.0.0", harness: "pi", mode: mode(peer.env) });
+    const other = new StaticLogin({ resource: srv.resource, clientId: CLIENT, version: RELEASE, harness: "pi", mode: mode(peer.env) });
     const peerRig = rig(other, "svc-peer-1", "w-0");
     await peerRig.root.start();
     await until(() => record(peerRig, "svc-peer-1")?.state === "active", 15_000, "the peer active");

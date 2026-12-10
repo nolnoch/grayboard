@@ -9,6 +9,7 @@ import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
 import { exec, rows } from "../support/repo_sql.ts";
 import { serviceRun } from "../support/service_token.ts";
 import { TestServer } from "../support/server.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com";
 let srv: TestServer | HostedServer | undefined;
@@ -72,7 +73,7 @@ test("9: re-consent with the same label reaches the same agent and its root atta
 test("12: one client_credentials run token naming 200 labels makes 200 agents with 200 separate roots, from one mint", async () => {
   const s = srv = await hostedServer({ admins: [ROOT] });
   const run = await serviceRun(s);
-  const wire = new NativeWire({ url: `${s.base}/mcp`, client: { name: "ingest-run", version: "1.0.0" } }, { token: async () => run.token }, new AbortController().signal);
+  const wire = new NativeWire({ url: `${s.base}/mcp`, client: { name: "ingest-run", version: RELEASE } }, { token: async () => run.token }, new AbortController().signal);
   await wire.connect();
   try {
     const labels = Array.from({ length: 200 }, (_, i) => `run-${String(i).padStart(3, "0")}`);

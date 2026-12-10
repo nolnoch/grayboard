@@ -15,6 +15,7 @@ import { LISTEN_CAPACITY, Wire } from "../../adapters/hosted-core/src/wire.ts";
 import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { TestServer } from "../support/server.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const FIXTURE = join(import.meta.dir, "../../sdk/rust/schema/wire/listen-capacity.json");
 const REQUESTS = join(import.meta.dir, "../../sdk/rust/schema/wire/requests.json");
@@ -30,7 +31,7 @@ test("the Rust SDK's listen-cap fixture is the response a real server sends past
   srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, mcpLimits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 1 } } });
   const token = (await issueOAuth(srv.app.repo, srv.app.oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), "grayboard-pi")).token;
   // One listen holds the user's only slot.
-  const wire = new Wire({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } }, { token: async () => token }, new AbortController().signal);
+  const wire = new Wire({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: RELEASE } }, { token: async () => token }, new AbortController().signal);
   open.push(wire);
   await wire.connect();
   await wire.call("bind", { name: "be", create: true });

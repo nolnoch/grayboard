@@ -11,6 +11,7 @@ import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { TestServer } from "../support/server.ts";
 import { rows } from "../support/repo_sql.ts";
 import { until } from "../support/until.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const CLIENT = "grayboard-pi";
 let srv: TestServer;
@@ -20,7 +21,7 @@ afterEach(async () => {
   await Promise.all(wires.splice(0).map(w => w.close().catch(() => {})));
   await srv.stop();
 });
-const options = (): WireOptions => ({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } });
+const options = (): WireOptions => ({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: RELEASE } });
 const issue = async (scopes = ["grayboard:tools", "grayboard:delivery"]) => (await issueOAuth(srv.app.repo, srv.app.oauth.resource, "alice@example.com", scopes, Date.now(), CLIENT)).token;
 // A subscriber wire carrying `handle`; none until its first bind mints one, which the wire keeps.
 function subscriber(token: string, wireOptions = options(), handle?: string) {

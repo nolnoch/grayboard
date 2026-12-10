@@ -41,6 +41,7 @@ import { until } from "../support/until.ts";
 import { RESTARTED } from "../support/harness.ts";
 import { descendants } from "../support/claude_code.ts";
 import { memorySessions } from "../support/sessions.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const ENTRY = resolve(import.meta.dir, "../../plugins/claude-code/src/main.ts");
 const EMAIL = "alice@example.com";
@@ -792,7 +793,7 @@ test("a link a killed predecessor left in this Claude Code process's dir is remo
     env: { CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_SESSION_ID: "sess-leftover", CLAUDE_PLUGIN_DATA: data, GRAYBOARD_SERVER_URL: srv.resource, HOME: join(dir, "home") },
     parentCmd: `claude ${FLAG.join(" ")}`,
     files: { platform: "linux", home: join(dir, "home"), user: "test", read: () => null, list: () => [], plist: () => null },
-    version: "1.0.0", cwd: join(dir, "work"), claude: { pid, start: null }, log: () => {},
+    version: RELEASE, cwd: join(dir, "work"), claude: { pid, start: null }, log: () => {},
   });
   try {
     await p.connect(InMemoryTransport.createLinkedPair()[1]);
@@ -880,7 +881,7 @@ test("a shutdown while an admit waits for `initialized` records no pause", async
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, ["grayboard:delivery", "grayboard:tools"], Date.now(), CLIENT_ID);
   const sessions = memorySessions(undefined, CLIENT_ID);
   const proxy = new ToolProxy({
-    wire: { url: srv.resource, client: { name: CLIENT_ID, version: "1.0.0" } },
+    wire: { url: srv.resource, client: { name: CLIENT_ID, version: RELEASE } },
     sessions,
     harness: "Claude Code", loginAction: "log in", auth: { token: async () => token }, report: () => {},
   });
@@ -910,7 +911,7 @@ test("a shutdown while an admit waits for `initialized` records no pause", async
     env: { CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_SESSION_ID: "sess-wait", CLAUDE_PLUGIN_DATA: data, GRAYBOARD_SERVER_URL: srv.resource, HOME: join(dir, "home") },
     parentCmd: `claude ${FLAG.join(" ")}`,
     files: { platform: "linux", home: join(dir, "home"), user: "test", read: () => null, list: () => [], plist: () => null },
-    version: "1.0.0", cwd: join(dir, "work"), claude: { pid: process.pid, start: null }, log: () => {},
+    version: RELEASE, cwd: join(dir, "work"), claude: { pid: process.pid, start: null }, log: () => {},
   });
   try {
     await p.connect(InMemoryTransport.createLinkedPair()[1]);
