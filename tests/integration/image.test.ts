@@ -38,11 +38,17 @@ test("the image job publishes the released binaries, after the release, without 
   expect([...at].sort((x, y) => x - y)).toEqual(at);
   expect(step("Build for this runner").with).toMatchObject({ platforms: "linux/amd64", load: true });
   expect(step("Smoke-test the image").run).toContain('[ "$got" = "${TAG#v}" ]');
+  // The image's label carries the floor its own server prints (#1735), which is MIN_CLIENT_RELEASE
+  // (tests/integration/http_routes.test.ts): an image-based deploy reads it in place of install.sh's plugin-pin check.
+  const smoke = step("Smoke-test the image").run as string;
+  expect(smoke).toContain('floor="$(docker run --rm grayboard-server:smoke --min-client-release)"');
+  expect(smoke).toContain('echo "MIN_CLIENT_RELEASE=${floor}" >> "$GITHUB_ENV"');
   // Pushed by digest with no tag; attested; then the tag names that digest and is checked to resolve to it.
   const push = step("Build and push").with;
   expect(push.tags).toBeUndefined();
   expect(push.push).toBeUndefined();
   expect(push.outputs).toContain("push-by-digest=true");
+  expect(push.labels).toContain("org.grayboard.min-client-release=${{ env.MIN_CLIENT_RELEASE }}");
   expect(step("Attest build provenance").with).toMatchObject({ "subject-digest": "${{ steps.push.outputs.digest }}", "push-to-registry": true });
   const tag = step("Tag the release");
   expect(tag.env.DIGEST).toBe("${{ steps.push.outputs.digest }}");
