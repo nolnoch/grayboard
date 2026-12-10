@@ -238,6 +238,11 @@ for (const h of HARNESSES) test(`refresh-adapters keeps ${h}'s hosted extension 
   expect(other).toContain(`${h}: its hosted extension stays on ${SERVER}/mcp, not the team server you're signed in to (http://localhost:9); \`grayboard setup\` moves it.`);
   await kept(other);
 
+  // A hand-written URL the extension accepts in another spelling: the same
+  // endpoint and grant, so the refresh keeps both and writes the canonical form.
+  writeFileSync(f.paths.config, JSON.stringify({ url: `${SERVER}/x/../mcp` }));
+  await kept(f.run("refresh-adapters"));
+
   // No config.json: the signed-in CLI's server; signed out, nothing changes and setup is named.
   rmSync(f.paths.config);
   f.signIn();

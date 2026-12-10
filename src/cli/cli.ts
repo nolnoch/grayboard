@@ -115,14 +115,15 @@ type FamilyInstall = { adapter: string; notes: string[]; signIn: boolean };
 
 /**
  * The hosted extension's endpoint for `url` (a server URL, or with `endpoint`
- * already its /mcp endpoint), which the extension loads with. Throws on one it
- * would refuse, and the harness may then exit at startup. The URL isn't
+ * already its /mcp endpoint), in the serialisation the extension's grant key
+ * uses. Throws on one the extension would refuse, and the harness may then
+ * exit at startup; `from` names where the URL came from. The URL isn't
  * echoed: it may hold credentials.
  */
-function piFamilyEndpoint(h: PiFamily, url: string, endpoint = false): string {
+function piFamilyEndpoint(h: PiFamily, url: string, endpoint = false, from = "one given"): string {
   let href: string | undefined;
   try { href = canonicalEndpoint(endpoint ? url : hostedMcpUrl(url))?.href; } catch {}
-  if (!href || (endpoint && href !== url)) throw new Error(`${h.name}'s hosted extension needs a canonical HTTPS (or loopback HTTP) server URL, without credentials, query or fragment, so nothing was changed for ${h.name}`);
+  if (!href) throw new Error(`${h.name}'s hosted extension needs a canonical HTTPS (or loopback HTTP) server URL, without credentials, query or fragment (the ${from}), so nothing was changed for ${h.name}`);
   return href;
 }
 
@@ -133,7 +134,7 @@ function piFamilyEndpoint(h: PiFamily, url: string, endpoint = false): string {
  */
 function hostedEndpointOf(h: PiFamily): string | undefined {
   const url = readConfig<{ url?: unknown }>(h.hostedConfig, {}).url;
-  return typeof url === "string" ? piFamilyEndpoint(h, url, true) : undefined;
+  return typeof url === "string" ? piFamilyEndpoint(h, url, true, `one in ${h.hostedConfig}`) : undefined;
 }
 
 /**
@@ -155,7 +156,10 @@ async function installPiFamily(h: PiFamily, url: string | undefined, entry?: Ent
   const texts = await adapterTexts();
   const existing = readConfig<Record<string, Record<string, Entry> | undefined>>(h.config.path, {})[h.config.section]?.grayboard;
   const old = readConfig<{ url?: unknown }>(h.hostedConfig, {}).url;
-  if (typeof old === "string" && old !== url) {
+  // Compared as the grant key is: a hand-written `https://Host/mcp` is the
+  // same endpoint as `https://host/mcp`, and signing out of it would revoke
+  // the grant this install keeps.
+  if (typeof old === "string" && (canonicalEndpoint(old)?.href ?? old) !== url) {
     const note = await signOutPiFamily(h, old);
     if (note) notes.push(note);
   }
@@ -987,8 +991,8 @@ program
       if (paths.length === 0 || paths.some(p => lstatSync(p).isSymbolicLink())) continue;
       try {
         const own = existsSync(h.hosted) ? hostedEndpointOf(h) : undefined;
-        if (!own && busMode() === "server" && !signedIn) throw new Error(`Server mode with no server URL, so ${h.name}'s adapter wasn't refreshed`);
         if (existsSync(h.hosted) && !own && !signedIn) throw new Error(`${h.name}'s hosted extension has no server URL in ${h.hostedConfig}, so it wasn't refreshed; run \`grayboard setup\``);
+        if (!own && busMode() === "server" && !signedIn) throw new Error(`Server mode with no server URL, so ${h.name}'s adapter wasn't refreshed`);
         const url = own ?? (signedIn ? piFamilyEndpoint(h, signedIn) : undefined);
         const r = await installPiFamily(h, url);
         console.log(`Refreshed ${r.adapter}`);
