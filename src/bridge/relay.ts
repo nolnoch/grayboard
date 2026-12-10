@@ -19,8 +19,8 @@ import { sha256Hex } from "../shared/hash.ts";
 import { closestNames } from "../core/bindings.ts";
 import { addressParts } from "../core/addresses.ts";
 import { REACH_MIN_PREFIX, SUGGEST_MAX, SUGGEST_PROBE_LIMIT, suggestCutoff, suggestPrefixes, type PostableBoard, type ReachRow } from "../core/reach.ts";
-import { DEFAULT_COMMAND, headMention, help, hint, parseCommand, type Command } from "./commands.ts";
-import { ACK_BUDGET_MS } from "./socket.ts";
+import { BOARD, DEFAULT_COMMAND, headMention, help, hint, parseCommand, type Command } from "./commands.ts";
+import type { EnvelopeType } from "./socket.ts";
 import { ALIAS_VALUE, DM_VIEW, ephemeralAck, OPTIONS_MAX, OPTION_VALUE_MAX, POST_VIEW, handleOption, option, pickerView, readSubmission, type Option, type PickerKind } from "./views.ts";
 import { viaLabel } from "../shared/notifications.ts";
 import type { SendResult } from "../shared/protocol.ts";
@@ -98,8 +98,8 @@ export type RelayOptions = {
   home?: string;
   /** Each command and submission's outcome (#1736 §8). */
   onCommandOutcome?: (r: CommandRecord) => void;
-  /** How long a submission's send may take before the modal closes and the outcome goes by chat.postEphemeral (§3). */
-  submitBudgetMs?: number;
+  /** The bus scopes handles per user (a server), so a short prefix still finds the user's own; in local mode it finds none. */
+  ownScope?: boolean;
 };
 
 // A board or send operation's result, for a message (a reaction and a thread reply) or a command (an ephemeral answer).
@@ -140,8 +140,6 @@ const SUGGEST_WARN_MS = 500;
 const LIST_MAX = 50;
 // An anchor's excerpt of the text that started its conversation (§5).
 const ANCHOR_MAX = 200;
-// A submission's send settles before the socket's own ack deadline, leaving room to send its answer.
-const SUBMIT_MARGIN_MS = 300;
 const UNREACHABLE = "that handle isn't one you can reach";
 
 
@@ -158,7 +156,6 @@ export class Relay {
   private readonly shareWaitMs: number;
   private readonly command: string;
   private readonly home: string;
-  private readonly submitBudgetMs: number;
   // Slack → bus events, one at a time in arrival order: a reply reads its
   // thread's last_id, which the message before it may still be sending.
   private inbound: Promise<void> = Promise.resolve();
@@ -180,7 +177,6 @@ export class Relay {
     this.shareWaitMs = o.shareWaitMs ?? 10_000;
     this.command = o.command ?? DEFAULT_COMMAND;
     this.home = o.home ?? "this bridge's channel";
-    this.submitBudgetMs = o.submitBudgetMs ?? ACK_BUDGET_MS - SUBMIT_MARGIN_MS;
   }
 
   stop(): void {
@@ -816,9 +812,10 @@ export class Relay {
   }
 
   // A picker's submission. Its value is untrusted: an `alias:<id>` resolves only through the reach predicate, a plain
-  // address as a typed handle, and the send re-authorizes either way. A view_submission has no response_url, so the
-  // send runs in the ack's budget: a refusal keeps the modal open with the reason on its field; past the budget the
-  // modal closes and the outcome goes by chat.postEphemeral.
+  // address as a typed handle, and the send re-authorizes either way. A view_submission has no response_url, so a
+  // refusal answers in the ack, keeping the modal open with the reason on its field. If the ack's budget runs out
+  // first, the socket acks empty (the modal closes) and hands the refusal to lateAnswer; a send's note always goes by
+  // chat.postEphemeral.
   private async submit(p: Record<string, any>): Promise<Record<string, unknown> | undefined> {
     const s = readSubmission(p.view);
     if (!s) return undefined;
@@ -844,28 +841,19 @@ export class Relay {
         target = typed = parts.address;
       }
     } else {
-      const b = /^[a-z0-9_-]{1,32}$/.exec(s.to.toLowerCase());
+      const b = BOARD.exec(s.to);
       if (!b) return refuse("to", "that isn't a board you can post to", "not_found");
-      target = typed = b[0];
+      target = typed = b[1]!.toLowerCase();
     }
     if (!s.text) return refuse("text", "write a message", "usage", typed);
     const work = this.enqueue(() => this.settle(() => (verb === "dm" ? this.commandDm(target, s.text) : this.commandPost(target, s.text))));
     const record = (o: Outcome) =>
       this.record(p, { kind: "submission", callback_id: s.kind, verb, ...(o.ok ? { target } : typed ? { target: typed } : {}), outcome: outcomeOf(o), ...(o.code ? { code: o.code } : {}) });
-    let timer!: ReturnType<typeof setTimeout>;
-    const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), this.submitBudgetMs)));
-    const o = await Promise.race([work, late]);
-    clearTimeout(timer);
-    if (o) {
-      record(o);
-      if (!o.ok) return { response_action: "errors", errors: { to: o.text ?? "not sent" } };
-      void this.ephemeral(o.text ?? "sent");
-      return undefined;
-    }
-    void work.then((done) => {
-      record(done);
-      return this.ephemeral(done.text ?? (done.ok ? "sent" : "not sent"));
-    });
+    const o = await work;
+    record(o);
+    // A field error is plain text: the did-you-mean's code spans become quotes there.
+    if (!o.ok) return { response_action: "errors", errors: { to: (o.text ?? "not sent").replace(/`([^`]*)`/g, "\"$1\"") } };
+    void this.ephemeral(o.text ?? "sent");
     return undefined;
   }
 
@@ -876,9 +864,7 @@ export class Relay {
     let anchored = false;
     const r = await this.mapping(null, () => this.bus.call("dm_send", { to, body: text }), async (v) => {
       const ts = await this.anchor(`→ ${label}: ${text}`);
-      if (!ts) return;
-      await this.store.addThread({ thread_ts: ts, kind: "dm", board: null, root_id: v.message_id, peer: to, last_id: v.message_id });
-      anchored = true;
+      anchored = !!ts && (await this.mapAnchor({ thread_ts: ts, kind: "dm", board: null, root_id: v.message_id, peer: to, last_id: v.message_id }));
     });
     if (!r.ok) return { ok: false, code: r.code ?? "refused", text: `⚠️ not sent: ${r.error}${await this.didYouMean(to, r)}` };
     const v = r.value as Pick<SendResult, "message_id" | "delivered_now" | "recipient_last_seen" | "wakes" | "wake_note">;
@@ -894,9 +880,7 @@ export class Relay {
     let anchored = false;
     const r = await this.mapping(null, () => this.bus.call("board_post", { board, body: text }), async (v) => {
       const ts = await this.anchor(`→ #${v.board}: ${text}`);
-      if (!ts) return;
-      await this.store.addThread({ thread_ts: ts, kind: "board", board: v.board, root_id: v.post_id, peer: null, last_id: v.post_id });
-      anchored = true;
+      anchored = !!ts && (await this.mapAnchor({ thread_ts: ts, kind: "board", board: v.board, root_id: v.post_id, peer: null, last_id: v.post_id }));
     });
     if (!r.ok) return { ok: false, code: r.code ?? "refused", text: `⚠️ not posted: ${/no such board/.test(r.error) ? await this.noBoard(board) : r.error}` };
     const v = r.value as { post_id: number; board: string; unresolved?: string[] };
@@ -905,6 +889,18 @@ export class Relay {
       ...(v.unresolved?.length ? [`No handle matches ${v.unresolved.map((h) => `@${h}`).join(", ")}.`] : []),
     ];
     return { ok: true, target: v.board, text: notes.join(" ") };
+  }
+
+  // An anchor's thread mapping. The send already happened, so a failure here is the unanchored case ("sent, but …"),
+  // never a failure the user would retry into a second send.
+  private async mapAnchor(row: ThreadRow): Promise<boolean> {
+    try {
+      await this.store.addThread(row);
+      return true;
+    } catch (e) {
+      this.log(`slack: couldn't map a conversation's anchor: ${(e as Error).message}`);
+      return false;
+    }
   }
 
   // The message a command's conversation threads under: its first line, cut to ANCHOR_MAX, posted as `text` with
@@ -998,7 +994,9 @@ export class Relay {
   // REACH_MIN_PREFIX characters (§4).
   private async peersList(prefix: string): Promise<string> {
     const rows = await this.bus.reachable(prefix, LIST_MAX);
-    const more = prefix.length < REACH_MIN_PREFIX ? ` Give at least ${REACH_MIN_PREFIX} letters to look beyond your own agents: ${this.command} peers <prefix>.` : "";
+    const more = prefix.length >= REACH_MIN_PREFIX ? ""
+      : this.o.ownScope ? ` Give at least ${REACH_MIN_PREFIX} letters to look beyond your own agents: ${this.command} peers <prefix>.`
+      : ` Give at least ${REACH_MIN_PREFIX} letters: ${this.command} peers <prefix>.`;
     if (!rows.length) return `No handle you can reach starts with "${prefix}".${more}`;
     const list = rows.map((r) => `• \`${this.o.label?.(r.address) ?? r.address}\``).join("\n");
     return `${prefix ? `Handles starting with "${prefix}"` : "Handles"} you can message${rows.length === LIST_MAX ? ` (the first ${LIST_MAX})` : ""}:\n${list}${more ? `\n${more.trim()}` : ""}`;
@@ -1007,7 +1005,8 @@ export class Relay {
   private async boardsList(prefix: string): Promise<string> {
     const boards = await this.bus.postable(prefix, LIST_MAX);
     if (!boards.length) return `No board you can post to starts with "${prefix}".`;
-    const list = boards.map((b) => `• #${b.name}${b.purpose ? `: ${b.purpose}` : ""}`).join("\n");
+    // A purpose is any agent's text on an open board: escaped, so a <url|label> in it can't pass as the bridge's link.
+    const list = boards.map((b) => `• #${b.name}${b.purpose ? `: ${escapeSlack(b.purpose)}` : ""}`).join("\n");
     return `Boards you can post to${prefix ? ` starting with "${prefix}"` : ""}${boards.length === LIST_MAX ? ` (the first ${LIST_MAX})` : ""}:\n${list}`;
   }
 
@@ -1102,4 +1101,27 @@ export function threadBounce(r: { error: string; code?: string }): string | unde
   const held = /it held (.+)$/.exec(r.error)?.[1];
   const names = held && held !== "no alias" ? held : undefined;
   return `⚠️ Your reply wasn't sent: the agent session this thread was with has ended${at ? ` (${at})` : ""}, so replies here reach nobody.${names ? ` Its names outlive it: message ${names} to reach whoever holds them now.` : " Start a new message to a named agent instead."}`;
+}
+
+/**
+ * An envelope's answer that never rode its ack (SocketMode's onUnacked: the handler outlived the budget, or its
+ * connection closed): a command's goes through its response_url, a submission's field errors to `to` by
+ * chat.postEphemeral, so a refusal is never lost with the modal. A picker's late options have nowhere to go; the
+ * socket has logged them. `to` is null when the bridge has nowhere to say it (an unlinked user): logged only.
+ */
+export async function lateAnswer(slack: SlackWeb, type: EnvelopeType, payload: Record<string, any>, answer: Record<string, unknown>, to: { channel: string; user: string } | null, log: (msg: string) => void): Promise<void> {
+  try {
+    if (type === "slash_commands") {
+      if (typeof payload.response_url !== "string") return log("slack: a late command answer had no response_url; lost");
+      await slack.respond(payload.response_url, answer);
+      return;
+    }
+    const errors = answer.response_action === "errors" ? Object.values((answer.errors ?? {}) as Record<string, string>) : [];
+    if (!errors.length) return;
+    if (!to) return log(`slack: a late submission refusal had nowhere to go: ${errors.join("; ")}`);
+    const text = errors.map((e) => (e.startsWith("⚠️") ? e : `⚠️ not sent: ${e}`)).join("\n");
+    await slack.call("chat.postEphemeral", { channel: to.channel, user: to.user, text });
+  } catch (e) {
+    log(`slack: couldn't deliver a late ${type} answer: ${(e as Error).message}`);
+  }
 }

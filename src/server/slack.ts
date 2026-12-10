@@ -13,7 +13,7 @@ import { refOf } from "../core/boards.ts";
 import { boardNotification, dmNotification } from "../shared/notifications.ts";
 import { HUMAN_NAME } from "../shared/addressing.ts";
 import { DEFAULT_COMMAND } from "../bridge/commands.ts";
-import { Relay, fromSlack, type Bus, type ChannelParams, type RelayStore } from "../bridge/relay.ts";
+import { Relay, fromSlack, lateAnswer, type Bus, type ChannelParams, type RelayStore } from "../bridge/relay.ts";
 import { SocketMode, type EnvelopeType } from "../bridge/socket.ts";
 import { ephemeralAck } from "../bridge/views.ts";
 import { auditCommand, auditMismatch, auditSubmission, auditUnlinked } from "./slack_audit.ts";
@@ -107,6 +107,7 @@ export class SlackBridge implements SlackLinker {
       open: async () => (await this.app.call<{ url: string }>("apps.connections.open")).url,
       onEvent: (payload) => this.onEvent(payload),
       onEnvelope: (type, payload) => this.onEnvelope(type, payload),
+      onUnacked: (type, payload, answer) => void this.onUnacked(type, payload, answer),
       onFatal: (reason) => {
         this.log(`stopping: ${reason}`);
         this.stop({ fatal: true, detail: reason });
@@ -520,6 +521,7 @@ export class SlackBridge implements SlackLinker {
       ...(this.bot ? { bot: this.bot } : {}),
       label: (h) => (h.startsWith(prefix) ? h.slice(prefix.length) : h),
       home: "your DM with this app",
+      ownScope: true,
       // One row per command and submission, the human's session's own bus rows beside it (#1736 §8).
       onCommandOutcome: (r) => void atSite("slack", () => repo.post(tx => {
         const d = { verb: r.verb, ...(r.target ? { target: r.target } : {}), outcome: r.outcome, ...(r.code ? { code: r.code } : {}), slack_user: link.slack_user, channel_type: channelType(r.channel) };
@@ -622,6 +624,13 @@ export class SlackBridge implements SlackLinker {
       return undefined;
     }
     return type === "slash_commands" ? l.relay.onCommand(payload) : l.relay.onInteraction(payload);
+  }
+
+  // An answer that missed its ack (#1736 §7): a submission's refusal goes to the user's app DM, by the link read now.
+  private async onUnacked(type: EnvelopeType, payload: Record<string, any>, answer: Record<string, unknown>): Promise<void> {
+    const user = type === "slash_commands" ? payload.user_id : payload.user?.id;
+    const link = typeof user === "string" ? await this.o.repo.slack.linkBySlackUser(this.o.repo.read, user).catch((e) => (this.log(`slack: link read for a late answer failed: ${(e as Error).message}`), null)) : null;
+    await lateAnswer(this.web, type, payload, answer, link ? { channel: link.dm_channel, user: link.slack_user } : null, this.log);
   }
 
   private async say(channel: string, threadTs: string | undefined, text: string): Promise<void> {

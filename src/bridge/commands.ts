@@ -32,9 +32,11 @@ export type Command =
 
 export type Parsed = { ok: true; command: Command } | { ok: false; error: string };
 
-const BOARD = /^#?([a-z0-9_-]{1,32})$/i;
-// A target and its text, split as today's shortcuts split them: at whitespace, ":" or ",". An id: keeps its colon.
-const HEAD = new RegExp(`^(@?${SESSION_ID_PATTERN}(?![0-9a-z])|[^\\s:,]+)(?:[\\s:,]+([\\s\\S]*))?$`, "i");
+/** A board name as typed: an optional "#", 1-32 of a-z 0-9 _ -, any case. */
+export const BOARD = /^#?([a-z0-9_-]{1,32})$/i;
+// A target and its text, split as today's shortcuts split them: at whitespace, ":" or ",". An id: and a team:
+// broadcast keep their colon ("team: hi" is still the bare name team, then its text).
+const HEAD = new RegExp(`^(@?${SESSION_ID_PATTERN}(?![0-9a-z])|@?team:[^\\s:,]+|[^\\s:,]+)(?:[\\s:,]+([\\s\\S]*))?$`, "i");
 
 /**
  * Text as a command. A message that is none of the forms is `{ok: false}`

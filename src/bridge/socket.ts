@@ -27,6 +27,12 @@ export type SocketOptions = {
    * Without it these envelopes are acked empty at once.
    */
   onEnvelope?: (type: EnvelopeType, payload: Record<string, any>) => Promise<Record<string, unknown> | undefined>;
+  /**
+   * An answer onEnvelope resolved to that never rode its ack: it came after
+   * ackBudgetMs, or its connection closed first. The bridge delivers it
+   * another way (lateAnswer, relay.ts), so a refusal is never lost.
+   */
+  onUnacked?: (type: EnvelopeType, payload: Record<string, any>, answer: Record<string, unknown>) => void;
   /** How long onEnvelope has before its envelope is acked empty. */
   ackBudgetMs?: number;
   /** Socket Mode was turned off for the app (disconnect reason link_disabled). */
@@ -65,7 +71,7 @@ export class SocketMode {
     this.firstHello = resolve;
     this.neverReady = reject;
   });
-  private readonly o: Required<Omit<SocketOptions, "onEnvelope">> & Pick<SocketOptions, "onEnvelope">;
+  private readonly o: Required<Omit<SocketOptions, "onEnvelope" | "onUnacked">> & Pick<SocketOptions, "onEnvelope" | "onUnacked">;
 
   constructor(opts: SocketOptions) {
     // Slack pings about every 10s (measured live), so 30s of silence is three missed pings.
@@ -229,10 +235,11 @@ export class SocketMode {
       this.ack(conn, id);
     }, this.o.ackBudgetMs);
     const settle = (answer: Record<string, unknown> | undefined) => {
-      if (done) return;
+      const late = done;
       done = true;
       clearTimeout(timer);
-      this.ack(conn, id, answer);
+      if (!late && this.ack(conn, id, answer)) return;
+      if (answer) this.unacked(type, payload, answer);
     };
     this.o.onEnvelope!(type, payload).then(settle, (e) => {
       this.o.log(`socket: ${type} handler failed: ${(e as Error).message}`);
@@ -240,14 +247,26 @@ export class SocketMode {
     });
   }
 
+  // An answer that missed its ack goes to the bridge to deliver another way.
+  private unacked(type: EnvelopeType, payload: Record<string, any>, answer: Record<string, unknown>): void {
+    this.o.log(`socket: a ${type} answer missed its ack; delivering it another way`);
+    try {
+      this.o.onUnacked?.(type, payload, answer);
+    } catch (e) {
+      this.o.log(`socket: couldn't deliver a late ${type} answer: ${(e as Error).message}`);
+    }
+  }
+
   // Only the connection that delivered an envelope can ack it. If it closed
-  // meanwhile the ack is lost: Slack redelivers, and the redelivery is acked.
-  private ack(conn: Conn, id: string, payload?: Record<string, unknown>): void {
+  // meanwhile the ack is lost (false): Slack redelivers, and the redelivery is
+  // acked.
+  private ack(conn: Conn, id: string, payload?: Record<string, unknown>): boolean {
     if (conn.ws.readyState !== WebSocket.OPEN) {
       this.o.log(`socket: envelope ${id}'s connection closed before its ack; dropped`);
-      return;
+      return false;
     }
     conn.ws.send(JSON.stringify(payload ? { envelope_id: id, payload } : { envelope_id: id }));
+    return true;
   }
 
   private remember(key: string): void {

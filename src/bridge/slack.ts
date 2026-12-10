@@ -21,7 +21,7 @@ import { aliasByIdIn, aliasPrefixProbes, postableBoards, rankReach } from "../co
 import { openReader } from "../core/sqlite.ts";
 import { sockDir } from "../shared/sockdir.ts";
 import { ConfigError, configPath, loadConfig } from "./config.ts";
-import { Relay, type Bus, type ChannelParams } from "./relay.ts";
+import { Relay, lateAnswer, type Bus, type ChannelParams } from "./relay.ts";
 import { SocketMode } from "./socket.ts";
 import { ephemeralAck } from "./views.ts";
 import { Store } from "./store.ts";
@@ -215,6 +215,7 @@ export async function startSlackBridge(
       }
       return relay!.onCommand(payload);
     },
+    onUnacked: (type, payload, answer) => void lateAnswer(web, type, payload, answer, { channel: cfg.channel, user: cfg.owner }, log),
     onFatal: (reason) => void stop(1, `stopping: ${reason}`),
     log,
     debug,

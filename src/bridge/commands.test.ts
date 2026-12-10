@@ -15,12 +15,16 @@ describe("parseCommand (#1736)", () => {
       expect(value(parse("dm id:0123456789abc:ping"))).toEqual({ verb: "dm", to: "id:0123456789abc", text: "ping" });
       expect(value(parse("dm human line one\nline two"))).toEqual({ verb: "dm", to: "human", text: "line one\nline two" });
       expect(value(parse("dm @alpha hi"))).toEqual({ verb: "dm", to: "alpha", text: "hi" });
+      expect(value(parse("dm team:eng hello all"))).toEqual({ verb: "dm", to: "team:eng", text: "hello all" });
+      expect(value(parse("dm Team:Eng:hello"))).toEqual({ verb: "dm", to: "team:eng", text: "hello" });
+      expect(value(parse("dm team: hello"))).toEqual({ verb: "dm", to: "team", text: "hello" });
     }
   });
 
   test("a message keeps its shortcuts", () => {
     expect(value(msg("@alpha hello"))).toEqual({ verb: "dm", to: "alpha", text: "hello" });
     expect(value(msg("@alpha:hello"))).toEqual({ verb: "dm", to: "alpha", text: "hello" });
+    expect(value(msg("@team:eng standup in 5"))).toEqual({ verb: "dm", to: "team:eng", text: "standup in 5" });
     expect(value(msg("@you@example.com/lane hi"))).toEqual({ verb: "dm", to: "you@example.com/lane", text: "hi" });
     expect(value(msg("#Release ship it"))).toEqual({ verb: "post", board: "release", text: "ship it" });
     // Files-only: the target alone, text empty; the relay decides with the files.

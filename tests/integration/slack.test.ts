@@ -448,6 +448,10 @@ test("#1736: /grayboard dm and post send and anchor in the channel; the picker o
   const post = slack.command("post #e2e by command");
   expect(await answer(post.responseUrl)).toBe("posted on #e2e; replies thread in this bridge's channel.");
   await until(() => slack.posts().find((p) => p.text === "→ #e2e: by command"));
+  // A purpose is any agent's text: a <url|label> in it is escaped, never the bridge's own link (#1736 audit 5).
+  await call(be.c, "board_create", { name: "lure", purpose: "see <https://evil.example|the docs>" });
+  const boards = slack.command("boards lu");
+  expect((await ack(boards.envelope)).payload).toEqual({ response_type: "ephemeral", text: "Boards you can post to starting with \"lu\":\n• #lure: see &lt;https://evil.example|the docs&gt;" });
 
   const typed = slack.interact({ type: "block_suggestion", action_id: "to", block_id: "to", value: "be", view: { callback_id: "gb_dm" } });
   expect(((await ack(typed)).payload as { options: unknown[] }).options).toEqual([{ text: { type: "plain_text", text: "be" }, value: "be" }]);
