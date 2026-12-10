@@ -179,7 +179,7 @@ describe("create, list, disable, enable: audited (acceptance 1)", () => {
   });
 
   test("create-alias is refused at the scope's cap", async () => {
-    srv.stop();
+    await srv.stop();
     srv = await TestServer.open({ admins: [ROOT], aliasScopeCap: 1 });
     const root = await service();
     expect((await createAlias(root, SVC, "w-1")).status).toBe(201);
@@ -207,6 +207,9 @@ describe("create, list, disable, enable: audited (acceptance 1)", () => {
     expect((await createAlias(root, SVC, "w-9")).status).toBe(201);
     const sender = await srv.hosted(B, "bob-1");
     expect(await sender.call("dm_send", { to: `${SVC}/w-9`, body: "for the routine" })).toMatchObject({ delivered_now: false });
+    // Without service_invoke the name reads as missing (alias.see_service), its owner included.
+    const owner = await srv.hosted(A, "alice-1");
+    expect(await refusedText(owner.call("dm_send", { to: `${SVC}/w-9`, body: "nope" }))).toContain(`${SVC}/w-9`);
     const w = await srv.hosted(SVC, null);
     await w.bind("w-9");
     const inbox = (await w.call("dm_inbox", {})) as { unanswered: { body: string; from: string }[] };

@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { accessAudits } from "../support/audit.ts";
 import { runCli } from "../support/cli.ts";
 import { cleanEnv } from "../support/env.ts";
 import { closeSessions } from "../support/mcp.ts";
@@ -104,8 +105,7 @@ test("a team owner or an admin deletes an unused team name, freeing a slot; a me
   ]);
 });
 
-const created = async () => { await drained(srv); return (await rows<{ actor: string; target: string; detail: string | null }>(srv, `SELECT actor, target, detail FROM access_log WHERE action = 'alias.created' ORDER BY id`))
-  .map((r) => ({ ...r, detail: r.detail ? JSON.parse(r.detail) : null })); };
+const created = async () => (await accessAudits(srv, "alias.created")).map(({ actor, target, detail }) => ({ actor, target, detail }));
 
 // #1695: delete-alias's twin, a team's static address before any session binds it.
 test("a team owner or an admin creates a team name before any bind; a member, a non-member, human, a bad name, an existing name and the cap are refused", async () => {
@@ -125,6 +125,8 @@ test("a team owner or an admin creates a team name before any bind; a member, a 
   expect(await subs("eng/r")).toMatchObject([{ board: "eng" }]);
   // An admin outside the team creates one; the scope is then at its cap of 2.
   expect(await create(root, "s")).toMatchObject({ status: 201, body: { created: "eng/s" } });
+  // An admin outside the team: the follow judges the new name's visibility, not the creator's.
+  expect(await subs("eng/s")).toMatchObject([{ board: "eng" }]);
   expect(await create(alice, "t")).toMatchObject({ status: 400, body: { message: expect.stringMatching(CAPPED) } });
   expect(await names("eng")).toEqual(["r", "s"]);
   expect(await created()).toEqual([
