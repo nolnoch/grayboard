@@ -569,10 +569,11 @@ test(`server: a database this tree wrote, run under ${FROM} and reopened, keeps 
   expect(await repo.write(tx => repo.users.signIn(tx, GOOGLE_ISSUER, "g-bob", "bob@example.com", null))).toMatchObject({ status: "ok", user: { idp_issuer: GOOGLE_ISSUER, idp_subject: "g-bob" } });
 }, 60_000);
 
-// #282, #475: this tree's server serves no WebSocket. `/ws`, or any path, answers an upgrade with the
-// ordinary 404 and registers nothing. A v2.3.0-or-later release's CLI refuses `mcp --mode server` itself
+// #282, #475: this tree's server serves no WebSocket, and registers nothing. A release that declares no
+// Grayboard-Release is below the floor (#1735), so its authenticated upgrade on `/ws`, or any path, is refused 426
+// client_outdated before routing. A v2.3.0-or-later release's CLI refuses `mcp --mode server` itself
 // and exits non-zero inside 2 s. An older release dials the removed transport: with no refusal handler
-// it reads the 404 as a dropped connection and retries until killed (the maintainer's call, #475: no
+// it reads the refusal as a dropped connection and retries until killed (the maintainer's call, #475: no
 // shim for it), so for it the contract is that it never exits 0 and no session is registered.
 test(`server: ${FROM}'s \`mcp --mode server\` gets no session from this tree's server`, async () => {
   label = "refusal";
@@ -581,7 +582,8 @@ test(`server: ${FROM}'s \`mcp --mode server\` gets no session from this tree's s
   const upgrade = { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13" };
   for (const path of ["/ws", "/"]) {
     const res = await fetch(`${srv.base}${path}`, { headers: { ...upgrade, Authorization: `Bearer ${token}` } });
-    expect(res.status, path).toBe(404);
+    expect(res.status, path).toBe(426);
+    expect((await res.json() as { code: string }).code, path).toBe("client_outdated");
     expect(res.headers.get("upgrade"), path).toBeNull();
   }
   const run = (timeoutMs: number) =>
