@@ -46,7 +46,8 @@ export type OidcIssuer<D> = {
   json(url: URL, init: RequestInit, what: string, Refusal: OidcErrorClass): Promise<Record<string, unknown>>;
   // The discovery document, checked by `accept`, cached an hour; a failure is retried after 30 s.
   discovery(): Promise<D & Discovered>;
-  // A signed token's claims, verified against the issuer's keys within the deadline. `options.issuer` is the issuer's.
+  // A signed token's claims, verified against the issuer's keys within the deadline; a keys failure, as discovery's,
+  // is rethrown for 30 s. `options.issuer` is the issuer's.
   verify(token: string, d: Discovered, options: Omit<JWTVerifyOptions, "issuer">): Promise<JWTPayload>;
 };
 
@@ -121,7 +122,13 @@ export function oidcIssuer<D>(o: OidcIssuerOptions, accept: (doc: Record<string,
   // that needs a reload until it settles. So each verification has its own overall deadline, its timer cleared on
   // every path, and a miss drops that key set: the next verification starts a fresh one rather than waiting on the
   // stalled fetch (one replacement per stall; the orphaned fetch ends at Bun's socket idle timeout).
+  // jose stamps no time on a failed JWKS fetch, so it has no cooldown for one: without this, every verification
+  // during an outage would refetch, each up to the deadline. A keys failure is kept and rethrown, as discovery's is,
+  // for DISCOVERY_RETRY_MS (#1724 item 2).
+  let keysFailed: { error: OidcKeysError; until: number } | undefined;
+
   async function verify(token: string, d: Discovered, options: Omit<JWTVerifyOptions, "issuer">): Promise<JWTPayload> {
+    if (keysFailed && keysFailed.until > now()) throw keysFailed.error;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const get = keys(d);
     const verifying = jwtVerify(token, get, { ...options, issuer: o.issuer });
@@ -135,12 +142,14 @@ export function oidcIssuer<D>(o: OidcIssuerOptions, accept: (doc: Record<string,
       })]);
       return payload;
     } catch (error) {
-      if (error instanceof OidcError) throw error;
       // jose's: a token that failed a check is the identity; anything else (a JWKS fetch's timeout, status, network
       // error or bad body) is the issuer's keys.
       const code = (error as { code?: unknown }).code;
-      const Refusal = typeof code === "string" && TOKEN_CODES.test(code) ? OidcIdentityError : OidcKeysError;
-      throw new Refusal(`${o.label} token refused: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      const refused = error instanceof OidcError ? error : typeof code === "string" && TOKEN_CODES.test(code)
+        ? new OidcIdentityError(`${o.label} token refused: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+        : new OidcKeysError(`${o.label} token refused: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      if (refused instanceof OidcKeysError) keysFailed = { error: refused, until: now() + DISCOVERY_RETRY_MS };
+      throw refused;
     } finally { clearTimeout(timer); }
   }
 

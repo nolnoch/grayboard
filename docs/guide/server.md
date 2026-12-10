@@ -206,7 +206,7 @@ grayboard admin service credential federate revoke 3                      # the 
 grayboard admin service credential revoke --secret 7                      # optional: make the credential federation-only
 ```
 
-A credential holds up to 16 rules; revoking one ends the run tokens it minted, while sessions stay, and the credential's last secret or rule can't be revoked on its own. In a GitHub Actions job with `permissions: id-token: write`, fetch a token whose audience is exactly your server's `GRAYBOARD_PUBLIC_URL` and exchange it:
+A credential holds up to 16 rules; revoking one ends the run tokens it minted, while sessions stay, and the credential's last secret or rule can't be revoked on its own. In a GitHub Actions job with `permissions: id-token: write`, fetch a token whose audience is exactly the `issuer` in your server's `/.well-known/oauth-authorization-server` (`GRAYBOARD_PUBLIC_URL` without a trailing slash) and exchange it:
 
 ```bash
 JWT=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
@@ -215,7 +215,7 @@ curl -sS https://grayboard.example.com/oauth/token -d grant_type=urn:ietf:params
   -d client_id=svc_… --data-urlencode assertion="$JWT"            # {access_token, expires_in, …}
 ```
 
-The run token is the same one a secret mints, under the same limits. Each token is accepted once; a refused one writes an `oauth.assertion_refused` audit row naming why (`no_match`, `expired`, `replay`…). The job holds no secret, so it can't revoke its own token at `/oauth/revoke`: the token lapses at its expiry. The Rust SDK's `Federated` credential does the exchange for you ([`docs/sdk-rust-credentials.md`](../sdk-rust-credentials.md)).
+The run token is the same one a secret mints, under the same limits. Each token is accepted once, and a `slow_down` (429) answer may already have spent it, so retry with a fresh one; a refused one writes an `oauth.assertion_refused` audit row naming why (`no_match`, `expired`, `replay`…). The job holds no secret, so it can't revoke its own token at `/oauth/revoke`: the token lapses at its expiry. The Rust SDK's `Federated` credential does the exchange for you ([`docs/sdk-rust-credentials.md`](../sdk-rust-credentials.md)).
 
 People and other services ask a service for work by posting on its board. A queue board the service's own agents create (`board_create` with `kind: "queue"`) is the service's: each post goes to exactly one of the service's subscribed agents, and their reply wakes the poster. Who may see and post on it is the `service_invoke` role, which an admin grants to a person, a team or another service:
 

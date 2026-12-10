@@ -1403,11 +1403,14 @@ federateCmd
   .option("--claim <name=value>", "Another claim the token must carry with exactly this value (repeatable)", (v: string, all: string[]) => [...all, v], [] as string[])
   .action(async (clientId: string, opts: { issuer: string; subject: string; claim: string[] }) => {
     try {
-      const claims: Record<string, string> = {};
+      // A null-prototype object, so no name is an accessor (`__proto__` would set the prototype and be dropped); the
+      // server refuses that name anyway (#1724 item 5).
+      const claims: Record<string, string> = Object.create(null);
       for (const c of opts.claim) {
         const eq = c.indexOf("=");
         if (eq < 1) throw new Error(`--claim must be name=value, not "${c}"`);
         const name = c.slice(0, eq);
+        if (name === "__proto__") throw new Error("--claim __proto__ is not a claim the server accepts");
         if (Object.hasOwn(claims, name)) throw new Error(`--claim ${name} is given twice`);
         claims[name] = c.slice(eq + 1);
       }

@@ -6,14 +6,13 @@
 import { decodeJwt, type JWTPayload } from "jose";
 import { LOOPBACK } from "../shared/endpoint.ts";
 import { OidcDiscoveryError, OidcIdentityError, OidcKeysError, oidcIssuer, type OidcIssuer } from "./oidc_issuer.ts";
-import { federationText } from "./oauth-rules.ts";
+import { ASSERTION_SKEW_SECONDS, federationText } from "./oauth-rules.ts";
 import type { FederationRule, ServiceMintMethod } from "./oauth-types.ts";
 
 export const JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 // The algorithms a workload token may be signed with, before discovery narrows them: GitHub Actions and GitLab sign
 // RS256; ES256 for issuers that use EC keys. Never `none`, never HS*.
 const ALGORITHMS = ["RS256", "ES256"];
-const SKEW_SECONDS = 60;
 
 export type FederationOptions = {
   issuers: readonly string[];        // exact URLs, as configured
@@ -67,7 +66,7 @@ export function createFederation(o: FederationOptions): Federation {
       const algorithms = ALGORITHMS.filter(a => d.algorithms.includes(a));
       if (!algorithms.length) return { reason: "algorithm", iss };
       claims = await idp.verify(assertion, d, {
-        audience: o.audience, algorithms, requiredClaims: ["exp", "iat", "sub", "jti"], clockTolerance: SKEW_SECONDS, maxTokenAge: o.maxAssertionSeconds,
+        audience: o.audience, algorithms, requiredClaims: ["exp", "iat", "sub", "jti"], clockTolerance: ASSERTION_SKEW_SECONDS, maxTokenAge: o.maxAssertionSeconds,
         currentDate: new Date(now()),
       });
     } catch (error) {

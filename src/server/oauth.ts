@@ -274,6 +274,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     assertionRefused.set(clientId, t);
     writeAudit(repo, repo.read, "oauth.assertion_refused", null, null, { credential: clientId, iss: r.iss, reason: r.reason });
   };
+  // The last federation issuer failure logged: an issuer rethrows its cached failure until its retry, logged once.
+  let lastFederationFailure: unknown;
   let closed = false;
   const sweep = () => {
     const t = now();
@@ -654,6 +656,24 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
         if (serviceGrant) {
           const selected = scopes(optional(p, "scope"), [...OAUTH_SCOPES]);
           if (!selected.every(s => client.scopes.includes(s))) fail("invalid_scope");
+          // An assertion is verified before the hold (#1724 item 4): an unverified request neither learns the hold's
+          // state nor becomes its probe. Verification spends no database write, so a held credential costs nothing more.
+          let method: ServiceMintMethod;
+          if (grantType === JWT_BEARER) {
+            let verified: Awaited<ReturnType<typeof federation.verify>>;
+            try { verified = await federation.verify(required(p, "assertion"), client.credential!.federations); }
+            catch (e) {
+              if (!(e instanceof FederationUnavailable)) throw e;
+              // The issuer's outage, not the caller's fault: 503 with Retry-After, uncharged, as the CIMD and IdP ones.
+              // The log names the cause (OidcDiscoveryError or OidcKeysError): FederationUnavailable is only its wrapper.
+              // The issuer caches a failure for its retry window and rethrows the same error, logged once.
+              if (e.cause !== lastFederationFailure) { lastFederationFailure = e.cause; hostedFailure("oauth.federation", e.cause); }
+              refuseAssertion(client.clientId, { reason: "issuer_unavailable", iss: e.iss });
+              return json({ error: "temporarily_unavailable" }, 503, { "Retry-After": "30" });
+            }
+            if (!("method" in verified)) { refuseAssertion(client.clientId, verified); fail("invalid_grant"); }
+            method = (verified as { method: ServiceMintMethod }).method;
+          } else method = { secretId: client.credential!.secretId! };
           const held = mintBackoff.get(client.clientId);
           // A request during another's probe answers what the probe most likely will: the credential was at its bucket
           // or cap, so slow_down, the RFC 8628 §3.5 rate answer, is true of it now. It is the hold's own answer, same
@@ -664,21 +684,6 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
           const probe = held !== undefined;
           if (probe) probing.add(client.clientId);
           try {
-            let method: ServiceMintMethod;
-            if (grantType === JWT_BEARER) {
-              let verified: Awaited<ReturnType<typeof federation.verify>>;
-              try { verified = await federation.verify(required(p, "assertion"), client.credential!.federations); }
-              catch (e) {
-                if (!(e instanceof FederationUnavailable)) throw e;
-                // The issuer's outage, not the caller's fault: 503 with Retry-After, uncharged, as the CIMD and IdP ones.
-                // The log names the cause (OidcDiscoveryError or OidcKeysError): FederationUnavailable is only its wrapper.
-                hostedFailure("oauth.federation", e.cause);
-                refuseAssertion(client.clientId, { reason: "issuer_unavailable", iss: e.iss });
-                return json({ error: "temporarily_unavailable" }, 503, { "Retry-After": "30" });
-              }
-              if (!("method" in verified)) { refuseAssertion(client.clientId, verified); fail("invalid_grant"); }
-              method = (verified as { method: ServiceMintMethod }).method;
-            } else method = { secretId: client.credential!.secretId! };
             const token = random();
             // Between the secret's check and the mint: a revoke or disable here must still refuse (the insert re-checks).
             await testPauseAsync("oauth:mint:before-write");
@@ -696,10 +701,15 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
               mintBackoff.set(client.clientId, t + 60_000 / serviceTokens.mintsPerMinute);
               throw new OAuthError("slow_down", 429, false, !streak);
             }
-            // A spent jti (the store's replay) or a rule revoked since the read refuses the assertion; a secret's
-            // credential gone since its check refuses the client.
-            if (minted.status === "replay") refuseAssertion(client.clientId, { reason: "replay", iss: "federation" in method ? method.federation.iss : null });
-            if (minted.status !== "ok") { if ("federation" in method) fail("invalid_grant"); fail("invalid_client", 401); }
+            // A spent jti (the store's replay), an assertion expired inside the verifier's skew, or a rule (or its
+            // credential) revoked since the read refuses the assertion, each audited (#1724 item 1); a secret's credential gone since its check
+            // refuses the client.
+            if (minted.status !== "ok") {
+              if (!("federation" in method)) fail("invalid_client", 401);
+              const f = method.federation;
+              refuseAssertion(client.clientId, { reason: minted.status === "replay" ? "replay" : f.exp <= t ? "expired" : "revoked", iss: f.iss });
+              fail("invalid_grant");
+            }
             mintBackoff.delete(client.clientId);
             return json({ access_token: token, token_type: "Bearer", expires_in: Math.floor((minted.value.expiresAt - t) / 1000), scope: selected.join(" ") });
           } finally { if (probe) probing.delete(client.clientId); }

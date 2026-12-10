@@ -30,7 +30,7 @@ import {
   grantInput, grantWritable, isLogin, LIVE_SECRETS, loginInput, lookup, MINT_WINDOW_MS, mintInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL,
   requestData, requestInput, rotationBinding, sameAuthorization, secretLookup, serviceCredentialInput, serviceSecretInput,
   successorInput, time, grantSummary, userGrantLookup, userLookup, actorId as isActorId, actorInput, actorLookup,
-  claimsText, federationInput, federationLookup, LIVE_FEDERATIONS, mintAuditDetail,
+  ASSERTION_SKEW_SECONDS, claimsText, federationInput, federationLookup, LIVE_FEDERATIONS, mintAuditDetail,
 } from "../../oauth-rules.ts";
 import type {
   ActorSummary, OAuthActor, CredentialSource, GrantCapabilityMigration, OAuthAccess, OAuthAuthorization, OAuthBrowserSession, OAuthCode, OAuthFailure, OAuthGrant, OAuthRequest,
@@ -459,10 +459,11 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       // A revoked service secret once its last token is gone (#270 D2); an expired credential goes with its grant.
       await sql`DELETE FROM service_credential_secrets s WHERE s.revoked_at IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.secret_id = s.id)`;
-      // A revoked federation rule likewise (#1691 §6b), and a spent assertion's jti once the assertion has expired.
+      // A revoked federation rule likewise (#1691 §6b), and a spent assertion's jti once the assertion has expired, past
+      // the skew another node's clock may still accept it in.
       await sql`DELETE FROM service_credential_federations f WHERE f.revoked_at IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.federation_id = f.id)`;
-      await sql`DELETE FROM oauth_assertion_jtis WHERE expires_at <= ${now}`;
+      await sql`DELETE FROM oauth_assertion_jtis WHERE expires_at <= ${now - ASSERTION_SKEW_SECONDS * 1000}`;
       // Keep refresh tombstones until the absolute family deadline, including revoked families.
       await sql`DELETE FROM oauth_grants WHERE expires_at <= ${now}`;
     },

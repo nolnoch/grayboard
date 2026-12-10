@@ -37,7 +37,7 @@ import { ACTOR_LIST_MAX, ACTOR_TOUCH_MS, GRANT_LIST_MAX } from "./oauth-types.ts
 import { accessFits, accessLookup, grantWritable, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
   loginInput, lookup, MINT_WINDOW_MS, mintInput, requestData, requestInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL, sameAuthorization, rotationBinding, secretLookup,
   grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup, actorId, actorInput, actorLookup,
-  claimsText, federationInput, federationLookup, LIVE_FEDERATIONS, mintAuditDetail } from "./oauth-rules.ts";
+  ASSERTION_SKEW_SECONDS, claimsText, federationInput, federationLookup, LIVE_FEDERATIONS, mintAuditDetail } from "./oauth-rules.ts";
 import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } from "./store/errors.ts";
 import type { Alias, AliasesStore } from "./store/aliases.ts";
 import type { MessageRow, MessagesStore, RetractResult } from "./store/messages.ts";
@@ -2625,10 +2625,11 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         // A revoked service secret once its last token is gone (#270 D2); an expired credential goes with its grant.
         db.run(`DELETE FROM service_credential_secrets WHERE revoked_at IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.secret_id = service_credential_secrets.id)`);
-        // A revoked federation rule likewise (#1691 §6b), and a spent assertion's jti once the assertion has expired.
+        // A revoked federation rule likewise (#1691 §6b), and a spent assertion's jti once the assertion has expired, past
+        // the skew another node's clock may still accept it in.
         db.run(`DELETE FROM service_credential_federations WHERE revoked_at IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.federation_id = service_credential_federations.id)`);
-        db.run("DELETE FROM oauth_assertion_jtis WHERE expires_at <= ?", [now]);
+        db.run("DELETE FROM oauth_assertion_jtis WHERE expires_at <= ?", [now - ASSERTION_SKEW_SECONDS * 1000]);
         // Keep refresh tombstones until the absolute family deadline, including revoked families.
         db.run("DELETE FROM oauth_grants WHERE expires_at <= ?", [now]);
       }).immediate();

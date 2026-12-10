@@ -140,14 +140,18 @@ export const serviceSecretInput = (input: { clientId: string; secretHash: string
   clientLookup(input.clientId, now) && hash(input.secretHash);
 // A federation rule's parts (#1691 §6b): an issuer URL and a subject, each bounded, and at most 16 claims, each a
 // claim name (the JWT claim names CI platforms use) to an exact string value. `issuer` must also be in the operator's
-// GRAYBOARD_FEDERATION_ISSUERS, which the caller checks: the store has no config.
+// GRAYBOARD_FEDERATION_ISSUERS, which the caller checks: the store has no config. A registered claim is the verifier's,
+// never a rule's, and `__proto__` is refused: on a plain object it is the prototype accessor, not a claim (#1724 item 5).
 export const FEDERATION_CLAIMS = 16;
 export const federationText = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
 export const federationClaims = (c: unknown): c is Record<string, string> => typeof c === "object" && c !== null && !Array.isArray(c) &&
   Object.getPrototypeOf(c) === Object.prototype && Object.keys(c).length <= FEDERATION_CLAIMS &&
-  Object.entries(c).every(([k, v]) => /^[A-Za-z0-9_.:-]{1,64}$/.test(k) && !["iss", "sub", "aud", "exp", "iat", "nbf", "jti"].includes(k) && federationText(v, 1024));
+  Object.entries(c).every(([k, v]) => /^[A-Za-z0-9_.:-]{1,64}$/.test(k) && !["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "__proto__"].includes(k) && federationText(v, 1024));
 export const federationInput = (input: { clientId: string; issuer: string; subject: string; claims: Record<string, string> }, now: number) =>
   clientLookup(input.clientId, now) && federationText(input.issuer, 2048) && federationText(input.subject, 1024) && federationClaims(input.claims);
+// The clock skew an assertion's exp, iat and nbf are allowed (#1691 §6b). A spent jti is kept that long past its exp,
+// so a node whose clock runs behind the pruning one's still finds it (#1724 item 3).
+export const ASSERTION_SKEW_SECONDS = 60;
 // A rule's claims as stored: keys sorted, so two equal rules store equal text.
 export const claimsText = (c: Record<string, string>) => JSON.stringify(Object.fromEntries(Object.entries(c).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
 // A mint's method: a secret's id, or a rule's id and the verified assertion's iss, sub, jti (bounded), claims and a

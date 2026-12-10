@@ -353,14 +353,19 @@ test("with the default cooldown, a key rotated inside it is refused", async () =
   expect(f.hits.jwks).toBe(1);
 });
 
-test("a stalled JWKS body fails that sign-in at the deadline, and the next starts a fresh key set without waiting on it", async () => {
+test("a stalled JWKS body fails that sign-in at the deadline; the failure is kept 30 s, then a fresh key set is fetched", async () => {
   const f = await fake();
-  const p = provider(f, { verifyDeadlineMs: 200 });
+  let t = Date.now();
+  const p = provider(f, { verifyDeadlineMs: 200, now: () => t });
   f.stallJwks(); // never released: stop() ends it
   const started = Date.now();
   await expect(signIn(p, f)).rejects.toBeInstanceOf(OidcKeysError);
   expect(Date.now() - started).toBeLessThan(5000);
   expect(f.hits.jwks).toBe(1);
+  // Inside the retry window the failure is rethrown without a fetch (#1724 item 2): an outage costs one fetch per 30 s.
+  await expect(signIn(p, f)).rejects.toBeInstanceOf(OidcKeysError);
+  expect(f.hits.jwks).toBe(1);
+  t += 30_000;
   expect((await signIn(p, f)).subject).toBe(USER.sub);
   expect(f.hits.jwks).toBe(2);
 });

@@ -19,6 +19,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { grantInvalidCount } from "../metrics.ts";
 import { OAUTH_SCOPES } from "../oauth-config.ts";
+import { ASSERTION_SKEW_SECONDS } from "../oauth-rules.ts";
 import { ACTOR_TOUCH_MS, OAUTH_TTL, type OAuthAuthorization, type OAuthBinding, type OAuthCode, type OAuthRequest, type OAuthStore, type OAuthTokenPair,
   type ServiceTokenLimits } from "../oauth-types.ts";
 import type { ServicesStore, SessionsStore, UsersStore } from "./identity.ts";
@@ -1005,8 +1006,12 @@ function serviceCredentials(it: It): void {
     await h.write(tx => h.oauth.cleanup(tx, start + 299_999));
     expect((await h.rows("oauth_assertion_jtis")).map(j => j.jti)).toEqual(["j1"]);
     expect((await h.rows("service_credential_federations")).map(f => f.id).sort()).toEqual([id, keep].sort());
-    await h.write(tx => h.oauth.cleanup(tx, start + 600_000));
+    // A spent jti outlives its assertion by the skew another node's clock may still accept it in (#1724 item 3).
+    await h.write(tx => h.oauth.cleanup(tx, start + 300_000 + ASSERTION_SKEW_SECONDS * 1000 - 1));
+    expect((await h.rows("oauth_assertion_jtis")).map(j => j.jti)).toEqual(["j1"]);
+    await h.write(tx => h.oauth.cleanup(tx, start + 300_000 + ASSERTION_SKEW_SECONDS * 1000));
     expect(await h.rows("oauth_assertion_jtis")).toEqual([]);
+    await h.write(tx => h.oauth.cleanup(tx, start + 600_000));
     expect(await h.rows("oauth_tokens")).toEqual([]);
     expect((await h.rows("service_credential_federations")).map(f => f.id)).toEqual([keep]);
   });

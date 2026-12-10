@@ -13,6 +13,7 @@ import { cleanEnv } from "../support/env.ts";
 import { startFakeOidc, type FakeOidc } from "../support/fake_oidc.ts";
 import { HostedSession } from "../support/hosted_session.ts";
 import { TestServer } from "../support/server.ts";
+import { holderOf } from "../support/hosted_rows.ts";
 import { row } from "../support/repo_sql.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com", SVC = "ingest";
@@ -151,6 +152,26 @@ describe("the JWT-bearer grant", () => {
     expect(await refusedReasons()).toEqual(want);
   });
 
+  test("an assertion expired inside the verifier's skew is refused by the mint and audited, its jti unspent", async () => {
+    const { c } = await setup();
+    const t = Math.floor(Date.now() / 1000);
+    // jose accepts an exp up to 60 s past; the store's mint refuses any exp not in the future (#1724 item 1).
+    expect(await exchange(c.client_id, await assertion({ iat: t - 90, exp: t - 30 }))).toMatchObject({ status: 400, body: { error: "invalid_grant" } });
+    expect(await refusedReasons()).toEqual([{ credential: c.client_id, iss: f.issuer, reason: "expired" }]);
+    expect(await row(srv, "SELECT count(*) AS n FROM oauth_assertion_jtis")).toEqual({ n: 0 });
+    expect(await accessAudits(srv, "oauth.token_issued")).toEqual([]);
+  });
+
+  test("a held credential's hold is answered only after the assertion verifies: a bad one is invalid_grant, never slow_down", async () => {
+    await open({ serviceTokens: { maxSeconds: 3600, mintsPerMinute: 1, unexpired: 1000 } });
+    const { c } = await setup();
+    expect((await exchange(c.client_id, await assertion())).status).toBe(200);
+    expect(await exchange(c.client_id, await assertion())).toMatchObject({ status: 429, body: { error: "slow_down" } });
+    // Held now (#1724 item 4): an unverified request neither learns that nor becomes the probe.
+    expect(await exchange(c.client_id, await assertion({}, { foreignKey: true }))).toMatchObject({ status: 400, body: { error: "invalid_grant" } });
+    expect(await exchange(c.client_id, await assertion())).toMatchObject({ status: 429, body: { error: "slow_down" } });
+  });
+
   test("a replayed jti is invalid_grant: the first mint spent it", async () => {
     const { c } = await setup();
     const a = await assertion();
@@ -184,9 +205,10 @@ describe("the JWT-bearer grant", () => {
         expect(m.body).toEqual({ error: "temporarily_unavailable" });
         expect(m.headers.get("retry-after")).toBe("30");
       }
-      // Each outage is logged by its cause's class, never the assertion.
+      // The outage is logged by its cause's class, never the assertion, and once: the issuer keeps its keys failure for
+      // its retry window and rethrows it without refetching (#1724 item 2).
       const lines = logged.mock.calls.map(c => String(c[0])).filter(l => l.includes("oauth.federation"));
-      expect(lines).toEqual(Array(5).fill(`[grayboard] ${JSON.stringify({ operation: "oauth.federation", category: "failure", level: "error", class: "OidcKeysError" })}`));
+      expect(lines).toEqual(Array(1).fill(`[grayboard] ${JSON.stringify({ operation: "oauth.federation", category: "failure", level: "error", class: "OidcKeysError" })}`));
     } finally { logged.mockRestore(); }
     expect(await refusedReasons()).toEqual([{ credential: c.client_id, iss: f.issuer, reason: "issuer_unavailable" }]);
     // The bucket is whole: three bad assertions (refused before any fetch) spend it, and only then does the address wait.
@@ -206,7 +228,12 @@ describe("rules", () => {
     })();
     const sec = await session(secretToken, "w-2");
     expect(await fed.call("whoami")).toMatchObject({ primary: `${SVC}/w-1` });
+    const held = await holderOf(srv, `${SVC}/w-1`);
+    expect(held).not.toBeNull();
     expect((await api(root, "POST", "/api/admin/services/credentials/federations/revoke", { federation })).status).toBe(200);
+    // Sessions belong to the grant and stay: the federated one's row and its hold survive its token's revoke (#1724 item 7).
+    expect(await row(srv, "SELECT session_id FROM hosted_sessions WHERE session_id = ?", held)).toEqual({ session_id: held });
+    expect(await holderOf(srv, `${SVC}/w-1`)).toBe(held);
     expect((await accessAudits(srv, "service.credential_federation_revoked")).map(r => r.detail)).toEqual([{ client_id: c.client_id, federation_id: federation }]);
     await expect(fed.call("whoami")).rejects.toThrow();
     expect(await sec.call("whoami")).toMatchObject({ primary: `${SVC}/w-2` });
@@ -233,6 +260,8 @@ describe("rules", () => {
     expect((await add({ subject: "" })).status).toBe(400);
     expect((await add({ claims: { sub: "x" } })).status).toBe(400);
     expect((await add({ claims: { repository: 1 } })).status).toBe(400);
+    // `__proto__` from raw JSON is an own key, not the prototype: refused, never stored (#1724 item 5).
+    expect((await add({ claims: JSON.parse('{"__proto__": "x"}') })).status).toBe(400);
     expect((await add({ client_id: "svc_nope" })).status).toBe(404);
     const alice = await srv.login(A);
     expect((await api(alice, "POST", "/api/admin/services/credentials/federations", { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} })).status).toBe(403);
@@ -251,7 +280,7 @@ describe("rules", () => {
       const cli = (...args: string[]) => runCli(args, { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
       const federate = (...args: string[]) => cli("admin", "service", "credential", "federate", ...args);
       const before = await row(srv, "SELECT count(*) AS n FROM service_credential_federations");
-      for (const bad of [["--claim", "workflow"], ["--claim", "workflow=a", "--claim", "workflow=b"]]) {
+      for (const bad of [["--claim", "workflow"], ["--claim", "workflow=a", "--claim", "workflow=b"], ["--claim", "__proto__=x"]]) {
         const r = await federate("add", c.client_id, "--issuer", f.issuer, "--subject", `${SUB}-cli`, ...bad);
         expect(r.code).not.toBe(0);
         expect(r.err).toContain("--claim");
