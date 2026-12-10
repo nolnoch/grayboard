@@ -634,6 +634,42 @@ function roles(it: It): void {
     expect(await h.roles.invokeBinding(h.read, { kind: "user", name: A }, "ingest")).toEqual({ id: want, team: "qa-z" });
   });
 
+  it("roles.ownerBinding: a user's own service_owner binding on that service, read live; nothing else counts", async h => {
+    const { admin, alice, bob, asAdmin } = await cast(h);
+    await h.write(async tx => {
+      for (const s of ["ingest", "ci"]) await h.services.create(tx, s);
+      for (const holder of [A, B]) expect(await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin)).toMatchObject({ changed: true });
+      // A team's invoke binding and alice's own invoke binding on ci are not ownership.
+      expect(await grantRole(h, tx, spec("eng", "service_invoke", "ci"), asAdmin)).toMatchObject({ changed: true });
+      expect(await grantRole(h, tx, spec(A, "service_invoke", "ci"), asAdmin)).toMatchObject({ changed: true });
+    });
+    const id = async (holder: string) => (await h.roles.find(h.read, holder, "service_owner", "ingest"))!.id;
+    expect(await h.roles.ownerBinding(h.read, alice.id, "ingest")).toBe(await id(A));
+    expect(await h.roles.ownerBinding(h.read, bob.id, "ingest")).toBe(await id(B));
+    // Another service, an unknown one, a team's name, and the org admin, who owns nothing: undefined.
+    expect(await h.roles.ownerBinding(h.read, alice.id, "ci")).toBeUndefined();
+    expect(await h.roles.ownerBinding(h.read, alice.id, "nope")).toBeUndefined();
+    expect(await h.roles.ownerBinding(h.read, alice.id, "eng")).toBeUndefined();
+    expect(await h.roles.ownerBinding(h.read, admin.id, "ingest")).toBeUndefined();
+    // Read live: the revoke ends it.
+    await h.write(tx => revokeRole(h, tx, spec(A, "service_owner", "ingest"), asAdmin, false));
+    expect(await h.roles.ownerBinding(h.read, alice.id, "ingest")).toBeUndefined();
+    expect(await h.roles.ownerBinding(h.read, bob.id, "ingest")).toBe(await id(B));
+  });
+
+  it("roles.hold: true for a live binding inside the caller's transaction, false once it's revoked", async h => {
+    const { alice, asAdmin } = await cast(h);
+    await h.write(async tx => {
+      await h.services.create(tx, "ingest");
+      for (const holder of [A, B]) await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin);
+    });
+    const held = (await h.roles.ownerBinding(h.read, alice.id, "ingest"))!;
+    expect(await h.write(tx => h.roles.hold(tx, held))).toBe(true);
+    await h.write(tx => revokeRole(h, tx, spec(A, "service_owner", "ingest"), asAdmin, false));
+    expect(await h.write(tx => h.roles.hold(tx, held))).toBe(false);
+    expect(await h.write(tx => h.roles.hold(tx, 0))).toBe(false);
+  });
+
   it("roles.revoke deletes the binding and writes a role.revoked row carrying all of it", async h => {
     const { bob, eng, asAdmin } = await cast(h);
     await h.write(async tx => {
