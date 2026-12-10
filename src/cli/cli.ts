@@ -1078,9 +1078,12 @@ const teamCmd = program.command("team");
 
 teamCmd
   .command("list")
-  .description("List teams you belong to")
+  .description("List teams you belong to, and invitations waiting for you")
   .action(async () => {
-    try { output(await makeClient().get("/api/teams"), globalJson()); }
+    try {
+      const client = makeClient();
+      output({ teams: await client.get("/api/teams"), invitations: await client.get("/api/teams/invitations") }, globalJson());
+    }
     catch (e) { handleApiError(e); }
   });
 
@@ -1093,19 +1096,19 @@ teamCmd
   });
 
 teamCmd
-  .command("add <team> <email>")
-  .description("Add someone to a team you own, or any team if you're an admin (they must have signed in once); --role changes an existing member's role")
+  .command("add <team> <member>")
+  .description("Add a person (by email; they must have signed in once) or a service's agent (actor:<id>, or an address its live session holds) to a team you own, or any team if you're an admin; --role changes an existing member's role. A person added to a team with agent members is invited, and joins on `grayboard team accept`")
   .option("--role <role>", "owner or member (owners add and remove members)")
-  .action(async (team: string, email: string, opts: { role?: string }) => {
-    try { output(await makeClient().post(`/api/teams/${team}/add`, opts.role === undefined ? { email } : { email, role: opts.role }), globalJson()); }
+  .action(async (team: string, member: string, opts: { role?: string }) => {
+    try { output(await makeClient().post(`/api/teams/${team}/add`, opts.role === undefined ? { member } : { member, role: opts.role }), globalJson()); }
     catch (e) { handleApiError(e); }
   });
 
 teamCmd
-  .command("remove <team> <email>")
-  .description("Remove someone from a team you own, or any team if you're an admin")
-  .action(async (team: string, email: string) => {
-    try { output(await makeClient().post(`/api/teams/${team}/remove`, { email }), globalJson()); }
+  .command("remove <team> <member>")
+  .description("Remove a person (by email) or a service's agent (actor:<id>, or an address its live session holds) from a team you own, or any team if you're an admin")
+  .action(async (team: string, member: string) => {
+    try { output(await makeClient().post(`/api/teams/${team}/remove`, { member }), globalJson()); }
     catch (e) { handleApiError(e); }
   });
 
@@ -1119,7 +1122,7 @@ teamCmd
 
 teamCmd
   .command("members <name>")
-  .description("List team members")
+  .description("List a team's people, service agents and pending invitations")
   .action(async (name: string) => {
     try { output(await makeClient().get(`/api/teams/${name}/members`), globalJson()); }
     catch (e) { handleApiError(e); }
@@ -1132,6 +1135,40 @@ teamCmd
     try { output(await makeClient().post(`/api/teams/${name}/policy`, { policy }), globalJson()); }
     catch (e) { handleApiError(e); }
   });
+
+teamCmd
+  .command("archive <name>")
+  .description("Archive a team: its boards are archived, its service agents leave it, and it takes no new members; people stay members and its history stays. Team owners and admins")
+  .action(async (name: string) => {
+    try { output(await makeClient().post(`/api/teams/${name}/archive`), globalJson()); }
+    catch (e) { handleApiError(e); }
+  });
+
+teamCmd
+  .command("withdraw <team> <email>")
+  .description("Cancel a pending invitation to a team you own, or any team if you're an admin")
+  .action(async (team: string, email: string) => {
+    try { output(await makeClient().post(`/api/teams/${team}/withdraw`, { member: email }), globalJson()); }
+    catch (e) { handleApiError(e); }
+  });
+
+teamCmd
+  .command("invitations")
+  .description("List invitations waiting for you: a team with service agents as members needs your consent to join")
+  .action(async () => {
+    try { output(await makeClient().get("/api/teams/invitations"), globalJson()); }
+    catch (e) { handleApiError(e); }
+  });
+
+for (const [verb, what] of [["accept", "Join a team you were invited to"], ["decline", "Decline an invitation to a team"]] as const) {
+  teamCmd
+    .command(`${verb} <team>`)
+    .description(what)
+    .action(async (team: string) => {
+      try { output(await makeClient().post(`/api/teams/${team}/${verb}`), globalJson()); }
+      catch (e) { handleApiError(e); }
+    });
+}
 
 teamCmd
   .command("create-alias <team> <name>")

@@ -25,6 +25,7 @@ import { lagWindow, queueWaitersNow, refusalCount, REFUSAL_KINDS, serveMetrics, 
 import { testPauseAsync } from "../shared/testpause.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
+import { createTeamOps } from "./team_ops.ts";
 import type { HeartbeatBounds } from "./events.ts";
 
 export type StartOptions = ApplicationOptions & {
@@ -104,6 +105,9 @@ export function startServer(config: Config, opts: StartOptions = {}) {
   };
   const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
   const { revalidate, disconnectUser, accessChanged, stopExpiry, wake } = application;
+  // The team operations (#1698), one instance for the HTTP routes and the hosted `team` tool, so a service's
+  // creation and invitation buckets are one per server.
+  const teams = createTeamOps({ repo, config, accessChanged, now: () => repo.now() });
 
   const authGate = new AuthGate(repo, {
     trustedProxies: config.trustedProxies, limit: config.authFailLimit,
@@ -122,7 +126,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
@@ -225,7 +229,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (!isJsonRequest(req)) return Response.json({ code: "unsupported_media_type", message: "sign-in takes Content-Type: application/json" }, { status: 415 });
       authGate.charge(caller, req, path, "sign-in");
     }
-    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
+    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, teams, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
   }
 
   // Every value an O(1) getter (vision P13): no row count, no walk over sessions.

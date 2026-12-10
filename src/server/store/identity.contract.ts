@@ -20,8 +20,8 @@
 import { expect, test } from "bun:test";
 import { grantRole, revokeRole, type Granter, type RoleSpec } from "../roles.ts";
 import { authorize, type AuthzRequest } from "../policy.ts";
-import { AuthorityLost, LastOwner, PrincipalTaken } from "./errors.ts";
-import { NO_MEMBER_AUTHORITY, type IdentityGroups, type MemberAuthority, type TeamsStore, type User } from "./identity.ts";
+import { AuthorityLost, LastOwner, PrincipalTaken, TeamArchived } from "./errors.ts";
+import { NO_MEMBER_AUTHORITY, type IdentityGroups, type MemberAuthority, type TeamPolicy, type TeamsStore, type User } from "./identity.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 // One store, fresh per row.
@@ -36,6 +36,9 @@ export type IdentityStore = IdentityGroups & {
   setPolicyRaw(teamId: number, policy: string): Promise<void>;
   // A session's ids row naming its principal (what registerId writes).
   registerId(id: string, principal: string | null): Promise<void>;
+  // An oauth_actors row (#1691) under a user, as an actor's first request writes it: last used at `lastUsedAt`, revoked
+  // when `revokedAt` is given. Its client is a bare id: the table has no foreign key to a client.
+  actor(id: string, userId: number, label: string, lastUsedAt: number, revokedAt?: number): Promise<void>;
   // Raw reads: every principal row in id order; an action's access_log rows in id order, detail parsed, with
   // detail_type the stored detail's JSON type as the database computes it (SQLite json_type, Postgres jsonb_typeof).
   // A stored object is "object" on both, so a detail written as a JSON string (a double stringify) fails a row that
@@ -66,6 +69,7 @@ export function identityContract(backend: IdentityBackend): void {
   teams(it, sqliteOnly);
   roles(it);
   services(it);
+  actorTeams(it);
 }
 
 type It = (name: string, fn: (h: IdentityStore) => Promise<void>) => void;
@@ -412,7 +416,7 @@ function teams(it: It, sqliteOnly: (name: string, why: string, fn: (h: IdentityS
     expect(await h.write(tx => h.teams.setPolicy(tx, t.id + 1000, "open"))).toBeNull();
   });
 
-  it("teams.shareAny, shareCollaborative and shareDelegating follow the shared team's policy", async h => {
+  it("teams.shareAny and shareDelegating follow the shared team's policy; actorTeams.shareTeam names the policies", async h => {
     const { a, b, c, t } = await h.write(async tx => {
       const [a, b, c] = [await h.users.upsertByEmail(tx, A, null), await h.users.upsertByEmail(tx, B, null), await h.users.upsertByEmail(tx, C, null)];
       const t = await h.teams.create(tx, "eng", a.id);
@@ -421,7 +425,7 @@ function teams(it: It, sqliteOnly: (name: string, why: string, fn: (h: IdentityS
       return { a, b, c, t };
     });
     const share = async (x: number, y: number) => [
-      await h.teams.shareAny(h.read, x, y), await h.teams.shareCollaborative(h.read, x, y), await h.teams.shareDelegating(h.read, x, y),
+      await h.teams.shareAny(h.read, x, y), await h.actorTeams.shareTeam(h.read, { user: x }, { user: y }, ["collaborative", "delegating"]), await h.teams.shareDelegating(h.read, x, y),
     ];
     expect(await share(a.id, b.id)).toEqual([true, false, false]);
     expect(await share(a.id, c.id)).toEqual([false, false, false]);
@@ -571,7 +575,10 @@ function roles(it: It): void {
     await refused(spec("nobody@example.com", "team_owner", "eng"), 404, "not_found", /no principal named "nobody@example.com"/);
     await refused(spec(A, "team_owner", "nope"), 404, "not_found", /no team named "nope"/);
     await refused(spec(A, "service_owner", "eng"), 404, "not_found", /no service named "eng"/);
-    await refused(spec("eng", "team_owner", "eng"), 400, "bad_request", /held by a user, and "eng" is a team/);
+    await refused(spec("eng", "team_owner", "eng"), 400, "bad_request", /held by a user or a service, and "eng" is a team/);
+    // A service owns a team only through an actor the binding names (#1698 §2), and only a service's binding names one.
+    await refused(spec("ingest", "team_owner", "eng"), 400, "bad_request", /through one of its agents/);
+    await refused({ ...spec(A, "team_owner", "eng"), holderActor: "act-1" }, 400, "bad_request", /only a service's binding names an agent/);
     // An org role has no membership precondition, so only the holder-kind check in the grant's statement refuses this.
     await refused(spec("eng", "org_admin", null), 400, "bad_request", /"eng" is a team/);
     // service_invoke is held on a service, by a user, a team or a service (#270 D6).
@@ -675,6 +682,11 @@ function roles(it: It): void {
     expect(await h.roles.find(h.read, A, "team_owner", "eng")).toBeDefined();
     expect(await h.roles.find(h.read, A, "service_owner", "ingest")).toBeDefined();
     expect(await h.audits("role.revoked")).toEqual([]);
+    // serviceOwnerBinding reads it by user and service name (#1698 §3); bob owns none, eng is a team, not a service.
+    const alice = (await h.users.findByEmail(h.read, A))!;
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "ingest")).toBe((await h.roles.find(h.read, A, "service_owner", "ingest"))!.id);
+    expect(await h.roles.serviceOwnerBinding(h.read, bob.id, "ingest")).toBeUndefined();
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "eng")).toBeUndefined();
   });
 
   it("roles.list filters by role, holder and scope name, in id order after a cursor, up to a limit", async h => {
@@ -772,5 +784,248 @@ function services(it: It): void {
     expect((await h.services.list(h.read, 0, 100))[0]!.disabled_at).toEqual(expect.any(Number));
     // Read on a write's Tx too: the groups take either handle.
     expect(await h.write(tx => h.services.orphanedBy(tx, alice.id))).toEqual(["ingest", "other"]);
+  });
+}
+
+// #1698: a service's actors as team members. A fixture over cast(): services ingest and ci, ingest's actors i1, i2 and
+// i3 and ci's c1, all used just now; alice owns eng (a person owner), so an actor's removal never trips LastOwner unless
+// a row sets that up.
+async function actorCast(h: IdentityStore) {
+  const c = await cast(h);
+  const [ingest, ci] = await h.write(async tx => {
+    const s = [await h.services.create(tx, "ingest"), await h.services.create(tx, "ci")];
+    expect(await grantRole(h, tx, spec(A, "team_owner", "eng"), c.asAdmin)).toMatchObject({ changed: true });
+    return s as [User, User];
+  });
+  const now = Date.now();
+  for (const [id, svc] of [["i1", ingest], ["i2", ingest], ["i3", ingest], ["c1", ci]] as const) await h.actor(id, svc.id, `${svc.email}-${id}`, now);
+  const asAlice = { byUser: c.alice.id, authority: "owner_or_admin" } as const;
+  const addBy = (by: MemberAuthority = asAlice) => ({ ...by, addedByUser: by.byUser ?? c.admin.id, addedByActor: by.byActor ?? null });
+  const add = (actor: string, team = c.eng.id, by?: MemberAuthority) => h.write(tx => h.actorTeams.add(tx, team, actor, addBy(by)));
+  const ownBy = (actor: string, scope = "eng", service = "ingest") =>
+    h.write(tx => grantRole(h, tx, { ...spec(service, "team_owner", scope), holderActor: actor }, c.asAdmin));
+  return { ...c, ingest, ci, now, asAlice, add, ownBy };
+}
+
+function actorTeams(it: It): void {
+  it("actorTeams.add adds a service's actor under its adder's authority; isMember, teamsOf, members and count read it", async h => {
+    const { eng, bob, alice, add, now } = await actorCast(h);
+    expect(await add("i1")).toBe(true);
+    expect(await add("i1")).toBe(false);
+    // Authority re-checked in the write: bob owns nothing.
+    expect(await h.write(tx => caught(() => h.actorTeams.add(tx, eng.id, "i2", { byUser: bob.id, authority: "owner_or_admin", addedByUser: bob.id, addedByActor: null }))))
+      .toBeInstanceOf(AuthorityLost);
+    // A person's actor isn't a service's: refused, and nothing written.
+    await h.actor("p1", alice.id, "alice-laptop", now);
+    expect(await h.write(tx => caught(() => h.actorTeams.add(tx, eng.id, "p1", { byUser: alice.id, authority: "owner_or_admin", addedByUser: alice.id, addedByActor: null }))))
+      .toBeInstanceOf(Error);
+    expect(await h.actorTeams.isMember(h.read, eng.id, "i1")).toBe(true);
+    for (const a of ["i2", "p1", "nope"]) expect(await h.actorTeams.isMember(h.read, eng.id, a)).toBe(false);
+    // lockMember is isMember by the team's name, in a body.
+    expect(await h.write(async tx => [await h.actorTeams.lockMember(tx, "eng", "i1"), await h.actorTeams.lockMember(tx, "eng", "i2"), await h.actorTeams.lockMember(tx, "nope", "i1")]))
+      .toEqual([true, false, false]);
+    expect((await h.actorTeams.teamsOf(h.read, "i1")).map(t => t.name)).toEqual(["eng"]);
+    expect(await h.actorTeams.teamsOf(h.read, "i2")).toEqual([]);
+    expect(await h.actorTeams.members(h.read, eng.id)).toEqual([
+      { actor_id: "i1", label: "ingest-i1", service: "ingest", owner: false, revoked: false, joined_at: expect.any(Number) },
+    ]);
+    expect(await h.actorTeams.count(h.read, eng.id)).toBe(1);
+    // actor() names an actor by ID: its service, or null for a person's.
+    expect(await h.actorTeams.actor(h.read, "i1")).toEqual({ id: "i1", label: "ingest-i1", userId: expect.any(Number), service: "ingest", revoked: false });
+    expect(await h.actorTeams.actor(h.read, "p1")).toMatchObject({ id: "p1", userId: alice.id, service: null, revoked: false });
+    expect(await h.actorTeams.actor(h.read, "nope")).toBeUndefined();
+    // A person member of eng and the actor share nothing else: alice and bob's memberships are team_members'.
+    expect(await h.teams.listMemberUserIds(h.read, eng.id)).toEqual([alice.id]);
+  });
+
+  it("an actor owns a team through its service's binding: one actor at a time, only as a member, and R8 holds both ways", async h => {
+    const { eng, admin, add, ownBy, asAdmin } = await actorCast(h);
+    await add("i1"); await add("i2"); await add("c1");
+    expect(await ownBy("i3")).toMatchObject({ refused: { status: 409, code: "conflict", message: expect.stringMatching(/actor:i3 of ingest isn't a member/) } });
+    // c1 is ci's actor: ingest's binding can't name it.
+    expect(await ownBy("c1")).toMatchObject({ refused: { status: 409, code: "conflict" } });
+    const out = await ownBy("i1");
+    expect(out).toMatchObject({ changed: true, binding: { principal: "ingest", role: "team_owner", scope: "eng", actor_id: "i1" } });
+    const b = "binding" in out ? out.binding : undefined;
+    expect(await ownBy("i1")).toEqual({ binding: b!, changed: false });
+    expect(await ownBy("i2")).toMatchObject({ refused: { status: 409, message: expect.stringMatching(/already owns team "eng" through another agent/) } });
+    expect(await h.roles.actorRoleBinding(h.read, "i1", "team_owner", eng.id)).toBe(b!.id);
+    for (const a of ["i2", "c1", "nope"]) expect(await h.roles.actorRoleBinding(h.read, a, "team_owner", eng.id)).toBeUndefined();
+    // The credential's owned teams, as its revoke strands them (§9): every fixture actor is test-client's.
+    expect(await h.actorTeams.ownedByClient(h.read, "test-client")).toEqual([{ team: "eng", actor_id: "i1", label: "ingest-i1" }]);
+    expect(await h.actorTeams.ownedByClient(h.read, "other-client")).toEqual([]);
+    expect((await h.actorTeams.members(h.read, eng.id)).map(m => [m.actor_id, m.owner])).toEqual([["c1", false], ["i1", true], ["i2", false]]);
+    expect((await h.audits("role.granted")).at(-1)).toMatchObject({ target: "ingest", detail: { role: "team_owner", scope: "eng", actor_id: "i1" } });
+    // R8: eng has an actor owner, so it holds no service_invoke; ops holds one, so no actor owns it.
+    expect(await h.write(tx => grantRole(h, tx, spec("eng", "service_invoke", "ci"), asAdmin)))
+      .toMatchObject({ refused: { status: 409, message: expect.stringMatching(/role\.actor_owned_team/) } });
+    const ops = await h.write(async tx => {
+      const t = await h.teams.create(tx, "ops", admin.id);
+      expect(await grantRole(h, tx, spec("ops", "service_invoke", "ci"), asAdmin)).toMatchObject({ changed: true });
+      return t;
+    });
+    await add("i1", ops.id, { byUser: admin.id, authority: "org_admin" });
+    expect(await ownBy("i1", "ops")).toMatchObject({ refused: { status: 409, message: expect.stringMatching(/holds service_invoke, so an agent can't own it/) } });
+    expect(await h.roles.find(h.read, "ingest", "team_owner", "ops")).toBeUndefined();
+  });
+
+  it("actorTeams.moveOwner moves the binding to another member actor of the same service, audited role.moved, voiding the old actor's invitations", async h => {
+    const { eng, bob, alice, add, ownBy, now } = await actorCast(h);
+    for (const a of ["i1", "i2", "c1"]) await add(a);
+    const owned = await ownBy("i1");
+    const b = "binding" in owned ? owned.binding : undefined;
+    const inv = await h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId: bob.id, role: "member", byUser: alice.id, byActor: "i1", byLabel: "ingest-i1", expiresAt: now + 60_000 }));
+    const by = { actor: "ingest" };
+    // Not the named actor, another service's actor, a non-member: null, and nothing moves.
+    expect(await h.write(tx => h.actorTeams.moveOwner(tx, eng.id, "i2", "i1", by))).toBeNull();
+    expect(await h.write(tx => h.actorTeams.moveOwner(tx, eng.id, "i1", "c1", by))).toBeNull();
+    expect(await h.write(tx => h.actorTeams.moveOwner(tx, eng.id, "i1", "i3", by))).toBeNull();
+    expect(await h.actorTeams.pending(h.read, eng.id, bob.id)).toMatchObject({ id: inv.invitation.id, decision: null });
+    const moved = await h.write(tx => h.actorTeams.moveOwner(tx, eng.id, "i1", "i2", by));
+    expect(moved).toEqual({ ...b!, actor_id: "i2" });
+    expect(await h.roles.actorRoleBinding(h.read, "i2", "team_owner", eng.id)).toBe(b!.id);
+    expect(await h.roles.actorRoleBinding(h.read, "i1", "team_owner", eng.id)).toBeUndefined();
+    expect(await h.audits("role.moved")).toEqual([{ actor: "ingest", target: "ingest", detail_type: "object", detail: expect.objectContaining({
+      binding: b!.id, role: "team_owner", scope: "eng", actor_id: "i2", from_actor: "i1", from_label: "ingest-i1", to_actor: "i2", to_label: "ingest-i2",
+    }) }]);
+    expect(await h.actorTeams.pending(h.read, eng.id, bob.id)).toBeUndefined();
+    expect((await h.audits("team.invitation_voided")).map(r => [r.actor, r.detail])).toEqual([["ingest", expect.objectContaining({ invitation: inv.invitation.id, reason: "inviter_lost_ownership" })]]);
+    expect(await h.write(tx => h.actorTeams.moveOwner(tx, eng.id, "i1", "i2", by))).toBeNull();
+  });
+
+  it("actorTeams.remove revokes the binding naming the actor, voids its invitations and deletes its row; authority and LastOwner hold first", async h => {
+    const { eng, admin, bob, alice, add, ownBy, now } = await actorCast(h);
+    for (const a of ["i1", "i2"]) await add(a);
+    await ownBy("i1");
+    await h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId: bob.id, role: "member", byUser: alice.id, byActor: "i1", byLabel: "ingest-i1", expiresAt: now + 60_000 }));
+    // bob holds nothing: refused before any write.
+    expect(await h.write(tx => caught(() => h.actorTeams.remove(tx, eng.id, "i1", { byUser: bob.id, authority: "owner_or_admin", actor: B })))).toBeInstanceOf(AuthorityLost);
+    expect(await h.actorTeams.count(h.read, eng.id)).toBe(2);
+    const asAdmin = { byUser: admin.id, authority: "org_admin" as const, actor: D };
+    expect(await h.write(tx => h.actorTeams.remove(tx, eng.id, "i1", asAdmin))).toMatchObject({ principal: "ingest", role: "team_owner", actor_id: "i1" });
+    expect(await h.roles.find(h.read, "ingest", "team_owner", "eng")).toBeUndefined();
+    expect((await h.audits("role.revoked")).map(r => [r.target, (r.detail as { actor_id?: string }).actor_id])).toEqual([["ingest", "i1"]]);
+    expect(await h.actorTeams.pending(h.read, eng.id, bob.id)).toBeUndefined();
+    expect(await h.write(tx => h.actorTeams.remove(tx, eng.id, "i2", asAdmin))).toBeNull();
+    expect(await h.actorTeams.members(h.read, eng.id)).toEqual([]);
+    expect(await h.roles.find(h.read, A, "team_owner", "eng")).toBeDefined();
+    // The actor as a team's only owner, with a person member: LastOwner, and the store's savepoint keeps the row.
+    const solo = await h.write(async tx => {
+      const t = await h.teams.create(tx, "solo", admin.id);
+      await h.teams.addMember(tx, t.id, bob.id, NO_MEMBER_AUTHORITY);
+      return t;
+    });
+    await add("i3", solo.id, { byUser: admin.id, authority: "org_admin" });
+    await ownBy("i3", "solo");
+    expect(await h.write(tx => caught(() => h.actorTeams.remove(tx, solo.id, "i3", asAdmin)))).toBeInstanceOf(LastOwner);
+    expect(await h.actorTeams.isMember(h.read, solo.id, "i3")).toBe(true);
+    expect(await h.roles.actorRoleBinding(h.read, "i3", "team_owner", solo.id)).toBeDefined();
+    // As its sole member too (§6: no sole-member exception for an agent owner): still LastOwner, with the agent's wording.
+    await h.write(tx => h.teams.removeMember(tx, solo.id, bob.id, { byUser: admin.id, authority: "org_admin", actor: D }));
+    const sole = await h.write(tx => caught(() => h.actorTeams.remove(tx, solo.id, "i3", asAdmin)));
+    expect(sole).toBeInstanceOf(LastOwner);
+    expect((sole as Error).message).toContain("is an agent");
+    expect(await h.actorTeams.isMember(h.read, solo.id, "i3")).toBe(true);
+  });
+
+  it("actorTeams.archive removes every actor member and its ownership, voids invitations, keeps persons, and refuses new members and invitations", async h => {
+    const { eng, admin, bob, alice, add, ownBy, now } = await actorCast(h);
+    for (const a of ["i1", "i2"]) await add(a);
+    await ownBy("i1");
+    await h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId: bob.id, role: "owner", byUser: alice.id, byActor: null, byLabel: null, expiresAt: now + 60_000 }));
+    expect(await h.write(tx => h.actorTeams.activeCreatedBy(tx, admin.id))).toBe(1);
+    expect(await h.actorTeams.shareTeam(h.read, { user: alice.id }, { actor: "i2" }, ["open"])).toBe(true);
+    expect((await h.actorTeams.ownedByClient(h.read, "test-client")).map(o => o.team)).toEqual(["eng"]);
+    const removed = await h.write(tx => h.actorTeams.archive(tx, eng.id, D));
+    expect(await h.actorTeams.ownedByClient(h.read, "test-client")).toEqual([]);
+    expect(removed?.map(r => [r.team, r.actor_id, r.label]).sort()).toEqual([["eng", "i1", "ingest-i1"], ["eng", "i2", "ingest-i2"]]);
+    expect(await h.actorTeams.archivedAt(h.read, eng.id)).toEqual(expect.any(Number));
+    expect(await h.teams.findByName(h.read, "eng")).toMatchObject({ archived_by: D, archived_at: expect.any(Number) });
+    expect(await h.write(tx => h.actorTeams.archive(tx, eng.id, D))).toBeNull();
+    expect(await h.actorTeams.members(h.read, eng.id)).toEqual([]);
+    expect(await h.actorTeams.teamsOf(h.read, "i1")).toEqual([]);
+    expect(await h.roles.find(h.read, "ingest", "team_owner", "eng")).toBeUndefined();
+    expect(await h.roles.find(h.read, A, "team_owner", "eng")).toBeDefined();
+    expect(await h.teams.listMemberUserIds(h.read, eng.id)).toEqual([alice.id]);
+    expect(await h.actorTeams.pending(h.read, eng.id, bob.id)).toBeUndefined();
+    expect(await h.audits("team.invitation_voided")).toEqual([{ actor: D, target: "eng", detail_type: "object", detail: { invitation: expect.any(Number), email: B, role: "owner", reason: "team_archived" } }]);
+    expect((await h.audits("role.revoked")).map(r => r.detail)).toEqual([expect.objectContaining({ principal: "ingest", actor_id: "i1", reason: "team_archived" })]);
+    expect((await h.audits("team.member_removed")).map(r => r.detail).sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y)))).toEqual([
+      { member: "actor:i1", member_label: "ingest-i1", service: "ingest", reason: "team_archived" }, { member: "actor:i2", member_label: "ingest-i2", service: "ingest", reason: "team_archived" },
+    ]);
+    expect(await caught(() => add("i3"))).toBeInstanceOf(TeamArchived);
+    expect(await h.write(tx => caught(() => h.actorTeams.invite(tx, { teamId: eng.id, userId: bob.id, role: "member", byUser: alice.id, byActor: null, byLabel: null, expiresAt: now + 60_000 }))))
+      .toBeInstanceOf(TeamArchived);
+    expect(await h.write(tx => h.actorTeams.activeCreatedBy(tx, admin.id))).toBe(0);
+    expect(await h.actorTeams.shareTeam(h.read, { user: alice.id }, { user: alice.id }, ["open"])).toBe(false);
+  });
+
+  it("invitations: one pending per (team, person); listed while unexpired; decided once; expired and pruned by time", async h => {
+    const { eng, admin, bob, alice, now } = await actorCast(h);
+    const ask = (userId: number, expiresAt: number) =>
+      h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId, role: "member", byUser: alice.id, byActor: "i1", byLabel: "ingest-i1", expiresAt }));
+    const first = await ask(bob.id, now + 60_000);
+    expect(first).toMatchObject({ created: true, invitation: {
+      team_id: eng.id, team: "eng", user_id: bob.id, email: B, role: "member", invited_by_user: alice.id, inviter: A,
+      invited_by_actor: "i1", invited_by_label: "ingest-i1", expires_at: now + 60_000, decided_at: null, decision: null,
+    } });
+    expect(await ask(bob.id, now + 120_000)).toEqual({ created: false, invitation: first.invitation });
+    const stale = await ask(admin.id, now - 1);
+    expect(await h.actorTeams.pending(h.read, eng.id, bob.id)).toEqual(first.invitation);
+    expect((await h.actorTeams.listForUser(h.read, bob.id, now)).map(i => i.id)).toEqual([first.invitation.id]);
+    expect(await h.actorTeams.listForUser(h.read, admin.id, now)).toEqual([]);
+    expect((await h.actorTeams.listForTeam(h.read, eng.id)).map(i => i.id)).toEqual([first.invitation.id, stale.invitation.id]);
+    expect(await h.actorTeams.pendingForTeam(h.read, eng.id)).toBe(2);
+    expect(await h.actorTeams.pendingForUser(h.read, bob.id)).toBe(1);
+    expect(await h.write(tx => h.actorTeams.decideInvitation(tx, first.invitation.id, "accepted", now))).toMatchObject({ id: first.invitation.id, decision: "accepted", decided_at: now });
+    expect(await h.write(tx => h.actorTeams.decideInvitation(tx, first.invitation.id, "declined", now))).toBeNull();
+    expect(await h.write(tx => h.actorTeams.expire(tx, now))).toBe(1);
+    expect(await h.actorTeams.pending(h.read, eng.id, admin.id)).toBeUndefined();
+    expect(await h.actorTeams.pendingForTeam(h.read, eng.id)).toBe(0);
+    // A decided invitation frees the slot for a new one.
+    const again = await ask(bob.id, now + 60_000);
+    expect(again.created).toBe(true);
+    expect(again.invitation.id).not.toBe(first.invitation.id);
+    expect(await h.write(tx => h.actorTeams.voidByInviter(tx, eng.id, "i1", now, "ingest"))).toBe(1);
+    // The store's own decisions are audited per invitation; decide's are the caller's.
+    const via = { invited_by_actor: "i1", invited_by_label: "ingest-i1" };
+    expect(await h.audits("team.invitation_expired")).toEqual([{ actor: null, target: "eng", detail_type: "object", detail: { invitation: stale.invitation.id, email: D, role: "member", ...via } }]);
+    expect(await h.audits("team.invitation_voided")).toEqual([{ actor: "ingest", target: "eng", detail_type: "object",
+      detail: { invitation: again.invitation.id, email: B, role: "member", ...via, reason: "inviter_lost_ownership" } }]);
+    expect(await h.audits("team.invitation_accepted")).toEqual([]);
+    expect(await h.write(tx => h.actorTeams.pruneDecided(tx, now))).toBe(0);
+    expect(await h.write(tx => h.actorTeams.pruneDecided(tx, now + 1))).toBe(3);
+    expect(await h.actorTeams.listForTeam(h.read, eng.id)).toEqual([]);
+  });
+
+  it("actorTeams.removeInactive drops the memberships of inactive actors that hold no binding; a revoked or owning actor stays", async h => {
+    const { eng, ingest, add, ownBy, now } = await actorCast(h);
+    const old = now - 10 * 86_400_000;
+    await h.actor("stale", ingest.id, "ingest-stale", old);
+    await h.actor("stale-owner", ingest.id, "ingest-stale-owner", old);
+    await h.actor("stale-revoked", ingest.id, "ingest-stale-revoked", old, old);
+    for (const a of ["i1", "stale", "stale-owner", "stale-revoked"]) await add(a);
+    await ownBy("stale-owner");
+    const removed = await h.write(tx => h.actorTeams.removeInactive(tx, now - 86_400_000, now));
+    expect(removed).toEqual([{ team_id: eng.id, team: "eng", actor_id: "stale", label: "ingest-stale", service: "ingest" }]);
+    expect((await h.actorTeams.members(h.read, eng.id)).map(m => [m.actor_id, m.revoked])).toEqual([["i1", false], ["stale-owner", false], ["stale-revoked", true]]);
+    expect(await h.audits("team.member_removed")).toEqual([{ actor: null, target: "eng", detail_type: "object", detail: { member: "actor:stale", member_label: "ingest-stale", service: "ingest", reason: "actor_inactive" } }]);
+    expect(await h.write(tx => h.actorTeams.removeInactive(tx, now - 86_400_000, now))).toEqual([]);
+  });
+
+  it("actorTeams.shareTeam: persons and actors share an unarchived team of one of the policies", async h => {
+    const { eng, admin, alice, bob, add } = await actorCast(h);
+    await add("i1"); await add("c1");
+    const share = (a: { user: number } | { actor: string }, b: { user: number } | { actor: string }, p: TeamPolicy[] = ["collaborative", "delegating"]) =>
+      h.actorTeams.shareTeam(h.read, a, b, p);
+    expect(await share({ user: alice.id }, { actor: "i1" })).toBe(false);
+    expect(await share({ user: alice.id }, { actor: "i1" }, ["open"])).toBe(true);
+    await h.write(tx => h.teams.setPolicy(tx, eng.id, "collaborative"));
+    for (const [a, b] of [[{ user: alice.id }, { actor: "i1" }], [{ actor: "i1" }, { user: alice.id }], [{ actor: "i1" }, { actor: "c1" }]] as const) {
+      expect(await share(a, b)).toBe(true);
+    }
+    expect(await share({ user: bob.id }, { actor: "i1" })).toBe(false);
+    expect(await share({ actor: "i2" }, { actor: "i1" })).toBe(false);
+    expect(await share({ user: admin.id }, { user: alice.id })).toBe(false);
   });
 }

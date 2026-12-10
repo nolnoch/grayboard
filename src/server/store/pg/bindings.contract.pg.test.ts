@@ -32,6 +32,12 @@ const pgBindingsBackend: BindingsBackend = {
       async end(id, at) { await sql`UPDATE ids SET ended_at = ${at} WHERE id = ${id}`; },
       async started(id, at) { await sql`UPDATE ids SET started_at = ${at} WHERE id = ${id}`; },
       async tombstone(id, endedAt, prunedAt) { await sql`INSERT INTO pruned_ids (id, ended_at, pruned_at) VALUES (${id}, ${endedAt}, ${prunedAt})`; },
+      async principal(name, kind) { await sql`INSERT INTO principals (kind, name, created_at) VALUES (${kind}, ${name}, 0) ON CONFLICT DO NOTHING`; },
+      handle: (session, actor, endedAt) => sql.begin(async t => {
+        await t`INSERT INTO users (email, created_at) VALUES ('handle@example.com', 0) ON CONFLICT DO NOTHING`;
+        await t`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id, ended_at)
+          VALUES (${`hash-${session}`}, ${session}, (SELECT id FROM users WHERE email = 'handle@example.com'), 'client', 0, ${actor}, ${endedAt})`;
+      }).then(() => undefined),
       holdRows: async () => (await sql`SELECT address, id, bound_at FROM alias_holds ORDER BY address`)
         .map((r: Row) => ({ address: r.address as string, id: r.id as string, bound_at: int8(r.bound_at) })),
       events: async () => (await sql`SELECT session_id, name, event, at, detail, count, last_at FROM binding_events ORDER BY id`)

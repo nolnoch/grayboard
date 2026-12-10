@@ -59,6 +59,29 @@ export type AttachmentForm = "paths" | "ids";
 const attachmentParam = (form: AttachmentForm) =>
   form === "ids" ? { attachment_ids: ATTACHMENT_IDS_PARAM } : { attachments: ATTACHMENTS_PARAM };
 
+// The hosted `team` tool (#1698 §5): one tool for a service's agents to run teams with, listed only to a session
+// under a service's actor (src/server/mcp.ts gates it), so no other session pays for its schema. People use
+// `grayboard team`. The server's team ops (src/server/team_ops.ts) validate each op's arguments.
+export const TEAM_OPS = ["create", "add", "remove", "leave", "policy", "members", "invite", "withdraw", "archive", "create_alias", "delete_alias"] as const;
+export type TeamOp = (typeof TEAM_OPS)[number];
+export const TEAM_TOOL: ToolDef = {
+  name: "team",
+  description:
+    "team(op, team, member?, role?, policy?, name?): run a team as your service's agent; membership and ownership are yours, not your service's. create makes you its owner. add/remove/invite name member as actor:<id> (an agent, as whoami and peer_list show it), an address its live holder's agent answers for, or a person's email; adding a person to a team with agent members sends an invitation they accept. withdraw cancels one (member: their email). members lists people, agents and pending invitations. policy sets open, collaborative or delegating. create_alias/delete_alias manage a team-scoped name.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      op: { type: "string", enum: [...TEAM_OPS] },
+      team: { type: "string", description: "The team's name." },
+      member: { type: "string", description: "add, remove, invite, withdraw: actor:<id>, an address, or a person's email." },
+      role: { type: "string", enum: ["member", "owner"], description: "add, invite: the role given. Default member. owner on an agent makes it its service's owner of the team, moving that from another of the service's agents." },
+      policy: { type: "string", enum: ["open", "collaborative", "delegating"], description: "policy: the team's wake policy." },
+      name: { type: "string", description: "create_alias, delete_alias: the name under the team's scope." },
+    },
+    required: ["op", "team"],
+  },
+};
+
 // A message ID: hosted MCP validates arguments against the schema, so 0, -1
 // or 1.5 is refused before it reaches a handler.
 const messageId = (description: string) => ({ type: "integer", exclusiveMinimum: 0, maximum: Number.MAX_SAFE_INTEGER, description });

@@ -53,6 +53,12 @@
 // mention must reach it (its delivery timed as mention_e2e, reported, not gated).
 // Each is its own op, and each result must show the board (every board_read thread its invocation and reply, some
 // snapshot a post), or the run fails.
+// At --team-workers (#1698 §11.15) that share of the workers are team members: once connected, worker j's agent (it
+// always names one, load:w-<j>) is added to loadteam-<j % T> by its address, and the worker binds loadteam-<j % T>/w-<j>
+// beside its own name (actIn's actor branch) as it reconnects, then must find the team in whoami; again on each reconnect. Its name
+// puts it among the team's holders in every fan-out on the service's board (visibility's holder join), and its replies
+// to a teammate's invocations take the wake union; those ops keep their budgets. team_bind and whoami are timed as
+// their own ops, judged as the service's are when they fall in the steady windows.
 //
 // The dashboard leg (#1651, admin-dashboard D6), in every profile unless --dashboard-period 0: one org_admin
 // (load-dash@example.com, on a grayboard-admin token seeded as the page's sign-in would issue it) polls every dashboard
@@ -100,6 +106,8 @@ export type Options = {
   serviceWorkers: number; teams: number; svcShare: number; peerShare: number;
   // The share of a user's ops that read the service's board, and of its invocations that @mention another user session.
   readShare: number; mentionShare: number;
+  // The share of the service's workers whose agents are team members (#1698).
+  teamWorkers: number;
   // A Postgres cluster URL; absent runs the server on a SQLite file.
   pg?: string;
   // Milliseconds added to each direction between the server and Postgres (a delay proxy); absent, none.
@@ -119,7 +127,7 @@ export function options(argv: string[]): Options {
       quick: { type: "boolean" }, sessions: { type: "string" }, users: { type: "string" }, drivers: { type: "string" },
       duration: { type: "string" }, warmup: { type: "string" }, period: { type: "string" }, boards: { type: "string" },
       "post-share": { type: "string" }, burst: { type: "string" }, churn: { type: "string" }, "churn-every": { type: "string" },
-      "service-workers": { type: "string" }, teams: { type: "string" }, "svc-share": { type: "string" }, "peer-share": { type: "string" }, "read-share": { type: "string" }, "mention-share": { type: "string" },
+      "service-workers": { type: "string" }, teams: { type: "string" }, "svc-share": { type: "string" }, "peer-share": { type: "string" }, "read-share": { type: "string" }, "mention-share": { type: "string" }, "team-workers": { type: "string" },
       window: { type: "string" }, grace: { type: "string" }, server: { type: "string" }, out: { type: "string" }, "keep-db": { type: "boolean" }, pg: { type: "string" }, "pg-latency": { type: "string" },
       gate: { type: "string" }, "dashboard-period": { type: "string" }, actors: { type: "boolean" },
       // Server env overrides, KEY=VALUE, applied after the caps the run computes.
@@ -142,7 +150,7 @@ export function options(argv: string[]): Options {
     postShare: n("post-share", 0.05, 0.2), burst: n("burst", 100, 20), churn: n("churn", 0.1, 0.25),
     churnEveryS: n("churn-every", 900, 20), windowS: n("window", 10, 5), graceS: n("grace", 15, 5),
     // Unset, the workers shrink to what a small fleet leaves after its users' sessions (defaultWorkers).
-    serviceWorkers: v["service-workers"] === undefined ? defaultWorkers(n("service-workers", 4, 2), n("sessions", 1000, 40), n("users", 100, 4)) : n("service-workers", 4, 2), teams: v.teams === undefined ? Math.min(n("teams", 10, 2), Math.max(1, n("users", 100, 4))) : n("teams", 10, 2), svcShare: n("svc-share", 0.05, 0.2), peerShare: n("peer-share", 0.02, 0.1), readShare: n("read-share", 0.02, 0.1), mentionShare: n("mention-share", 0.25, 0.5),
+    serviceWorkers: v["service-workers"] === undefined ? defaultWorkers(n("service-workers", 4, 2), n("sessions", 1000, 40), n("users", 100, 4)) : n("service-workers", 4, 2), teams: v.teams === undefined ? Math.min(n("teams", 10, 2), Math.max(1, n("users", 100, 4))) : n("teams", 10, 2), svcShare: n("svc-share", 0.05, 0.2), peerShare: n("peer-share", 0.02, 0.1), readShare: n("read-share", 0.02, 0.1), mentionShare: n("mention-share", 0.25, 0.5), teamWorkers: n("team-workers", 0.5, 0.5),
     server: v.server ? [resolve(v.server)] : [process.execPath, join(ROOT, "src/server/main.ts")],
     out: v.out ? resolve(v.out) : join(ROOT, ".e2e-runs", `loadtest-${new Date().toISOString().replace(/[:.]/g, "-")}`),
     keepDb: v["keep-db"] === true,
@@ -165,6 +173,7 @@ export function options(argv: string[]): Options {
   if (o.serviceWorkers && (!Number.isInteger(o.teams) || o.teams < 1 || o.teams > o.users)) throw new Error("--teams must be a whole number from 1 to --users");
   if (o.postShare + (o.serviceWorkers ? o.svcShare + o.peerShare + o.readShare : 0) > 1) throw new Error("--post-share, --svc-share, --peer-share and --read-share must sum to at most 1");
   if (o.mentionShare > 1) throw new Error("--mention-share is a share of invocations, at most 1");
+  if (!(o.teamWorkers >= 0 && o.teamWorkers <= 1)) throw new Error("--team-workers is a share of the service's workers, from 0 to 1");
   if (o.pgLatencyMs !== undefined && !o.pg) throw new Error("--pg-latency needs --pg");
   if (v.gate !== undefined && v.gate !== "latency" && v.gate !== "pilot") throw new Error(`--gate is latency or pilot, not "${v.gate}"`);
   return o;
@@ -511,14 +520,21 @@ async function hostedRows(pgDbUrl: string | undefined, dbPath: string): Promise<
 }
 
 const ADMIN = "load-admin@example.com", DASH_ADMIN = "load-dash@example.com", SERVICE = "loadsvc", SVC_BOARD = "load-svc";
-const SERVICE_OPS = new Set<string>(["svc_invoke", "svc_reply", "peer_list", ...SVC_READS]);
+const SERVICE_OPS = new Set<string>(["svc_invoke", "svc_reply", "peer_list", ...SVC_READS, "team_bind", "whoami"]);
+
+// The team worker j's agent is a member of (#1698 §11.15), or none: the first ceil(share × W) workers, worker j in
+// loadteam-<j % T>, the team its invokers u ≡ j (mod T) are in.
+export const teamOfWorker = (o: Pick<Options, "serviceWorkers" | "teams" | "teamWorkers">, j: number): string | undefined =>
+  j < Math.ceil(o.teamWorkers * o.serviceWorkers) ? `loadteam-${j % o.teams}` : undefined;
 
 // The service, as an admin and a launcher set one up (tests/support/service_token.ts): the service (owned by the first
 // user), a credential whose run tokens outlast the run, one run token minted with client credentials, and T teams
-// (user u in team u % T), each granted service_invoke on it. Returns the run token every worker connects with.
-async function seedService(base: string, o: Options, emails: string[], runS: number): Promise<string> {
+// (user u in team u % T), each granted service_invoke on it. Returns the run token every worker connects with, and the
+// admin's API for the member workers' adds once they're connected.
+type AdminApi = (method: string, path: string, body: unknown, want: number) => Promise<any>;
+async function seedService(base: string, o: Options, emails: string[], runS: number): Promise<{ token: string; api: AdminApi }> {
   const admin = await devLogin(base, ADMIN);
-  const api = async (method: string, path: string, body: unknown, want: number) => {
+  const api: AdminApi = async (method, path, body, want) => {
     const r = await fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${admin}` }, body: JSON.stringify(body) });
     const text = await r.text();
     if (r.status !== want) throw new Error(`${method} ${path}: ${r.status} ${text}`);
@@ -539,7 +555,7 @@ async function seedService(base: string, o: Options, emails: string[], runS: num
     for (let u = t; u < emails.length; u += o.teams) await api("POST", `/api/teams/${team}/add`, { email: emails[u] }, 200);
     await api("POST", "/api/admin/roles/grant", { role: "service_invoke", principal: team, scope: SERVICE }, 201);
   }
-  return token;
+  return { token, api };
 }
 
 // The bars a run is judged by. The exit bar's latency target (#805): ≥ 99% of calls at or under the 0.1 s bucket edge.
@@ -611,8 +627,10 @@ export function judge(input: JudgeInput) {
     board_post: o.postShare > 0, svc_invoke: o.serviceWorkers > 0 && o.svcShare > 0, svc_reply: o.serviceWorkers > 0 && o.svcShare > 0, peer_list: o.serviceWorkers > 0 && o.peerShare > 0,
     // board_read reads an answered invocation's thread, so it needs invocations too.
     ...Object.fromEntries(SVC_READS.map(op => [op, o.serviceWorkers > 0 && o.readShare > 0 && (op !== "board_read" || o.svcShare > 0)])),
+    // A member worker binds and reads whoami as it connects: in the steady windows only after a churn reconnect.
+    team_bind: false, whoami: false,
   };
-  for (const op of ["inbox", "renew", "receipt", "dm_send", "board_post", "svc_invoke", "svc_reply", "peer_list", ...SVC_READS]) {
+  for (const op of ["inbox", "renew", "receipt", "dm_send", "board_post", "svc_invoke", "svc_reply", "peer_list", ...SVC_READS, "team_bind", "whoami"]) {
     const h = clientSteady[op];
     if (!h && clean.length && (wanted[op] ?? true)) fail(`client ${op}: no samples in the clean steady windows`);
     if (h && h.count >= 100 && share(h) < 0.99) fail(`client ${op}: ${(100 * share(h)).toFixed(2)}% of ${h.count} at ${edge.label} (clean steady windows)`, "p99");
@@ -734,7 +752,7 @@ async function main() {
   const pgAdmin = o.pg ? openPg(o.pg, { max: 1, applicationName: "gb-loadtest-admin" }) : undefined;
   const pgDbUrl = o.pg ? (() => { const u = new URL(o.pg!); u.pathname = `/${pgName}`; return u.toString(); })() : undefined;
   const log = (s: string) => { console.log(s); appendFileSync(join(o.out, "run.log"), s + "\n"); };
-  log(`loadtest: ${o.sessions} sessions, ${o.users} users, ${o.drivers} drivers, ${o.durationS}s (${o.warmupS}s warm-up), op every ${o.periodS}s, ${o.boards} boards (~${Math.round(o.sessions / o.boards)} subscribers each), post share ${o.postShare}, burst ${o.burst}, churn ${o.churn} every ${o.churnEveryS}s, ${o.serviceWorkers ? `${o.serviceWorkers} service workers, ${o.teams} invoker teams, svc share ${o.svcShare}, peer_list share ${o.peerShare}, read share ${o.readShare}, mention share ${o.mentionShare}` : "no service"}${o.actors ? ", one actor per session" : ""}; ${cpus().length} CPUs, load ${loadavg().map(x => x.toFixed(2)).join(" ")}`);
+  log(`loadtest: ${o.sessions} sessions, ${o.users} users, ${o.drivers} drivers, ${o.durationS}s (${o.warmupS}s warm-up), op every ${o.periodS}s, ${o.boards} boards (~${Math.round(o.sessions / o.boards)} subscribers each), post share ${o.postShare}, burst ${o.burst}, churn ${o.churn} every ${o.churnEveryS}s, ${o.serviceWorkers ? `${o.serviceWorkers} service workers, ${o.teams} invoker teams, team worker share ${o.teamWorkers}, svc share ${o.svcShare}, peer_list share ${o.peerShare}, read share ${o.readShare}, mention share ${o.mentionShare}` : "no service"}${o.actors ? ", one actor per session" : ""}; ${cpus().length} CPUs, load ${loadavg().map(x => x.toFixed(2)).join(" ")}`);
   log(`run dir: ${o.out}`);
 
   const caps = capsEnv(o);
@@ -743,7 +761,7 @@ async function main() {
   const env = { ...caps, ...o.env, GRAYBOARD_METRICS_ADDR: "127.0.0.1:0", GRAYBOARD_ADMINS: o.dashPeriodS > 0 ? `${ADMIN},${DASH_ADMIN}` : ADMIN, HOME: join(scratch, "home") };
   mkdirSync(env.HOME, { recursive: true });
   log(`server env: ${Object.entries(env).filter(([k]) => k !== "HOME").map(([k, v]) => `${k}=${v}`).join(" ")} (about ${perUserRate(o).tools.toFixed(1)} tool and ${perUserRate(o).subscriber.toFixed(1)} delivery requests/s per user)`);
-  type Driver = { proc: ReturnType<typeof Bun.spawn>; windows: DriverWindow[]; ready?: { live: number; want: number; connectErrors?: Record<string, number> }; final?: DriverFinal; churned: number; quiesced: boolean; read: Promise<void> };
+  type Driver = { proc: ReturnType<typeof Bun.spawn>; windows: DriverWindow[]; ready?: { live: number; want: number; connectErrors?: Record<string, number> }; teamed?: { want: number; teamed: number }; final?: DriverFinal; churned: number; quiesced: boolean; read: Promise<void> };
   const drivers: Driver[] = [];
   const failures: string[] = [];
   const windows: Window[] = [];
@@ -789,7 +807,7 @@ async function main() {
     // The dashboard's token: a grayboard-admin grant, as the page's sign-in leaves one (the run can't drive a browser).
     const dashToken = o.dashPeriodS > 0 ? (await issueOAuth(repo, resource, DASH_ADMIN, [ADMIN_SCOPE], issuedAt, ADMIN_CLIENT_ID)).token : undefined;
     await repo.close();
-    const svcToken = o.serviceWorkers ? await seedService(server.base, o, users.map(u => u.email), Math.ceil(runMs / 1000)) : undefined;
+    const svc = o.serviceWorkers ? await seedService(server.base, o, users.map(u => u.email), Math.ceil(runMs / 1000)) : undefined;
 
     const scrape = async () => parseMetrics(await (await fetch(metricsUrl!)).text());
 
@@ -798,7 +816,11 @@ async function main() {
     const users_ = userSessions(o);
     const actorOf = (name: string) => o.actors ? { actor: `load:${name}` } : {};
     const specs: DriverSession[] = Array.from({ length: o.sessions }, (_, i) => {
-      if (i >= users_) { const name = `w-${i - users_}`; return { index: i, email: SERVICE, token: svcToken!, name, address: `${SERVICE}/${name}`, board: SVC_BOARD, service: true, ...actorOf(name) }; }
+      if (i >= users_) {
+        const name = `w-${i - users_}`, team = teamOfWorker(o, i - users_);
+        // A member worker names its agent with or without --actors: a team member is an agent.
+        return { index: i, email: SERVICE, token: svc!.token, name, address: `${SERVICE}/${name}`, board: SVC_BOARD, service: true, ...(team ? { actor: `load:${name}`, team } : actorOf(name)) };
+      }
       const u = users[i % o.users]!, name = `load-${i}`;
       return { index: i, email: u.email, token: u.token, name, address: `${u.email}/${name}`, board: `load-${i % o.boards}`, ...actorOf(name) };
     });
@@ -828,6 +850,7 @@ async function main() {
             try { msg = JSON.parse(line); } catch { log(`driver ${k}: ${line}`); continue; }
             if (msg.type === "window") d.windows.push(msg);
             else if (msg.type === "ready") d.ready = msg;
+            else if (msg.type === "teamed") d.teamed = msg;
             else if (msg.type === "churned") d.churned++;
             else if (msg.type === "quiesced") d.quiesced = true;
             else if (msg.type === "final") d.final = msg;
@@ -863,6 +886,17 @@ async function main() {
     const connectErrors: Record<string, number> = {};
     for (const d of drivers) for (const [k, v] of Object.entries(d.ready!.connectErrors ?? {})) connectErrors[k] = (connectErrors[k] ?? 0) + v;
     if (Object.keys(connectErrors).length) log(`connect failures by class: ${JSON.stringify(connectErrors)}`);
+    // The member workers (#1698 §11.15): the admin, every invoker team's owner, adds each one's agent by the address its
+    // live session holds; then every driver has its members bind their team names and read whoami. Each must hold.
+    const members = specs.filter(s => s.team);
+    if (members.length) {
+      for (const m of members) await svc!.api("POST", `/api/teams/${m.team}/add`, { member: m.address }, 200);
+      send("teams");
+      await waitAll("teams", d => d.teamed !== undefined, 60_000);
+      const teamed = drivers.reduce((a, d) => a + d.teamed!.teamed, 0);
+      log(`team workers: ${teamed}/${members.length} bound their team names and found their teams in whoami`);
+      if (teamed !== members.length) throw new Error(`only ${teamed} of ${members.length} team workers bound their team names and found their teams in whoami; see the drivers' stderr`);
+    }
 
     // The load: a scrape per window; a churn wave every churnEveryS.
     const start = Date.now(), end = start + o.durationS * 1000;
@@ -969,7 +1003,7 @@ async function main() {
       toolSteadyAll: toolPool.count ? { count: toolPool.count, fastShare: toolPool.fast / toolPool.count } : null,
       clientSteady: Object.fromEntries(Object.entries(clientSteady).map(([op, h]) => [op, { count: h.count, fastShare: fastShare(h), p99Le: p99Edge(h), mean: h.sum / Math.max(1, h.count), errors: h.errors }])),
       dms: { sent: sent.size, received: recv.size, lost: lost.length }, lapsedLeases: { count: v.lapsed, first: v.lapsedFirst }, misdelivered, posts, boardDeliveries: boardRecv,
-      service: o.serviceWorkers ? { name: SERVICE, board: SVC_BOARD, workers: o.serviceWorkers, teams: o.teams, invocations: svcSent.size, reachedLane: svcGot.size, replied: svcDone.size, lost: svcLost.length, mentions: { sent: mentSent.size, received: mentGot.size, lost: mentLost.length }, laneEchoes, teamAllowed: audit!.teamAllowed.size, rules: audit!.rules, boardScope: audit!.boardScope, reads: svcReads } : null,
+      service: o.serviceWorkers ? { name: SERVICE, board: SVC_BOARD, workers: o.serviceWorkers, teams: o.teams, teamWorkers: specs.filter(s => s.team).length, invocations: svcSent.size, reachedLane: svcGot.size, replied: svcDone.size, lost: svcLost.length, mentions: { sent: mentSent.size, received: mentGot.size, lost: mentLost.length }, laneEchoes, teamAllowed: audit!.teamAllowed.size, rules: audit!.rules, boardScope: audit!.boardScope, reads: svcReads } : null,
       rss: { meanMB: meanRss / 2 ** 20, growthMB: rssGrowth / 2 ** 20, gated: o.rssGate }, heapGrowthMB: heapSlope * steadyS / 2 ** 20,
       lag: { windows: lagP99.length, p99Max: Math.max(0, ...lagP99), p99Median: lagP99.sort((a, b) => a - b)[Math.floor(lagP99.length / 2)] ?? null },
       dashboard: dashboard ? dashSummary(dashboard.result, dashboard.rows) : null,

@@ -66,7 +66,8 @@ flowchart TD
 | Actors, per-agent identity under one credential: the `X-Grayboard-Actor` header, the actor row and label, one root per actor, actor revoke and restore, the trust limit | `docs/server-actors.md` |
 | The server's application sessions: request context, bind, the server's binding-event sources, address set, revalidation | `docs/server-sessions.md` |
 | The server's operations: delegation, DM send, write dedup, `call` | `docs/server-operations.md` |
-| The server's access policy: authorization seam, role bindings and admin, teams, attachment uploads and reads, retained HTTP routes | `docs/server-access.md` |
+| The server's access policy: authorization seam, role bindings and admin, attachment uploads and reads, retained HTTP routes | `docs/server-access.md` |
+| Teams: people and service-agent members, owners and handover, invitations, archive, the hosted `team` tool, actor membership's lifecycle | `docs/server-teams.md` |
 | Ending access: logout, per-grant list and revoke, what revoke and disable end, the IdP re-auth clock | `docs/server-offboarding.md` |
 | The server's service principals: the principal's rows and admin routes, credentials' admin side, service boards' access and `service.invoke` | `docs/server-services.md` |
 | The read-only admin dashboard: the `/admin` page, its `grayboard-admin` sign-in, its read routes, their audit and cost | `docs/server-admin-dashboard.md` |
@@ -89,6 +90,7 @@ flowchart TD
 | Capability parity across harnesses and modes: the parity matrix, its gap cells, the maintaining-parity rule | `docs/parity.md` |
 | Parity proof and reasons, rows 1–8 (tools, delivery, names, child sessions) | `docs/parity-delivery.md` |
 | Parity proof and reasons, rows 9–16 (sign-in, attachments, humans, setup, update) | `docs/parity-access.md` |
+| Parity proof and reasons, rows 17–25 (repo names, cross-user grants, roles, services, sign-ins, actors, agent teams) | `docs/parity-server.md` |
 | The opt-in factory module (orchestration outside the core): boundary, authority, store, asking, limits | `docs/factory.md` |
 | Factory children: spawning, working directories, thread commands, relayed bus tools, tree claims | `docs/factory-children.md` |
 | Factory fleets and projects: fan-out, rounds, reload | `docs/factory-fleets.md` |

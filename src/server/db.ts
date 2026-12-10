@@ -13,7 +13,7 @@ import { dirname } from "node:path";
 
 import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, lastPostId, postsAfter, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
 import { ackQueueClaim, addClaimWatch, claimRow, claimWatchers, expireClaims, holderUser, listClaims, liveClaim, logEvent, recentClaimEvents, releaseClaim, removeClaimWatch, takeClaim, takeClaimWatchers } from "../core/claims.ts";
-import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, logBinding, unendedIds } from "../core/bindings.ts";
+import { type AliasUse as CoreAliasUse, addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, logBinding, unendedIds } from "../core/bindings.ts";
 import type { AuditAction } from "./audit.ts";
 import { bindAttachments, blobNamed, dropAttachments, dropBlobEntry, dropUnsentUploads, getAttachment, insertUpload, pruneUnbound, removeUpload, unnamedBlobs, uploadDigests, withAttachments, type BlobStore, type Uploader } from "../core/attachments.ts";
 import { addressParts } from "../core/addresses.ts";
@@ -37,7 +37,7 @@ import { ACTOR_LIST_MAX, ACTOR_TOUCH_MS, GRANT_LIST_MAX } from "./oauth-types.ts
 import { accessFits, accessLookup, grantWritable, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
   loginInput, lookup, MINT_WINDOW_MS, mintInput, requestData, requestInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL, sameAuthorization, rotationBinding, secretLookup,
   grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup, actorId, actorInput, actorLookup } from "./oauth-rules.ts";
-import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } from "./store/errors.ts";
+import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken, TeamArchived } from "./store/errors.ts";
 import type { Alias, AliasesStore } from "./store/aliases.ts";
 import type { MessageRow, MessagesStore, RetractResult } from "./store/messages.ts";
 import type { AttachmentsStore } from "./store/attachments.ts";
@@ -52,6 +52,7 @@ import { AUDIT_WRITE_ON_READ, type AccessLogRow, type AuditStore } from "./store
 import type { SlackLink, SlackProgress, SlackStore, SlackThread } from "./store/slack.ts";
 import { jsonTextSafe, textSafeOrNull } from "./store/json_safe.ts";
 import { DEV_SESSION_LABEL, TEAM_POLICIES, type User, type IdpSignIn, type Session, type PrincipalRow, type Team, type TeamPolicy, type TeamMember, type RoleBinding, type InvokeBinding, type RoleAuthority, type RoleRevoke, type MemberAuthority, type ServiceRow, type UsersStore, type SessionsStore, type PrincipalsStore, type TeamsStore, type RolesStore, type ServicesStore } from "./store/identity.ts";
+import { invitationAudit, type ActorMember, type ActorTeamsStore, type Invitation, type OwnedTeam, type RemovedActor, type WakeSide } from "./store/actor_teams.ts";
 // The identity groups' row types and interfaces live in store/identity.ts for the Postgres store (#807 P3 C3a);
 // re-exported for every importer.
 export { DEV_SESSION_LABEL, NO_MEMBER_AUTHORITY, TEAM_POLICIES } from "./store/identity.ts";
@@ -317,6 +318,7 @@ export interface Repo {
   // What a delegate decides on (store/delegation.ts).
   delegation: DelegationStore;
   teams: TeamsStore;
+  actorTeams: ActorTeamsStore;
   roles: RolesStore;
   services: ServicesStore;
   // Direct and team messages (store/messages.ts).
@@ -406,6 +408,7 @@ export function openDatabase(path: string, opts: OpenOptions): { db: Database; r
     initSchema(d);
     initCoreSchema(d);
     adminIndexes(d);
+    actorTeamSchema(d);
     migrateHostedHolds(d, (opts.now ?? Date.now)());
     recordChildRoots(d);
     sweepStaleLaunchers(d, (opts.now ?? Date.now)());
@@ -546,6 +549,47 @@ function sweepStaleLaunchers(db: Database, now: number): void {
 // The admin dashboard's keyset pages (#1651, store/admin.ts): the audit log by actor and by action alone, newest first,
 // and a board's thread roots. Server-only, so a local bus doesn't pay for them on every write. Runs after
 // initCoreSchema, which creates posts.
+// Actor team membership (#1698 §2), after initCoreSchema since posts is core's. Additive: a release without it never
+// reads these tables or columns. Postgres: migration 0008.
+function actorTeamSchema(db: Database): void {
+  const has = (table: string, column: string) =>
+    db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+  // An archived team (§6a): no actor members, no invitations, no scope.actor_member, no wake.team_policy.
+  if (!has("teams", "archived_at")) db.exec("ALTER TABLE teams ADD COLUMN archived_at INTEGER");
+  if (!has("teams", "archived_by")) db.exec("ALTER TABLE teams ADD COLUMN archived_by TEXT");
+  // A service's actor (role_bindings held by a service) on its team_owner binding; null on every other binding.
+  if (!has("role_bindings", "actor_id")) db.exec("ALTER TABLE role_bindings ADD COLUMN actor_id TEXT REFERENCES oauth_actors(id)");
+  // The writer's actor as of the write (§2), for msg.wake's team step; null for an actor-less writer and older rows.
+  if (!has("messages", "sender_actor")) db.exec("ALTER TABLE messages ADD COLUMN sender_actor TEXT");
+  if (!has("posts", "author_actor")) db.exec("ALTER TABLE posts ADD COLUMN author_actor TEXT");
+  db.exec(`
+    -- A service's actor as a team member (§2): a table of its own, since team_members' key is (team_id, user_id).
+    CREATE TABLE IF NOT EXISTS team_actor_members (
+      team_id INTEGER NOT NULL REFERENCES teams(id), actor_id TEXT NOT NULL REFERENCES oauth_actors(id),
+      added_by_user INTEGER NOT NULL REFERENCES users(id), added_by_actor TEXT, joined_at INTEGER NOT NULL,
+      PRIMARY KEY (team_id, actor_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_team_actor_members_actor ON team_actor_members(actor_id);
+    -- A team's archive archives every board in its scope (§6a).
+    CREATE INDEX IF NOT EXISTS idx_boards_scope ON boards(scope) WHERE scope IS NOT NULL;
+    -- A person's pending invitation into a team with an actor member (§5). invited_by_actor has no foreign key and
+    -- the row carries the inviter's label, so an invitation pins no actor.
+    CREATE TABLE IF NOT EXISTS team_invitations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER NOT NULL REFERENCES teams(id),
+      user_id INTEGER NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK (role IN ('member','owner')),
+      invited_by_user INTEGER NOT NULL REFERENCES users(id), invited_by_actor TEXT, invited_by_label TEXT,
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, decided_at INTEGER,
+      decision TEXT CHECK (decision IN ('accepted','declined','expired','withdrawn','voided'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_team_invitations_pending ON team_invitations(team_id, user_id) WHERE decided_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_team_invitations_user ON team_invitations(user_id) WHERE decided_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_team_invitations_expiry ON team_invitations(expires_at) WHERE decided_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_team_invitations_decided ON team_invitations(decided_at) WHERE decided_at IS NOT NULL;
+    -- GRAYBOARD_TEAMS_PER_SERVICE counts a creator's unarchived teams.
+    CREATE INDEX IF NOT EXISTS idx_teams_creator ON teams(created_by) WHERE archived_at IS NULL;
+  `);
+}
+
 function adminIndexes(db: Database): void {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_access_log_actor ON access_log(actor, at);
     CREATE INDEX IF NOT EXISTS idx_access_log_action ON access_log(action, at);
@@ -966,7 +1010,7 @@ function seedSchema(db: Database, first: boolean, firstRoles: boolean): void {
 
 
 // Moved to store/errors.ts for the Postgres store; re-exported for http.ts and the tests.
-export { AuthorityLost, LastOwner, PrincipalTaken } from "./store/errors.ts";
+export { AuthorityLost, LastOwner, PrincipalTaken, TeamArchived } from "./store/errors.ts";
 
 // The column a write's UNIQUE violation names ("principals.name"), or undefined for any other error. D6 classifies
 // Postgres's 23505 by its constraint in P3; on SQLite the message is the only place the column appears.
@@ -1020,37 +1064,40 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
   // them. The Postgres port (store/pg/identity.ts) keeps the statements but not the reasoning: under READ COMMITTED
   // the in-statement re-checks don't exclude a concurrent revoke, so every role-binding writer takes one advisory lock
   // first (D3), and the refusals thrown after a write run in the store's own savepoint.
-  const BINDING_SQL = `SELECT b.id, b.principal_id, p.name AS principal, b.role, b.scope_id, s.name AS scope, b.granted_by, g.name AS granter, b.granted_at
+  const BINDING_SQL = `SELECT b.id, b.principal_id, p.name AS principal, b.role, b.scope_id, s.name AS scope, b.granted_by, g.name AS granter, b.granted_at, b.actor_id
     FROM role_bindings b JOIN principals p ON p.id = b.principal_id LEFT JOIN principals s ON s.id = b.scope_id LEFT JOIN principals g ON g.id = b.granted_by`;
   const bindingById = (c: Database, id: number): RoleBinding | undefined =>
     c.query<RoleBinding, [number]>(`${BINDING_SQL} WHERE b.id = ?`).get(id) ?? undefined;
   // The granter's authority as of this statement, `scope` the SQL naming the binding's scope id.
   // Its `n` placeholders all take the granter's user id.
-  const authoritySql = (a: RoleAuthority, scope: string): { sql: string; n: number } => {
+  // Its placeholders take `args`, in order. A service's team_owner binding names one actor (#1698 §2): `byActor`, the
+  // caller's, must be the one named, and a person's binding names none, so `actor_id IS ?` matches each to its own.
+  const authoritySql = (a: RoleAuthority, scope: string, byUser: number | null, byActor: string | null | undefined): { sql: string; args: (number | string | null)[] } => {
     const admin = `EXISTS (SELECT 1 FROM role_bindings ga JOIN principals gp ON gp.id = ga.principal_id WHERE gp.kind = 'user' AND gp.user_id = ? AND ga.role = 'org_admin' AND ga.scope_id IS NULL)`;
-    const owner = `EXISTS (SELECT 1 FROM role_bindings gt JOIN principals gp ON gp.id = gt.principal_id WHERE gp.kind = 'user' AND gp.user_id = ? AND gt.role = 'team_owner' AND gt.scope_id = ${scope})`;
-    return a === "none" ? { sql: "1", n: 0 } : a === "org_admin" ? { sql: admin, n: 1 } : { sql: `(${admin} OR ${owner})`, n: 2 };
+    const owner = `EXISTS (SELECT 1 FROM role_bindings gt JOIN principals gp ON gp.id = gt.principal_id WHERE gp.kind IN ('user', 'service') AND gp.user_id = ? AND gt.role = 'team_owner' AND gt.scope_id = ${scope} AND gt.actor_id IS ?)`;
+    return a === "none" ? { sql: "1", args: [] } : a === "org_admin" ? { sql: admin, args: [byUser] } : { sql: `(${admin} OR ${owner})`, args: [byUser, byUser, byActor ?? null] };
   };
   // One binding deleted by ids, if the granter's authority holds, with its role.revoked row carrying the whole
   // binding. A team_owner revoke that leaves a team with members and no owner throws LastOwner (security audit F-02)
-  // and rolls back: a sole member may give it up; a team that already has no owner has nothing to guard.
-  const revokeBinding = (db: Database, principalId: number, role: string, scopeId: number | null, r: Pick<RoleRevoke, "byUser" | "authority" | "actor" | "audit">): RoleBinding | null =>
+  // and rolls back: a sole person member may give it up; a team that already has no owner has nothing to guard. An
+  // agent's binding has no sole-member exception (#1698 §6): the team stays pinned to it until a handover or archive.
+  const revokeBinding = (db: Database, principalId: number, role: string, scopeId: number | null, r: Pick<RoleRevoke, "byUser" | "byActor" | "authority" | "actor" | "audit">): RoleBinding | null =>
     db.transaction(() => {
-      const auth = authoritySql(r.authority, "role_bindings.scope_id");
+      const auth = authoritySql(r.authority, "role_bindings.scope_id", r.byUser, r.byActor);
       const before = db.query<RoleBinding, (number | string)[]>(
         `${BINDING_SQL} WHERE b.principal_id = ? AND b.role = ? AND ${scopeId === null ? "b.scope_id IS NULL" : "b.scope_id = ?"}`,
       ).get(...[principalId, role, ...(scopeId === null ? [] : [scopeId])]);
       const gone = db.query<{ id: number }, (number | string | null)[]>(
         `DELETE FROM role_bindings WHERE principal_id = ? AND role = ? AND ${scopeId === null ? "scope_id IS NULL" : "scope_id = ?"} AND ${auth.sql} RETURNING id`,
-      ).get(...[principalId, role, ...(scopeId === null ? [] : [scopeId]), ...Array(auth.n).fill(r.byUser)]);
+      ).get(...[principalId, role, ...(scopeId === null ? [] : [scopeId]), ...auth.args]);
       if (!gone || !before) return null;
       if (role === "team_owner" && scopeId !== null) {
         const c = db.query<{ owners: number; members: number; team: string }, [number, number]>(
           `SELECT (SELECT COUNT(*) FROM role_bindings WHERE scope_id = ? AND role = 'team_owner') AS owners,
-                  (SELECT COUNT(*) FROM team_members WHERE team_id = t.id) AS members, t.name AS team
+                  (SELECT COUNT(*) FROM team_members WHERE team_id = t.id) + (SELECT COUNT(*) FROM team_actor_members WHERE team_id = t.id) AS members, t.name AS team
              FROM principals pt JOIN teams t ON t.id = pt.team_id WHERE pt.id = ?`,
         ).get(scopeId, scopeId);
-        if (c && c.owners === 0 && c.members > 1) throw new LastOwner(c.team, "team");
+        if (c && c.owners === 0 && (c.members > 1 || before.actor_id !== null)) throw new LastOwner(c.team, "team", before.actor_id !== null);
       }
       // Every service keeps an owner (#270 D1), with no sole-member exception: the owner is its accountability record.
       // SQLite's single writer serializes this count with any concurrent revoke; the Postgres port takes the role-write
@@ -1067,17 +1114,18 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
     })();
   // Whether a membership change's authority holds on the team (`teamId`), as of the statement it's spliced into: its
   // placeholders take `args`, in order.
-  const teamAuthority = (by: MemberAuthority, teamId: number): { sql: string; args: (number | null)[] } => {
-    const auth = authoritySql(by.authority, "(SELECT id FROM principals WHERE kind = 'team' AND team_id = ?)");
-    return { sql: auth.sql, args: [...Array(auth.n).fill(by.byUser), ...(by.authority === "owner_or_admin" ? [teamId] : [])] };
+  const teamAuthority = (by: MemberAuthority, teamId: number): { sql: string; args: (number | string | null)[] } => {
+    const auth = authoritySql(by.authority, "(SELECT id FROM principals WHERE kind = 'team' AND team_id = ?)", by.byUser, by.byActor);
+    // The scope's placeholder sits between the owner clause's user and actor.
+    return { sql: auth.sql, args: by.authority === "owner_or_admin" ? [auth.args[0]!, auth.args[1]!, teamId, auth.args[2]!] : auth.args };
   };
   const authorityHolds = (db: Database, by: MemberAuthority, teamId: number): boolean => {
     const auth = teamAuthority(by, teamId);
-    return !!db.query<{ ok: number }, (number | null)[]>(`SELECT ${auth.sql} AS ok`).get(...auth.args)!.ok;
+    return !!db.query<{ ok: number }, (number | string | null)[]>(`SELECT ${auth.sql} AS ok`).get(...auth.args)!.ok;
   };
   const bindingDetail = (b: RoleBinding) => ({
     binding: b.id, role: b.role, principal: b.principal, principal_id: b.principal_id, scope: b.scope, scope_id: b.scope_id,
-    granted_by: b.granted_by, granter: b.granter, granted_at: b.granted_at,
+    granted_by: b.granted_by, granter: b.granter, granted_at: b.granted_at, ...(b.actor_id === null ? {} : { actor_id: b.actor_id }),
   });
   // The decision's one indexed lookup: the binding id of a user's role, on the org or on a team, if held.
   const roleBinding = (c: Database, userId: number, role: string, teamId: number | null): number | undefined =>
@@ -1085,6 +1133,56 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       `SELECT b.id FROM role_bindings b JOIN principals p ON p.id = b.principal_id AND p.kind = 'user' AND p.user_id = ?
         WHERE b.role = ? AND ${teamId === null ? "b.scope_id IS NULL" : "b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ?)"}`,
     ).get(...(teamId === null ? [userId, role] : [userId, role, teamId]))?.id;
+  // The actor's service principal (pu), the team's principal (pt), and whether the service's team_owner binding on
+  // the team names this actor (#1698): what an actor's removal revokes.
+  const actorBindingIds = (c: Database, actorId: string, teamId: number): { pu: number; pt: number; named: boolean } | undefined => {
+    const row = c.query<{ pu: number | null; pt: number | null; named: number }, [string, number]>(
+      `SELECT p.id AS pu, pt.id AS pt, EXISTS (SELECT 1 FROM role_bindings b WHERE b.principal_id = p.id AND b.role = 'team_owner'
+           AND b.scope_id = pt.id AND b.actor_id = a.id) AS named
+         FROM oauth_actors a JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id
+         JOIN principals pt ON pt.kind = 'team' AND pt.team_id = ?2 WHERE a.id = ?1`,
+    ).get(actorId, teamId);
+    return row && row.pu !== null && row.pt !== null ? { pu: row.pu, pt: row.pt, named: !!row.named } : undefined;
+  };
+  const INVITATION_SQL = `SELECT i.id, i.team_id, t.name AS team, i.user_id, u.email, i.role, i.invited_by_user, iu.email AS inviter,
+      i.invited_by_actor, i.invited_by_label, i.created_at, i.expires_at, i.decided_at, i.decision
+    FROM team_invitations i JOIN teams t ON t.id = i.team_id JOIN users u ON u.id = i.user_id JOIN users iu ON iu.id = i.invited_by_user`;
+  const invitationById = (c: Database, id: number): Invitation | undefined =>
+    c.query<Invitation, [number]>(`${INVITATION_SQL} WHERE i.id = ?`).get(id) ?? undefined;
+  const pendingInvitation = (c: Database, teamId: number, userId: number): Invitation | undefined =>
+    c.query<Invitation, [number, number]>(`${INVITATION_SQL} WHERE i.team_id = ? AND i.user_id = ? AND i.decided_at IS NULL`).get(teamId, userId) ?? undefined;
+  // Decides the pending invitations `where` selects (over INVITATION_SQL's i), each audited team.invitation_<decision>:
+  // the store's own decisions (voids, expiry), whose rows only it knows. How many.
+  const settleInvitations = (c: Database, where: string, args: (string | number)[], decision: "voided" | "expired", now: number, actor: string | null, reason?: string): number => {
+    const rows = c.query<Invitation, (string | number)[]>(`${INVITATION_SQL} WHERE ${where} AND i.decided_at IS NULL ORDER BY i.id`).all(...args);
+    for (const i of rows) {
+      c.run("UPDATE team_invitations SET decided_at = ?, decision = ? WHERE id = ?", [now, decision, i.id]);
+      insertAudit(c, now, actor, `team.invitation_${decision}`, i.team, JSON.stringify(invitationAudit(i, reason)));
+    }
+    return rows.length;
+  };
+  // The pending invitations an actor sent into a team, voided when its ownership ends (§5).
+  const voidByInviter = (c: Database, teamId: number, actorId: string, now: number, actor: string | null): number =>
+    settleInvitations(c, "i.team_id = ? AND i.invited_by_actor = ?", [teamId, actorId], "voided", now, actor, "inviter_lost_ownership");
+  // An actor membership as a removal reports it (RemovedActor), from team_actor_members tam and oauth_actors a.
+  const REMOVED_ACTOR_SQL = `SELECT tam.team_id, t.name AS team, tam.actor_id, a.label,
+      (SELECT name FROM principals WHERE kind = 'service' AND user_id = a.user_id) AS service
+    FROM team_actor_members tam JOIN teams t ON t.id = tam.team_id JOIN oauth_actors a ON a.id = tam.actor_id`;
+  const ACTOR_MEMBERS_SQL = `SELECT tam.actor_id, a.label, p.name AS service,
+      EXISTS (SELECT 1 FROM role_bindings b WHERE b.role = 'team_owner' AND b.actor_id = tam.actor_id
+        AND b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = tam.team_id)) AS owner,
+      a.revoked_at IS NOT NULL AS revoked, tam.joined_at
+    FROM team_actor_members tam JOIN oauth_actors a ON a.id = tam.actor_id
+    JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id
+    WHERE tam.team_id = ? ORDER BY tam.actor_id`;
+  // A service actor's binding (#1698 §2): the actor's service's binding on the team, when it names the actor.
+  const actorRoleBinding = (c: Database, actorId: string, role: string, teamId: number): number | undefined =>
+    c.query<{ id: number }, [string, string, number]>(
+      `SELECT b.id FROM oauth_actors a JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id
+         JOIN role_bindings b ON b.principal_id = p.id AND b.role = ?2
+          AND b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ?3)
+        WHERE a.id = ?1 AND b.actor_id = a.id`,
+    ).get(actorId, role, teamId)?.id;
   // A principal's service_invoke binding on a service (#270 D6): INVOKE_BINDING_SQL.
   const invokeBinding = (c: Database, holder: Principal, service: string): InvokeBinding | undefined =>
     c.query<InvokeBinding, [string, string, string]>(INVOKE_BINDING_SQL).get(holder.name, holder.kind, service) ?? undefined;
@@ -1097,6 +1195,15 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
        ${policies ? `JOIN teams t ON t.id = a.team_id AND t.policy IN (${policies.map(() => "?").join(", ")})` : ""}
        WHERE a.user_id = ? LIMIT 1`,
     ).get(userB, ...(policies ?? []), userA);
+  // The actor of the live service session named after `=` (#1698 §3): its handle's actor_id when the session and its
+  // handle are live and its principal is a service. A person's session never carries one.
+  // The actor a writing session's handle was minted under (#1691 §4): a call's actor must match its handle's, so it is
+  // the request's. messages.sender_actor and posts.author_actor record it at the write (#1698 §2); null for a writer
+  // with no session or no actor (the bridge, a sweep's system post). Completed with the session ID.
+  const WRITER_ACTOR_SQL = "SELECT actor_id FROM hosted_handles WHERE session_id =";
+  const HOLDER_ACTOR_SQL = `SELECT h.actor_id FROM hosted_handles h JOIN ids i ON i.id = h.session_id
+    JOIN principals sp ON sp.name = i.principal AND sp.kind = 'service'
+    WHERE h.actor_id IS NOT NULL AND h.ended_at IS NULL AND i.ended_at IS NULL AND h.session_id =`;
   const principalByName = (c: Database, name: string): PrincipalRow | undefined =>
     c.query<PrincipalRow, [string]>("SELECT * FROM principals WHERE name = ?").get(name) ?? undefined;
   // The hosted change notices (store/notices.ts), each waiting on this connection's commit frames.
@@ -1162,7 +1269,6 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
        ) AS owner FROM users u
        JOIN team_members tm ON tm.user_id = u.id WHERE tm.team_id = ? ORDER BY tm.user_id`,
     ).all(teamId).map(({ owner, ...m }) => ({ ...m, role: owner ? "owner" : "member" }));
-  const shareCollaborative = (c: Database, userA: number, userB: number) => sharePolicy(c, userA, userB, ["collaborative", "delegating"]);
   const shareDelegating = (c: Database, userA: number, userB: number) => sharePolicy(c, userA, userB, ["delegating"]);
   const principalOf = (c: Database, address: string): Principal | null => {
     const p = addressParts(address);
@@ -1174,7 +1280,11 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
     // team:x names a team, never a service; a person scope (an email) is only a user's.
     if (!row || (p.kind === "team" && row.kind !== "team")) return null;
     if (p.kind === "alias" && (p.scopeKind === "person") !== (row.kind === "user")) return null;
-    return { kind: row.kind, name: row.name };
+    const actor = (p.kind === "id" || p.kind === "alias") && row.kind !== "user"
+      ? c.query<{ actor_id: string }, [string]>(p.kind === "id" ? `${HOLDER_ACTOR_SQL} ?` : `${HOLDER_ACTOR_SQL} (SELECT id FROM alias_holds WHERE address = ?)`)
+        .get(p.address)?.actor_id
+      : undefined;
+    return actor ? { kind: row.kind, name: row.name, holder: { actor } } : { kind: row.kind, name: row.name };
   };
   return {
     now: clock,
@@ -1402,7 +1512,25 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       idRow: async (r, id) => idRow(sqliteOf(r), id),
       unendedIds: async (r) => unendedIds(sqliteOf(r)),
       idStatuses: async (r, ids) => idStatuses(sqliteOf(r), ids),
-      aliasUses: async (r, principal) => aliasUses(sqliteOf(r), principal),
+      // Each use with its session's holder actor (#1698 §3).
+      aliasUses: async (r, principal, actor) => {
+        const c = sqliteOf(r);
+        if (actor !== undefined) {
+          return (c.query<Omit<CoreAliasUse, "held"> & { held: number }, [string, string | null]>(
+            `SELECT * FROM (
+               SELECT h.id, i.principal, a.address, a.scope_kind, a.scope_ref, 1 AS held FROM hosted_handles hh
+                 JOIN alias_holds h ON h.id = hh.session_id JOIN ids i ON i.id = h.id JOIN aliases a ON a.address = h.address JOIN principals sp ON sp.name = i.principal AND sp.kind = 'service'
+                WHERE hh.actor_id = ?1 AND hh.ended_at IS NULL AND i.ended_at IS NULL AND i.principal IS NOT NULL
+               UNION ALL
+               SELECT i.id, i.principal, a.address, a.scope_kind, a.scope_ref, 0 FROM hosted_handles hh
+                 JOIN ids i ON i.id = hh.session_id JOIN aliases a ON a.address = i.writes_as JOIN principals sp ON sp.name = i.principal AND sp.kind = 'service'
+                WHERE hh.actor_id = ?1 AND hh.ended_at IS NULL AND i.ended_at IS NULL AND i.principal IS NOT NULL)
+             WHERE ?2 IS NULL OR principal = ?2`,
+          ).all(actor, principal)).map(u => ({ ...u, held: u.held === 1, actor }));
+        }
+        const holder = c.query<{ actor_id: string }, [string]>(`${HOLDER_ACTOR_SQL} ?`);
+        return aliasUses(c, principal).map(u => ({ ...u, actor: holder.get(u.id)?.actor_id ?? null }));
+      },
       async lastSeen(r, handles) {
         const db = sqliteOf(r), out = new Map<string, number>();
         for (const h of new Set(handles)) {
@@ -1535,13 +1663,19 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       roster: async (r, board) => whoRows(sqliteOf(r), board),
       create: async (tx, b) => insertBoard(sqliteOf(tx), b),
       setArchived: async (tx, name, by, now) => setArchived(sqliteOf(tx), name, by, now),
+      archiveScope: async (tx, scope, by, now) => sqliteOf(tx).query<{ name: string }, [number, string, string]>(
+        "UPDATE boards SET archived_at = ?, archived_by = ? WHERE scope = ? AND archived_at IS NULL RETURNING name",
+      ).all(now, by, scope).map(r => r.name).sort(),
       read: async (tx, board, handle, opts, receiver) => readRows(sqliteOf(tx), board, handle, opts, receiver),
       threadRoot: async (r, postId) => threadRoot(sqliteOf(r), postId),
       mute: async (tx, handle, root, muted) => setMute(sqliteOf(tx), handle, root, muted),
       insertPost: async (tx, p) => {
         const db = sqliteOf(tx);
         try {
-          return insertPost(db, p);
+          const post = insertPost(db, p);
+          // The writing session's actor as of the write (#1698 §2): its handle's, as Postgres's insert derives it.
+          if (p.authorId !== null) db.run(`UPDATE posts SET author_actor = (${WRITER_ACTOR_SQL} ?) WHERE id = ?`, [p.authorId, post.id]);
+          return post;
         } catch (e) {
           // A parent that isn't there fails the posts.parent_id foreign key (the statement alone rolls back).
           if (p.parentId !== null && (e as { code?: string }).code === "SQLITE_CONSTRAINT_FOREIGNKEY" && !getPost(db, p.parentId)) throw new MissingPost(p.parentId, p.board);
@@ -1643,8 +1777,206 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         })();
       },
       async shareAny(r, userA, userB) { return sharePolicy(sqliteOf(r), userA, userB); },
-      async shareCollaborative(r, userA, userB) { return shareCollaborative(sqliteOf(r), userA, userB); },
       async shareDelegating(r, userA, userB) { return shareDelegating(sqliteOf(r), userA, userB); },
+    },
+
+    // A service's actors as team members (#1698): the teams group's statements, keyed by actor. SQLite's single writer
+    // serializes every write here with the role writes, as the Postgres store's role lock does.
+    actorTeams: {
+      async actor(r, actorId) {
+        const row = sqliteOf(r).query<{ id: string; label: string; user_id: number; service: string | null; revoked: number }, [string]>(
+          `SELECT a.id, a.label, a.user_id, p.name AS service, a.revoked_at IS NOT NULL AS revoked
+             FROM oauth_actors a LEFT JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id WHERE a.id = ?`,
+        ).get(actorId);
+        return row ? { id: row.id, label: row.label, userId: row.user_id, service: row.service, revoked: !!row.revoked } : undefined;
+      },
+      async isMember(r, teamId, actorId) {
+        return sqliteOf(r).query("SELECT 1 FROM team_actor_members tam JOIN teams t ON t.id = tam.team_id AND t.archived_at IS NULL WHERE tam.team_id = ? AND tam.actor_id = ?")
+          .get(teamId, actorId) !== null;
+      },
+      async lockMember(tx, team, actorId) {
+        return sqliteOf(tx).query("SELECT 1 FROM team_actor_members tam JOIN teams t ON t.id = tam.team_id AND t.archived_at IS NULL WHERE t.name = ? AND tam.actor_id = ?")
+          .get(team, actorId) !== null;
+      },
+      async teamsOf(r, actorId) {
+        return sqliteOf(r).query<Team, [string]>(
+          "SELECT t.* FROM team_actor_members tam JOIN teams t ON t.id = tam.team_id WHERE tam.actor_id = ? AND t.archived_at IS NULL ORDER BY t.id",
+        ).all(actorId);
+      },
+      async ownedByClient(r, clientId) {
+        return sqliteOf(r).query<OwnedTeam, [string]>(
+          `SELECT t.name AS team, a.id AS actor_id, a.label FROM oauth_actors a
+             JOIN role_bindings b ON b.actor_id = a.id AND b.role = 'team_owner'
+             JOIN principals s ON s.id = b.scope_id AND s.kind = 'team' JOIN teams t ON t.id = s.team_id
+           WHERE a.client_id = ? AND t.archived_at IS NULL ORDER BY t.id`,
+        ).all(clientId);
+      },
+      async add(tx, teamId, actorId, by) {
+        const db = sqliteOf(tx);
+        const auth = teamAuthority(by, teamId);
+        const added = db.run(
+          `INSERT OR IGNORE INTO team_actor_members (team_id, actor_id, added_by_user, added_by_actor, joined_at)
+           SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM teams WHERE id = ? AND archived_at IS NULL)
+             AND EXISTS (SELECT 1 FROM oauth_actors a JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id WHERE a.id = ?)
+             AND ${auth.sql}`,
+          [teamId, actorId, by.addedByUser, by.addedByActor, clock(), teamId, actorId, ...auth.args],
+        ).changes > 0;
+        if (added) return true;
+        const team = db.query<{ name: string; archived_at: number | null }, [number]>("SELECT name, archived_at FROM teams WHERE id = ?").get(teamId);
+        if (team?.archived_at != null) throw new TeamArchived(team.name);
+        if (!authorityHolds(db, by, teamId)) throw new AuthorityLost();
+        if (db.query("SELECT 1 FROM team_actor_members WHERE team_id = ? AND actor_id = ?").get(teamId, actorId) !== null) return false;
+        throw new Error(`actor ${actorId} is not a service's actor, or team ${teamId} is gone`);
+      },
+      // The authority is read once, before any write, as teams.removeMember reads it.
+      async remove(tx, teamId, actorId, by) {
+        const db = sqliteOf(tx);
+        return db.transaction(() => {
+          if (!authorityHolds(db, by, teamId)) throw new AuthorityLost();
+          const ids = actorBindingIds(db, actorId, teamId);
+          const revoked = ids?.named
+            ? revokeBinding(db, ids.pu, "team_owner", ids.pt, { byUser: by.byUser, byActor: by.byActor, authority: by.authority, actor: by.actor, audit: by.audit })
+            : null;
+          voidByInviter(db, teamId, actorId, clock(), by.actor);
+          db.run("DELETE FROM team_actor_members WHERE team_id = ? AND actor_id = ?", [teamId, actorId]);
+          return revoked;
+        })();
+      },
+      async members(r, teamId) {
+        return sqliteOf(r).query<Omit<ActorMember, "owner" | "revoked"> & { owner: number; revoked: number }, [number]>(ACTOR_MEMBERS_SQL).all(teamId)
+          .map(m => ({ ...m, owner: !!m.owner, revoked: !!m.revoked }));
+      },
+      async count(r, teamId) {
+        return sqliteOf(r).query<{ n: number }, [number]>("SELECT count(*) AS n FROM team_actor_members WHERE team_id = ?").get(teamId)!.n;
+      },
+      async moveOwner(tx, teamId, fromActor, toActor, by) {
+        const db = sqliteOf(tx);
+        return db.transaction(() => {
+          // The binding's principal is the from-actor's service, so matching it to the to-actor's service keeps the
+          // move inside one service; the to-actor must already be a member of the unarchived team.
+          const row = db.query<{ id: number }, [string, string, number]>(
+            `UPDATE role_bindings SET actor_id = ?2
+              WHERE role = 'team_owner' AND actor_id = ?1 AND scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ?3)
+                AND principal_id = (SELECT p.id FROM oauth_actors a JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id WHERE a.id = ?2)
+                AND EXISTS (SELECT 1 FROM team_actor_members WHERE team_id = ?3 AND actor_id = ?2)
+                AND (SELECT archived_at FROM teams WHERE id = ?3) IS NULL
+              RETURNING id`,
+          ).get(fromActor, toActor, teamId);
+          if (!row) return null;
+          const now = clock();
+          const b = bindingById(db, row.id)!;
+          const label = (id: string) => db.query<{ label: string }, [string]>("SELECT label FROM oauth_actors WHERE id = ?").get(id)?.label ?? null;
+          insertAudit(db, now, by.actor, "role.moved", b.principal, JSON.stringify({
+            ...bindingDetail(b), from_actor: fromActor, from_label: label(fromActor), to_actor: toActor, to_label: label(toActor), ...by.audit,
+          }));
+          voidByInviter(db, teamId, fromActor, now, by.actor);
+          return b;
+        })();
+      },
+      async archive(tx, teamId, by) {
+        const db = sqliteOf(tx);
+        return db.transaction(() => {
+          const now = clock();
+          const team = db.query<{ name: string }, [number, string, number]>(
+            "UPDATE teams SET archived_at = ?, archived_by = ? WHERE id = ? AND archived_at IS NULL RETURNING name",
+          ).get(now, by, teamId);
+          if (!team) return null;
+          // The actors' team_owner bindings, each with its role.revoked row. Person owners and members stay, so the
+          // last-owner guard doesn't apply: an archived team takes no membership change that would need an owner.
+          const owned = db.query<RoleBinding, [number]>(
+            `${BINDING_SQL} WHERE b.role = 'team_owner' AND b.actor_id IS NOT NULL AND b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ?)`,
+          ).all(teamId);
+          for (const b of owned) {
+            db.run("DELETE FROM role_bindings WHERE id = ?", [b.id]);
+            insertAudit(db, now, by, "role.revoked", b.principal, JSON.stringify({ ...bindingDetail(b), reason: "team_archived" }));
+          }
+          // Read, then deleted: SQLite's RETURNING sees no alias, and the transaction holds the single writer between.
+          const removed = db.query<RemovedActor, [number]>(`${REMOVED_ACTOR_SQL} WHERE tam.team_id = ? ORDER BY tam.actor_id`).all(teamId);
+          db.run("DELETE FROM team_actor_members WHERE team_id = ?", [teamId]);
+          for (const m of removed) {
+            insertAudit(db, now, by, "team.member_removed", m.team, JSON.stringify({ member: `actor:${m.actor_id}`, member_label: m.label, service: m.service, reason: "team_archived" }));
+          }
+          settleInvitations(db, "i.team_id = ?", [teamId], "voided", now, by, "team_archived");
+          return removed;
+        })();
+      },
+      async archivedAt(r, teamId) {
+        return sqliteOf(r).query<{ archived_at: number | null }, [number]>("SELECT archived_at FROM teams WHERE id = ?").get(teamId)?.archived_at ?? null;
+      },
+      async activeCreatedBy(tx, userId) {
+        return sqliteOf(tx).query<{ n: number }, [number]>("SELECT count(*) AS n FROM teams WHERE created_by = ? AND archived_at IS NULL").get(userId)!.n;
+      },
+      async invite(tx, q) {
+        const db = sqliteOf(tx);
+        return db.transaction(() => {
+          const team = db.query<{ name: string; archived_at: number | null }, [number]>("SELECT name, archived_at FROM teams WHERE id = ?").get(q.teamId);
+          if (team?.archived_at != null) throw new TeamArchived(team.name);
+          const row = db.query<{ id: number }, (string | number | null)[]>(
+            `INSERT INTO team_invitations (team_id, user_id, role, invited_by_user, invited_by_actor, invited_by_label, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
+          ).get(q.teamId, q.userId, q.role, q.byUser, q.byActor, q.byLabel, clock(), q.expiresAt);
+          if (row) return { invitation: invitationById(db, row.id)!, created: true };
+          return { invitation: pendingInvitation(db, q.teamId, q.userId)!, created: false };
+        })();
+      },
+      async pending(r, teamId, userId) { return pendingInvitation(sqliteOf(r), teamId, userId); },
+      async listForUser(r, userId, now) {
+        return sqliteOf(r).query<Invitation, [number, number]>(`${INVITATION_SQL} WHERE i.user_id = ? AND i.decided_at IS NULL AND i.expires_at > ? ORDER BY i.id`).all(userId, now);
+      },
+      async listForTeam(r, teamId) {
+        return sqliteOf(r).query<Invitation, [number]>(`${INVITATION_SQL} WHERE i.team_id = ? AND i.decided_at IS NULL ORDER BY i.id`).all(teamId);
+      },
+      async decideInvitation(tx, id, decision, now) {
+        const db = sqliteOf(tx);
+        const row = db.query<{ id: number }, [number, string, number]>(
+          "UPDATE team_invitations SET decided_at = ?, decision = ? WHERE id = ? AND decided_at IS NULL RETURNING id",
+        ).get(now, decision, id);
+        return row ? invitationById(db, row.id)! : null;
+      },
+      async voidByInviter(tx, teamId, actorId, now, actor) {
+        const db = sqliteOf(tx);
+        return db.transaction(() => voidByInviter(db, teamId, actorId, now, actor))();
+      },
+      async expire(tx, now) {
+        const db = sqliteOf(tx);
+        return db.transaction(() => settleInvitations(db, "i.expires_at <= ?", [now], "expired", now, null))();
+      },
+      async pruneDecided(tx, decidedBefore) {
+        return sqliteOf(tx).run("DELETE FROM team_invitations WHERE decided_at IS NOT NULL AND decided_at < ?", [decidedBefore]).changes;
+      },
+      async pendingForTeam(r, teamId) {
+        return sqliteOf(r).query<{ n: number }, [number]>("SELECT count(*) AS n FROM team_invitations WHERE team_id = ? AND decided_at IS NULL").get(teamId)!.n;
+      },
+      async pendingForUser(r, userId) {
+        return sqliteOf(r).query<{ n: number }, [number]>("SELECT count(*) AS n FROM team_invitations WHERE user_id = ? AND decided_at IS NULL").get(userId)!.n;
+      },
+      async removeInactive(tx, activeSince, now) {
+        const db = sqliteOf(tx);
+        if (!Number.isSafeInteger(activeSince)) throw new RangeError("invalid actor prune time");
+        return db.transaction(() => {
+          // A revoked actor is never pruned (#1691), so its membership waits for a restore or a removal; an actor that
+          // holds a binding (a team's owner) is pinned.
+          const removed = db.query<RemovedActor, [number]>(
+            `${REMOVED_ACTOR_SQL} WHERE a.revoked_at IS NULL AND NOT (${activeActor("?1")})
+               AND NOT EXISTS (SELECT 1 FROM role_bindings b WHERE b.actor_id = a.id) ORDER BY tam.team_id, tam.actor_id`,
+          ).all(activeSince);
+          for (const m of removed) db.run("DELETE FROM team_actor_members WHERE team_id = ? AND actor_id = ?", [m.team_id, m.actor_id]);
+          for (const m of removed) {
+            insertAudit(db, now, null, "team.member_removed", m.team, JSON.stringify({ member: `actor:${m.actor_id}`, member_label: m.label, service: m.service, reason: "actor_inactive" }));
+          }
+          return removed;
+        })();
+      },
+      async shareTeam(r, a, b, policies) {
+        const side = (w: WakeSide) => "actor" in w
+          ? { sql: "SELECT team_id FROM team_actor_members WHERE actor_id = ?", arg: w.actor as string | number }
+          : { sql: "SELECT team_id FROM team_members WHERE user_id = ?", arg: w.user as string | number };
+        const sa = side(a), sb = side(b);
+        return sqliteOf(r).query(
+          `SELECT 1 FROM (${sa.sql}) x JOIN (${sb.sql}) y ON y.team_id = x.team_id
+             JOIN teams t ON t.id = x.team_id AND t.archived_at IS NULL AND t.policy IN (${policies.map(() => "?").join(", ")}) LIMIT 1`,
+        ).get(sa.arg, sb.arg, ...policies) !== null;
+      },
     },
 
     roles: {
@@ -1653,17 +1985,31 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         const now = clock();
         const kinds = g.holderKinds.length ? `h.kind IN (${g.holderKinds.map(() => "?").join(", ")})` : "0";
         const scoped = g.scope !== null;
-        const auth = authoritySql(g.authority, scoped ? "s.id" : "NULL");
+        const auth = authoritySql(g.authority, scoped ? "s.id" : "NULL", g.byUser, g.byActor);
         // The holder and scope by name with their kinds, the membership precondition and the granter's authority,
         // all in the statement's WHERE: zero rows is already held or a failed precondition (D3).
-        const sql = `INSERT INTO role_bindings (principal_id, role, scope_id, granted_by, granted_at)
-          SELECT h.id, ?, ${scoped ? "s.id" : "NULL"}, (SELECT id FROM principals WHERE name = ?), ?
-            FROM principals h ${scoped ? "JOIN principals s ON s.name = ? AND s.kind = ?" : ""}
-           WHERE h.name = ? AND ${kinds}
-             ${scoped && g.member ? "AND EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id = s.team_id AND tm.user_id = h.user_id)" : ""}
+        // A service holder's binding names its actor (#1698 §2), whose membership is team_actor_members' and whose row
+        // is the service's; a person's names none and is a member through team_members.
+        const holderActor = g.holderActor ?? null;
+        const member = holderActor === null
+          ? "AND h.kind = 'user' AND EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id = s.team_id AND tm.user_id = h.user_id)"
+          : `AND h.kind = 'service' AND EXISTS (SELECT 1 FROM team_actor_members tam JOIN oauth_actors a ON a.id = tam.actor_id
+               WHERE tam.team_id = s.team_id AND tam.actor_id = ?6 AND a.user_id = h.user_id)
+             AND NOT EXISTS (SELECT 1 FROM role_bindings ib WHERE ib.principal_id = s.id AND ib.role = 'service_invoke')`;
+        // R8 stays where it is (#1698 §3, role.actor_owned_team): a team with an actor owner holds no service_invoke,
+        // and (above) a team holding service_invoke takes no actor owner.
+        const invokeGuard = g.role === "service_invoke"
+          ? "AND NOT (h.kind = 'team' AND EXISTS (SELECT 1 FROM role_bindings ob WHERE ob.scope_id = h.id AND ob.role = 'team_owner' AND ob.actor_id IS NOT NULL))"
+          : "";
+        const sql = `INSERT INTO role_bindings (principal_id, role, scope_id, granted_by, granted_at, actor_id)
+          SELECT h.id, ?1, ${scoped ? "s.id" : "NULL"}, (SELECT id FROM principals WHERE name = ?2), ?3, ?6
+            FROM principals h ${scoped ? "JOIN principals s ON s.name = ?4 AND s.kind = ?5" : ""}
+           WHERE h.name = ?7 AND ${kinds}
+             ${scoped && g.member ? member : holderActor === null ? "" : "AND 0"}
+             ${invokeGuard}
              AND ${auth.sql}
           ON CONFLICT DO NOTHING RETURNING id`;
-        const args: (string | number | null)[] = [g.role, g.by, now, ...(scoped ? [g.scope, g.scopeKind] : []), g.holder, ...g.holderKinds, ...Array(auth.n).fill(g.byUser)];
+        const args: (string | number | null)[] = [g.role, g.by, now, scoped ? g.scope : null, scoped ? g.scopeKind : null, holderActor, g.holder, ...g.holderKinds, ...auth.args];
         return db.transaction(() => {
           const row = db.query<{ id: number }, (string | number | null)[]>(sql).get(...args);
           if (!row) return null;
@@ -1686,6 +2032,13 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         ).get(...(scope === null ? [holder, role] : [holder, role, scope])) ?? undefined;
       },
       async bindingOf(r, userId, role, teamId) { return roleBinding(sqliteOf(r), userId, role, teamId); },
+      async actorRoleBinding(r, actorId, role, teamId) { return actorRoleBinding(sqliteOf(r), actorId, role, teamId); },
+      async serviceOwnerBinding(r, userId, service) {
+        return sqliteOf(r).query<{ id: number }, [number, string]>(
+          `SELECT b.id FROM role_bindings b JOIN principals p ON p.id = b.principal_id AND p.kind = 'user' AND p.user_id = ?
+            WHERE b.role = 'service_owner' AND b.scope_id = (SELECT id FROM principals WHERE kind = 'service' AND name = ?)`,
+        ).get(userId, service)?.id;
+      },
       async invokeBinding(r, holder, service) { return invokeBinding(sqliteOf(r), holder, service); },
       async list(r, f, after, limit) {
         const where = ["b.id > ?"], args: (string | number)[] = [after];
@@ -1743,8 +2096,8 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
           // Before the insert, as Postgres's classified foreign-key failure refuses it (#807 P3 C5 decision 5).
           if (parentId !== null && !db.query<{ id: number }, [number]>("SELECT id FROM messages WHERE id = ?").get(parentId)) throw new MissingParent(parentId);
           const row = db.query<MessageRow, [string, string | null, string, string, string, number | null, number, number, string | null, string | null, number]>(
-            `INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, via, sender_user, human)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${MSG_COLS}`,
+            `INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, via, sender_user, human, sender_actor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, (${WRITER_ACTOR_SQL} ?2)) RETURNING ${MSG_COLS}`,
           ).get(sender, senderId, recipientType, recipient, body, parentId, clock(), pending ? 1 : 0, via, senderUser, human ? 1 : 0)!;
           const attachments = files ? bindAttachments(db, files.ids, files.uploader, { message_id: row.id }, attachmentLimits) : [];
           if (recipientType === "user") appended(db, { kind: "dm", recipient });
@@ -1755,17 +2108,18 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         const c = sqliteOf(r);
         return c.query<MessageRow, [number]>(`SELECT ${MSG_COLS} FROM messages WHERE id = ?`).get(id) ?? undefined;
       },
-      async writerUsers(r, messageIds, postIds) {
+      async writers(r, messageIds, postIds) {
         const c = sqliteOf(r);
-        const pairs = (table: "messages" | "posts", column: "sender_user" | "author_user", ids: number[]) => new Map(ids.length === 0 ? [] :
-          c.query<{ id: number; user: string }, [string]>(`SELECT id, ${column} AS user FROM ${table} WHERE id IN (SELECT value FROM json_each(?)) AND ${column} IS NOT NULL`)
-            .all(JSON.stringify(ids)).map((r) => [r.id, r.user] as const));
+        const pairs = (table: "messages" | "posts", who: "sender" | "author", ids: number[]) => new Map(ids.length === 0 ? [] :
+          c.query<{ id: number; user: string; actor: string | null }, [string]>(
+            `SELECT id, ${who}_user AS user, ${who}_actor AS actor FROM ${table} WHERE id IN (SELECT value FROM json_each(?)) AND ${who}_user IS NOT NULL`,
+          ).all(JSON.stringify(ids)).map((r) => [r.id, { user: r.user, actor: r.actor }] as const));
         const servicePosts = new Map(postIds.length === 0 ? [] :
           c.query<{ id: number; author: string; board: string; scope: string }, [string]>(
             `SELECT p.id, p.author, p.board, b.scope FROM posts p JOIN boards b ON b.name = p.board
               WHERE p.id IN (SELECT value FROM json_each(?)) AND b.scope LIKE 'service:%'`,
           ).all(JSON.stringify(postIds)).map(({ id, ...f }) => [id, f] as const));
-        return { messages: pairs("messages", "sender_user", messageIds), posts: pairs("posts", "author_user", postIds), servicePosts };
+        return { messages: pairs("messages", "sender", messageIds), posts: pairs("posts", "author", postIds), servicePosts };
       },
       // The delegation.requested row is written in the message's own
       // transaction on the same clock, so a window around created_at bounds
@@ -2168,6 +2522,11 @@ const ACTOR_RETURNING = ACTOR_COLS.replaceAll("a.", "");
 // handle. The cap's count and the prune's complement.
 const activeActor = (since: string) =>
   `a.revoked_at IS NULL AND (a.last_used_at >= ${since} OR EXISTS (SELECT 1 FROM hosted_handles h WHERE h.actor_id = a.id AND h.ended_at IS NULL))`;
+// Whether actor `a` is free of every team (#1698 §6): an owner actor (a role binding) is pinned, so no team loses an
+// owner to retention; a member row would make the FK refuse the delete. The sweep removes inactive non-owner members
+// first (actorTeams.removeInactive), so in practice this spares owners.
+const UNPINNED_ACTOR = `NOT EXISTS (SELECT 1 FROM role_bindings b WHERE b.actor_id = a.id)
+  AND NOT EXISTS (SELECT 1 FROM team_actor_members tam WHERE tam.actor_id = a.id)`;
 // The OAuth store over its handle (#807 P1c-8): each method runs its statements on the connection its `Tx` or `Read`
 // names (sqliteOf refuses a settled Tx). The hosted sessions a revoked grant or disabled user ends go through the
 // hosted store bound to that same connection (P1c-11).
@@ -2745,7 +3104,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
     },
     pruneActors(activeSince) {
       if (!Number.isSafeInteger(activeSince)) throw new RangeError("invalid actor prune time");
-      return db.query(`DELETE FROM oauth_actors AS a WHERE a.revoked_at IS NULL AND NOT (${activeActor("?1")})`).run(activeSince).changes;
+      return db.query(`DELETE FROM oauth_actors AS a WHERE a.revoked_at IS NULL AND NOT (${activeActor("?1")}) AND ${UNPINNED_ACTOR}`).run(activeSince).changes;
     },
     async revokeActor(tx, userId, id, by, now) {
       if (!Number.isSafeInteger(userId) || !actorId(id) || typeof by !== "string" || by === "" || !time(now)) return invalid;

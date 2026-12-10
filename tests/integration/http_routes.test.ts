@@ -94,7 +94,7 @@ test("teams are invite-only: owners add and remove; outsiders can't join, add, o
   expect((await api(alice, "POST", "/api/teams/eng/add", { email: "Bob@Example.com" })).status).toBe(200);
   expect((await api(alice, "POST", "/api/teams/eng/add", { email: "carol@example.com" })).status).toBe(200);
   const members = await api(carol, "GET", "/api/teams/eng/members");
-  expect(members.body.map((m: { email: string; role: string }) => [m.email, m.role]).sort()).toEqual([
+  expect(members.body.members.map((m: { email: string; owner: boolean }) => [m.email, m.owner ? "owner" : "member"]).sort()).toEqual([
     ["alice@example.com", "owner"], ["bob@example.com", "member"], ["carol@example.com", "member"],
   ]);
   expect((await api(alice, "POST", "/api/teams/eng/remove", { email: "bob@example.com" })).status).toBe(200);
@@ -120,7 +120,7 @@ test("a member who isn't an owner can't add, remove or change roles; the creator
   expect((await api(bob, "POST", "/api/teams/eng/add", { email: "carol@example.com" })).status).toBe(403);
   expect((await api(bob, "POST", "/api/teams/eng/add", { email: "bob@example.com", role: "owner" })).status).toBe(403);
   const members = await api(bob, "GET", "/api/teams/eng/members");
-  expect(members.body.map((m: { email: string }) => m.email).sort()).toEqual(["alice@example.com", "bob@example.com"]);
+  expect(members.body.members.map((m: { email: string }) => m.email).sort()).toEqual(["alice@example.com", "bob@example.com"]);
   // A member may still leave.
   expect((await api(bob, "POST", "/api/teams/eng/leave")).status).toBe(200);
 });
@@ -148,7 +148,7 @@ test("an owner demoted while their add's body streams in is refused", async () =
   push.enqueue(new TextEncoder().encode(body.slice(5)));
   push.close();
   expect((await pending).status).toBe(403);
-  const members = (await api(alice, "GET", "/api/teams/eng/members")).body.map((m: { email: string }) => m.email).sort();
+  const members = (await api(alice, "GET", "/api/teams/eng/members")).body.members.map((m: { email: string }) => m.email).sort();
   expect(members).toEqual(["alice@example.com", "bob@example.com"]);
 });
 
@@ -168,7 +168,7 @@ test("owners promote and demote; the last owner can't leave, be removed or demot
   expect((await api(bob, "POST", "/api/teams/eng/add", { email: "bob@example.com", role: "owner" })).status).toBe(403);
   // Promoted, bob owns too, and the creator stays an owner.
   expect((await api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com", role: "owner" })).status).toBe(200);
-  const roles = async () => (await api(alice, "GET", "/api/teams/eng/members")).body.map((m: { email: string; role: string }) => [m.email, m.role]).sort();
+  const roles = async () => (await api(alice, "GET", "/api/teams/eng/members")).body.members.map((m: { email: string; owner: boolean }) => [m.email, m.owner ? "owner" : "member"]).sort();
   expect(await roles()).toEqual([["alice@example.com", "owner"], ["bob@example.com", "owner"]]);
   // Bob demotes alice, then alice can't manage.
   expect((await api(bob, "POST", "/api/teams/eng/add", { email: "alice@example.com", role: "member" })).status).toBe(200);
@@ -282,7 +282,7 @@ test("an admin can manage a team they're not in, e.g. after its last member left
   await api(alice, "POST", "/api/teams/eng/leave");
   expect((await api(bob, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(404);
 
-  expect((await api(root, "GET", "/api/teams/eng/members")).body).toEqual([]);
+  expect((await api(root, "GET", "/api/teams/eng/members")).body).toEqual({ members: [], actors: [], invitations: [] });
   expect((await api(root, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(200);
   expect((await api(root, "GET", "/api/teams/nope/members")).status).toBe(404);
   expect((await api(bob, "GET", "/api/whoami")).body.teams).toEqual(["eng"]);

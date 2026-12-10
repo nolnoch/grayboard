@@ -12,7 +12,7 @@ import type { MemberAuthority, User } from "../identity.ts";
 import type { Tx } from "../tx_base.ts";
 import { noHosted } from "./hosted_port.ts";
 import { makePgIdentity, ROLE_WRITE_LOCK, type PgIdentity } from "./identity.ts";
-import { pgOf, TxAborted } from "./tx.ts";
+import { pgOf, readsOnly, TxAborted } from "./tx.ts";
 import { NO_MEMBER_AUTHORITY } from "../identity.ts";
 
 const G = "https://accounts.google.com", OKTA = "https://example.okta.com";
@@ -328,5 +328,21 @@ describePg("identity races (Postgres)", () => {
     expect(landed).toBe(true);
     expect(out).toMatchObject({ changed: true, binding: { principal: D, role: "service_owner", scope: "ingest" } });
     expect(await holders(p, "service_owner", "ingest")).toEqual([D]);
+  });
+  // #1698 §3: principals.of names the live actor session holding an ID or an alias, in a read-only probe too (the
+  // hosted gate's keyed fast path and delivery run it there). Mutation: the alias's session as a nested `sql` statement
+  // rather than a fragment: the probe refuses it.
+  test("principals.of resolves the holder actor of an ID and an alias inside a readsOnly probe", async () => {
+    await using p = await pair();
+    const svc = await p.a.write(tx => p.g.services.create(tx, "ingest"));
+    const now = Date.now();
+    await p.db.sql`INSERT INTO ids (id, principal, started_at, last_seen) VALUES ('id:0123456789abc', 'ingest', ${now}, ${now})`;
+    await p.db.sql`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id)
+      VALUES ('h1', 'id:0123456789abc', ${svc.id}, 'c', ${now}, 'act-1')`;
+    await p.db.sql`INSERT INTO alias_holds (address, id, bound_at) VALUES ('ingest/w', 'id:0123456789abc', ${now})`;
+    const held = { kind: "service" as const, name: "ingest", holder: { actor: "act-1" } };
+    const probed = await p.a.write(tx => readsOnly(tx, async () =>
+      [await p.g.principals.of(tx, "ingest/w"), await p.g.principals.of(tx, "id:0123456789abc"), await p.g.principals.of(tx, "ingest/x")]));
+    expect(probed).toEqual([held, held, { kind: "service" as const, name: "ingest" }]);
   });
 });

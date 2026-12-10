@@ -12,6 +12,7 @@ import { createHostedMcp } from "./mcp.ts";
 import { openDatabase, type Repo } from "./db.ts";
 import { openRepo } from "./open_repo.ts";
 import type { Config } from "./config.ts";
+import { createTeamOps } from "./team_ops.ts";
 import type { AuthedUser } from "./auth.ts";
 import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
 import { issueOAuth, rotateOAuth } from "../../tests/helpers/oauth.ts";
@@ -42,6 +43,8 @@ type Store = { repo: Repo; readonly db: Database; config: Config; otherCommit(sq
 let store: Store;
 let application: ReturnType<typeof createApplication>;
 let hosted: ReturnType<typeof createHostedMcp>;
+// The team ops over the fixture store, for the `team` tool (#1698).
+const teamOps = (app: ReturnType<typeof createApplication>) => createTeamOps({ repo: store.repo, config: store.config, accessChanged: app.accessChanged, now: Date.now });
 let user: AuthedUser;
 let token: string;
 let oauth: ReturnType<typeof createOAuthServer>;
@@ -54,7 +57,7 @@ beforeEach(async () => {
   store = await openStore(TEST_BACKEND === "pg" ? undefined : scratchDbPath());
   application = createApplication(store.repo, { helloLimit: { burst: 10000, perSec: 10000 }, hostedRequestLimit: { burst: 10000, perSec: 10000 }, hostedSubscriberLimit: { burst: 10000, perSec: 10000 } });
   oauth = createOAuthServer(store.repo, store.config);
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: "https://grayboard.example.com:443" });
+  hosted = createHostedMcp(application, oauth, { trustedOrigin: "https://grayboard.example.com:443", teams: teamOps(application) });
   const issued = await issuedOAuth(store.repo, oauth.resource);
   token = issued.token;
   user = issued.authed;
@@ -740,7 +743,7 @@ for (const failure of ["storage", "revoke"] as const) test(`legacy timer contain
     if (ms === 1000) callbacks.push(fn);
     return interval(fn, ms, ...args);
   }) as typeof setInterval);
-  try { hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits: fairLimits }); }
+  try { hosted = createHostedMcp(application, oauth, { teams: teamOps(application), trustedOrigin: oauth.issuer, limits: fairLimits }); }
   finally { timers.mockRestore(); }
   await connect("2025-11-25");
   const healthy = await otherClient("2025-11-25");
@@ -772,7 +775,7 @@ for (const failure of ["storage", "revoke"] as const) test(`legacy timer contain
 
 async function fairCapacity(limits: McpLimits) {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits });
+  hosted = createHostedMcp(application, oauth, { teams: teamOps(application), trustedOrigin: oauth.issuer, limits });
 }
 const fairLimits: McpLimits = { listen: { global: 3, perContext: 1 }, legacy: { global: 3, perContext: 1 }, post: { global: 8, perContext: 4 } };
 async function otherClient(version = "2026-07-28") {
@@ -882,7 +885,7 @@ async function clocked(limits?: McpLimits, streamRecheckMs?: number, manual = fa
     if (ms === 1000) intervals.push(fn);
     return (manual && ms === 1000) || (holdSweep && ms === 250) ? interval(() => {}, 3_600_000) : interval(fn, ms, ...args);
   }) as typeof setInterval);
-  try { hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => time.now, ...(limits ? { limits } : {}), ...(streamRecheckMs ? { streamRecheckMs } : {}), ...(idleSeconds ? { idleSeconds } : {}) }); }
+  try { hosted = createHostedMcp(application, oauth, { teams: teamOps(application), trustedOrigin: oauth.issuer, now: () => time.now, ...(limits ? { limits } : {}), ...(streamRecheckMs ? { streamRecheckMs } : {}), ...(idleSeconds ? { idleSeconds } : {}) }); }
   finally { spy.mockRestore(); }
   // Each resolves once the tick's async work (the stream timer's phase B, #807 P3 A7d) is done.
   return { time, tick: async () => { for (const tick of intervals) await tick(); }, tickStream: async () => { await intervals.at(-1)!(); } };
@@ -1069,7 +1072,7 @@ test("the dormant registry is bounded by the legacy limits", async () => {
 
 test("modern listen capacity is reserved and reusable after cancellation", async () => {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, limits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 128 }, post: { global: 256, perContext: 256 } } });
+  hosted = createHostedMcp(application, oauth, { teams: teamOps(application), trustedOrigin: oauth.issuer, limits: { ...DEFAULT_MCP_LIMITS, listen: { global: 128, perContext: 128 }, post: { global: 256, perContext: 256 } } });
   const client = await connect();
   await client.callTool({ name: "board_create", arguments: { name: "bounded", purpose: "listen quota" } });
   const filter = { resourceSubscriptions: ["grayboard://boards/bounded"] };
@@ -1087,7 +1090,7 @@ test("modern listen capacity is reserved and reusable after cancellation", async
 test("legacy registry is bounded and idle disconnected sessions are reclaimed", async () => {
   await hosted.close();
   let clock = Date.now();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, now: () => clock, limits: { ...DEFAULT_MCP_LIMITS, legacy: { global: 256, perContext: 256 } } });
+  hosted = createHostedMcp(application, oauth, { teams: teamOps(application), trustedOrigin: oauth.issuer, now: () => clock, limits: { ...DEFAULT_MCP_LIMITS, legacy: { global: 256, perContext: 256 } } });
   for (let i = 0; i < 256; i++) await connect("2025-11-25");
   expect(hosted.activeLegacySessions).toBe(256);
   await expect(connect("2025-11-25")).rejects.toThrow();
@@ -2116,7 +2119,7 @@ test("#1216: a team removal stops a legacy stream on the tick whose board check 
 // #1591: the request deadline, set short here. It bounds only a handler's silent wait, as Bun's idle timeout would.
 async function deadlined(ms: number) {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: "https://grayboard.example.com:443", requestDeadlineMs: ms });
+  hosted = createHostedMcp(application, oauth, { teams: teamOps(application), trustedOrigin: "https://grayboard.example.com:443", requestDeadlineMs: ms });
 }
 const cutLines = () => {
   const lines: string[] = [];

@@ -589,7 +589,10 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
     async pruneActors(tx, activeSince) {
       if (!Number.isSafeInteger(activeSince)) throw new RangeError("invalid actor prune time");
       const sql = pgOf(tx);
-      return (await sql`DELETE FROM oauth_actors a WHERE a.revoked_at IS NULL AND NOT (${activeActor(sql, activeSince)}) RETURNING 1`).length;
+      // A team's owner or member actor is pinned, as db.ts UNPINNED_ACTOR (#1698 §6).
+      return (await sql`DELETE FROM oauth_actors a WHERE a.revoked_at IS NULL AND NOT (${activeActor(sql, activeSince)})
+        AND NOT EXISTS (SELECT 1 FROM role_bindings b WHERE b.actor_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM team_actor_members tam WHERE tam.actor_id = a.id) RETURNING 1`).length;
     },
     async revokeActor(tx, userId, actorId, by, now) {
       if (!Number.isSafeInteger(userId) || !isActorId(actorId) || typeof by !== "string" || by === "" || !time(now)) return invalid;
@@ -622,5 +625,5 @@ const actorRow = async (sql: PgSql, userId: number, clientId: string, label: str
   return row ? actorOf(row) : undefined;
 };
 // Whether actor `a` is active (§2), as db.ts activeActor: unrevoked, and used at or after `since` or holding a live handle.
-const activeActor = (sql: PgSql, since: number) => sql.fragment`a.revoked_at IS NULL AND (a.last_used_at >= ${since}
+export const activeActor = (sql: PgSql, since: number) => sql.fragment`a.revoked_at IS NULL AND (a.last_used_at >= ${since}
   OR EXISTS (SELECT 1 FROM hosted_handles h WHERE h.actor_id = a.id AND h.ended_at IS NULL))`;

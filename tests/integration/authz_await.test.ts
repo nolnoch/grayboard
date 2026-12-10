@@ -85,7 +85,7 @@ test("a page of one writer's messages makes one wake decision", async () => {
   const bfe = await srv.connected(bob, "fe");
   for (const body of ["one", "two", "three"]) await bfe.send(`${A}/be`, body);
   for (let i = 0; i < 3; i++) await abe.next(direct());
-  const spy = spyOn(srv.app.repo.teams, "shareCollaborative");
+  const spy = spyOn(srv.app.repo.actorTeams, "shareTeam");
   try {
     const page = await abe.history({ peer: `${B}/fe` });
     expect(page.length).toBe(3);

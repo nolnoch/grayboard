@@ -47,6 +47,9 @@ export type OAuthHarness = {
   dropGrantBit(grantId: string): Promise<void>;
   // A hosted_handles row as the hosted store mints one (#1691 §2's live-handle rule), with ended_at set when ended.
   handle(row: { hash: string; sessionId: string; rootSessionId: string | null; userId: number; clientId: string; actorId: string | null; endedAt: number | null }): Promise<void>;
+  // A team named `team` (created by userId) that pins the actor (#1698): as its team_owner (a role binding on a user
+  // principal of userId, actor_id set) or as an actor member.
+  pin(actorId: string, userId: number, team: string, how: "owner" | "member"): Promise<void>;
   // Raw reads: a table's rows (any order); an action's access_log rows in write order, detail parsed.
   rows(table: OAuthTable): Promise<Row[]>;
   audits(action: string): Promise<{ actor: string | null; target: string | null; detail: unknown; detail_type: string | null }[]>;
@@ -1151,6 +1154,17 @@ function actors(it: It): void {
     expect(again.id).not.toBe(stale.id);
     expect((await h.audits("oauth.actor_created")).map(r => r.target)).toEqual([stale.id, revoked.id, held.id, ended.id, recent.id, again.id]);
     expect(await h.write(tx => h.oauth.pruneActors(tx, 1.5)).catch((e: Error) => e.name)).toBe("RangeError");
+  });
+
+  it("pruneActors spares an inactive actor a team pins, as its owner or as a member (#1698)", async h => {
+    const { userId, made } = await setup(h);
+    const owner = await made("owner");
+    const member = await made("member");
+    await made("loose");
+    await h.pin(owner.id, userId, "pinned-by-owner", "owner");
+    await h.pin(member.id, userId, "pinned-by-member", "member");
+    expect(await h.write(tx => h.oauth.pruneActors(tx, start + 10))).toBe(1);
+    expect((await h.rows("oauth_actors")).map(r => r.label).sort()).toEqual(["member", "owner"]);
   });
 
   it("revokeActor marks one of the user's unrevoked actors, restoreActor clears it: not_found otherwise, invalid on bad input, no audit", async h => {

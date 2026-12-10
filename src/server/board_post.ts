@@ -8,7 +8,7 @@ import {
 import { CoreError } from "../core/errors.ts";
 import { attachmentIds, type FileSend } from "../core/attachments.ts";
 import { boardPostResult, optNum, str, type BoardPostResult, type ToolContext } from "../core/tools.ts";
-import { scopeKey, userPrincipal, type AliasScopeOf, type BoardAccess } from "./access.ts";
+import { scopeKey, teamOf, userPrincipal, type AliasScopeOf, type BoardAccess } from "./access.ts";
 import { readableBoard, type BoardViewer } from "./board_reads.ts";
 import type { Repo } from "./db.ts";
 import type { Read, Tx } from "./store/tx.ts";
@@ -26,6 +26,15 @@ export async function postGateOn(
   const seen = await readableBoard(repo, access, tx, viewer, boardInput);
   // No path deletes a board, so the locked read finds the one just judged visible.
   const board = (await repo.boards.lockForPost(tx, seen.name)) ?? seen;
+  // A service's actor sees a team board only as a member (#1698 §3): its membership row is locked as the board is, so
+  // the post lands before a removal commits, or reads the removal and is refused as a non-member is.
+  const team = teamOf(board.scope);
+  if (team !== null) {
+    const p = await repo.principals.of(tx, actor);
+    if (p?.kind === "service" && p.holder && !(await repo.actorTeams.lockMember(tx, team, p.holder.actor))) {
+      throw new CoreError(`no such board #${board.name}; see board_list`);
+    }
+  }
   // Read before the rule needs them: reads have no effects, and the rule still throws in core's order.
   const parent = parentId === null ? undefined : await repo.boards.post(tx, parentId);
   const human = await repo.aliases.isHuman(tx, actor);

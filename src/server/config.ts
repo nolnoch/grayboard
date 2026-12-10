@@ -6,6 +6,7 @@ import { parseCimdClients } from "./oauth-cimd.ts";
 import { DEFAULT_ACTOR_CAPS, DEFAULT_SERVICE_TOKEN_LIMITS, SERVICE_TOKEN_MIN_SECONDS, type ActorCaps, type ServiceTokenLimits } from "./oauth-types.ts";
 
 import type { HumanReach } from "./policy.ts";
+import { DEFAULT_ACTOR_TEAM_LIMITS, type ActorTeamLimits } from "./store/actor_teams.ts";
 import { DEFAULT_LAG_GATE, LAG_HISTORY, type LagGate } from "./metrics.ts";
 import { DEFAULT_DATABASE_WRITERS } from "./store/queue.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, type RateLimit } from "./rate_limit.ts";
@@ -162,6 +163,8 @@ export type Config = {
   // Actors (#1691 §2-3): GRAYBOARD_ACTORS_PER_CLIENT and GRAYBOARD_ACTORS_PER_SERVICE (active agents per user and client),
   // GRAYBOARD_ACTOR_CREATES_PER_MINUTE (new labels per user and client); defaults DEFAULT_ACTOR_CAPS.
   actors?: ActorCaps;
+  // Teams with service actors (#1698 §4-5): their caps, rates and invitation lifetime; defaults DEFAULT_ACTOR_TEAM_LIMITS.
+  actorTeams?: ActorTeamLimits;
   // How long an unbound, or bound but never-delivering, hosted session may idle (src/server/hosted.ts); default 900.
   hostedIdleSeconds?: number;
   // GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS (#1690 §2): how long an ended session's handle row is kept, so a late
@@ -307,6 +310,13 @@ export function loadConfig(): Config {
       perClient: positiveInt(process.env, "GRAYBOARD_ACTORS_PER_CLIENT", DEFAULT_ACTOR_CAPS.perClient, CAP_CEILING, "agents"),
       perService: positiveInt(process.env, "GRAYBOARD_ACTORS_PER_SERVICE", DEFAULT_ACTOR_CAPS.perService, CAP_CEILING, "agents"),
       createsPerMinute: positiveInt(process.env, "GRAYBOARD_ACTOR_CREATES_PER_MINUTE", DEFAULT_ACTOR_CAPS.createsPerMinute, CAP_CEILING, "agents"),
+    },
+    actorTeams: {
+      teamsPerService: positiveInt(process.env, "GRAYBOARD_TEAMS_PER_SERVICE", DEFAULT_ACTOR_TEAM_LIMITS.teamsPerService, CAP_CEILING, "teams"),
+      createsPerMinute: positiveInt(process.env, "GRAYBOARD_SERVICE_TEAM_CREATES_PER_MINUTE", DEFAULT_ACTOR_TEAM_LIMITS.createsPerMinute, CAP_CEILING, "teams"),
+      actorMembersPerTeam: positiveInt(process.env, "GRAYBOARD_ACTOR_MEMBERS_PER_TEAM", DEFAULT_ACTOR_TEAM_LIMITS.actorMembersPerTeam, CAP_CEILING, "agents"),
+      invitesPerMinute: positiveInt(process.env, "GRAYBOARD_SERVICE_INVITES_PER_MINUTE", DEFAULT_ACTOR_TEAM_LIMITS.invitesPerMinute, CAP_CEILING, "invitations"),
+      invitationSeconds: positiveInt(process.env, "GRAYBOARD_TEAM_INVITATION_SECONDS", DEFAULT_ACTOR_TEAM_LIMITS.invitationSeconds, 366 * 24 * 60 * 60, "seconds"),
     },
     ...(process.env.GRAYBOARD_HOSTED_IDLE_SECONDS ? { hostedIdleSeconds: positiveInt(process.env, "GRAYBOARD_HOSTED_IDLE_SECONDS", 0, Math.floor(Number.MAX_SAFE_INTEGER / 1000), "seconds") } : {}),
     ...(process.env.GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS ? { hostedHandleRetentionSeconds: positiveInt(process.env, "GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS", 0, 366 * 24 * 60 * 60, "seconds") } : {}),

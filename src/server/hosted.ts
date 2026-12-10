@@ -1321,8 +1321,10 @@ export function createHostedSessions(application: Application, options: { now?: 
         // The subscriber's principal read gets the connect text with its suggestion among the candidates, for the
         // adapter to hand an unminted session's model (parity row 17): no connect carries the suggestion any more.
         const instructions = told && row && root ? await sessionInstructions(p, row, root, held) : !told && !row ? hostedConnectInstruction(offered ?? []) : undefined;
+        // A service's agent's teams (#1698 §7): its membership is its own, not its service's.
+        const teams = p.actor && p.authed.kind === "service" ? (await repo.actorTeams.teamsOf(repo.read, p.actor.id)).map(t => t.name) : undefined;
         // `principal_kind` (#270 D3): OpenCode V2's static mode enrolls a root without a human only for a service.
-        return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, ...(p.actor ? { actor: p.actor.id, actor_label: p.actor.label } : {}), held, primary: held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
+        return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, ...(p.actor ? { actor: p.actor.id, actor_label: p.actor.label } : {}), ...(teams ? { teams } : {}), held, primary: held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
           ...(instructions !== undefined ? { instructions } : {}),
           ...(row?.root_session_id ? { root: root?.session_id, child: true } : {}),
           // A child binds nothing, so it isn't offered names to bind (#523).
@@ -1338,7 +1340,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         const before = await application.hostedHolds(tx, row.session_id);
         // A hosted contender idle past the window, or whose lease lapsed, ends and frees the alias; a live one
         // refuses the bind (application.bindNow sees its hold).
-        const address = await application.bindAddress(tx, p.authed, normalized.name);
+        const address = await application.bindAddress(tx, p.authed, normalized.name, p.actor?.id ?? null);
         const holder = address ? await application.aliasHolderId(tx, address) : null;
         const other = holder && holder !== row.session_id ? await store.get(tx, holder) : undefined;
         if (other && !other.root_session_id) {

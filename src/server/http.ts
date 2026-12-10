@@ -18,7 +18,9 @@ import { actorRows, adminReadRoute, adminRows, grantRows, serveAdminRead, type A
 import { isLoopbackIp } from "./client_addr.ts";
 import { DEFAULT_LAG_GATE, lagSampler, lagVerdict, lagWindows, type LagGate, type LagSampler, type LagWindow } from "./metrics.ts";
 import { ROLES, authorize, byAdmin, decidePure, isRole, recordDecision, type AuthzRequest, type Decision, type PureRequest } from "./policy.ts";
-import { authorityOf, grantRole, revokeRole, roleSpec, type Granter, type RoleOutcome } from "./roles.ts";
+import { authorityOf, grantRole, revokeRole, roleSpec, type Granter, type OpResult, type Refusal } from "./roles.ts";
+import type { TeamCaller, TeamOps } from "./team_ops.ts";
+import { createScopedAlias, deleteScopedAlias, scopedName } from "./scoped_alias.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, isValidEmail, isValidIdentityName } from "../shared/addressing.ts";
 import { addressParts } from "../core/addresses.ts";
 import { seenScopeOf } from "../core/boards.ts";
@@ -171,10 +173,12 @@ function authLogout(authed: AuthedUser, repo: Repo): Promise<Response> {
   });
 }
 
-async function whoami(authed: AuthedUser, repo: Repo): Promise<Response> {
+// `invitations`: the person's pending team invitations (#1698 §5), which reach the person here and in `team list`,
+// never their agents.
+async function whoami(authed: AuthedUser, repo: Repo, teamOps: TeamOps): Promise<Response> {
   const identities = (await repo.aliases.listForScope(repo.read, "person", authed.user_email)).map(i => i.name);
   const teams      = (await repo.teams.listForUser(repo.read, authed.user_id)).map(t => t.name);
-  return json({ email: authed.user_email, identities, teams });
+  return json({ email: authed.user_email, identities, teams, invitations: await teamOps.pending(signedIn(authed)) });
 }
 
 // ── claims ────────────────────────────────────────────────────────────────────
@@ -340,33 +344,6 @@ function identityDelete(name: string, authed: AuthedUser, repo: Repo): Response 
   });
 }
 
-// A team's or service's name from a manager's request body, or the refusal: the delete twins' checks, in their order.
-function scopedName(body: { name?: unknown } | null, kind: "team" | "service"): string | Response {
-  if (typeof body?.name !== "string" || !body.name) return badRequest("name required");
-  const name = body.name.toLowerCase();
-  if (name === HUMAN_NAME) return badRequest(`"${HUMAN_NAME}" is reserved in every scope; no ${kind} has one`);
-  if (!isValidIdentityName(name)) return badRequest("invalid name");
-  return name;
-}
-
-// A team's or service's name, created before any session binds it (#1695): a routine's static address, which mail
-// reaches under the existing alias.see rule. The caller has decided its authority on `tx`. The cap is counted under the
-// scope's lock and the follows run as a lazy bind's do (createLazily), so the first bind takes it as an existing name.
-// An existing name is 409, as identityCreate's: it may be another routine's, and a provisioning script reads 409 as
-// "already there".
-async function createScopedAlias(repo: Repo, tx: Tx, config: Config, authed: AuthedUser, target: AliasTarget, audit: Record<string, unknown>): Promise<Response> {
-  const exists = () => conflict(`${target.scope_kind} "${target.scope_ref}" already has the name "${target.name}"`);
-  if (await repo.aliases.find(tx, `${target.scope_ref}/${target.name}`)) return exists();
-  const capped = await aliasCapRefusal(repo.aliases, tx, target, config.aliasScopeCap ?? ALIAS_SCOPE_CAP);
-  if (capped) return badRequest(capped);
-  // Null: a concurrent create of the name committed first (#807 P3 C5 decision 3).
-  const alias = await repo.aliases.create(tx, target, authed.user_email);
-  if (!alias) return exists();
-  writeAudit(repo, tx, "alias.created", authed.user_email, alias.address, audit);
-  await onAliasCreated(repo, tx, authed.user_id, alias.address);
-  return json({ created: alias.address, created_at: alias.created_at }, 201);
-}
-
 // ── attachments ──────────────────────────────────────────────────────────────
 
 // The address named by ?as=, which the hosted byte routes
@@ -483,52 +460,18 @@ async function teamList(authed: AuthedUser, repo: Repo): Promise<Response> {
   return json((await repo.teams.listForUser(repo.read, authed.user_id)).map(t => ({ name: t.name, created_at: t.created_at })));
 }
 
-async function teamCreate(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  if (config.teamCreate === "admins") {
-    // GRAYBOARD_TEAM_CREATE=admins (#1667): the admin verb decides, so org_admin role holders count as GRAYBOARD_ADMINS do.
-    const gate: AuthzRequest = { verb: "admin", user: signedIn(authed) };
-    const decision = await authorize(repo, repo.read, { admins: config.admins }, gate);
-    if (!decision.allow) {
-      recordDecision(repo, repo.read, { user: authed.user_email }, gate, decision, { route: "/api/teams" });
-      return forbidden("on this server only org admins create teams; ask one to create it, or post on a board instead");
-    }
-  }
-  const body = await parseBody<{ name: string }>(req);
-  if (!body?.name) return badRequest("name required");
-  const name = body.name.toLowerCase();
-  if (!isValidIdentityName(name)) return badRequest("invalid team name");
-  return repo.write(async (tx) => {
-    // A taken name answers one way whatever holds it, a private team included (#1280): teams, users and services share
-    // one namespace, so create can say the name is taken (as board names are, #1257) and nothing about its holder.
-    const taken = conflict(`the name "${name}" belongs to another user, team or service`);
-    if (await repo.teams.findByName(tx, name)) return taken;
-    // The team's board shares its name, so the name must be free as a board too.
-    const boardTaken = conflict(`a board named "#${name}" already exists`);
-    if (await repo.boards.get(tx, name)) return boardTaken;
-    let team: Team;
-    try {
-      // The check above reads before the insert, and on Postgres a board_create of the name can commit between them
-      // (#1069): ensure's ON CONFLICT DO NOTHING would then hand the team a board it doesn't scope (public, or another
-      // team's). ensure's false means that board_create won: refuse as the check would, and roll the team back.
-      team = await tx.savepoint(async sp => {
-        const t = await repo.teams.create(sp, name, authed.user_id);
-        if (!(await ensureTeamBoard(repo, sp, t, authed.user_email))) throw new Refused(boardTaken);
-        return t;
-      });
-    } catch (e) {
-      if (e instanceof PrincipalTaken) return taken;
-      if (e instanceof Refused) return e.response;
-      throw e;
-    }
-    await repo.teams.addMember(tx, team.id, authed.user_id, NO_MEMBER_AUTHORITY);
-    await onTeamJoined(repo, tx, team, authed.user_email);
-    writeAudit(repo, tx, "team.created", authed.user_email, name);
-    writeAudit(repo, tx, "team.member_added", authed.user_email, name, { member: authed.user_email });
-    // Its creator is its first owner (#927): a team_owner binding they grant themselves, with its role.granted row.
-    const owner = await grantRole(repo, tx, { holder: authed.user_email, role: "team_owner", scope: team.name }, { email: authed.user_email, userId: authed.user_id, authority: "none" });
-    if ("refused" in owner) throw new Error(`team ${team.name}: its creator's ownership was refused: ${owner.refused.message}`);
-    return json({ name: team.name, created_at: team.created_at }, 201);
-  });
+// The team routes render the team operations (team_ops.ts), which the hosted `team` tool shares: an HTTP caller is a
+// person, or a service with no actor. Each reads its body before the op's gate (security audit F-02): an owner
+// demoted while a slow body trickles in must not act on a stale check.
+const callerOf = (authed: AuthedUser): TeamCaller => ({ user: signedIn(authed), actor: null });
+const rendered = (o: OpResult): Response => "refused" in o ? jsonErr(o.refused.code, o.refused.message, o.refused.status) : json(o.body, o.status ?? 200);
+// A member as a body names it: `member` (an email, actor:<id> or an agent's address), or `email`, which CLIs before
+// #1698 send.
+const memberOf = (body: { member?: unknown; email?: unknown } | null): unknown => body?.member ?? body?.email;
+
+async function teamCreate(req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
+  const body = await parseBody<{ name?: unknown }>(req);
+  return rendered(await ops.create(callerOf(authed), body?.name));
 }
 
 // Teams are invite-only: members add people. Older CLIs still offer `team join`.
@@ -536,210 +479,36 @@ function teamJoin(): Response {
   return forbidden("teams are invite-only; ask a member to run: grayboard team add <team> <your email>");
 }
 
-// A team the caller isn't in reads as not found, like its board; an admin
-// can't leave a team it isn't in. A refusal is recorded (policy.ts).
-async function memberTeam(h: Read, teamName: string, authed: AuthedUser, repo: Repo): Promise<Team | null> {
-  const req: AuthzRequest = { verb: "team.leave", user: signedIn(authed), team: await repo.teams.findByName(h, teamName.toLowerCase()) };
-  const d = await authorize(repo, h, {}, req);
-  if (!d.allow) {
-    recordDecision(repo, h, { user: authed.user_email }, req, d, { team_requested: teamName.toLowerCase() });
-    return null;
-  }
-  return req.team!;
+async function teamAdd(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
+  const body = await parseBody<{ member?: unknown; email?: unknown; role?: unknown }>(req);
+  return rendered(await ops.add(callerOf(authed), teamName, memberOf(body), body?.role));
 }
 
-// Members read their team's roster; admins (by GRAYBOARD_ADMINS or an
-// org_admin binding) can read any team's. as_admin marks the audit row when an
-// admin isn't a member. A denial is recorded (policy.ts), and reads as not
-// found; so is an admin's read, an exercise of admin authority (#927). A
-// member's read isn't.
-async function managedTeam(h: Read, teamName: string, authed: AuthedUser, repo: Repo, config: Config): Promise<{ team: Team; audit: { as_admin?: true } } | null> {
-  const req: AuthzRequest = { verb: "team.read", user: signedIn(authed), team: await repo.teams.findByName(h, teamName.toLowerCase()) };
-  const d = await authorize(repo, h, { admins: config.admins }, req);
-  if (!d.allow || byAdmin(d)) recordDecision(repo, h, { user: authed.user_email }, req, d, { team_requested: teamName.toLowerCase() });
-  if (!d.allow) return null;
-  return { team: req.team!, audit: byAdmin(d) ? { as_admin: true } : {} };
+async function teamRemove(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
+  const body = await parseBody<{ member?: unknown; email?: unknown }>(req);
+  return rendered(await ops.remove(callerOf(authed), teamName, memberOf(body)));
 }
 
-// Owners change their team's membership; admins can change any team's, e.g.
-// one whose last member left or whose creator left before roles existed
-// (security audit F-02: a member could remove the creator, then bind the
-// team names the creator lost). as_admin marks an admin acting without
-// owning. A non-member still reads not found; a member who isn't an owner
-// is refused, naming who can. Every decision is recorded (policy.ts).
-async function ownedTeam(h: Read, teamName: string, authed: AuthedUser, repo: Repo, config: Config): Promise<{ team: Team; audit: { as_admin?: true }; decision: Decision } | Response> {
-  const req: AuthzRequest = { verb: "team.manage", user: signedIn(authed), team: await repo.teams.findByName(h, teamName.toLowerCase()) };
-  const d = await authorize(repo, h, { admins: config.admins }, req);
-  recordDecision(repo, h, { user: authed.user_email }, req, d, { team_requested: teamName.toLowerCase() });
-  if (!d.allow) return d.code === "not_found" ? notFound() : forbidden(d.reason);
-  return { team: req.team!, audit: byAdmin(d) ? { as_admin: true } : {}, decision: d };
+async function teamWithdraw(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
+  const body = await parseBody<{ member?: unknown }>(req);
+  return rendered(await ops.withdraw(callerOf(authed), teamName, body?.member));
 }
 
-const lastOwner = (e: LastOwner): Response => jsonErr("conflict", e.message, 409);
-// The member routes' refusal when the binding their decision rested on was revoked before the write, which the store
-// re-checks under every role write (AuthorityLost): the 403 the decision gives a member who isn't an owner.
-const authorityLost = (team: Team): Response =>
-  forbidden(`only an owner of team "${team.name}" (or an admin) can add or remove members; \`grayboard team members ${team.name}\` lists its owners`);
-
-function teamLeave(teamName: string, authed: AuthedUser, repo: Repo, sessions: SessionHooks): Promise<Response> {
-  return repo.write(async (tx) => {
-    const team = await memberTeam(tx, teamName, authed, repo);
-    if (!team) return notFound();
-    try {
-      await repo.teams.removeMember(tx, team.id, authed.user_id, { byUser: null, authority: "none", actor: authed.user_email });
-    } catch (e) {
-      if (e instanceof LastOwner) return lastOwner(e);
-      throw e;
-    }
-    await onTeamLeft(repo, tx, team, authed.user_email);
-    await sessions.accessChanged(tx, authed.user_email, authed.user_email);
-    writeAudit(repo, tx, "team.member_removed", authed.user_email, team.name, { member: authed.user_email });
-    return json({ ok: true });
-  });
-}
-
-// A refusal that rolls back what its savepoint wrote (a member added before their ownership's grant was refused).
-class Refused extends Error { constructor(readonly response: Response) { super("refused"); } }
-const refusedResponse = (o: Extract<RoleOutcome, { refused: unknown }>): Response => jsonErr(o.refused.code, o.refused.message, o.refused.status);
-
-async function teamAdd(teamName: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  // Read the body before the ownership check (security audit F-02): an owner
-  // demoted while a slow body trickles in must not act on a stale check.
-  const body = await parseBody<{ email: string; role?: unknown }>(req);
-  return repo.write(async (tx) => {
-    const managed = await ownedTeam(tx, teamName, authed, repo, config);
-    if (managed instanceof Response) return managed;
-    const { team } = managed;
-    if (!body?.email) return badRequest("email required");
-    if (body.role !== undefined && body.role !== "owner" && body.role !== "member") return badRequest(`role must be "owner" or "member"`);
-    const role = body.role as "owner" | "member" | undefined;
-    const email = body.email.toLowerCase();
-    const user  = await repo.users.findByEmail(tx, email);
-    if (!user) return jsonErr("not_found", `${email} has never signed in to grayboard; they need to run grayboard login first`, 404);
-    // A service is never a team member (#270 D1): membership would carry the team's wakes, boards and names.
-    if (user.kind === "service") return badRequest(`${email} is a service; services don't join teams`);
-    // Ownership is a team_owner binding (#927), granted and revoked by the same store calls as the admin route's,
-    // re-checking the caller's authority in the write. A refused grant takes the membership it followed with it.
-    const granter: Granter = { email: authed.user_email, userId: authed.user_id, authority: authorityOf(managed.decision) };
-    const spec = { holder: email, role: "team_owner" as const, scope: team.name };
-    try {
-      return await tx.savepoint(async (sp) => {
-        if (await repo.teams.addMember(sp, team.id, user.id, { byUser: granter.userId, authority: granter.authority })) {
-          await onTeamJoined(repo, sp, team, email);
-          writeAudit(repo, sp, "team.member_added", authed.user_email, team.name, { member: email, ...managed.audit });
-        }
-        // A role changes only when one is asked for; a new member is a member unless made an owner.
-        if (role === "owner") {
-          const out = await grantRole(repo, sp, spec, granter, managed.audit);
-          if ("refused" in out) throw new Refused(refusedResponse(out));
-        } else if (role === "member") {
-          const out = await revokeRole(repo, sp, spec, granter, false, managed.audit);
-          // Not an owner already: nothing to change.
-          if ("refused" in out && out.refused.status !== 404) throw new Refused(refusedResponse(out));
-        }
-        return json({ ok: true });
-      });
-    } catch (e) {
-      if (e instanceof Refused) return e.response;
-      if (e instanceof AuthorityLost) return authorityLost(team);
-      throw e;
-    }
-  });
-}
-
-async function teamRemove(teamName: string, req: Request, authed: AuthedUser, repo: Repo, config: Config, sessions: SessionHooks): Promise<Response> {
-  const body = await parseBody<{ email: string }>(req); // before the ownership check, as in teamAdd
-  return repo.write(async (tx) => {
-    const managed = await ownedTeam(tx, teamName, authed, repo, config);
-    if (managed instanceof Response) return managed;
-    const { team } = managed;
-    if (!body?.email) return badRequest("email required");
-    const email = body.email.toLowerCase();
-    const user  = await repo.users.findByEmail(tx, email);
-    if (!user || !(await repo.teams.isMember(tx, team.id, user.id))) {
-      return jsonErr("not_found", `${email} is not a member of team "${team.name}"`, 404);
-    }
-    try {
-      await repo.teams.removeMember(tx, team.id, user.id, { byUser: authed.user_id, authority: authorityOf(managed.decision), actor: authed.user_email, audit: managed.audit });
-    } catch (e) {
-      if (e instanceof LastOwner) return lastOwner(e);
-      if (e instanceof AuthorityLost) return authorityLost(team);
-      throw e;
-    }
-    await onTeamLeft(repo, tx, team, email);
-    await sessions.accessChanged(tx, email, authed.user_email);
-    writeAudit(repo, tx, "team.member_removed", authed.user_email, team.name, { member: email, ...managed.audit });
-    return json({ ok: true });
-  });
-}
-
-// A team's wake policy (#806): whether members' agents may wake each
-// other's across users ('collaborative'; 'delegating' adds delegation to
-// each other's launchers, #256) or not ('open', the default).
-// Owners and admins set it, like membership; audited with before and after.
-async function teamPolicy(teamName: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+async function teamPolicy(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
   const body = await parseBody<{ policy?: unknown }>(req);
-  return repo.write(async (tx) => {
-    const managed = await ownedTeam(tx, teamName, authed, repo, config);
-    if (managed instanceof Response) return managed;
-    const policy = body?.policy;
-    if (typeof policy !== "string" || !(TEAM_POLICIES as readonly string[]).includes(policy)) return badRequest(`policy must be one of ${TEAM_POLICIES.map(p => `"${p}"`).join(", ")}`);
-    const from = await repo.teams.setPolicy(tx, managed.team.id, policy as TeamPolicy);
-    if (from === null) return notFound();
-    if (from !== policy) writeAudit(repo, tx, "team.policy_set", authed.user_email, managed.team.name, { from, to: policy, ...managed.audit });
-    return json({ ok: true, team: managed.team.name, policy, previous: from });
-  });
+  return rendered(await ops.policy(callerOf(authed), teamName, body?.policy));
 }
 
-// A team's name, deleted by a team owner or an admin (#347), as a user
-// deletes their own (identityDelete): refused while a session holds or
-// writes as it, so no session outlives the name it acts as. Its queued
-// mail and claims stay with the address, as on unbind, for a member who
-// binds the name again.
-async function teamDeleteAlias(teamName: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const body = await parseBody<{ name?: unknown }>(req); // before the ownership check, as in teamAdd
-  return repo.write(async tx => {
-    const managed = await ownedTeam(tx, teamName, authed, repo, config);
-    if (managed instanceof Response) return managed;
-    const name = scopedName(body, "team");
-    if (name instanceof Response) return name;
-    const existing = await repo.aliases.lock(tx, `${managed.team.name}/${name}`, "delete");
-    if (!existing) return jsonErr("not_found", `team "${managed.team.name}" has no name "${name}"`, 404);
-    const user = await repo.bindings.userOf(tx, existing.address);
-    if (user) return jsonErr("alias_held", aliasHeldText(existing.address, `the session ${user}`, "end it, or have it unbind the name, first"), 409);
-    await repo.aliases.remove(tx, existing.address);
-    await repo.boards.forget(tx, existing.address);
-    writeAudit(repo, tx, "alias.deleted", authed.user_email, existing.address, { team: managed.team.name, ...managed.audit });
-    return json({ ok: true, deleted: existing.address });
-  });
-}
-
-// A team's name created by a team owner or an admin before any session binds it (#1695): teamDeleteAlias's twin.
-// ownedTeam decides on the write's own tx, so an owner removed before the write creates nothing.
-async function teamCreateAlias(teamName: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const body = await parseBody<{ name?: unknown }>(req); // before the ownership check, as in teamDeleteAlias
-  return repo.write(async tx => {
-    const managed = await ownedTeam(tx, teamName, authed, repo, config);
-    if (managed instanceof Response) return managed;
-    const name = scopedName(body, "team");
-    if (name instanceof Response) return name;
-    return createScopedAlias(repo, tx, config, authed, { scope_kind: "team", scope_ref: managed.team.name, name }, { team: managed.team.name, ...managed.audit });
-  });
-}
-
-// The roster is read before the guard decides (#807 P3 A7f1): a member removed between the two reads is refused,
-// where guard-first would hand the roster to someone removed while it was being read. One added between them sees
-// the roster from just before they joined.
-async function teamMembers(teamName: string, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const team = await repo.teams.findByName(repo.read, teamName.toLowerCase());
-  const roster = team ? await repo.teams.listMembers(repo.read, team.id) : [];
-  await testPauseAsync("http:team-members:between");
-  const managed = await managedTeam(repo.read, teamName, authed, repo, config);
-  if (!managed || managed.team.id !== team?.id) return notFound();
-  return json(roster);
+async function teamAlias(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps, op: "createAlias" | "deleteAlias"): Promise<Response> {
+  const body = await parseBody<{ name?: unknown }>(req);
+  return rendered(await ops[op](callerOf(authed), teamName, body?.name));
 }
 
 // ── admin ────────────────────────────────────────────────────────────────────
+
+// A refusal that rolls back what its savepoint wrote (a service created before its owner's grant was refused).
+class Refused extends Error { constructor(readonly response: Response) { super("refused"); } }
+const refusedResponse = (o: { refused: Refusal }): Response => jsonErr(o.refused.code, o.refused.message, o.refused.status);
 
 // The generic user routes act on people only (#270 D1): a service goes through /api/admin/services, whose disable
 // is audited as the service's, and which no generic revoke reaches.
@@ -974,16 +743,9 @@ async function adminServiceDeleteAlias(req: Request, authed: AuthedUser, repo: R
   return repo.write(async tx => {
     const svc = await serviceNamed(tx, repo, body?.service);
     if (svc instanceof Response) return svc;
-    const name = scopedName(body, "service");
-    if (name instanceof Response) return name;
-    const existing = await repo.aliases.lock(tx, `${svc.email}/${name}`, "delete");
-    if (!existing) return jsonErr("not_found", `service "${svc.email}" has no name "${name}"`, 404);
-    const holder = await repo.bindings.userOf(tx, existing.address);
-    if (holder) return jsonErr("alias_held", aliasHeldText(existing.address, `the session ${holder}`, "end it, or have it unbind the name, first"), 409);
-    await repo.aliases.remove(tx, existing.address);
-    await repo.boards.forget(tx, existing.address);
-    writeAudit(repo, tx, "alias.deleted", authed.user_email, existing.address, { service: svc.email });
-    return json({ ok: true, deleted: existing.address });
+    const name = scopedName(body?.name, "service");
+    if (typeof name !== "string") return refusedResponse(name);
+    return rendered(await deleteScopedAlias(repo, tx, authed.user_email, { scope_kind: "service", scope_ref: svc.email, name }, { service: svc.email }));
   });
 }
 
@@ -1001,9 +763,9 @@ async function adminServiceCreateAlias(req: Request, authed: AuthedUser, repo: R
     const svc = await serviceNamed(tx, repo, body?.service);
     if (svc instanceof Response) return svc;
     if (svc.disabled_at != null) return conflict(`service "${svc.email}" is disabled; enable it first`);
-    const name = scopedName(body, "service");
-    if (name instanceof Response) return name;
-    return createScopedAlias(repo, tx, config, authed, { scope_kind: "service", scope_ref: svc.email, name }, { service: svc.email });
+    const name = scopedName(body?.name, "service");
+    if (typeof name !== "string") return refusedResponse(name);
+    return rendered(await createScopedAlias(repo, tx, config, { email: authed.user_email, userId: authed.user_id }, { scope_kind: "service", scope_ref: svc.email, name }, { service: svc.email }));
   });
 }
 
@@ -1061,6 +823,7 @@ async function adminServiceCredentialAdd(req: Request, authed: AuthedUser, repo:
 
 // Revoke a credential (its grant: every session attached to it ends in this transaction, D2) or, with `secret`, one
 // of its secrets and that secret's tokens, leaving the grant and the sessions that present a token from the other.
+// A credential's revoke answers the teams its actors own, `stranded_teams` (#1698 §9); a secret's keeps its actors.
 async function adminServiceCredentialRevoke(req: Request, authed: AuthedUser, repo: Repo): Promise<Response> {
   const body = await parseBody<{ client_id?: unknown; secret?: unknown }>(req);
   const byClient = typeof body?.client_id === "string" && body.client_id !== "";
@@ -1073,8 +836,10 @@ async function adminServiceCredentialRevoke(req: Request, authed: AuthedUser, re
       const r = await repo.oauth.revokeServiceCredential(tx, clientId, now);
       if (r.status !== "ok") return jsonErr("not_found", `no live credential ${clientId}`, 404);
       const svc = await repo.users.findById(tx, r.value.userId);
-      writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc?.email ?? null, { client_id: clientId });
-      return json({ ok: true, client_id: clientId });
+      // The teams its actors own are stranded (#1698 §9): a service owner or an admin hands each over.
+      const stranded = (await repo.actorTeams.ownedByClient(tx, clientId)).map(o => ({ team: o.team, actor: `actor:${o.actor_id}`, label: o.label }));
+      writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc?.email ?? null, { client_id: clientId, ...(stranded.length ? { stranded_teams: stranded } : {}) });
+      return json({ ok: true, client_id: clientId, stranded_teams: stranded });
     }
     const secretId = body!.secret as number;
     const r = await repo.oauth.revokeServiceSecret(tx, secretId, now);
@@ -1145,7 +910,9 @@ async function adminGrantTarget(email: unknown, repo: Repo): Promise<User | Resp
 export type SessionHooks = {
   disconnectUser: (userId: number) => void;
   // principal: a principal's name; its sessions' aliases are re-checked.
-  accessChanged: (h: Read, principal: string, by: string) => Promise<void>;
+  accessChanged: (h: Read, principal: string, by: string, actor?: string) => Promise<void>;
+  // The team operations (team_ops.ts), one instance per server: its rate buckets are the server's.
+  teams: TeamOps;
   // The server's IdP re-check (#930 A2), shared with the OAuth refresh path; absent, the bare fallback clock.
   recheck?: Pick<IdpRecheck, "cliVerdict">;
   // The admin dashboard's OAuth bearer (#1651 D4, the OAuth server's authenticateAdmin): tried only on a GET dashboard
@@ -1186,7 +953,7 @@ export async function handleHttp(
   if (!authed) return jsonErr("unauthenticated", "invalid or missing token", 401);
 
   if (path === "/api/auth/logout" && method === "POST") return authLogout(authed, repo);
-  if (path === "/api/whoami"      && method === "GET")  return whoami(authed, repo);
+  if (path === "/api/whoami"      && method === "GET")  return whoami(authed, repo, sessions.teams);
 
   if (path === "/api/claims" && method === "GET") return claimList(url, authed, repo, access);
   if (path === "/api/claims/call" && method === "POST") return claimCall(req, authed, repo, access, wake);
@@ -1221,19 +988,25 @@ export async function handleHttp(
   }
 
   if (path === "/api/teams" && method === "GET")  return teamList(authed, repo);
-  if (path === "/api/teams" && method === "POST") return teamCreate(req, authed, repo, config);
+  if (path === "/api/teams" && method === "POST") return teamCreate(req, authed, sessions.teams);
+  if (path === "/api/teams/invitations" && method === "GET") return rendered(await sessions.teams.invitations(signedIn(authed)));
 
   const teamOp = path.match(/^\/api\/teams\/([^/]+)\/([^/]+)$/);
   if (teamOp) {
     const [, teamName, action] = teamOp;
+    const ops = sessions.teams;
     if (action === "join"    && method === "POST") return teamJoin();
-    if (action === "leave"   && method === "POST") return teamLeave(teamName, authed, repo, sessions);
-    if (action === "add"     && method === "POST") return teamAdd(teamName, req, authed, repo, config);
-    if (action === "remove"  && method === "POST") return teamRemove(teamName, req, authed, repo, config, sessions);
-    if (action === "members" && method === "GET")  return teamMembers(teamName, authed, repo, config);
-    if (action === "policy"  && method === "POST") return teamPolicy(teamName, req, authed, repo, config);
-    if (action === "delete-alias" && method === "POST") return teamDeleteAlias(teamName, req, authed, repo, config);
-    if (action === "create-alias" && method === "POST") return teamCreateAlias(teamName, req, authed, repo, config);
+    if (action === "leave"   && method === "POST") return rendered(await ops.leave(callerOf(authed), teamName));
+    if (action === "add"     && method === "POST") return teamAdd(teamName, req, authed, ops);
+    if (action === "remove"  && method === "POST") return teamRemove(teamName, req, authed, ops);
+    if (action === "members" && method === "GET")  return rendered(await ops.members(callerOf(authed), teamName));
+    if (action === "policy"  && method === "POST") return teamPolicy(teamName, req, authed, ops);
+    if (action === "archive" && method === "POST") return rendered(await ops.archive(callerOf(authed), teamName));
+    if (action === "withdraw" && method === "POST") return teamWithdraw(teamName, req, authed, ops);
+    if (action === "accept"  && method === "POST") return rendered(await ops.accept(signedIn(authed), teamName));
+    if (action === "decline" && method === "POST") return rendered(await ops.decline(signedIn(authed), teamName));
+    if (action === "delete-alias" && method === "POST") return teamAlias(teamName, req, authed, ops, "deleteAlias");
+    if (action === "create-alias" && method === "POST") return teamAlias(teamName, req, authed, ops, "createAlias");
   }
 
   let gate: Decision | undefined;

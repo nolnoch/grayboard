@@ -32,10 +32,17 @@ export const sqliteMessagesBackend: MessagesBackend = {
       }),
       cursor: (address, lastSeenId) =>
         run("INSERT INTO mailbox_cursors (address, stream_type, stream_ref, last_seen_id) VALUES (?, 'direct', ?, ?)", [address, address, lastSeenId]),
-      post: async (board, scope, author, authorUser) => {
+      post: async (board, scope, author, authorUser, authorActor = null) => {
         await run("INSERT OR IGNORE INTO boards (name, purpose, scope, created_by, created_at) VALUES (?, '', ?, ?, 0)", [board, scope, author]);
-        return (await one<{ id: number }>("INSERT INTO posts (board, author, body, created_at, author_user) VALUES (?, ?, 'p', 0, ?) RETURNING id", [board, author, authorUser])).id;
+        return (await one<{ id: number }>("INSERT INTO posts (board, author, body, created_at, author_user, author_actor) VALUES (?, ?, 'p', 0, ?, ?) RETURNING id",
+          [board, author, authorUser, authorActor])).id;
       },
+      handle: (session, actor) => repo.write(async tx => {
+        const db = sqliteOf(tx);
+        db.run("INSERT OR IGNORE INTO users (email, created_at) VALUES ('handle@example.com', 0)");
+        db.run(`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id)
+          VALUES (?, ?, (SELECT id FROM users WHERE email = 'handle@example.com'), 'client', 0, ?)`, [`hash-${session}`, session, actor]);
+      }),
       delegation: (target, at, messageId) =>
         run("INSERT INTO access_log (at, actor, action, target, detail) VALUES (?, NULL, 'delegation.requested', ?, ?)", [at, target, JSON.stringify({ message_id: messageId })]),
       bounce: async (sender, recipient, parentId, at) => (await one<{ id: number }>(

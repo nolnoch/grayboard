@@ -34,12 +34,14 @@ export type MessagesHarness = {
   // Fixture writes, each in its own transaction:
   // - an unsent upload by `uploader` (an address) for `principal` (its user, or null), of `size` bytes, its id;
   // - a direct read point (mailbox_cursors) for the address;
-  // - a post on `board` (made with `scope` if absent) by `author`, with its writer's user or null, its id;
+  // - a post on `board` (made with `scope` if absent) by `author`, with its writer's user or null and actor or null, its id;
+  // - a hosted handle for session `session` minted under `actor` (#1691 §4), for a seeded user;
   // - a delegation.requested audit row at `at` targeting `target`, detail { message_id }, as delegate writes it;
   // - a bounce from `sender` (kind 'bounce') to `recipient` at `at`, its id.
   upload(uploader: string, principal: string | null, size: number): Promise<number>;
   cursor(address: string, lastSeenId: number): Promise<void>;
-  post(board: string, scope: string | null, author: string, authorUser: string | null): Promise<number>;
+  post(board: string, scope: string | null, author: string, authorUser: string | null, authorActor?: string | null): Promise<number>;
+  handle(session: string, actor: string): Promise<void>;
   delegation(target: string, at: number, messageId: number): Promise<void>;
   bounce(sender: string, recipient: string, parentId: number | null, at: number): Promise<number>;
   // Raw reads: every message's id and parent_id, by id; every message's id and human mark (#1364; SQLite's 0/1 as a
@@ -57,6 +59,7 @@ export type MessagesBackend = { kind: "sqlite" | "postgres"; open(): Promise<Mes
 
 const T0 = 1_800_000_000_000;
 const A = "a@example.com/fe", B = "b@example.com/be", C = "c@example.com/qa", ID = "id:s1";
+const ACT = "act_00000000000000aa";
 const ids = (rows: { id: number }[]) => rows.map(m => m.id);
 
 export function messagesContract(backend: MessagesBackend): void {
@@ -106,6 +109,17 @@ function inserts(it: It): void {
       const m = await h.messages.insert(tx, A, "user", B, "inside", null);
       expect(await h.messages.getById(tx, m.id)).toEqual(m);
     });
+  });
+
+  it("insert records the sending session's handle's actor as of the write (#1698 §2); no session or an actor-less one records none", async h => {
+    await h.handle("sess-act", ACT);
+    const send = (senderId: string | null) => h.write(tx => h.messages.insert(tx, A, "user", B, "m", null, false, undefined, senderId, null, "a@example.com"));
+    const [acted, bare, none] = [await send("sess-act"), await send("sess-bare"), await send(null)];
+    expect(acted).not.toHaveProperty("sender_actor");
+    const out = await h.messages.writers(h.read, [acted.id, bare.id, none.id], []);
+    expect(out.messages).toEqual(new Map([
+      [acted.id, { user: "a@example.com", actor: ACT }], [bare.id, { user: "a@example.com", actor: null }], [none.id, { user: "a@example.com", actor: null }],
+    ]));
   });
 
   // M2.
@@ -195,23 +209,25 @@ function inserts(it: It): void {
 
 function reads(it: It): void {
   // M6.
-  it("writerUsers maps each message and post to its writer's user where one was recorded, and service-board posts to author, board and scope", async h => {
+  it("writers maps each message and post to its writer's user and actor where a user was recorded, and service-board posts to author, board and scope", async h => {
     const withUser = await h.write(tx => h.messages.insert(tx, A, "user", B, "m", null, false, undefined, null, null, "a@example.com"));
     const without = await send(h, A, B, "no user");
     const open = await h.post("open", null, A, "a@example.com");
     const anon = await h.post("open", null, B, null);
-    const svc = await h.post("svc-board", "service:svc", "svc/w", "owner@example.com");
+    const svc = await h.post("svc-board", "service:svc", "svc/w", "owner@example.com", ACT);
     const svcAnon = await h.post("svc-board", "service:svc", "svc/x", null);
     const teamPost = await h.post("eng", "team:eng", C, "c@example.com");
     const lookalike = await h.post("odd", "team:service:x", C, null);
-    const out = await h.messages.writerUsers(h.read, [withUser.id, without.id, without.id + 1000], [open, anon, svc, svcAnon, teamPost, lookalike]);
-    expect(out.messages).toEqual(new Map([[withUser.id, "a@example.com"]]));
-    expect(out.posts).toEqual(new Map([[open, "a@example.com"], [svc, "owner@example.com"], [teamPost, "c@example.com"]]));
+    const out = await h.messages.writers(h.read, [withUser.id, without.id, without.id + 1000], [open, anon, svc, svcAnon, teamPost, lookalike]);
+    expect(out.messages).toEqual(new Map([[withUser.id, { user: "a@example.com", actor: null }]]));
+    expect(out.posts).toEqual(new Map([
+      [open, { user: "a@example.com", actor: null }], [svc, { user: "owner@example.com", actor: ACT }], [teamPost, { user: "c@example.com", actor: null }],
+    ]));
     expect(out.servicePosts).toEqual(new Map([
       [svc, { author: "svc/w", board: "svc-board", scope: "service:svc" }],
       [svcAnon, { author: "svc/x", board: "svc-board", scope: "service:svc" }],
     ]));
-    expect(await h.messages.writerUsers(h.read, [], [])).toEqual({ messages: new Map(), posts: new Map(), servicePosts: new Map() });
+    expect(await h.messages.writers(h.read, [], [])).toEqual({ messages: new Map(), posts: new Map(), servicePosts: new Map() });
   });
 
   // M7.

@@ -216,7 +216,7 @@ function spyMessageReads() {
     }) as never);
   });
   const spies = [
-    ...spy(database.repo.messages, ["getById", "writerUsers", "delegationIds", "bouncesFrom", "history", "thread", "unreadSince",
+    ...spy(database.repo.messages, ["getById", "writers", "delegationIds", "bouncesFrom", "history", "thread", "unreadSince",
       "queuedTo", "undeliveredFrom", "receivedUnacked", "sentPending"] as const),
     ...spy(database.repo.aliases, ["seen"] as const),
   ];
@@ -241,12 +241,12 @@ test("#807 P1c-14b: messages reads inside hosted bodies run on that body's Tx", 
     await hosted.run(principal, a, "board_post", (session, tx) => application.call(tx, session, "board_post", { board: "p14", body: "x" }));
     const read = checks.length;
     await hosted.run(principal, a, "board_read", (session, tx) => application.call(tx, session, "board_read", { board: "p14" }));
-    expect(checks.slice(read).map(c => `${c.op}:${c.handle}`)).toEqual(["writerUsers:tx"]);
+    expect(checks.slice(read).map(c => `${c.op}:${c.handle}`)).toEqual(["writers:tx"]);
     await hosted.bind(principal, a, { name: "p14a-2", create: true });
     await hosted.unbind(principal, a, { name: "p14a-2" });
     await hosted.unbind(principal, a, { name: "p14a" });
     const inBody = new Set(checks.filter(c => c.inTxn).map(c => c.op));
-    for (const op of ["getById", "writerUsers", "history", "thread", "queuedTo", "undeliveredFrom", "receivedUnacked", "sentPending", "seen"]) expect(inBody).toContain(op);
+    for (const op of ["getById", "writers", "history", "thread", "queuedTo", "undeliveredFrom", "receivedUnacked", "sentPending", "seen"]) expect(inBody).toContain(op);
     const outside = checks.length;
     await hosted.whoami(principal, a);
     expect(checks.slice(outside).filter(c => c.op === "queuedTo" || c.op === "seen").map(c => `${c.op}:${c.handle}:${c.inTxn}`)).toEqual(["seen:pool:false", "queuedTo:pool:false"]);

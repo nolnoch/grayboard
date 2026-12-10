@@ -48,7 +48,7 @@ export function makePgAdmin(): AdminStore {
       return (await sql`${userFrom(sql)} WHERE u.id > ${after} ORDER BY u.id LIMIT ${adminLimit(limit)}`).map(toUser);
     },
     async teams(r, after, limit) {
-      return (await pgOf(r)`SELECT id, name, created_by, policy, created_at FROM teams WHERE id > ${after} ORDER BY id LIMIT ${adminLimit(limit)}`).map(toTeam);
+      return (await pgOf(r)`SELECT id, name, created_by, policy, created_at, archived_at, archived_by FROM teams WHERE id > ${after} ORDER BY id LIMIT ${adminLimit(limit)}`).map(toTeam);
     },
     async claims(r, after, now, limit) {
       return (await pgOf(r)`SELECT key, holder, note, board, acquired_at, expires_at FROM claims

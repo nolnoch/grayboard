@@ -47,6 +47,8 @@ export type BoardsHarness = {
   bindingEvent(e: { session: string; name: string; event: string; at: number }): Promise<void>;
   watch(key: string, handle: string): Promise<void>;
   upload(uploader: string, principal: string | null, size: number): Promise<number>;
+  // A hosted handle for session `session` minted under `actor` (#1691 §4), for a seeded user.
+  handle(session: string, actor: string): Promise<void>;
   // Raw reads: a subscription; every outbox row by post id then handle (delivered: delivered_at set); every mute by
   // handle then root; a post's parent and human mark (null: a NULL mark); every claim by key; every claim event and
   // binding event in write order; every watch by key then handle; every hold by address; each attachment's post by id.
@@ -58,6 +60,8 @@ export type BoardsHarness = {
   takeSessions(): Promise<{ key: string; handle: string; session_id: string | null }[]>;
   muteRows(): Promise<{ handle: string; root_id: number }[]>;
   postRow(id: number): Promise<{ parent_id: number | null; human: boolean | null } | undefined>;
+  // A post's author_actor (#1698 §2).
+  authorActor(id: number): Promise<string | null | undefined>;
   claimRows(): Promise<{ key: string; holder: string; note: string | null; board: string | null; acquired_at: number; expires_at: number; holder_user: string | null }[]>;
   eventRows(): Promise<{ key: string; handle: string; event: string; note: string | null; board: string | null; at: number }[]>;
   watchRows(): Promise<{ key: string; handle: string }[]>;
@@ -75,6 +79,7 @@ const ME = "a@example.com", OTHER = "b@example.com";
 const BE = `${ME}/be`, FE = `${ME}/fe`, OPS = `${ME}/ops`, QA = `${OTHER}/qa`;
 const S1 = "id:0000000000001", S2 = "id:0000000000002", S3 = "id:0000000000003", CHILD = "id:0000000000004";
 const T0 = 1_800_000_000_000;
+const ACT = "act_00000000000000aa";
 const QUEUE_TTL = 30 * 60_000;
 const SETTLED = "Tx used after its transaction settled";
 const LIMITS = { file: 1 << 20, total: 1 << 20 };
@@ -233,6 +238,21 @@ function boardRows(it: It): void {
     expect(await h.write(tx => b.setArchived(tx, "none", BE, T0))).toBeNull();
   });
 
+  // #1698 §6a: a team's archive archives its scope's open boards, each as setArchived; an archived one keeps its stamp.
+  it("archiveScope archives the scope's open boards in name order, keeps an archived one's stamp, touches no other scope", async h => {
+    const b = h.boards;
+    for (const name of ["eng-z", "eng", "eng-a"]) await board(h, name, { scope: "eng" });
+    await board(h, "ops", { scope: "ops" });
+    await board(h, "hall");
+    await h.write(tx => b.setArchived(tx, "eng-a", FE, T0 + 5));
+    expect(await h.write(tx => b.archiveScope(tx, "eng", BE, T0 + 10))).toEqual(["eng", "eng-z"]);
+    expect(await b.get(h.read, "eng")).toMatchObject({ archived_at: T0 + 10, archived_by: BE });
+    expect(await b.get(h.read, "eng-a")).toMatchObject({ archived_at: T0 + 5, archived_by: FE });
+    for (const name of ["ops", "hall"]) expect(Object.keys((await b.get(h.read, name))!)).not.toContain("archived_at");
+    expect(await h.write(tx => b.archiveScope(tx, "eng", FE, T0 + 20))).toEqual([]);
+    expect(await h.write(tx => b.archiveScope(tx, "none", FE, T0 + 20))).toEqual([]);
+  });
+
   // #807 P3 C10e2 P5's serial half: the gate's read is get's answer (the lock is Postgres's, pg/boards.pg.test.ts).
   it("lockForPost reads the board as get does: open without archive keys, archived with them, a body's own archive, missing undefined", async h => {
     const b = h.boards;
@@ -273,6 +293,15 @@ function postRows(it: It): void {
     expect(await h.postRow(marked)).toEqual({ parent_id: null, human: true });
     expect(await h.postRow(plain)).toEqual({ parent_id: null, human: false });
     expect(await h.postRow(absent)).toEqual({ parent_id: null, human: false });
+  });
+
+  it("insertPost records the writing session's handle's actor as of the write (#1698 §2); no session or an actor-less one records none", async h => {
+    await board(h, "hall");
+    await h.handle(S1, ACT);
+    const acted = await write(h, np("hall", BE, "acted", T0, { authorId: S1, authorUser: ME }));
+    const bare = await write(h, np("hall", BE, "bare", T0, { authorId: S2, authorUser: ME }));
+    const none = await write(h, np("hall", BE, "none", T0));
+    expect([await h.authorActor(acted), await h.authorActor(bare), await h.authorActor(none)]).toEqual([ACT, null, null]);
   });
 
   // #807 P3 C10 P1's serial half: a reply whose parent is gone is the gate's refusal, never a constraint failure.

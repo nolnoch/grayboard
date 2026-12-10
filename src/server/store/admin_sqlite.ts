@@ -18,7 +18,7 @@ export const USERS_PAGE = "WHERE u.id > ? ORDER BY u.id LIMIT ?";
 
 // Every statement but users', by read: what admin_plan.test.ts explains.
 export const ADMIN_SQL = {
-  teams: "SELECT id, name, created_by, policy, created_at FROM teams WHERE id > ? ORDER BY id LIMIT ?",
+  teams: "SELECT id, name, created_by, policy, created_at, archived_at, archived_by FROM teams WHERE id > ? ORDER BY id LIMIT ?",
   claims: "SELECT key, holder, note, board, acquired_at, expires_at FROM claims WHERE key > ? AND expires_at > ? ORDER BY key LIMIT ?",
   claimEvents: `SELECT id, key, handle, event, note, board, expires_at, held_by, at FROM claim_events INDEXED BY idx_claim_events_key
     WHERE key = ? AND id < ? ORDER BY id DESC LIMIT ?`,

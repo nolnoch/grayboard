@@ -68,6 +68,11 @@ async function openPg(): Promise<{ h: BoardsHarness; sql: PgDatabase["sql"] }> {
         VALUES (${sha}, 'f.txt', 'text/plain', ${size}, ${uploader}, ${principal}::text, 0) RETURNING id`;
       return int8(r.id);
     }),
+    handle: (session, actor) => sql.begin(async t => {
+      await t`INSERT INTO users (email, created_at) VALUES ('handle@example.com', 0) ON CONFLICT DO NOTHING`;
+      await t`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id)
+        VALUES (${`hash-${session}`}, ${session}, (SELECT id FROM users WHERE email = 'handle@example.com'), 'client', 0, ${actor})`;
+    }).then(() => undefined),
     subscription: async (board, handle) => (await rows(sql`SELECT mode, cursor, notified_id FROM subscriptions WHERE board = ${board} AND handle = ${handle}`,
       r => ({ mode: r.mode as string, cursor: int8(r.cursor), notified_id: int8(r.notified_id) })))[0],
     outboxRows: () => rows(sql`SELECT handle, post_id, reason, wake, delivered_at IS NOT NULL AS delivered FROM outbox ORDER BY post_id, handle COLLATE "C"`,
@@ -80,6 +85,7 @@ async function openPg(): Promise<{ h: BoardsHarness; sql: PgDatabase["sql"] }> {
       r => ({ handle: r.handle as string, root_id: int8(r.root_id) })),
     postRow: async id => (await rows(sql`SELECT parent_id, human FROM posts WHERE id = ${id}`,
       r => ({ parent_id: int8OrNull(r.parent_id), human: r.human as boolean | null })))[0],
+    authorActor: async id => (await rows(sql`SELECT author_actor FROM posts WHERE id = ${id}`, r => r.author_actor as string | null))[0],
     claimRows: () => rows(sql`SELECT key, holder, note, board, acquired_at, expires_at, holder_user FROM claims ORDER BY key COLLATE "C"`,
       r => ({ key: r.key as string, holder: r.holder as string, note: r.note as string | null, board: r.board as string | null,
         acquired_at: int8(r.acquired_at), expires_at: int8(r.expires_at), holder_user: r.holder_user as string | null })),

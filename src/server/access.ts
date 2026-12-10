@@ -134,7 +134,8 @@ export function boardAccess(repo: Repo, humanReach: HumanReach = "team"): BoardA
     for (const h of new Set(handles)) {
       const p = await seerOn(repo, r, h, board);
       if (p === null) continue;
-      const k = `${p.kind}\0${p.name}`;
+      // The holder's actor is part of the principal (#1698 §3): two sessions of one service differ by it.
+      const k = `${p.kind}\0${p.name}\0${p.holder?.actor ?? ""}`;
       let v = byPrincipal.get(k);
       if (v === undefined) byPrincipal.set(k, v = await principalSees(r, p, board));
       if (v) out.add(h);

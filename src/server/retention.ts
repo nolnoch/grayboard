@@ -70,6 +70,8 @@ export async function runRetention(repo: Repo, config: Config, now = Date.now(),
   await step("ended sessions", () => atSite("retention", () => repo.write(tx => repo.sessionEnd.pruneEnded(tx, cutoff, now))));
   await step("session handles", () => atSite("retention", () => repo.write(tx => repo.hosted.pruneHandles(tx, now - (config.hostedHandleRetentionSeconds ?? DEFAULT_HANDLE_RETENTION_SECONDS) * 1000))));
   await step("audit", () => atSite("retention", () => repo.write((tx) => pruneAudit(repo, tx, now - config.auditRetentionDays * 86_400_000))));
+  // Decided team invitations share the audit window: their decision rows are audited, so nothing outlives its trail.
+  await step("team invitations", () => atSite("retention", () => repo.write(tx => repo.actorTeams.pruneDecided(tx, now - config.auditRetentionDays * 86_400_000))));
   await step("unbound uploads", () => atSite("retention", () => repo.write(tx => repo.attachments.pruneUnbound(tx, now - UNBOUND_TTL_MS))));
   await step("write receipts", () => atSite("retention", () => repo.write(tx => repo.writeReceipts.prune(tx, now - WRITE_DEDUP_WINDOW_MS))));
   if (stopped()) return;

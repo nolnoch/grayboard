@@ -95,8 +95,14 @@ export function createActorResolver({ repo, caps = DEFAULT_ACTOR_CAPS, handleRet
     },
     // Retention (§2), in the OAuth sweep's write: every unrevoked actor with no live handle and no use within the handle
     // retention is deleted, and the count audited. Its audit rows keep its ID and label; the label later creates anew.
+    // Team invitations past their expiry are expired first, and inactive actors leave their teams (#1698 §6), so an
+    // actor a team no longer pins is pruned in the same pass. An inactive actor has no live session, so it holds no
+    // address to unfollow its teams' boards from: an address it once held is re-decided at delivery by its holder.
     async prune(tx: Tx): Promise<void> {
-      const pruned = await repo.oauth.pruneActors(tx, now() - retentionMs);
+      const t = now();
+      await repo.actorTeams.expire(tx, t);
+      await repo.actorTeams.removeInactive(tx, t - retentionMs, t);
+      const pruned = await repo.oauth.pruneActors(tx, t - retentionMs);
       if (pruned) writeAudit(repo, tx, "oauth.actors_pruned", null, null, { count: pruned });
     },
   };

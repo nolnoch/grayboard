@@ -4,11 +4,14 @@
 // AliasMetaDiff and BindingsStore.
 // The SQLite store delegates to core (core/bindings.ts, core/boards.ts); bindings.contract.ts pins each method's serial
 // answer on both stores.
-import type { AliasUse, BindingEvent, IdRow } from "../../core/bindings.ts";
+import type { AliasUse as CoreAliasUse, BindingEvent, IdRow } from "../../core/bindings.ts";
 import type { AliasMetaDiff, AliasMetaSet, IdFacts, IdSessionFacts, ReusedId, UnboundFacts } from "../../core/boards.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
-export type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingEvent, IdFacts, IdRow, IdSessionFacts, ReusedId, UnboundFacts };
+export type { AliasMetaDiff, AliasMetaSet, BindingEvent, IdFacts, IdRow, IdSessionFacts, ReusedId, UnboundFacts };
+// core AliasUse with the acting session's actor (#1698 §3): the actor its live handle was minted under when the session's
+// principal is a service (db.ts HOLDER_ACTOR_SQL), else null; scope.act judges an actor member by it.
+export type AliasUse = CoreAliasUse & { actor: string | null };
 // A binding_events row as the events view reads it (docs/server-events.md): no session id and no detail text.
 export type BindingEventRecord = { id: number; name: string; event: Exclude<BindingEvent, "refused">; at: number };
 
@@ -39,8 +42,9 @@ export interface BindingsStore {
   // The statuses set on these sessions; an ID with no status (or no row) is absent.
   idStatuses(r: Read, ids: string[]): Promise<Map<string, { status: string; status_at: number | null }>>;
   // The aliases unended sessions with a principal act as (held, or written as with held false), every principal's
-  // (null) or one's; any order.
-  aliasUses(r: Read, principal: string | null): Promise<AliasUse[]>;
+  // (null) or one's, each with its session's holder actor; any order. With `actor`, only the sessions whose live
+  // hosted handle is that actor's (#1698 §5: an actor's team change re-checks its sessions, not its service's).
+  aliasUses(r: Read, principal: string | null, actor?: string): Promise<AliasUse[]>;
   // When each handle (an alias or a session ID) was last seen; a repeat once, one never seen (or with no row) absent.
   lastSeen(r: Read, handles: string[]): Promise<Map<string, number>>;
   // Holds address for id (D3): null, writing nothing, when another session holds it or another principal's
