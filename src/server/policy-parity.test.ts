@@ -118,9 +118,11 @@ function rows(f: Fixture): Row[] {
     { name: "ended session", req: { verb: "session.act", user: A, session: f.id, row: { ...live, ended_at: 5 } }, allow: false, rule: "session.ended" },
     { name: "own session", req: { verb: "session.act", user: A, session: f.id, row: live }, allow: true, rule: "session.own" },
     // hosted.session
-    { name: "another user's hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", row: { user: 2, client: "k" } }, allow: false, rule: "hosted.other_user" },
-    { name: "another client's hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", row: { user: 1, client: "j" } }, allow: false, rule: "hosted.other_client" },
-    { name: "own hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", row: { user: 1, client: "k" } }, allow: true, rule: "hosted.own" },
+    { name: "another user's hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", actor: null, row: { user: 2, client: "k", actor: null } }, allow: false, rule: "hosted.other_user" },
+    { name: "another client's hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", actor: null, row: { user: 1, client: "j", actor: null } }, allow: false, rule: "hosted.other_client" },
+    { name: "another agent's hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", actor: "act_a", row: { user: 1, client: "k", actor: "act_b" } }, allow: false, rule: "hosted.other_actor" },
+    { name: "an agent's handle presented with no agent", req: { verb: "hosted.session", session: "s", user: 1, client: "k", actor: null, row: { user: 1, client: "k", actor: "act_b" } }, allow: false, rule: "hosted.other_actor" },
+    { name: "own hosted row", req: { verb: "hosted.session", session: "s", user: 1, client: "k", actor: null, row: { user: 1, client: "k", actor: null } }, allow: true, rule: "hosted.own" },
     // attachment.read
     ...(["post", "message", "unbound"] as const).flatMap(carrier => [true, false].map(readable => ({
       name: `${carrier} attachment, readable ${readable}`,

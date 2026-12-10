@@ -83,7 +83,7 @@ test("AS metadata is mounted on the single production listener with canonical re
   for (const path of ["/.well-known/oauth-protected-resource/hosted/mcp", "/hosted/.well-known/oauth-protected-resource/hosted/mcp"]) {
     const res = await fetch(base + path);
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ resource, authorization_servers: [issuer], scopes_supported: ["grayboard:delivery", "grayboard:tools"] });
+    expect(await res.json()).toMatchObject({ resource, authorization_servers: [issuer], scopes_supported: ["grayboard:delivery", "grayboard:tools"], grayboard_actor_header: "X-Grayboard-Actor" });
   }
   const metadata = await fetch(base + "/.well-known/oauth-authorization-server/hosted");
   expect(await metadata.json()).toMatchObject({ issuer, authorization_endpoint: issuer + "/oauth/authorize", token_endpoint: issuer + "/oauth/token" });

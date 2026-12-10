@@ -108,6 +108,9 @@ export type Options = {
   gate?: "pilot";
   // The dashboard leg's poll period, seconds; 0 runs without it.
   dashPeriodS: number;
+  // One actor per session (#1691 test 20): each names `load:<its name>` in X-Grayboard-Actor, so its grant's sessions
+  // are its agents, each under the per-actor tier and all under the grant's aggregate.
+  actors: boolean;
 };
 
 export function options(argv: string[]): Options {
@@ -118,7 +121,7 @@ export function options(argv: string[]): Options {
       "post-share": { type: "string" }, burst: { type: "string" }, churn: { type: "string" }, "churn-every": { type: "string" },
       "service-workers": { type: "string" }, teams: { type: "string" }, "svc-share": { type: "string" }, "peer-share": { type: "string" }, "read-share": { type: "string" }, "mention-share": { type: "string" },
       window: { type: "string" }, grace: { type: "string" }, server: { type: "string" }, out: { type: "string" }, "keep-db": { type: "boolean" }, pg: { type: "string" }, "pg-latency": { type: "string" },
-      gate: { type: "string" }, "dashboard-period": { type: "string" },
+      gate: { type: "string" }, "dashboard-period": { type: "string" }, actors: { type: "boolean" },
       // Server env overrides, KEY=VALUE, applied after the caps the run computes.
       env: { type: "string", multiple: true },
     },
@@ -147,6 +150,7 @@ export function options(argv: string[]): Options {
     ...(v["pg-latency"] !== undefined ? { pgLatencyMs: n("pg-latency", 0, 0) } : {}),
     ...(v.gate === "pilot" ? { gate: "pilot" as const } : {}),
     dashPeriodS: n("dashboard-period", 10, 10),
+    actors: v.actors === true,
     env: Object.fromEntries((v.env ?? []).map((kv) => {
       const eq = kv.indexOf("=");
       if (eq < 1) throw new Error(`--env takes KEY=VALUE, not "${kv}"`);
@@ -730,7 +734,7 @@ async function main() {
   const pgAdmin = o.pg ? openPg(o.pg, { max: 1, applicationName: "gb-loadtest-admin" }) : undefined;
   const pgDbUrl = o.pg ? (() => { const u = new URL(o.pg!); u.pathname = `/${pgName}`; return u.toString(); })() : undefined;
   const log = (s: string) => { console.log(s); appendFileSync(join(o.out, "run.log"), s + "\n"); };
-  log(`loadtest: ${o.sessions} sessions, ${o.users} users, ${o.drivers} drivers, ${o.durationS}s (${o.warmupS}s warm-up), op every ${o.periodS}s, ${o.boards} boards (~${Math.round(o.sessions / o.boards)} subscribers each), post share ${o.postShare}, burst ${o.burst}, churn ${o.churn} every ${o.churnEveryS}s, ${o.serviceWorkers ? `${o.serviceWorkers} service workers, ${o.teams} invoker teams, svc share ${o.svcShare}, peer_list share ${o.peerShare}, read share ${o.readShare}, mention share ${o.mentionShare}` : "no service"}; ${cpus().length} CPUs, load ${loadavg().map(x => x.toFixed(2)).join(" ")}`);
+  log(`loadtest: ${o.sessions} sessions, ${o.users} users, ${o.drivers} drivers, ${o.durationS}s (${o.warmupS}s warm-up), op every ${o.periodS}s, ${o.boards} boards (~${Math.round(o.sessions / o.boards)} subscribers each), post share ${o.postShare}, burst ${o.burst}, churn ${o.churn} every ${o.churnEveryS}s, ${o.serviceWorkers ? `${o.serviceWorkers} service workers, ${o.teams} invoker teams, svc share ${o.svcShare}, peer_list share ${o.peerShare}, read share ${o.readShare}, mention share ${o.mentionShare}` : "no service"}${o.actors ? ", one actor per session" : ""}; ${cpus().length} CPUs, load ${loadavg().map(x => x.toFixed(2)).join(" ")}`);
   log(`run dir: ${o.out}`);
 
   const caps = capsEnv(o);
@@ -792,10 +796,11 @@ async function main() {
     // Sessions: index i belongs to user i % U and driver i % K, binds load-<i>, subscribes board i % B; the last W are
     // the service's workers, w-<j> on its run token, each a lane of its queue board.
     const users_ = userSessions(o);
+    const actorOf = (name: string) => o.actors ? { actor: `load:${name}` } : {};
     const specs: DriverSession[] = Array.from({ length: o.sessions }, (_, i) => {
-      if (i >= users_) { const name = `w-${i - users_}`; return { index: i, email: SERVICE, token: svcToken!, name, address: `${SERVICE}/${name}`, board: SVC_BOARD, service: true }; }
+      if (i >= users_) { const name = `w-${i - users_}`; return { index: i, email: SERVICE, token: svcToken!, name, address: `${SERVICE}/${name}`, board: SVC_BOARD, service: true, ...actorOf(name) }; }
       const u = users[i % o.users]!, name = `load-${i}`;
-      return { index: i, email: u.email, token: u.token, name, address: `${u.email}/${name}`, board: `load-${i % o.boards}` };
+      return { index: i, email: u.email, token: u.token, name, address: `${u.email}/${name}`, board: `load-${i % o.boards}`, ...actorOf(name) };
     });
     const addresses = specs.filter(s => !s.service).map(s => s.address);
 

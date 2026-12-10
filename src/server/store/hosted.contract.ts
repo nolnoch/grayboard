@@ -436,10 +436,10 @@ function childEnds(it: It): void {
   });
 }
 
-// A handle for `row` (#1690 §2), minted at T0 under the row's user and client.
-async function mint(h: HostedHarness, hash: string, row: HostedSession): Promise<void> {
+// A handle for `row` (#1690 §2), minted at T0 under the row's user and client, and `actor` (#1691 §4) if given.
+async function mint(h: HostedHarness, hash: string, row: HostedSession, actor: string | null = null): Promise<void> {
   await h.write(tx => h.hosted.mintHandle(tx, hash, {
-    session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, created_at: T0,
+    session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, actor_id: actor, created_at: T0,
   }));
 }
 const handleOf = async (h: HostedHarness, hash: string) => {
@@ -447,7 +447,7 @@ const handleOf = async (h: HostedHarness, hash: string) => {
   return found && { handle: found.handle, session: cols(found.session) };
 };
 const live = (row: HostedSession, over: Partial<HostedHandle> = {}): HostedHandle => ({
-  session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, created_at: T0,
+  session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, actor_id: null, created_at: T0,
   presented_at: null, ended_at: null, end_reason: null, ...over,
 });
 
@@ -551,6 +551,50 @@ function handles(it: It): void {
     expect((await handleOf(h, "h-late"))?.handle.end_reason).toBe("closed");
     expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 1_000))).toBe(1);
     expect((await handleOf(h, "h-live"))?.session).toEqual(rows[2]);
+  });
+
+  it("actorRoot is the actor's live root, else its latest ended root while retained; never a child, another actor's or an actor-less handle; one live root per actor", async h => {
+    const A = "act_00000000000000aa", B = "act_00000000000000bb";
+    const u = await h.seedUser(ME);
+    const actorRoot = async (id: string) => {
+      const found = await h.hosted.actorRoot(h.read, id);
+      return found && { handle: found.handle, session: cols(found.session) };
+    };
+    expect(await actorRoot(A)).toBeUndefined();
+    const [r1, r2, r3, other, bare] = [await root(h, "r1", u), await root(h, "r2", u), await root(h, "r3", u), await root(h, "other", u), await root(h, "bare", u)];
+    await mint(h, "h1", r1, A);
+    const c = await child(h, "c", r1);
+    await mint(h, "hc", c, A);
+    await mint(h, "ho", other, B);
+    await mint(h, "hb", bare);
+    expect(await actorRoot(A)).toEqual({ handle: live(r1, { actor_id: A }), session: r1 });
+    expect((await actorRoot(B))?.handle.session_id).toBe("other");
+    // The one-root index: a second live root under A is refused.
+    expect(await failure(() => mint(h, "h2", r2, A))).not.toBe("(no error)");
+    await h.write(tx => h.hosted.end(tx, "r1", "closed", T0 + 10));
+    expect(await actorRoot(A)).toEqual({ handle: live(r1, { actor_id: A, ended_at: T0 + 10, end_reason: "closed" }), session: undefined });
+    await mint(h, "h2", r2, A);
+    await h.write(tx => h.hosted.end(tx, "r2", "idle", T0 + 20));
+    expect((await actorRoot(A))?.handle).toMatchObject({ session_id: "r2", end_reason: "idle" });
+    // A live root wins over a later-ended one.
+    await mint(h, "h3", r3, A);
+    expect((await actorRoot(A))?.handle).toEqual(live(r3, { actor_id: A }));
+    await h.write(tx => h.hosted.end(tx, "r3", "closed", T0 + 15));
+    expect((await actorRoot(A))?.handle).toMatchObject({ session_id: "r2" });
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 1_000))).toBe(4);
+    expect(await actorRoot(A)).toBeUndefined();
+    expect((await actorRoot(B))?.session).toEqual(other);
+  });
+
+  it("actorsOf names the actor each listed session's handle was minted under; an actor-less or unknown session is absent", async h => {
+    const A = "act_00000000000000aa", B = "act_00000000000000bb";
+    const u = await h.seedUser(ME);
+    const [ra, rb, bare] = [await root(h, "ra", u), await root(h, "rb", u), await root(h, "bare", u)];
+    await mint(h, "ha", ra, A);
+    await mint(h, "hb", rb, B);
+    await mint(h, "hn", bare);
+    expect(await h.hosted.actorsOf(h.read, [])).toEqual(new Map());
+    expect(await h.hosted.actorsOf(h.read, ["ra", "rb", "bare", "missing"])).toEqual(new Map([["ra", A], ["rb", B]]));
   });
 }
 

@@ -26,6 +26,7 @@ const EMAIL = "alice@example.com", ROOT = "root@example.com", SVC = "ingest";
 // The example's local label for its session (`stable_id`); the server mints the session's ID and handle.
 const SESSION = "rust-roundtrip-1";
 const RUST = `${SVC}/w-1`;
+const ACTOR = "ci:rust-roundtrip.worker-1";
 
 if (!example) console.log("rust_sdk: skipped (set GRAYBOARD_RUST_EXAMPLE to the built roundtrip example, or run scripts/e2e.sh rust-sdk)");
 
@@ -74,6 +75,8 @@ async function roundtrip(auth: "credentials" | "static") {
 
   const env: Record<string, string | undefined> = { ...process.env, GRAYBOARD_URL: s.resource, GRAYBOARD_SESSION: SESSION };
   for (const name of ["GRAYBOARD_ISSUER", "GRAYBOARD_CLIENT_ID", "GRAYBOARD_CLIENT_SECRET", "GRAYBOARD_RUN_TOKEN", "GRAYBOARD_TOKEN"]) delete env[name];
+  // #1691 test 18: the run names its agent under either credential.
+  env.GRAYBOARD_ACTOR = ACTOR;
   // The launcher's static run token, minted with the example's credential, which the example itself never sees.
   if (auth === "static") env.GRAYBOARD_RUN_TOKEN = await mint(rust);
   else Object.assign(env, { GRAYBOARD_ISSUER: s.issuer, GRAYBOARD_CLIENT_ID: rust.client_id, GRAYBOARD_CLIENT_SECRET: rust.client_secret });
@@ -89,6 +92,9 @@ async function roundtrip(auth: "credentials" | "static") {
     && (id = await holderOf(s, RUST)) !== null
     && (await rows(`SELECT 1 FROM hosted_sessions WHERE session_id = ? AND client_id = ? AND lease_deadline IS NOT NULL`, id, rust.client_id)).length === 1, 30_000, "the Rust session subscribed with an open lease");
   if (run.exitCode !== null) { const [code, out, err] = await output; expect({ code, out, err }).toBeUndefined(); }
+  // Its session is its actor's root: the handle its bind minted carries the actor its label created, under its credential.
+  expect(await rows(`SELECT a.label, a.client_id FROM hosted_handles h JOIN oauth_actors a ON a.id = h.actor_id WHERE h.session_id = ? AND h.root_session_id IS NULL`, id!))
+    .toEqual([{ label: ACTOR, client_id: rust.client_id }]);
   const posted = await invoker.call<{ post_id: number }>("board_post", { board: "work", body: "work item" });
   const key = `queue:work:${posted.post_id}`;
   expect(await rows(`SELECT holder FROM claims WHERE key = ?`, key)).toEqual([{ holder: RUST }]);

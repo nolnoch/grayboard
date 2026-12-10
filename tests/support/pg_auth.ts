@@ -203,7 +203,7 @@ export type PgAuthPod = {
   identity: PgIdentity;
   cursors: ReturnType<typeof makePgCursors>;
   // The uncached reads under the caches, counted.
-  counts: { users: number; accesses: number };
+  counts: { users: number; accesses: number; actors: number };
   // Awaited inside the user cache's read, after the row is read and before the fill check.
   afterUserRead?: () => Promise<void>;
   // Resolves once every notification for writes committed before the call has reached this pod.
@@ -243,7 +243,7 @@ export async function pgAuthPod(db: PgDatabase, name = "a", { txUrl = db.url, ti
   gen = makePgAuthGeneration({ url: db.url, transactions, openListener: listener.openListener, timers: manual ?? realTimers, heartbeatMs, startTimeoutMs });
   const hosted = hostedRecorder().port;
   const oauth = makePgOAuth({ hosted }), identity = makePgIdentity({ now: Date.now, hosted });
-  const counts = { users: 0, accesses: 0 };
+  const counts = { users: 0, accesses: 0, actors: 0 };
   const pod: PgAuthPod = {
     name, tx, gen, listener, oauth, identity, counts, cursors: makePgCursors(),
     timers: manual, notifyFails: false, sent, lastSend: undefined, holdSends: false,
@@ -263,6 +263,8 @@ export async function pgAuthPod(db: PgDatabase, name = "a", { txUrl = db.url, ti
   // wrappers of the same uncached reads.
   pod.auth = makePgAuthCache(gen, {
     findActiveAccess: (...a) => { counts.accesses++; return oauth.findActiveAccess(...a); },
+    findActor: (...a) => { counts.actors++; return oauth.findActor(...a); },
+    touchActor: (...a) => oauth.touchActor(...a),
   }, {
     async findById(r, id) {
       counts.users++;

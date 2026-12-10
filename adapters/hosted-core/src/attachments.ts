@@ -2,7 +2,7 @@
 import type { AuthProvider } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { AccessExpired } from "./model.js";
-import { ServerUnreachable, serverText, unreachable } from "./wire.js";
+import { ACTOR_HEADER, AgentRevoked, agentRevoked, ServerUnreachable, serverText, unreachable } from "./wire.js";
 import {
   checkAttachmentId, downloadAttachment, formatSize, readAttachmentFiles, saveTarget, sendWithUploads, serverBusDir,
   type AttachmentLimits, type AttachmentTransport, type SavedAttachment,
@@ -27,33 +27,35 @@ export type HostedAttachmentOptions = {
   unreleased(id: number, error: Error): void;
 };
 
+// Who a byte request acts as: the session whose handle rides in X-Grayboard-Session (#1690 §2; none acts as the
+// principal, or the actor's root) and the agent named in X-Grayboard-Actor (#1691 §3).
+export type Caller = { handle?: string | undefined; actor?: string | undefined };
+
 export class HostedAttachments {
   constructor(readonly options: HostedAttachmentOptions) {}
   // `signal` (one tool call's abort) stops the uploads and the download; it
   // never stops a release, so an aborted send still frees what it uploaded.
-  async send<T>(paths: unknown, handle: string | undefined, send: (ids: number[]) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async send<T>(paths: unknown, as: Caller, send: (ids: number[]) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const files = await readAttachmentFiles(paths, this.options.roots, { limits: await this.options.limits(signal), cwd: this.options.cwd });
-    return sendWithUploads(files, this.transport(handle, signal), send);
+    return sendWithUploads(files, this.transport(as, signal), send);
   }
-  async get(args: { id?: unknown; dir?: unknown }, handle: string | undefined, signal?: AbortSignal): Promise<SavedAttachment> {
+  async get(args: { id?: unknown; dir?: unknown }, as: Caller, signal?: AbortSignal): Promise<SavedAttachment> {
     const id = checkAttachmentId(args.id);
     const target = await saveTarget(args.dir, this.options.roots, serverBusDir(this.options.resource.href), this.options.env, this.options.cwd);
-    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(handle, signal));
+    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(as, signal));
   }
-  // The hosted attachment routes act as the session whose handle rides in X-Grayboard-Session (#1690 §2); none acts
-  // as the principal.
-  private transport(handle: string | undefined, signal?: AbortSignal): AttachmentTransport {
+  private transport(as: Caller, signal?: AbortSignal): AttachmentTransport {
     const base = `${this.options.resource.href.replace(/\/$/, "")}/attachments`;
     return {
       upload: async file => {
-        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, handle, transferTimeoutMs(file.data.length), file.data, signal);
+        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, as, transferTimeoutMs(file.data.length), file.data, signal);
         const stored = z.object({ id: z.number().int().positive() }).safeParse(await response.json().catch(() => undefined));
         if (!stored.success) throw new Error("Invalid attachment upload response");
         return stored.data.id;
       },
       release: async id => {
         try {
-          const response = await this.http("DELETE", `${base}/${id}`, handle, HTTP_TIMEOUT_MS);
+          const response = await this.http("DELETE", `${base}/${id}`, as, HTTP_TIMEOUT_MS);
           await response.body?.cancel();
           return true;
         } catch (error) {
@@ -63,7 +65,7 @@ export class HostedAttachments {
       },
       download: async (id, maxBytes) => {
         const ms = transferTimeoutMs(maxBytes);
-        const response = await this.http("GET", `${base}/${id}`, handle, ms, undefined, signal);
+        const response = await this.http("GET", `${base}/${id}`, as, ms, undefined, signal);
         const reader = response.body?.getReader();
         if (!reader) throw new Error(`attachment ${id}: empty download`);
         const chunks: Uint8Array[] = [];
@@ -89,12 +91,12 @@ export class HostedAttachments {
   }
   // One authorized byte request, retried once after onUnauthorized as the
   // MCP transport does; the host remains the only credential refresher.
-  private async http(method: "POST" | "GET" | "DELETE", url: string, handle: string | undefined, ms: number, body?: Uint8Array, call?: AbortSignal): Promise<Response> {
+  private async http(method: "POST" | "GET" | "DELETE", url: string, as: Caller, ms: number, body?: Uint8Array, call?: AbortSignal): Promise<Response> {
     const signal = AbortSignal.any([AbortSignal.timeout(ms), this.options.signal, ...(call ? [call] : [])]);
     for (let attempt = 0; ; attempt++) {
       const token = await this.options.auth.token();
       if (!token) throw new AccessExpired(this.options.harness, this.options.loginAction, "login_required");
-      const headers = new Headers({ Authorization: `Bearer ${token}`, ...(handle ? { "X-Grayboard-Session": handle } : {}) });
+      const headers = new Headers({ Authorization: `Bearer ${token}`, ...(as.handle ? { "X-Grayboard-Session": as.handle } : {}), ...(as.actor !== undefined ? { [ACTOR_HEADER]: as.actor } : {}) });
       if (body) { headers.set("Content-Type", "application/octet-stream"); headers.set("Content-Length", String(body.length)); }
       let response: Response;
       try { response = await fetch(url, { method, headers, body: body ? new Uint8Array(body) : undefined, redirect: "error", signal }); }
@@ -109,6 +111,7 @@ export class HostedAttachments {
         await response.body?.cancel();
         throw new AccessExpired(this.options.harness, this.options.loginAction, response.status === 401 ? "expired" : "login_required");
       }
+      if (await agentRevoked(response)) throw new AgentRevoked();
       const refusal = z.object({ code: z.string(), message: z.string() }).safeParse(await response.json().catch(() => undefined));
       if (refusal.success) throw new AttachmentRefused(response.status, refusal.data.code, refusal.data.message);
       if ([502, 503, 504].includes(response.status)) throw new ServerUnreachable(new Error(`HTTP ${response.status}`));

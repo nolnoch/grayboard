@@ -132,6 +132,11 @@ const ROUTES: Record<string, Route> = {
     const user = await repo.users.findByEmail(repo.read, need(url, "email").toLowerCase());
     return { rows: user ? await grantRows(repo, user.id, ctx.cliIdleDays ?? 0, repo.now()) : [], next: null };
   } },
+  // One user's actors (#1691 §2), revoked ones included, newest use first, bounded by ACTOR_LIST_MAX.
+  "user-actors": { target: url => url.searchParams.get("email") ?? "", async run(url, repo) {
+    const user = await repo.users.findByEmail(repo.read, need(url, "email").toLowerCase());
+    return { rows: user ? await actorRows(repo, user.id) : [], next: null };
+  } },
   // One user's bound names (their person scope's aliases, bounded by the scope cap), each with the unended session holding it
   // now (held_by; whether it is connected right now is the hub's, not the store's), when it was last used and where; most recently used first.
   "user-names": { target: url => url.searchParams.get("email") ?? "", async run(url, repo) {
@@ -237,6 +242,14 @@ export async function serveAdminRead(name: string, url: URL, repo: Repo, admin: 
     writeAudit(repo, repo.read, "admin.read", admin, clipTarget(read), { view: route.content });
   }
   return Response.json(body);
+}
+
+// A user's actors (#1691 §2), revoked ones included, newest use first, bounded by ACTOR_LIST_MAX: each one's public ID,
+// client, label, last use, revocation and live root session. The own and admin grant lists (http.ts) and the
+// dashboard's user-actors route read through it.
+export async function actorRows(repo: Repo, userId: number) {
+  return (await repo.oauth.listActors(repo.read, userId)).map(a => ({ id: a.id, client_id: a.clientId, label: a.label, created_at: a.createdAt,
+    last_used_at: a.lastUsedAt, revoked_at: a.revokedAt, revoked_by: a.revokedBy, session: a.session }));
 }
 
 // A user's live OAuth grants (one harness sign-in on one machine; a service's credential grants) and CLI tokens

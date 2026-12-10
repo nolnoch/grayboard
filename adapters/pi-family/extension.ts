@@ -25,7 +25,6 @@ import * as signIns from "../hosted-core/src/offer.ts";
 import type { Flow, Last, Origin, Outcome, SignInState } from "../hosted-core/src/offer.ts";
 import type { SessionFacts } from "../hosted-core/src/port.ts";
 import { AccessExpired, accessExpiry, Refusal } from "../hosted-core/src/model.ts";
-import { Handles } from "../hosted-core/src/handles.ts";
 import { CallAborted, failure, hostTools, signOutCause, snapshotTools, type NativeTool, type ToolProxy } from "../hosted-core/src/proxy.ts";
 import { NotStarted, RootDelivery } from "../hosted-core/src/root.ts";
 import { FileStorage, sessionPath } from "../hosted-core/src/storage.ts";
@@ -380,7 +379,7 @@ export function createGrayboard(h: Harness): Grayboard {
       const r = role, files = login!;
       // A loose session is its own root: it speaks for its own facts, which no delivery holder sends.
       stored = new StoredSessions(client!, () => r.kind === "child" ? placement(r) : { root: s.id, via: [] },
-        at => new Handles(new FileStorage(sessionPath(stateDir, files.resource, files.stateKey, at))),
+        at => client!.handles(new FileStorage(sessionPath(stateDir, files.resource, files.stateKey, at))),
         { ...(h.facts ? { facts: client!.facts } : {}), delivery: { mode: "poll", source: SOURCE } }, () => r.kind === "loose");
       proxy = client!.proxy("poll", { sessions: stored, onTools: tools => { if (!closed) h.register(tools, call); } });
       void client!.connect(proxy);

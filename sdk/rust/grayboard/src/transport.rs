@@ -74,12 +74,27 @@ pub struct Discovery {
 }
 
 /// The shared parts every connection of a client uses.
+/// The header naming the agent a request acts for (#1691 §7).
+pub(crate) const ACTOR_HEADER: &str = "x-grayboard-actor";
+/// The first server version that resolves `X-Grayboard-Actor` (#1691 §10).
+pub const ACTOR_MIN_SERVER: &str = "4.1.0";
+
+/// An actor label's grammar (#1691 §2): 1 to 64 of `[A-Za-z0-9._:-]`.
+pub(crate) fn actor_label(label: &str) -> bool {
+    (1..=64).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
 pub(crate) struct Shared {
     pub http: reqwest::Client,
     pub endpoint: reqwest::Url,
     pub credential: Arc<dyn Credential>,
     pub info: ClientInfo,
     pub timeouts: Timeouts,
+    /// The agent every request names in `X-Grayboard-Actor` (#1691 §7), from `Client::with_actor`; none acts as the credential alone.
+    pub actor: Option<HeaderValue>,
 }
 
 /// Which session a `Session`'s two connections act for (#1690 §2): the handle the `bind` that minted it returned, passed as every tool call's `session` argument, and the delivery the session declares by `session_update`. No handle until a bind mints one; a call refused `session_ended` or `session_unknown` drops the handle it sent, so the next bind mints a new session.
@@ -260,6 +275,9 @@ impl Connection {
         if body.get("id").is_some() {
             rb = rb.header("mcp-method", method);
         }
+        if let Some(actor) = &self.shared.actor {
+            rb = rb.header(ACTOR_HEADER, actor.clone());
+        }
         if let Some(name) = body.get("params").and_then(|p| mcp_name(method, p)) {
             let value = HeaderValue::from_str(&encode_header_value(name))
                 .map_err(|e| Error::InvalidResponse(format!("unencodable Mcp-Name: {e}")))?;
@@ -339,7 +357,18 @@ impl Connection {
                         "the server rejected the replacement token".into(),
                     ));
                 }
-                StatusCode::FORBIDDEN => return Err(Error::InsufficientScope),
+                // The server's one 403 that isn't a scope refusal names the revoked agent (#1691 §2).
+                StatusCode::FORBIDDEN => {
+                    let text = limited_text(response, REFUSAL_BODY_LIMIT).await;
+                    let message = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned));
+                    return Err(if message.as_deref() == Some("agent revoked") {
+                        Error::AgentRevoked
+                    } else {
+                        Error::InsufficientScope
+                    });
+                }
                 StatusCode::BAD_GATEWAY
                 | StatusCode::SERVICE_UNAVAILABLE
                 | StatusCode::GATEWAY_TIMEOUT => {

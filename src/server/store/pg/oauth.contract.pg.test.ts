@@ -18,7 +18,7 @@ import { makePgTransactions } from "./tx.ts";
 const WITH_DATA = new Set<OAuthTable>(["oauth_requests", "oauth_browsers", "oauth_codes", "oauth_grants"]);
 const KEY: Record<OAuthTable, string> = {
   oauth_requests: "hash", oauth_browsers: "hash", oauth_codes: "hash", oauth_grants: "id", oauth_tokens: "hash",
-  service_credentials: "id", service_credential_secrets: "id", server_state: "key", sessions: "id",
+  service_credentials: "id", service_credential_secrets: "id", server_state: "key", sessions: "id", oauth_actors: "id",
 };
 
 async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {
@@ -40,6 +40,10 @@ async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {
         SELECT 'fill-' || i, ${userId}::int8, ${expiresAt}::int8,
           jsonb_build_object('sessionHash', 'fill-' || i, 'userId', ${userId}::int8, 'createdAt', 0, 'expiresAt', ${expiresAt}::int8)
         FROM generate_series(1, ${n}::int) i`;
+    },
+    async handle(r) {
+      await sql`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at, ended_at, end_reason)
+        VALUES (${r.hash}, ${r.sessionId}, ${r.rootSessionId}, ${r.userId}, ${r.clientId}, ${r.actorId}, 0, ${r.endedAt}, ${r.endedAt === null ? null : "ended"})`;
     },
     async dropGrantBit(grantId) { await sql`UPDATE oauth_grants SET data = data - 'writeCapable' WHERE id = ${grantId}`; },
     // to_jsonb renders int8 as JSON numbers and keeps `data` an object; data_type is the database's jsonb_typeof.
@@ -129,6 +133,20 @@ describePg("OAuth store (Postgres): the hosted port", () => {
     // Re-enabling ends nothing.
     await h.setDisabled(userId, false);
     expect(rec.ended).toEqual([{ kind: "user", userId, reason: "revoked" }, { kind: "user", userId, reason: "disabled" }]);
+  });
+
+  withStore("an actor's revoke ends its hosted sessions in its transaction, after the revoke; the port's throw rolls the revoke back", async (h, rec) => {
+    const userId = (await h.write(tx => h.users.upsertByEmail(tx, "you@example.com", null))).id;
+    const made = await h.write(tx => h.oauth.createActor(tx, { id: "act_00000000000000a1", userId, clientId: auth.clientId, label: "a", limits: { cap: 8, activeSince: start } }, start));
+    expect(made.status).toBe("ok");
+    rec.failNext();
+    await expect(h.write(tx => h.oauth.revokeActor(tx, userId, "act_00000000000000a1", "you@example.com", start))).rejects.toThrow("hosted end failed");
+    expect((await h.oauth.findActor(h.read, userId, auth.clientId, "a"))?.revokedAt).toBeNull();
+    expect(rec.ended).toEqual([]);
+    expect((await h.write(tx => h.oauth.revokeActor(tx, userId, "act_00000000000000a1", "you@example.com", start))).status).toBe("ok");
+    // The restore ends nothing.
+    expect((await h.write(tx => h.oauth.restoreActor(tx, userId, "act_00000000000000a1"))).status).toBe("ok");
+    expect(rec.ended).toEqual([{ kind: "actor", actorId: "act_00000000000000a1" }]);
   });
 
   withStore("a throw inside the store (the hosted port) rolls back with the caller: no savepoint keeps a partial revoke", async (h, rec) => {

@@ -18,7 +18,8 @@ const boards = async (srv: TestServer) => { await drained(srv); return rows(srv,
 // application sessions'.
 test("hosted traffic at 5 requests/s cannot starve same-user binds; exhaustion is isolated", async () => {
   let now = 0;
-  const srv = await TestServer.open({}, { now: () => now });
+  // The burst this exhausts is pinned (#1691 §5 raised the default): 121 calls refuse.
+  const srv = await TestServer.open({}, { now: () => now, hostedRequestLimit: { burst: 120, perSec: 20 } });
   const client = new Client({ name: "load", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   try {
     const token = await srv.login("alice@example.com");
@@ -90,8 +91,8 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: hosted admission 
     expect(last!.body).not.toContain(user.email);
     expect(srv.app.mcp.activeContexts).toBe(srv.app.mcp.activeGetStreams);
     // The bucket is the authContext's (#1690 §2): the same user and client is throttled; another client of the user is not.
-    expect(() => srv.app.application.admitHosted(authed, "test-native", null, "native")).toThrow(expect.objectContaining({ code: "rate_limited" }));
-    expect(() => srv.app.application.admitHosted(authed, OPENCODE_CLIENT, null, "native")).not.toThrow();
+    expect(() => srv.app.application.admitHosted({ authed, clientId: "test-native", actor: null }, null, "native")).toThrow(expect.objectContaining({ code: "rate_limited" }));
+    expect(() => srv.app.application.admitHosted({ authed, clientId: OPENCODE_CLIENT, actor: null }, null, "native")).not.toThrow();
     expect(await hostedRowCount(srv)).toBe(0);
     const before = await boards(srv);
     await expect(client.callTool({ name: "board_create", arguments: { name: "refused", purpose: "must not dispatch" } })).rejects.toThrow();
@@ -147,17 +148,19 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: native hosted pre
     const before = [finds, lists];
     expect(finds).toBe(0);
     expect(lists).toBeGreaterThan(1);
-    for (const [name, id] of [["be", 3], ["bee", 4]] as const) {
+    // The second refusal is told the slot after the first's (#1691 §5).
+    for (const [name, id, wait] of [["be", 3, 1], ["bee", 4, 2]] as const) {
       const blocked = await call(name, id);
       expect(blocked.response.status).toBe(429);
-      expect(blocked.response.headers.get("Retry-After")).toBe("1");
-      expect(JSON.parse(blocked.text)).toMatchObject({ jsonrpc: "2.0", id, error: { code: -32000, data: { code: "rate_limited", retry_after_ms: 1000 } } });
+      expect(blocked.response.headers.get("Retry-After")).toBe(String(wait));
+      expect(JSON.parse(blocked.text)).toMatchObject({ jsonrpc: "2.0", id, error: { code: -32000, data: { code: "rate_limited", retry_after_ms: wait * 1000 } } });
       expect([finds, lists]).toEqual(before);
     }
     for (const method of ["GET", "DELETE", "OPTIONS", "HEAD"]) {
       const blocked = await fetch(`${srv.base}/mcp`, { method, headers: { Authorization: `Bearer ${token}`, "MCP-Protocol-Version": version, ...(legacySession ? { "Mcp-Session-Id": legacySession as string } : {}) } });
       expect(blocked.status).toBe(429);
-      expect(blocked.headers.get("Retry-After")).toBe("1");
+      // Past the second slot, the hint stays at the bucket's whole refill (2 s).
+      expect(blocked.headers.get("Retry-After")).toBe("2");
       await blocked.text();
       expect([finds, lists]).toEqual(before);
     }

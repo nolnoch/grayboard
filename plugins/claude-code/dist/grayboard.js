@@ -14198,7 +14198,7 @@ var package_default = {
 };
 
 // adapters/hosted-core/src/login.ts
-import { createHash as createHash3, randomBytes as randomBytes2 } from "crypto";
+import { createHash as createHash4, randomBytes as randomBytes2 } from "crypto";
 import { mkdir as mkdir2, rm as rm2 } from "fs/promises";
 import { createServer } from "http";
 import { dirname as dirname2, join as join2 } from "path";
@@ -14263,7 +14263,7 @@ async function acquire(path, options) {
 }
 
 // adapters/hosted-core/src/model.ts
-import { createHash } from "crypto";
+import { createHash as createHash2 } from "crypto";
 
 // node_modules/@modelcontextprotocol/client/dist/chunk-DYPzFuB5.mjs
 var __create2 = Object.create;
@@ -31559,6 +31559,45 @@ var StreamableHTTPClientTransport = class {
 // adapters/hosted-core/src/wire.ts
 import { setTimeout as sleep3 } from "timers/promises";
 import { connect as tcpConnect } from "net";
+import { createHash } from "crypto";
+var ACTOR_HEADER = "X-Grayboard-Actor";
+var ACTOR_MIN_SERVER = "4.1.0";
+var LABEL = /^[A-Za-z0-9._:-]{1,64}$/;
+function actorLabel(client, sessionID) {
+  const harness = client.replace(/^grayboard-/, "");
+  const label = `${harness}:${sessionID}`;
+  return LABEL.test(label) ? label : `${harness}:${createHash("sha256").update(sessionID).digest("hex").slice(0, 40)}`;
+}
+
+class AgentRevoked extends Error {
+  constructor() {
+    super("Grayboard refused this agent: it was revoked (grayboard grants list shows it; grayboard grants restore --actor <id> undoes it)");
+  }
+}
+
+class ServerTooOld extends Error {
+  constructor() {
+    super(`This Grayboard server predates per-agent identity; upgrade it to ${ACTOR_MIN_SERVER} or later, then reconnect`);
+  }
+}
+function actorChecked(tool, actor, structured) {
+  if (tool === "bind" && actor !== undefined && typeof structured?.actor !== "string")
+    throw new ServerTooOld;
+}
+function revokedIn(error) {
+  for (let e = error, depth = 0;e && depth < 8; e = e.cause, depth++)
+    if (e instanceof AgentRevoked)
+      return e;
+  return;
+}
+async function agentRevoked(response) {
+  if (response.status !== 403)
+    return false;
+  const body = await response.clone().json().catch(() => {
+    return;
+  });
+  return body?.message === "agent revoked";
+}
 function withHandle(args, handle) {
   const { session: _, ...rest } = args;
   return handle === undefined ? rest : { ...rest, session: handle };
@@ -31821,6 +31860,8 @@ class Connection {
           signal.throwIfAborted();
           const response = await fetch(request.clone(), { headers: outgoing, redirect: "error", signal });
           this.answeredAt = performance.now();
+          if (await agentRevoked(response))
+            throw new AgentRevoked;
           if (connecting && !response.ok && ![401, 403, 429].includes(response.status) && !gatewayStatuses.has(response.status)) {
             this.refusal = new ConnectRefused(response.status, (await response.clone().text().catch(() => "")).slice(0, 4096));
           }
@@ -31851,11 +31892,18 @@ class Connection {
       }
     };
   }
+  decorate(headers) {
+    if (this.wireOptions.actor !== undefined)
+      headers.set(ACTOR_HEADER, this.wireOptions.actor);
+  }
   async reachable(pending) {
     try {
       return await pending;
     } catch (error) {
       capServerText(error);
+      const revoked = revokedIn(error);
+      if (revoked)
+        throw revoked;
       if (!(error instanceof ConnectRefused) && scopeRefusal(error))
         throw new InsufficientScope(error);
       throw !this.signal.aborted && !(error instanceof ServerUnreachable) && unreachable(error) ? new ServerUnreachable(error) : error;
@@ -31877,6 +31925,7 @@ class Wire extends Connection {
     this.handle = handle;
   }
   decorate(headers) {
+    super.decorate(headers);
     headers.set("X-Grayboard-Client", "subscriber");
     if (this.capability)
       headers.set("X-Grayboard-Lease", this.capability);
@@ -31897,6 +31946,7 @@ class Wire extends Connection {
       throw subscriberError(value.structuredContent, name.startsWith("delivery_"));
     }
     if (value.structuredContent) {
+      actorChecked(name, this.wireOptions.actor, value.structuredContent);
       const minted = value.structuredContent.session;
       if (name === "bind" && typeof minted === "string")
         this.handle = minted;
@@ -31933,7 +31983,6 @@ class NativeWire extends Connection {
     super(options, authProvider, signal, beforeRetry);
     this.probes = true;
   }
-  decorate() {}
   instructions() {
     return this.client.getInstructions();
   }
@@ -31947,8 +31996,8 @@ class NativeWire extends Connection {
     } while (cursor);
     return tools;
   }
-  async callTool(name, args, handle, signal, timeout) {
-    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, this.options(signal, timeout));
+  async callTool(name, args, handle, actor, signal, timeout) {
+    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, { ...this.options(signal, timeout), ...actor !== undefined ? { headers: { [ACTOR_HEADER]: actor } } : {} });
     return this.reachable(call.catch((error) => {
       throw this.signal.aborted ? error : outcome(error);
     }));
@@ -32057,7 +32106,7 @@ function same(a, b) {
   return x.length === y.length && x.every((key, i) => key === y[i] && same(a[key], b[key]));
 }
 function stableID(e, item, identity) {
-  return "msg_" + createHash("sha256").update(JSON.stringify([4, identity.user.email, identity.issuer, identity.resource, item.address ?? null, item.id, e.sessionID])).digest("hex");
+  return "msg_" + createHash2("sha256").update(JSON.stringify([4, identity.user.email, identity.issuer, identity.resource, item.address ?? null, item.id, e.sessionID])).digest("hex");
 }
 function identityOf(value, e) {
   const i = value;
@@ -32095,12 +32144,12 @@ async function admitPrefix(items, admit, receipt) {
 }
 
 // adapters/hosted-core/src/storage.ts
-import { createHash as createHash2, randomBytes } from "crypto";
+import { createHash as createHash3, randomBytes } from "crypto";
 import { chmod, mkdir, open as open2, readFile, rename, rm } from "fs/promises";
 import { constants, mkdirSync } from "fs";
 import { dirname, join } from "path";
 import { setTimeout as sleep4 } from "timers/promises";
-var sha256 = (text) => createHash2("sha256").update(text).digest("hex");
+var sha256 = (text) => createHash3("sha256").update(text).digest("hex");
 async function readJson(path) {
   let text;
   try {
@@ -32720,7 +32769,7 @@ ${config.clientId}`)}.json`);
         scope: SCOPES,
         resource: this.resource,
         state,
-        code_challenge: createHash3("sha256").update(verifier).digest("base64url"),
+        code_challenge: createHash4("sha256").update(verifier).digest("base64url"),
         code_challenge_method: "S256"
       }).toString();
       await this.share(url.href);
@@ -34696,7 +34745,7 @@ class Server extends Protocol2 {
 }
 
 // src/shared/attachments.ts
-import { createHash as createHash5, randomUUID } from "crypto";
+import { createHash as createHash6, randomUUID } from "crypto";
 import { constants as constants2, realpathSync } from "fs";
 import { link, mkdir as mkdir3, open as open3, rm as rm3, writeFile } from "fs/promises";
 import { homedir as homedir2 } from "os";
@@ -34715,8 +34764,8 @@ class TooLargeError extends CoreError {
 }
 
 // src/shared/hash.ts
-import { createHash as createHash4 } from "crypto";
-var sha256Hex = (data) => createHash4("sha256").update(data).digest("hex");
+import { createHash as createHash5 } from "crypto";
+var sha256Hex = (data) => createHash5("sha256").update(data).digest("hex");
 
 // src/shared/attachments.ts
 var MAX_ATTACHMENTS = 5;
@@ -35382,7 +35431,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         }
       },
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -35397,7 +35446,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         name: {
           type: "string",
@@ -35440,7 +35489,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         name: {
           type: "string",
@@ -35449,7 +35498,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "name"
       ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -35464,7 +35512,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         }
       },
       additionalProperties: false
@@ -35478,7 +35526,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         name: {
           type: "string",
@@ -35502,7 +35550,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "name",
         "purpose"
       ],
@@ -35517,7 +35564,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35529,7 +35576,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "board"
       ],
       additionalProperties: false
@@ -35543,7 +35589,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35576,7 +35622,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "board",
         "body"
       ],
@@ -35594,7 +35639,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35627,7 +35672,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35648,7 +35693,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "board",
         "mode"
       ],
@@ -35663,7 +35707,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35689,7 +35733,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         text: {
           type: "string",
@@ -35705,7 +35749,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "text"
       ],
       additionalProperties: false
@@ -35722,7 +35765,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         key: {
           type: "string"
@@ -35749,7 +35792,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "key"
       ],
       additionalProperties: false
@@ -35763,7 +35805,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         key: {
           type: "string"
@@ -35774,7 +35816,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "key"
       ],
       additionalProperties: false
@@ -35788,7 +35829,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         key: {
           type: "string"
@@ -35799,7 +35840,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "key"
       ],
       additionalProperties: false
@@ -35813,7 +35853,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         prefix: {
           type: "string",
@@ -35834,7 +35874,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         to: {
           type: "string",
@@ -35873,7 +35913,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "to",
         "body"
       ],
@@ -35891,7 +35930,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         persona: {
           type: "string",
@@ -35915,7 +35954,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "persona",
         "task"
       ],
@@ -35930,7 +35968,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         peer: {
           type: "string",
@@ -35947,9 +35985,6 @@ var native_tools_default = [
           description: "Return messages with id strictly less than this; use for pagination."
         }
       },
-      required: [
-        "session"
-      ],
       additionalProperties: false
     }
   },
@@ -35961,7 +35996,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         thread: {
           type: "integer",
@@ -35971,7 +36006,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "thread"
       ],
       additionalProperties: false
@@ -35988,7 +36022,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         days: {
           type: "number",
@@ -35996,9 +36030,6 @@ var native_tools_default = [
           maximum: 30
         }
       },
-      required: [
-        "session"
-      ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
       additionalProperties: false
     },
@@ -36014,7 +36045,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         message_id: {
           anyOf: [
@@ -36036,7 +36067,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "message_id"
       ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -36054,7 +36084,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         message_id: {
           type: "integer",
@@ -36063,7 +36093,6 @@ var native_tools_default = [
         }
       },
       required: [
-        "session",
         "message_id"
       ],
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -36097,20 +36126,20 @@ class HostedAttachments {
   constructor(options) {
     this.options = options;
   }
-  async send(paths, handle, send, signal) {
+  async send(paths, as, send, signal) {
     const files = await readAttachmentFiles(paths, this.options.roots, { limits: await this.options.limits(signal), cwd: this.options.cwd });
-    return sendWithUploads(files, this.transport(handle, signal), send);
+    return sendWithUploads(files, this.transport(as, signal), send);
   }
-  async get(args, handle, signal) {
+  async get(args, as, signal) {
     const id = checkAttachmentId(args.id);
     const target = await saveTarget(args.dir, this.options.roots, serverBusDir(this.options.resource.href), this.options.env, this.options.cwd);
-    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(handle, signal));
+    return downloadAttachment(id, target, (await this.options.limits(signal)).file, this.transport(as, signal));
   }
-  transport(handle, signal) {
+  transport(as, signal) {
     const base = `${this.options.resource.href.replace(/\/$/, "")}/attachments`;
     return {
       upload: async (file) => {
-        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, handle, transferTimeoutMs(file.data.length), file.data, signal);
+        const response = await this.http("POST", `${base}?filename=${encodeURIComponent(file.filename)}`, as, transferTimeoutMs(file.data.length), file.data, signal);
         const stored = object({ id: number2().int().positive() }).safeParse(await response.json().catch(() => {
           return;
         }));
@@ -36120,7 +36149,7 @@ class HostedAttachments {
       },
       release: async (id) => {
         try {
-          const response = await this.http("DELETE", `${base}/${id}`, handle, HTTP_TIMEOUT_MS);
+          const response = await this.http("DELETE", `${base}/${id}`, as, HTTP_TIMEOUT_MS);
           await response.body?.cancel();
           return true;
         } catch (error) {
@@ -36131,7 +36160,7 @@ class HostedAttachments {
       },
       download: async (id, maxBytes) => {
         const ms = transferTimeoutMs(maxBytes);
-        const response = await this.http("GET", `${base}/${id}`, handle, ms, undefined, signal);
+        const response = await this.http("GET", `${base}/${id}`, as, ms, undefined, signal);
         const reader = response.body?.getReader();
         if (!reader)
           throw new Error(`attachment ${id}: empty download`);
@@ -36164,13 +36193,13 @@ class HostedAttachments {
       unreleased: this.options.unreleased
     };
   }
-  async http(method, url, handle, ms, body, call) {
+  async http(method, url, as, ms, body, call) {
     const signal = AbortSignal.any([AbortSignal.timeout(ms), this.options.signal, ...call ? [call] : []]);
     for (let attempt = 0;; attempt++) {
       const token = await this.options.auth.token();
       if (!token)
         throw new AccessExpired(this.options.harness, this.options.loginAction, "login_required");
-      const headers = new Headers({ Authorization: `Bearer ${token}`, ...handle ? { "X-Grayboard-Session": handle } : {} });
+      const headers = new Headers({ Authorization: `Bearer ${token}`, ...as.handle ? { "X-Grayboard-Session": as.handle } : {}, ...as.actor !== undefined ? { [ACTOR_HEADER]: as.actor } : {} });
       if (body) {
         headers.set("Content-Type", "application/octet-stream");
         headers.set("Content-Length", String(body.length));
@@ -36192,6 +36221,8 @@ class HostedAttachments {
         await response.body?.cancel();
         throw new AccessExpired(this.options.harness, this.options.loginAction, response.status === 401 ? "expired" : "login_required");
       }
+      if (await agentRevoked(response))
+        throw new AgentRevoked;
       const refusal = object({ code: string2(), message: string2() }).safeParse(await response.json().catch(() => {
         return;
       }));
@@ -36250,26 +36281,45 @@ function validSourceId(raw) {
 
 // adapters/hosted-core/src/handles.ts
 var HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
+var ACTOR_ROOT = "actor";
 
 class Handles {
   storage;
-  constructor(storage) {
+  retire;
+  constructor(storage, retire) {
     this.storage = storage;
+    this.retire = retire;
   }
   async get(id) {
-    const value = await this.storage.get(`handle:${id}`);
-    return typeof value === "string" && HANDLE.test(value) ? value : undefined;
+    const value = await this.storage.get(`root:${id}`);
+    if (typeof value === "string" && HANDLE.test(value))
+      return value;
+    const legacy = await this.storage.get(`handle:${id}`);
+    if (legacy === undefined || legacy === null)
+      return;
+    if (typeof legacy === "string" && HANDLE.test(legacy)) {
+      try {
+        await this.retire(id, legacy);
+      } catch {
+        return;
+      }
+    }
+    await this.storage.set(`handle:${id}`, undefined);
+    return;
+  }
+  async under(id) {
+    return await this.get(id) ?? ACTOR_ROOT;
   }
   async set(id, handle) {
-    await this.storage.set(`handle:${id}`, handle);
+    await this.storage.set(`root:${id}`, handle);
   }
   async drop(id, handle) {
     if (await this.get(id) === handle)
-      await this.storage.set(`handle:${id}`, undefined);
+      await this.storage.set(`root:${id}`, undefined);
   }
   async child(id) {
     const value = await this.storage.get(`child:${id}`);
-    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && HANDLE.test(value.root) ? { handle: value.handle, id: value.id, root: value.root } : undefined;
+    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && (HANDLE.test(value.root) || value.root === ACTOR_ROOT) ? { handle: value.handle, id: value.id, root: value.root } : undefined;
   }
   async setChild(id, child) {
     await this.storage.set(`child:${id}`, child);
@@ -36296,8 +36346,10 @@ function sessionCall(sessions, sessionID, tool, dispatch, stopped = () => false)
   return run;
 }
 var binding = new WeakMap;
-async function forward(sessions, sessionID, tool, dispatch, stopped) {
+async function forward(sessions, sessionID, tool, send, stopped) {
   let handle = await sessions.handle(sessionID, tool);
+  const actor = sessions.actor(sessionID);
+  const dispatch = (h) => send(h, actor);
   let result = await dispatch(handle);
   const code = result.isError ? result.structuredContent?.code : undefined;
   if (handle && (code === "session_ended" || code === "session_unknown") && !stopped()) {
@@ -36313,6 +36365,8 @@ async function forward(sessions, sessionID, tool, dispatch, stopped) {
       }
     }
   }
+  if (!result.isError)
+    actorChecked(tool, actor, result.structuredContent);
   const minted = (tool === "bind" || tool === "session_register") && !result.isError ? result.structuredContent?.session : undefined;
   if (typeof minted !== "string")
     return result;
@@ -36329,10 +36383,10 @@ function redacted(result) {
   };
 }
 var BIND_SENTENCE = "Call bind with a task name to send and receive.";
-async function sessionInstructions(wire, handle, principal) {
+async function sessionInstructions(wire, handle, actor, principal) {
   if (!handle)
     return (await principal())?.replace(PASS_SESSION, BIND_SENTENCE);
-  const result = await wire.callTool("whoami", {}, handle);
+  const result = await wire.callTool("whoami", {}, handle, actor);
   const instructions = result.isError ? undefined : outputOf(result)?.instructions;
   return typeof instructions === "string" ? instructions : undefined;
 }
@@ -36557,7 +36611,7 @@ class ToolProxy {
     try {
       if (signal?.aborted)
         throw new CallAborted;
-      const result = await sessionCall(this.options.sessions, sessionID, name, (handle) => this.dispatch(name, args, handle, signal), () => !!signal?.aborted);
+      const result = await sessionCall(this.options.sessions, sessionID, name, (handle, actor) => this.dispatch(name, args, { handle, actor }, signal), () => !!signal?.aborted);
       lost = result._meta?.[GRAYBOARD_ALIAS_LOST_META] === true;
       if (!result.isError)
         outcome = { status: "completed", output: outputOf(result) };
@@ -36586,12 +36640,12 @@ class ToolProxy {
     if (signedOut)
       throw signedOut;
     try {
-      const handle = await this.options.sessions.handle(sessionID, "whoami");
+      const handle = await this.options.sessions.handle(sessionID, "whoami"), actor = this.options.sessions.actor(sessionID);
       const native = this.native ?? this.open();
       native.users++;
       try {
         const wire = await native.ready;
-        return await sessionInstructions(wire, handle, () => this.principalInstructions(sessionID));
+        return await sessionInstructions(wire, handle, actor, () => this.principalInstructions(sessionID, actor));
       } finally {
         if (--native.users === 0 && native.retired)
           this.shut(native);
@@ -36600,8 +36654,8 @@ class ToolProxy {
       throw this.loginNeeded(error) ?? error;
     }
   }
-  async principalInstructions(sessionID) {
-    const wire = new Wire(this.options.wire, this.options.auth, this.closing.signal);
+  async principalInstructions(sessionID, actor) {
+    const wire = new Wire({ ...this.options.wire, actor }, this.options.auth, this.closing.signal);
     try {
       await wire.connect();
       return await principalInstructions(wire, this.options.suggested?.(sessionID));
@@ -36609,14 +36663,14 @@ class ToolProxy {
       await wire.close().catch(() => {});
     }
   }
-  async dispatch(name, args, handle, signal) {
+  async dispatch(name, args, as, signal) {
     if (name === ATTACHMENT_GET_TOOL.name)
-      return this.attachmentGet(args, handle, signal);
+      return this.attachmentGet(args, as, signal);
     if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined)
-      return this.withUploads(name, args, handle, signal);
-    return this.forward(name, args, handle, signal);
+      return this.withUploads(name, args, as, signal);
+    return this.forward(name, args, as, signal);
   }
-  async forward(name, args, handle, signal) {
+  async forward(name, args, as, signal) {
     if (signal?.aborted)
       throw new CallAborted;
     const native = this.native ?? this.open();
@@ -36624,7 +36678,7 @@ class ToolProxy {
     try {
       const wire = await unlessAborted(native.ready, signal);
       try {
-        return await wire.callTool(name, args, handle, signal);
+        return await wire.callTool(name, args, as.handle, as.actor, signal);
       } catch (error) {
         if (!signal?.aborted && broken(error))
           this.drop(native);
@@ -36641,11 +36695,11 @@ class ToolProxy {
     const wire = await unlessAborted((this.native ?? this.open()).ready, signal);
     return publishedLimits(wire.client.getServerCapabilities()?.experimental) ?? DEFAULT_ATTACHMENT_LIMITS;
   }
-  async withUploads(name, args, handle, signal) {
+  async withUploads(name, args, as, signal) {
     const { attachments, ...rest } = args;
     try {
-      return await this.attachments.send(attachments, handle, async (ids) => {
-        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, handle, signal);
+      return await this.attachments.send(attachments, as, async (ids) => {
+        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, as, signal);
         if (result.isError)
           throw new Refused(result);
         return result;
@@ -36660,9 +36714,9 @@ class ToolProxy {
       return failure2(error.message);
     }
   }
-  async attachmentGet(args, handle, signal) {
+  async attachmentGet(args, as, signal) {
     try {
-      return text(await this.attachments.get(args, handle, signal));
+      return text(await this.attachments.get(args, as, signal));
     } catch (error) {
       if (this.transportFailure(error))
         throw error;
@@ -36788,20 +36842,31 @@ class HostedClient {
       return;
     }
   };
-  temporary = async (handle, run) => {
-    const wire = new Wire(this.wireOptions(), this.auth, AbortSignal.timeout(1e4), handle);
-    try {
-      await wire.connect();
-      return await run(wire);
-    } finally {
-      await wire.close().catch(() => {});
-    }
-  };
-  async endSession(handle, label) {
+  actor(rootSessionID) {
+    return actorLabel(this.options.clientId, rootSessionID);
+  }
+  temporary(actor) {
+    return async (handle, run) => {
+      const wire = new Wire({ ...this.wireOptions(), ...actor !== undefined ? { actor } : {} }, this.auth, AbortSignal.timeout(1e4), handle);
+      try {
+        await wire.connect();
+        return await run(wire);
+      } finally {
+        await wire.close().catch(() => {});
+      }
+    };
+  }
+  handles(storage) {
+    return new Handles(storage, (_, handle) => this.temporary(undefined)(handle, (wire) => wire.call("session_end")).then(() => {}, (error) => {
+      if (!(error instanceof SessionEnded))
+        throw error;
+    }));
+  }
+  async endSession(handle, label, actor) {
     if (handle === undefined)
       return;
     try {
-      await this.temporary(handle, (wire) => wire.call("session_end"));
+      await this.temporary(actor)(handle, (wire) => wire.call("session_end"));
     } catch (error) {
       this.options.log(endFailedText(label, error), "warning");
     }
@@ -36989,7 +37054,7 @@ function scrub(flow, why) {
 }
 
 // adapters/hosted-core/src/controller.ts
-import { createHash as createHash6 } from "crypto";
+import { createHash as createHash7 } from "crypto";
 
 // adapters/hosted-core/src/sessions.ts
 class AncestryError extends Error {
@@ -37045,14 +37110,18 @@ class SessionRoutes {
 }
 
 // adapters/hosted-core/src/children.ts
-async function register2(temporary, rootHandle, path) {
-  const result = await temporary(rootHandle, (wire) => wire.call("session_register", { child: path.child, ...path.via.length ? { via: path.via } : {} }));
+async function register2(temporary, root, path) {
+  const result = await temporary(sent(root), (wire) => wire.call("session_register", { child: path.child, ...path.via.length ? { via: path.via } : {} }));
   if (typeof result?.child !== "string" || typeof result.session !== "string")
     throw new Error("Invalid session_register response");
   return { handle: result.session, id: result.child, ...typeof result.instructions === "string" ? { instructions: result.instructions } : {} };
 }
-async function end(temporary, rootHandle, childId) {
-  await temporary(rootHandle, (wire) => wire.call("session_end", { child: childId }));
+async function end(temporary, root, childId) {
+  await temporary(sent(root), (wire) => wire.call("session_end", { child: childId }));
+}
+var sent = (root) => root === ACTOR_ROOT ? undefined : root;
+function rootless(root, error) {
+  return root === ACTOR_ROOT && (error instanceof SessionEnded || error instanceof SubscriberError && error.code === "unbound");
 }
 
 // adapters/hosted-core/src/controller.ts
@@ -37109,7 +37178,7 @@ function transient(error) {
 }
 function fingerprint(e) {
   const c = e.configuration;
-  return createHash6("sha256").update(JSON.stringify([e.version, e.sessionID, c.type, c.url, c.issuer, c.clientID, c.scope, c.configHash, e.held ?? []])).digest("hex");
+  return createHash7("sha256").update(JSON.stringify([e.version, e.sessionID, c.type, c.url, c.issuer, c.clientID, c.scope, c.configHash, e.held ?? []])).digest("hex");
 }
 var display = (address) => shortOf(address.slice(0, address.lastIndexOf("/")), address);
 var UNMINTED = { held: [], primary: null, ownership: null };
@@ -37160,7 +37229,7 @@ class Controller {
     if (options.context === false)
       this.context = false;
     this.place = port.place();
-    this.handles = new Handles(port.storage);
+    this.handles = new Handles(port.storage, (id, handle) => this.retire(id, handle));
     this.factsSync = new FactsSync(port, (error) => this.failure("session_update", error));
     const idle = port.approval ? "Approve an active root; approval does not bind a name" : "No active root";
     this.state = { state: "unenrolled", message: idle, roots: [] };
@@ -37244,8 +37313,8 @@ class Controller {
     const r = this.roots.get(path.root);
     const e = r?.e ?? await this.port.credential.capture(path.root);
     const call = (handle, c) => this.temporary(e, c, handle);
-    let rootHandle = await this.handles.get(path.root);
-    if (!rootHandle)
+    let rootHandle = await this.handles.under(path.root);
+    if (rootHandle === ACTOR_ROOT && r?.paused)
       return;
     const stored = await this.handles.child(path.sessionID);
     if (stored && stored.root === rootHandle) {
@@ -37283,12 +37352,14 @@ class Controller {
         break;
       }
       const error = outcome.error;
-      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.get(path.root) === rootHandle) {
+      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.under(path.root) === rootHandle) {
         joined = false;
         done = join(rootHandle);
         continue;
       }
-      if (error instanceof SessionEnded && !recovered) {
+      if (rootless(rootHandle, error))
+        return;
+      if (error instanceof SessionEnded && !recovered && rootHandle !== ACTOR_ROOT) {
         recovered = true;
         const next = await this.recoverRoot(path.root, rootHandle);
         if (next) {
@@ -37307,10 +37378,10 @@ class Controller {
       await this.handles.dropChild(path.sessionID, child.handle);
       throw new AncestryError("Grayboard session ended during registration");
     }
-    const current = await this.handles.get(path.root);
+    const current = await this.handles.under(path.root);
     if (current !== child.root) {
       await this.handles.dropChild(path.sessionID, child.handle);
-      if (!current)
+      if (current === ACTOR_ROOT)
         throw new AncestryError("Grayboard root session ended during registration");
       return this.enlist(path, fetch2);
     }
@@ -37441,9 +37512,24 @@ class Controller {
     }
     check();
   }
-  async wire(e, handle, signal = AbortSignal.timeout(1e4), beforeRetry) {
+  actor(sessionID) {
+    return actorLabel(this.port.client.name, (this.routes.get(sessionID) ?? this.lookups.get(sessionID))?.root ?? sessionID);
+  }
+  async retire(id, handle) {
+    const e = this.roots.get(id)?.e ?? await this.port.credential.capture(id);
+    const wire = await this.wire(e, handle, AbortSignal.timeout(1e4), undefined, false);
+    try {
+      await wire.call("session_end").catch((error) => {
+        if (!(error instanceof SessionEnded))
+          throw error;
+      });
+    } finally {
+      await wire.close().catch((error) => this.failure("wire_close", error));
+    }
+  }
+  async wire(e, handle, signal = AbortSignal.timeout(1e4), beforeRetry, actor = true) {
     let current;
-    const wire = new this.Transport({ url: e.configuration.url, client: this.port.client }, {
+    const wire = new this.Transport({ url: e.configuration.url, client: this.port.client, ...actor ? { actor: actorLabel(this.port.client.name, e.sessionID) } : {} }, {
       token: async () => current = await this.port.credential.token(e),
       onUnauthorized: async () => this.port.credential.unauthorized(e, current ?? "")
     }, signal, handle, beforeRetry);
@@ -37801,7 +37887,7 @@ class Controller {
               const items = itemsOf(await wire.read("grayboard://inbox"));
               await admitPrefix(items, async (item) => {
                 inItem = true;
-                pendingItem = /^(direct|push):[1-9][0-9]*$/.test(item.id) ? item.id : `item#${createHash6("sha256").update(item.id).digest("hex").slice(0, 12)}`;
+                pendingItem = /^(direct|push):[1-9][0-9]*$/.test(item.id) ? item.id : `item#${createHash7("sha256").update(item.id).digest("hex").slice(0, 12)}`;
                 const count = (attempts.get(item.id) ?? 0) + 1;
                 if (count > 8)
                   throw new DeliveryStopped(pendingItem);
@@ -37886,7 +37972,7 @@ class Controller {
           await this.wait(ROTATION_POLL_MS, signal);
           continue;
         }
-        if (error instanceof Refusal || error instanceof DeliveryStopped)
+        if (error instanceof Refusal || error instanceof DeliveryStopped || error instanceof AgentRevoked || error instanceof ServerTooOld)
           throw error;
         if (error instanceof LeaseUnavailable || error instanceof SessionEnded) {
           if (error instanceof SessionEnded && wire?.handle)
@@ -38329,7 +38415,7 @@ class Controller {
       const child = await this.handles.child(sessionID);
       if (!child)
         return;
-      if (child.root === await this.handles.get(path.root)) {
+      if (child.root === await this.handles.under(path.root)) {
         const e = r?.e ?? await this.port.credential.capture(path.root);
         await end((handle, call) => this.temporary(e, call, handle), child.root, child.id).catch((error) => this.failure("child_end", error, r));
       }
@@ -38374,20 +38460,27 @@ class StoredSessions {
     this.facts = new FactsSync(source, (error) => this.warn(`couldn't send this session's facts to the server: ${message(error)}`));
   }
   async handle(sessionID, tool) {
-    const at = this.place(), root = await this.handles(at.root).get(at.root);
+    const at = this.place(), handles = this.handles(at.root);
     if (sessionID === at.root) {
+      const root = await handles.get(at.root);
       if (root && this.declares())
         await this.sync(sessionID, root, true);
       return root;
     }
-    if (!root) {
+    const child = await this.child(sessionID, at, await handles.under(at.root));
+    if (!child) {
       if (tool === "bind" || tool === "unbind")
         throw new Refusal("root", "A subagent acts under its root's names; bind in the root session");
       return;
     }
-    const child = await this.child(sessionID, at, root);
     await this.sync(sessionID, child.handle, false);
     return child.handle;
+  }
+  actor(_sessionID) {
+    return this.client.actor(this.place().root);
+  }
+  temporary() {
+    return this.client.temporary(this.client.actor(this.place().root));
   }
   async minted(sessionID, handle) {
     const at = this.place();
@@ -38404,10 +38497,9 @@ class StoredSessions {
       return handles.get(sessionID);
     }
     await handles.dropChild(sessionID, handle);
-    const root = await handles.get(at.root);
-    if (!root || this.ended.has(sessionID))
+    if (this.ended.has(sessionID))
       return;
-    const child = await this.child(sessionID, at, root).catch(() => {
+    const child = await this.child(sessionID, at, await handles.under(at.root)).catch(() => {
       return;
     });
     return child && child.handle !== handle ? child.handle : undefined;
@@ -38419,17 +38511,17 @@ class StoredSessions {
     try {
       if (sessionID === at.root) {
         const handle = await handles.get(sessionID);
-        await this.client.endSession(handle, sessionID);
+        await this.client.endSession(handle, sessionID, this.client.actor(at.root));
         if (handle)
           await handles.drop(sessionID, handle);
         return;
       }
       await this.registering.get(sessionID)?.done.catch(() => {});
-      const [child, root] = [await handles.child(sessionID), await handles.get(at.root)];
+      const [child, root] = [await handles.child(sessionID), await handles.under(at.root)];
       if (!child)
         return;
       if (child.root === root)
-        await end(this.client.temporary, root, child.id);
+        await end(this.temporary(), root, child.id);
       await handles.dropChild(sessionID, child.handle);
     } catch (error) {
       this.client.options.log(endFailedText(sessionID, error), "warning");
@@ -38443,10 +38535,14 @@ class StoredSessions {
       throw new Refusal("paused", "this session has ended");
     let pending = this.registering.get(sessionID);
     if (pending?.root !== root) {
-      const done = register2(this.client.temporary, root, { via: at.via, child: sessionID }).then(async (registered) => {
+      const done = register2(this.temporary(), root, { via: at.via, child: sessionID }).then(async (registered) => {
         const child = { handle: registered.handle, id: registered.id, root };
         await handles.setChild(sessionID, child);
         return child;
+      }, (error) => {
+        if (rootless(root, error))
+          return;
+        throw error;
       }).finally(() => {
         if (this.registering.get(sessionID)?.done === done)
           this.registering.delete(sessionID);
@@ -38458,7 +38554,7 @@ class StoredSessions {
   async sync(sessionID, handle, root) {
     if (!this.facts.pending(sessionID, handle, root))
       return;
-    await this.client.temporary(handle, (wire) => this.facts.sync(sessionID, wire, root)).catch((error) => {
+    await this.temporary()(handle, (wire) => this.facts.sync(sessionID, wire, root)).catch((error) => {
       if (!(error instanceof SessionEnded) && !accessExpiry(error))
         this.warn(`couldn't send this session's facts to the server: ${message(error)}`);
     });
@@ -38523,7 +38619,7 @@ class RootDelivery {
     return this.sessionStorage ??= new FileStorage(sessionPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, this.o.sessionID));
   }
   handles() {
-    return new Handles(this.storage());
+    return this.client.handles(this.storage());
   }
   stored() {
     const c = this.client.options;
@@ -38933,7 +39029,7 @@ ${record.message}`;
 }
 
 // adapters/hosted-core/src/static.ts
-import { createHash as createHash7 } from "crypto";
+import { createHash as createHash8 } from "crypto";
 import { readdirSync as readdirSync2, readFileSync as readFileSync4 } from "fs";
 import { join as join5 } from "path";
 var STATIC_AUTH = "GRAYBOARD_AUTH";
@@ -39068,7 +39164,7 @@ class StaticLogin {
     } else {
       this.static = { issuer: mode.issuer, ...mode.principal ? { principal: mode.principal } : {} };
       this.#token = mode.token;
-      this.#fingerprint = createHash7("sha256").update(mode.token).digest("hex");
+      this.#fingerprint = createHash8("sha256").update(mode.token).digest("hex");
     }
   }
   expired() {
@@ -39185,7 +39281,7 @@ class StaticLogin {
 
 // src/shared/claude_agents.ts
 import { closeSync, constants as constants3, fstatSync, lstatSync, mkdirSync as mkdirSync2, openSync, readdirSync as readdirSync3, readFileSync as readFileSync5, readSync, renameSync, rmSync, statSync as statSync2, unlinkSync, writeFileSync } from "fs";
-import { createHash as createHash8 } from "crypto";
+import { createHash as createHash9 } from "crypto";
 import { join as join6, resolve as resolve3 } from "path";
 
 // src/shared/protocol.ts
@@ -39370,7 +39466,7 @@ function factReader(read, say) {
     return out;
   };
 }
-var calledPath = (base, claudePid, agent) => join6(sessionDir(base, claudePid), "called", createHash8("sha256").update(agent).digest("hex"));
+var calledPath = (base, claudePid, agent) => join6(sessionDir(base, claudePid), "called", createHash9("sha256").update(agent).digest("hex"));
 function markCalled(base, claudePid, agent) {
   const path = calledPath(base, claudePid, agent);
   mkdirSync2(join6(path, ".."), { recursive: true, mode: 448 });

@@ -80,9 +80,9 @@ export async function nativeTools(ctx: Context, controller: OpenCodeController, 
   }
   // One server tool call for the OpenCode session, under its handle; a refused handle is recovered once (sessionCall).
   const call = (name: string, args: Record<string, unknown>, context: ToolContext) => transfer(context.sessionID, context.signal, (transfers, wire) =>
-    sessionCall(controller, context.sessionID, name, async handle => {
+    sessionCall(controller, context.sessionID, name, async (handle, actor) => {
       const timeout = await controller.binding.executionTimeout();
-      const forward = (forwarded: Record<string, unknown>) => wire.callTool(name, forwarded, handle, context.signal, timeout).catch(error => {
+      const forward = (forwarded: Record<string, unknown>) => wire.callTool(name, forwarded, handle, actor, context.signal, timeout).catch(error => {
         // sendWithUploads may turn a lost answer into SendLanded, so retire a
         // broken wire before that recovery hides its cause.
         if (unreachable(error) && current?.wire === wire) { retire(current); current = undefined; }
@@ -91,7 +91,7 @@ export async function nativeTools(ctx: Context, controller: OpenCodeController, 
       if (args.attachments === undefined) return forward(args);
       const { attachments, ...rest } = args;
       try {
-        return await transfers.send(attachments, handle, async ids => {
+        return await transfers.send(attachments, { handle, actor }, async ids => {
           await transfers.options.auth.token();
           context.signal.throwIfAborted();
           const result = await forward(ids.length ? { ...rest, attachment_ids: ids } : rest);
@@ -141,7 +141,7 @@ export async function nativeTools(ctx: Context, controller: OpenCodeController, 
       input: ATTACHMENT_GET_TOOL.inputSchema,
       execute: async (args: unknown, context: ToolContext) => {
         await authorize(ATTACHMENT_GET_TOOL.name, args, context);
-        const output = await transfer(context.sessionID, context.signal, async transfers => transfers.get(args as { id: unknown; dir?: unknown }, await controller.handle(context.sessionID, ATTACHMENT_GET_TOOL.name)));
+        const output = await transfer(context.sessionID, context.signal, async transfers => transfers.get(args as { id: unknown; dir?: unknown }, { handle: await controller.handle(context.sessionID, ATTACHMENT_GET_TOOL.name), actor: controller.actor(context.sessionID) }));
         return { output, content: JSON.stringify(output) };
       },
       output: z.object({ path: z.string(), filename: z.string(), type: z.string(), size: z.number(), sha256: z.string() }),

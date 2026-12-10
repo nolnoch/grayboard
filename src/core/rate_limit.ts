@@ -27,7 +27,8 @@ export type StreakHooks = {
   sweepFailed?(e: unknown): void;
 };
 
-type Bucket = { tokens: number; at: number; refused: number; last: StreakContext | null };
+// `hintAt`: when the next refused caller is told to come back (#1691 §5), one token's refill after the last one told.
+type Bucket = { tokens: number; at: number; refused: number; last: StreakContext | null; hintAt: number };
 
 export type Take = { ok: true } | { ok: false; retryAfterMs: number };
 
@@ -67,7 +68,7 @@ export class RateLimiter {
     this.refill(b);
     if (b.tokens >= this.limit.burst) this.endStreak(key, b);
     if (b.tokens >= 1) return { ok: true };
-    const retryAfterMs = Math.ceil(((1 - b.tokens) / this.limit.perSec) * 1000);
+    const retryAfterMs = this.hint(b);
     // Counted only once the start is recorded: a hook that throws leaves the
     // next refusal to start the streak, not a streak with no record.
     if (b.refused === 0) this.hooks.start(key, ctx, retryAfterMs, b.last);
@@ -81,7 +82,7 @@ export class RateLimiter {
     let b = this.buckets.get(key);
     if (!b) {
       if (this.buckets.size >= this.maxKeys) return this.noticeFull();
-      b = { tokens: this.limit.burst, at: this.now(), refused: 0, last: null };
+      b = { tokens: this.limit.burst, at: this.now(), refused: 0, last: null, hintAt: -Infinity };
       this.buckets.set(key, b);
     }
     this.refill(b);
@@ -116,6 +117,21 @@ export class RateLimiter {
     const now = this.now();
     b.tokens = Math.min(this.limit.burst, b.tokens + ((now - b.at) / 1000) * this.limit.perSec);
     b.at = now;
+  }
+
+  // A refused caller's wait, staggered (#1691 §5): every caller refused at once told the time to one token would come
+  // back together, and all but one be refused again, so a herd of N spends its retries in lockstep while one in N gets
+  // through each round. Each refusal is told the slot one token's refill after the last one handed out, so a herd is
+  // spread at the refill rate and each mostly gets through on its next try. A hint reserves nothing: refused calls
+  // spend no tokens, and a caller that never comes back leaves its token to whoever does. Capped at a whole bucket's
+  // refill, so a loop's refusals can't push its siblings' hints out without bound.
+  private hint(b: Bucket): number {
+    const now = this.now();
+    const slotMs = 1000 / this.limit.perSec;
+    const oneToken = (1 - b.tokens) * slotMs;
+    const at = Math.min(Math.max(now + oneToken, b.hintAt), now + Math.max(oneToken, this.limit.burst * slotMs));
+    b.hintAt = at + slotMs;
+    return Math.ceil(at - now);
   }
 
   private endStreak(key: string, b: Bucket): void {

@@ -1292,7 +1292,7 @@ export async function statusOf(pi: Pi): Promise<string> {
 // session ID is random, so only its handle leads to it). `stateKey`: the state file's key, the OAuth client ID (a
 // static run's is its login's stateKey). Undefined while it holds none: unbound, or ended (its end drops the handle).
 export const serverSession = async (srv: HostedServer, stateDir: string, stateKey: string, raw: string): Promise<string | undefined> => {
-  const handle = await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, stateKey, raw))).get(raw);
+  const handle = await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, stateKey, raw)), async () => {}).get(raw);
   if (!handle) return undefined;
   return (await row<{ session_id: string }>(srv, "SELECT session_id FROM hosted_handles WHERE handle_hash = ?", sha256Hex(handle)))?.session_id;
 };

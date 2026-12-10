@@ -5,8 +5,8 @@
 // transport and its hello are gone (#282): a hosted session's lifetime is the
 // hosted store's lease, not a connection's grace.
 import type { BindRequest, DelegateRequest, DelegateResult, ErrorCode, Replayed, SendResult as WireSendResult, WriteRef } from "../shared/protocol.ts";
-import { DEFAULT_HOSTED_CAPS, DEFAULT_SERVICE_LIMITS, type ServiceLimits } from "./config.ts";
-import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, callerKey, callerOf, clientDetail, RateLimiter, retrySecs, type RateLimit, type Take } from "./rate_limit.ts";
+import { DEFAULT_ACTOR_LIMITS, DEFAULT_HOSTED_CAPS, DEFAULT_SERVICE_LIMITS, type ActorLimits, type ServiceLimits } from "./config.ts";
+import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, callerKey, callerOf, clientDetail, RateLimiter, retrySecs, takeTiers, type RateLimit, type TieredTake } from "./rate_limit.ts";
 import { dedupWrite, type DedupOutcome, type DedupTool, type Written } from "./write_dedup.ts";
 import { testPause, testPauseAsync, testPaused } from "../shared/testpause.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
@@ -28,6 +28,7 @@ import { authorize, recordDecision, type Actor, type AuthzRequest, type Decision
 import { writeAudit } from "./audit.ts";
 import { endSessionServer } from "./session_end.ts";
 import { principalOfAuthed, type AuthedUser } from "./auth.ts";
+import type { RequestActor } from "./actors.ts";
 import {
   DEFAULT_RETENTION_DAYS, age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
   normalizeBoard, getBoard, mentionTokens, postBranch,
@@ -35,7 +36,7 @@ import {
 } from "../core/boards.ts";
 import { addressParts, aliasScope, type AliasScope, type ParsedAddress } from "../core/addresses.ts";
 import { CoreError } from "../core/errors.ts";
-import { countRefusal } from "./metrics.ts";
+import { countActorRefusal, countRefusal } from "./metrics.ts";
 import type { Principal } from "../core/resolver.ts";
 import { coreRefusalCode, Undeliverable } from "../core/session_end.ts";
 import { claimsInstruction, isBoardTool, type ToolContext, type BoardPostResult } from "../core/tools.ts";
@@ -104,6 +105,10 @@ export type ApplicationOptions = {
   hostedSubscriberLimit?: RateLimit;
   // A service principal's buckets in place of those three (#270 D4).
   serviceLimits?: ServiceLimits;
+  // One actor's buckets (#1691 §5), checked before its aggregate's; `actorKeys`, the actors each keeps a bucket for
+  // (the hosted session cap: an actor's root is a session), past which a new actor goes uncharged and is counted.
+  actorLimits?: ActorLimits;
+  actorKeys?: number;
   // delegate's limits (#252): per user, and the open requests one launcher may hold.
   delegateLimit?: RateLimit;
   delegateOpenCap?: number;
@@ -122,6 +127,8 @@ export type ApplicationOptions = {
   // older than this may have lost rows, and says so (docs/server-events.md §3).
   retentionDays?: number;
 };
+// Who a hosted request is (an OAuthPrincipal is one): the user, the OAuth client and the actor it named, if any.
+export type HostedCaller = { authed: AuthedUser; clientId: string; actor: RequestActor | null };
 // What a session's user facts are: the bridge's human attach answers them.
 export type HelloResult = { id: string } & SessionFacts;
 export type BindResult = { alias: string; held: string[]; notices?: string[] };
@@ -176,6 +183,9 @@ export class ApplicationSession {
   transport: "bridge" | "hosted" = "bridge";
   // A hosted session's OAuth client: with its user, the authContext its binds are limited under (#1690 §2).
   clientId: string | null = null;
+  // The actor a hosted bind runs for (#1691 §5), set by the bind's caller from its request: the bind also spends that
+  // actor's bucket. A session row carries no actor, so a session built from one has none.
+  actorId: string | null = null;
   // The address the session writes as by default (#284 S1, S8): its oldest
   // hold, else its ID.
   primary = "";
@@ -244,6 +254,8 @@ type Hub = {
   helloLimiter: RateLimiter;
   // A service principal's bind bucket (#270 D4), in place of helloLimiter's per-user one.
   serviceHelloLimiter: RateLimiter;
+  // An actor's bind bucket (#1691 §5), checked before either of those.
+  actorHelloLimiter: RateLimiter;
   // delegate's per-user bucket and the launcher cap (#252). A streak's
   // rows go to delegateRows while a delegate call runs, to be written where
   // its outcome keeps them, on that call's `Tx`; otherwise (a sweep, outside any body) posted.
@@ -655,18 +667,28 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     if (!streakAt) { atSite("limiter", () => repo.post(write, undefined, "bind rate-limit row")); return; }
     write(streakAt.tx); streakAt.afterRollback?.(write);
   };
-  const bindLimiter = (limit: RateLimit) => new RateLimiter(limit, {
+  // An actor's bucket (#1691 §5) names its tier and actor on its rows; its key cap is a global figure (a per-client one
+  // would let the tier fail open past it), and a new actor it leaves uncharged is counted.
+  const actorKeys = opts.actorKeys ?? DEFAULT_HOSTED_CAPS.sessions.global;
+  const actorFull = (what: string) => (size: number, uncharged: number) => {
+    console.error(`[grayboard] per-actor ${what} buckets full at ${size}; ${uncharged} new actors uncharged`);
+    countActorRefusal("actor_limiter_full", uncharged);
+  };
+  const callerText = (client: string | null, actor: string | null) => client === null ? "" : ` (client ${client}${actor === null ? "" : `, actor ${actor}`})`;
+  const tierDetail = (actor: string | null) => actor === null ? {} : { scope: "actor", actor };
+  const bindLimiter = (limit: RateLimit, actors = false) => new RateLimiter(limit, {
     start: (key, ctx, retryAfterMs) => {
-      const { email, client } = callerOf(key);
-      console.error(`[grayboard] rate-limiting hellos from ${email}${client === null ? "" : ` (client ${client})`}`);
-      streakRow(w => writeAudit(repo, w, "bind.rate_limited", email, null, { ...ctx, ...clientDetail(client), retry_after_ms: retryAfterMs }));
+      const { email, client, actor } = callerOf(key);
+      console.error(`[grayboard] rate-limiting hellos from ${email}${callerText(client, actor)}`);
+      streakRow(w => writeAudit(repo, w, "bind.rate_limited", email, null, { ...ctx, ...clientDetail(client), ...tierDetail(actor), retry_after_ms: retryAfterMs }));
     },
     end: (key, refused) => {
-      const { email, client } = callerOf(key);
-      console.error(`[grayboard] hellos from ${email}${client === null ? "" : ` (client ${client})`} no longer rate-limited; ${refused} refused`);
-      streakRow(w => writeAudit(repo, w, "bind.rate_limit_ended", email, null, { ...clientDetail(client), refused }));
+      const { email, client, actor } = callerOf(key);
+      console.error(`[grayboard] hellos from ${email}${callerText(client, actor)} no longer rate-limited; ${refused} refused`);
+      streakRow(w => writeAudit(repo, w, "bind.rate_limit_ended", email, null, { ...clientDetail(client), ...tierDetail(actor), refused }));
     },
-  }, opts.now);
+    ...(actors ? { full: actorFull("bind") } : {}),
+  }, opts.now, actors ? actorKeys : undefined);
   const delegateRow = (write: SyncRow) => { if (hub.delegateRows) hub.delegateRows.push(write); else atSite("limiter", () => repo.post(write, undefined, "delegation throttle row")); };
   const hub: Hub = {
     repo,
@@ -683,6 +705,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // bucket (S2).
     helloLimiter: bindLimiter(opts.helloLimit ?? DEFAULT_HELLO_LIMIT),
     serviceHelloLimiter: bindLimiter(opts.serviceLimits?.bind ?? DEFAULT_SERVICE_LIMITS.bind),
+    actorHelloLimiter: bindLimiter(opts.actorLimits?.bind ?? DEFAULT_ACTOR_LIMITS.bind, true),
     delegateLimit: opts.delegateLimit ?? DELEGATE_LIMIT,
     // Keyed by user email, so a user's sessions, aliases and children share
     // one bucket and a fresh session can't reset it; capped like the
@@ -708,23 +731,31 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   };
   // One per-authContext bucket per role (#1690 §2): tool calls (native) and delivery upkeep (subscriber), so one
   // caller's delivery fan-out can't throttle its tool calls (#845). Each keeps its own refusal streak.
-  const hostedLimiter = (bucket: "native" | "subscriber", limit: RateLimit) => new RateLimiter(limit, {
+  // An actor's (#1691 §5) names its tier and actor on its rows: one row per actor per run of refusals.
+  const hostedLimiter = (bucket: "native" | "subscriber" | "lease", limit: RateLimit, actors = false) => new RateLimiter(limit, {
     start: (key, _ctx, retryAfterMs) => {
-      const { email, client } = callerOf(key);
-      console.error(`[grayboard] rate-limiting hosted ${bucket} requests from ${email} (client ${client})`);
-      writeAudit(repo, repo.read, "hosted.rate_limited", email, null, { bucket, ...clientDetail(client), retry_after_ms: retryAfterMs });
+      const { email, client, actor } = callerOf(key);
+      console.error(`[grayboard] rate-limiting hosted ${bucket} requests from ${email}${callerText(client, actor)}`);
+      writeAudit(repo, repo.read, "hosted.rate_limited", email, null, { bucket, ...clientDetail(client), ...tierDetail(actor), retry_after_ms: retryAfterMs });
     },
     end: (key, refused) => {
-      const { email, client } = callerOf(key);
-      console.error(`[grayboard] hosted ${bucket} requests from ${email} (client ${client}) no longer rate-limited; ${refused} refused`);
-      writeAudit(repo, repo.read, "hosted.rate_limit_ended", email, null, { bucket, ...clientDetail(client), refused });
+      const { email, client, actor } = callerOf(key);
+      console.error(`[grayboard] hosted ${bucket} requests from ${email}${callerText(client, actor)} no longer rate-limited; ${refused} refused`);
+      writeAudit(repo, repo.read, "hosted.rate_limit_ended", email, null, { bucket, ...clientDetail(client), ...tierDetail(actor), refused });
     },
-  }, opts.now);
+    ...(actors ? { full: actorFull(bucket) } : {}),
+  }, opts.now, actors ? actorKeys : undefined);
   const hostedRequestLimiter = hostedLimiter("native", opts.hostedRequestLimit ?? DEFAULT_HOSTED_REQUEST_LIMIT);
   const hostedSubscriberLimiter = hostedLimiter("subscriber", opts.hostedSubscriberLimit ?? DEFAULT_HOSTED_SUBSCRIBER_LIMIT);
   // The service tier's (#270 D4), picked by the principal's kind, which the access read already carries.
   const serviceRequestLimiter = hostedLimiter("native", opts.serviceLimits?.hostedRequest ?? DEFAULT_SERVICE_LIMITS.hostedRequest);
   const serviceSubscriberLimiter = hostedLimiter("subscriber", opts.serviceLimits?.hostedSubscriber ?? DEFAULT_SERVICE_LIMITS.hostedSubscriber);
+  // An actor's (#1691 §5), of either kind: checked before its aggregate's, so one agent can't spend its siblings' share.
+  const actorRequestLimiter = hostedLimiter("native", opts.actorLimits?.hostedRequest ?? DEFAULT_ACTOR_LIMITS.hostedRequest, true);
+  const actorSubscriberLimiter = hostedLimiter("subscriber", opts.actorLimits?.hostedSubscriber ?? DEFAULT_ACTOR_LIMITS.hostedSubscriber, true);
+  // An actor's held lease's upkeep, apart from its other subscriber traffic: its children's starts and ends spend the
+  // subscriber bucket, and must never starve the renewals that keep its root's lease alive (#1691 §5).
+  const actorLeaseLimiter = hostedLimiter("lease", opts.actorLimits?.hostedLease ?? DEFAULT_ACTOR_LIMITS.hostedLease, true);
   // `inboxKeys`: the addresses a `grayboard://inbox` observer is indexed under, its session's when last indexed.
   type Observer = { session: ApplicationSession; uri: string; hooks: SourceObserver; inboxKeys?: string[] };
   // Every observer, and the same ones indexed by source URI, by session and (an inbox's) by each address its session
@@ -905,11 +936,22 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     if (session.readOnly && !allowUnbound) fail("unbound", UNBOUND_ERROR);
   }
   // `clientId`: the request's OAuth client; with the user it is the authContext the bucket is keyed on (#1690 §2).
-  function admitHosted(authed: AuthedUser, clientId: string, sessionId: string | null, role: "native" | "subscriber") {
+  // `actor`: the request's (#1691 §5), whose own bucket is checked first; spent only when both pass. `leased`: a
+  // subscriber request whose X-Grayboard-Lease names a lease the caller opened, charged to the actor's lease bucket.
+  function admitHosted(caller: HostedCaller, sessionId: string | null, role: "native" | "subscriber", leased = false) {
+    const { authed, clientId, actor } = caller;
     const service = authed.kind === "service";
-    const limiter = role === "subscriber" ? (service ? serviceSubscriberLimiter : hostedSubscriberLimiter) : (service ? serviceRequestLimiter : hostedRequestLimiter);
-    const t = limiter.take(callerKey(authed.user_email, clientId), { session_id: sessionId, read_only: true, place: null });
-    if (!t.ok) fail("rate_limited", `too many connections for this client; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
+    const aggregate = role === "subscriber" ? (service ? serviceSubscriberLimiter : hostedSubscriberLimiter) : (service ? serviceRequestLimiter : hostedRequestLimiter);
+    const t = takeTiers([
+      ...(actor ? [{ scope: "actor" as const, limiter: role === "subscriber" ? (leased ? actorLeaseLimiter : actorSubscriberLimiter) : actorRequestLimiter, key: callerKey(authed.user_email, clientId, actor.id) }] : []),
+      { scope: "context" as const, limiter: aggregate, key: callerKey(authed.user_email, clientId) },
+    ], { session_id: sessionId, read_only: true, place: null });
+    if (!t.ok) refuseTier(t, role === "subscriber" && leased ? "lease" : role, "connections", "requests");
+  }
+  // A tiered take's refusal (#1691 §5): the actor tier's is counted and says "this agent".
+  function refuseTier(t: Extract<TieredTake<"actor" | "context">, { ok: false }>, kind: "native" | "subscriber" | "lease" | "bind", what: string, actorWhat: string, client = "client"): never {
+    if (t.scope === "actor") countActorRefusal(kind);
+    return fail("rate_limited", `too many ${t.scope === "actor" ? `${actorWhat} for this agent` : `${what} for this ${client}`}; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
   }
 
   // Ends sessions in one write, each end its own savepoint inside it (bounces, claim releases, holds released; #807
@@ -1138,9 +1180,15 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // would mint aliases without bound. Taken before the held check, so a
     // re-bind loop spends it too.
     streakAt = { tx, afterRollback: session.afterRollback };
-    let t: Take;
-    try { t = (authed.kind === "service" ? hub.serviceHelloLimiter : hub.helloLimiter).take(callerKey(authed.user_email, session.clientId), { session_id: id, bind: m.alias }); } finally { streakAt = undefined; }
-    if (!t.ok) fail("rate_limited", `too many binds for this ${session.clientId === null ? "user" : "client"}; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
+    let t: TieredTake<"actor" | "context">;
+    const aggregate = authed.kind === "service" ? hub.serviceHelloLimiter : hub.helloLimiter;
+    try {
+      t = takeTiers([
+        ...(session.actorId !== null && session.clientId !== null ? [{ scope: "actor" as const, limiter: hub.actorHelloLimiter, key: callerKey(authed.user_email, session.clientId, session.actorId) }] : []),
+        { scope: "context" as const, limiter: aggregate, key: callerKey(authed.user_email, session.clientId) },
+      ], { session_id: id, bind: m.alias });
+    } finally { streakAt = undefined; }
+    if (!t.ok) refuseTier(t, "bind", "binds", "binds", session.clientId === null ? "user" : "client");
     const target = await bindTarget(hub, tx, authed, m.alias);
     await testPauseAsync("bind:target:decided");
     if ("error" in target) {
@@ -1690,11 +1738,14 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     sweepHellos: () => {
       hub.helloLimiter.sweep(); hub.serviceHelloLimiter.sweep(); hostedRequestLimiter.sweep(); hostedSubscriberLimiter.sweep();
       serviceRequestLimiter.sweep(); serviceSubscriberLimiter.sweep(); hub.delegateLimiter.sweep();
+      hub.actorHelloLimiter.sweep(); actorRequestLimiter.sweep(); actorSubscriberLimiter.sweep(); actorLeaseLimiter.sweep();
     },
     /** How many users have a bind or hosted-request bucket, for tests. */
-    // Each tier's keys counted with its kind's (#270 D4): a service's bucket is a user's, sized apart.
+    // Each tier's keys counted with its kind's (#270 D4): a service's bucket is a user's, sized apart. An actor's
+    // (#1691 §5) apart from both.
     limiterSizes: () => ({ bind: hub.helloLimiter.size + hub.serviceHelloLimiter.size, hosted: hostedRequestLimiter.size + serviceRequestLimiter.size,
-      subscriber: hostedSubscriberLimiter.size + serviceSubscriberLimiter.size, delegate: hub.delegateLimiter.size }),
+      subscriber: hostedSubscriberLimiter.size + serviceSubscriberLimiter.size, delegate: hub.delegateLimiter.size,
+      actor: { bind: hub.actorHelloLimiter.size, hosted: actorRequestLimiter.size, subscriber: actorSubscriberLimiter.size, lease: actorLeaseLimiter.size } }),
     // Resolves once a claim expiry sweep or read already running has settled (#1489).
     stopExpiry(): Promise<void> {
       const running = expiry.stop();

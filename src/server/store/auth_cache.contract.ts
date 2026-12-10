@@ -20,7 +20,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { hostedPause } from "../../../tests/support/hosted-pause.ts";
-import { OAUTH_TTL, type OAuthAuthorization, type OAuthStore } from "../oauth-types.ts";
+import { ACTOR_TOUCH_MS, OAUTH_TTL, type OAuthAuthorization, type OAuthStore } from "../oauth-types.ts";
 import type { AuthCache } from "./auth_cache.ts";
 import type { UsersStore } from "./identity.ts";
 import type { Read, Tx } from "./tx_base.ts";
@@ -48,7 +48,7 @@ export type AuthCacheHarness = {
   // until the listener receives that marker, so the disable's own notification, and every one before it, has arrived.
   seen(): Promise<void>;
   // Counts the uncached reads under the caches from now until restore().
-  reads(): { users(): number; accesses(): number; restore(): void };
+  reads(): { users(): number; accesses(): number; actors(): number; restore(): void };
   close(): void | Promise<void>;
 };
 
@@ -471,6 +471,52 @@ export function authCacheContract(backend: AuthCacheBackend): void {
       expect(peek.access(issued, RESOURCE, expiry)).toBeUndefined();
       expect(await h.auth.findActiveAccess(h.read, issued, RESOURCE, [], expiry)).toBeUndefined();
       expect(h.auth.authPeek()!.access(issued, RESOURCE, expiry - 1)).toBeUndefined(); // the expired read dropped the entry
+    } finally { reads.restore(); }
+  });
+
+  // A11 (#1691 §3).
+  it("A11: an actor's found row is held per generation and a miss isn't; a creation and a touch keep the generation, a revoke and a restore move it", async h => {
+    const user = await seedUser(h, "a@example.com");
+    const at = h.now();
+    const find = () => h.auth.findActor(h.read, user, "native", "a");
+    const reads = h.reads();
+    try {
+      expect(await find()).toBeUndefined();
+      expect(await find()).toBeUndefined();
+      expect(reads.actors()).toBe(2);
+      const before = h.auth.authGeneration();
+      const created = await h.write(tx => h.oauth.createActor(tx, { id: "act_00000000000000a1", userId: user, clientId: "native", label: "a", limits: { cap: 8, activeSince: at } }, at));
+      await h.settle();
+      expect(created.status === "ok" && created.value.created).toBe(true);
+      expect(h.auth.authGeneration()).toBe(before);
+      // From here (the creation's own reads of the row aside on SQLite's count): one read fills, the rest hit.
+      const base = reads.actors();
+      const row = await find();
+      expect(row).toMatchObject({ id: "act_00000000000000a1", label: "a", lastUsedAt: at, revokedAt: null });
+      expect(await find()).toEqual(row);
+      expect(reads.actors()).toBe(base + 1);
+      expect(h.auth.authPeek()!.actor(user, "native", "a")).toEqual(row);
+      expect(h.auth.authPeek()!.actor(user, "native", "b")).toBeUndefined();
+      // The hourly touch writes through to the held row, read nothing, and keep the generation.
+      expect(await h.write(tx => h.auth.touchActor(tx, row!.id, at + ACTOR_TOUCH_MS))).toBe(at + ACTOR_TOUCH_MS);
+      await h.settle();
+      expect(h.auth.authGeneration()).toBe(before);
+      expect((await find())?.lastUsedAt).toBe(at + ACTOR_TOUCH_MS);
+      expect(reads.actors()).toBe(base + 1);
+      // A revoke moves the generation, so the next find reads the revoked row.
+      expect((await h.write(tx => h.oauth.revokeActor(tx, user, row!.id, "a@example.com", at + 1))).status).toBe("ok");
+      await h.settle();
+      const revoked = h.auth.authGeneration();
+      expect(revoked).not.toBe(before);
+      expect(h.auth.authPeek()!.actor(user, "native", "a")).toBeUndefined();
+      expect((await find())?.revokedAt).toBe(at + 1);
+      expect(reads.actors()).toBe(base + 2);
+      // And the restore, so the next find reads it unrevoked.
+      expect((await h.write(tx => h.oauth.restoreActor(tx, user, row!.id))).status).toBe("ok");
+      await h.settle();
+      expect(h.auth.authGeneration()).not.toBe(revoked);
+      expect((await find())?.revokedAt).toBeNull();
+      expect(reads.actors()).toBe(base + 3);
     } finally { reads.restore(); }
   });
 }

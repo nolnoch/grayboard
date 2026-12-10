@@ -81,6 +81,14 @@ pub enum Error {
     /// The token lacks a required scope (HTTP 403). Terminal: only a new grant with both scopes restores access.
     #[error("access lacks a required scope")]
     InsufficientScope,
+    /// The server refused the agent `Client::with_actor` names: it was revoked (`grayboard grants revoke --actor`). Terminal: only `grayboard grants restore --actor <id>` undoes it (#1691 §2).
+    #[error(
+        "the server refused this agent: it was revoked (grayboard grants list shows it; grayboard grants restore --actor <id> undoes it)"
+    )]
+    AgentRevoked,
+    /// A `bind` sent with an actor was answered without one: the server predates per-agent identity and ignored the header. Terminal: there is no actor-less fallback (#1691 §10).
+    #[error("this Grayboard server predates per-agent identity; upgrade it to {minimum} or later")]
+    ServerTooOld { minimum: &'static str },
     /// The server refused the connection's first request (`server/discover`); `status` and `body` are its own (`body` capped), so a bad declaration or session key is diagnosable.
     #[error("server refused the connection (HTTP {status}): {body}")]
     ConnectRefused { status: u16, body: String },

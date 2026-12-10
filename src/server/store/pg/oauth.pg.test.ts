@@ -236,6 +236,23 @@ describePg("OAuth races (Postgres)", () => {
     expect(r.waited).toBe(true);
   });
 
+  // #1691 spec test 8: two first requests naming one label, each with its own minted ID. B waits on A's (user, client)
+  // actor lock; once A commits, B's insert conflicts and B reads A's row. Mutation: createActor answering a
+  // conflicted insert without its post-conflict read (B is refused capacity).
+  test("two concurrent first requests with one label create one actor, and both reach it", async () => {
+    await using p = await pair();
+    const w = await world(p);
+    const create = (id: string) => (tx: Tx) => p.o.createActor(tx, { id, userId: w.userId, clientId: "native", label: "run-1", limits: { cap: 64, activeSince: 0 } }, start);
+    const r = await race(p, create("act_000000000000000a"), create("act_000000000000000b"));
+    const value = (s: Settled<unknown>) => s.ok ? s.value : `threw ${s.error?.message}`;
+    expect([value(r.a), value(r.b)]).toMatchObject([
+      { status: "ok", value: { created: true, actor: { id: "act_000000000000000a", label: "run-1" } } },
+      { status: "ok", value: { created: false, actor: { id: "act_000000000000000a", label: "run-1" } } },
+    ]);
+    expect(await count(p, "oauth_actors")).toBe(1);
+    expect(r.waited).toBe(true);
+  });
+
   // T-C4-7: each mint holds its FOR SHARE on the users row; the disable waits for it, then its revokes see what the
   // mint wrote. Re-enabling afterwards revives nothing.
   const mintFirst: [string, (p: Pair, w: Awaited<ReturnType<typeof world>>) => Promise<{ mint: (tx: Tx) => Promise<unknown>; dead: () => Promise<void>; userId?: number }>][] = [
@@ -513,6 +530,7 @@ describePg("OAuth races (Postgres)", () => {
         await pgOf(tx)`UPDATE hosted_scratch SET ended = true WHERE grant_id = ${grantId}`;
       },
       async endForUser(tx, userId) { await pgOf(tx)`UPDATE hosted_scratch SET ended = true WHERE user_id = ${userId}`; },
+      async endForActor() {},
     };
     await using p = await pair(port);
     await p.db.sql`CREATE TABLE hosted_scratch (grant_id text, user_id int8, ended boolean NOT NULL DEFAULT false)`;

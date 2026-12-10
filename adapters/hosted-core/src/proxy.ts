@@ -11,7 +11,7 @@ import type { CallOutcome, Controller } from "./controller.js";
 import type { Operation } from "./diagnostics.js";
 import { AccessExpired, accessExpiry, same } from "./model.js";
 import { ConnectProbeFailed, InsufficientScope, NativeWire, ServerUnreachable, Wire, type WireOptions } from "./wire.js";
-import { HostedAttachments } from "./attachments.js";
+import { HostedAttachments, type Caller } from "./attachments.js";
 import { outputOf } from "./results.js";
 import {
   ATTACHMENTS_PARAM, ATTACHMENT_GET_TOOL, DEFAULT_ATTACHMENT_LIMITS, attachRoots, publishedLimits,
@@ -235,7 +235,7 @@ export class ToolProxy {
     let outcome: CallOutcome = { status: "error" }, lost = false;
     try {
       if (signal?.aborted) throw new CallAborted();
-      const result = await sessionCall(this.options.sessions, sessionID, name, handle => this.dispatch(name, args, handle, signal), () => !!signal?.aborted);
+      const result = await sessionCall(this.options.sessions, sessionID, name, (handle, actor) => this.dispatch(name, args, { handle, actor }, signal), () => !!signal?.aborted);
       // Recorded before the abort check: a call that completed is recorded so
       // (afterCall, a lost hold's instructions) even when nobody reads it.
       lost = result._meta?.[GRAYBOARD_ALIAS_LOST_META] === true;
@@ -264,12 +264,12 @@ export class ToolProxy {
     const signedOut = await this.signedOut();
     if (signedOut) throw signedOut;
     try {
-      const handle = await this.options.sessions.handle(sessionID, "whoami");
+      const handle = await this.options.sessions.handle(sessionID, "whoami"), actor = this.options.sessions.actor(sessionID);
       const native = this.native ?? this.open();
       native.users++;
       try {
         const wire = await native.ready;
-        return await sessionInstructions(wire, handle, () => this.principalInstructions(sessionID));
+        return await sessionInstructions(wire, handle, actor, () => this.principalInstructions(sessionID, actor));
       } finally {
         if (--native.users === 0 && native.retired) this.shut(native);
       }
@@ -279,18 +279,18 @@ export class ToolProxy {
   }
 
   // An unminted session's text, on a subscriber connection of its own: only the subscriber whoami takes `suggested`.
-  private async principalInstructions(sessionID: string): Promise<string | undefined> {
-    const wire = new Wire(this.options.wire, this.options.auth, this.closing.signal);
+  private async principalInstructions(sessionID: string, actor: string): Promise<string | undefined> {
+    const wire = new Wire({ ...this.options.wire, actor }, this.options.auth, this.closing.signal);
     try {
       await wire.connect();
       return await principalInstructions(wire, this.options.suggested?.(sessionID));
     } finally { await wire.close().catch(() => {}); }
   }
 
-  private async dispatch(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
-    if (name === ATTACHMENT_GET_TOOL.name) return this.attachmentGet(args, handle, signal);
-    if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined) return this.withUploads(name, args, handle, signal);
-    return this.forward(name, args, handle, signal);
+  private async dispatch(name: string, args: Record<string, unknown>, as: Caller, signal?: AbortSignal): Promise<CallToolResult> {
+    if (name === ATTACHMENT_GET_TOOL.name) return this.attachmentGet(args, as, signal);
+    if ((name === "dm_send" || name === "board_post") && args.attachments !== undefined) return this.withUploads(name, args, as, signal);
+    return this.forward(name, args, as, signal);
   }
 
   // Only a broken transport closes the shared connection at once, and only
@@ -299,7 +299,7 @@ export class ToolProxy {
   // which closing it would abort (a committed dm_send would then read as
   // unreachable). A connection connect() replaced closes after its last call.
   // The connect is shared, so a call's abort ends only its own request.
-  private async forward(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
+  private async forward(name: string, args: Record<string, unknown>, as: Caller, signal?: AbortSignal): Promise<CallToolResult> {
     if (signal?.aborted) throw new CallAborted();
     const native = this.native ?? this.open();
     native.users++;
@@ -307,7 +307,7 @@ export class ToolProxy {
       // A connect still in flight (connect timeouts, 429 backoff) is shared, so
       // an abort stops only this call's wait for it.
       const wire = await unlessAborted(native.ready, signal);
-      try { return await wire.callTool(name, args, handle, signal); }
+      try { return await wire.callTool(name, args, as.handle, as.actor, signal); }
       catch (error) {
         if (!signal?.aborted && broken(error)) this.drop(native);
         throw error;
@@ -328,11 +328,11 @@ export class ToolProxy {
 
   // Reads and checks the files an agent named (all before any is sent), then
   // uploads them for this session and calls the tool with their ids.
-  private async withUploads(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
+  private async withUploads(name: string, args: Record<string, unknown>, as: Caller, signal?: AbortSignal): Promise<CallToolResult> {
     const { attachments, ...rest } = args;
     try {
-      return await this.attachments.send(attachments, handle, async ids => {
-        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, handle, signal);
+      return await this.attachments.send(attachments, as, async ids => {
+        const result = await this.forward(name, ids.length ? { ...rest, attachment_ids: ids } : rest, as, signal);
         if (result.isError) throw new Refused(result);
         return result;
       }, signal);
@@ -346,9 +346,9 @@ export class ToolProxy {
 
   // attachment_get(id, dir?): saves under the same roots and default
   // directory as server mode, after checking the server's sha256.
-  private async attachmentGet(args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal): Promise<CallToolResult> {
+  private async attachmentGet(args: Record<string, unknown>, as: Caller, signal?: AbortSignal): Promise<CallToolResult> {
     try {
-      return text(await this.attachments.get(args, handle, signal));
+      return text(await this.attachments.get(args, as, signal));
     } catch (error) {
       if (this.transportFailure(error)) throw error;
       return failure((error as Error).message);

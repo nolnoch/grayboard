@@ -23,7 +23,8 @@ import { errorClass } from "./loadtest_errors.ts";
 import { LeaseUnavailable } from "../adapters/hosted-core/src/wire.ts";
 
 // service: one of the service's workers (its run token, its queue board as `board`), which sends no scheduled traffic.
-export type DriverSession = { index: number; email: string; token: string; name: string; address: string; board: string; service?: true };
+// actor: the label its requests name in X-Grayboard-Actor (#1691 §7), one per session under --actors; else none.
+export type DriverSession = { index: number; email: string; token: string; name: string; address: string; board: string; service?: true; actor?: string };
 export type DriverConfig = {
   driver: number;
   url: string;
@@ -263,7 +264,7 @@ async function open(spec: DriverSession, url: string): Promise<Live> {
 // session, best effort, so its root doesn't hold its name with no lease to lapse until the idle sweep: the run's
 // `holding` gate would count it after close (#1535 audit).
 async function openOnce(spec: DriverSession, url: string): Promise<Live> {
-  const s = new HostedSession(url, spec.token, spec.name, { receipt: "manual" });
+  const s = new HostedSession(url, spec.token, spec.name, { receipt: "manual", ...(spec.actor !== undefined ? { actor: spec.actor } : {}) });
   try { return await opened(spec, s); }
   catch (e) {
     await s.subscriberCall("session_end").catch(() => {});

@@ -21,7 +21,7 @@ export interface HostedStore {
   // The rows of `ids` that exist, parked ones too, in one statement whatever the count (#1572: the backstop reconcile's
   // read of every watched row); in no particular order, each once however often its ID repeats. No IDs, no statement.
   getMany(r: Read, ids: readonly string[]): Promise<HostedSession[]>;
-  // Lock order (#807 P3 C8, amended by the C8a audit): grant (`grantLive`), then a root's row, then a child's, then the
+  // Lock order (#807 P3 C8, amended by the C8a audit): grant (`grantLive`), then the actor (`actorLive`), then a root's row, then a child's, then the
   // capacity lock, which is taken last and held the shortest. `lock(child)` locks its root first, so a body that locks
   // a child has its root too. register locks its root before the child; a parked child's wake locks it (settle) before
   // unpark's admit; a create takes only the capacity lock. The nested sweep inside `full()` runs while holding the
@@ -43,16 +43,20 @@ export interface HostedStore {
   // this body for the revoke, then reads it revoked): a session written under it can't outlive the revoke's end. What
   // a row written under it records as grant_expires_at (#1683 B). Undefined for a missing or ended grant.
   grantLive(tx: Tx, grantId: string, now: number): Promise<number | undefined>;
+  // Whether the actor is unrevoked (#1691 §2), read so that its revoke waits for this body (or this body for the
+  // revoke, then reads it revoked), as grantLive: a root minted under it can't outlive the revoke's end.
+  actorLive(tx: Tx, actorId: string): Promise<boolean>;
   // Whether the session ID is a hosted session's: a root's ownership row
   // stays after it ends; a child's row only while it is registered.
   owned(r: Read, id: string): Promise<boolean>;
   // Every row but parked children (#566): the row set the limits count (`counts`) and the sweeps scan. `get` still returns a
   // parked row, and `children` lists a root's children, parked or not.
   all(r: Read): Promise<HostedSession[]>;
-  // What admission counts, without loading rows (#805): unparked rows on the server and the authContext's (#1690 §2).
+  // What admission counts, without loading rows (#805): unparked rows on the server and the authContext's (user, client)
+  // prefix's (#1690 §2): a principal's actors share its cap (#1691 §5).
   // The authContext's is O(the user's rows) on idx_hosted_user; the server's walks idx_hosted_parked, bounded by the
   // global row cap.
-  counts(r: Read, context: AuthContext): Promise<{ total: number; context: number }>;
+  counts(r: Read, context: Pick<AuthContext, "user_id" | "client_id">): Promise<{ total: number; context: number }>;
   // An ownership's unparked rows (idx_hosted_ownership): what a grant re-attach moves.
   ofOwnership(r: Read, ownership: number): Promise<HostedSession[]>;
   children(r: Read, root: string): Promise<HostedSession[]>;
@@ -89,6 +93,12 @@ export interface HostedStore {
   mintHandle(tx: Tx, hash: string, handle: Omit<HostedHandle, "presented_at" | "ended_at" | "end_reason">): Promise<void>;
   handle(r: Read, hash: string): Promise<HandleLookup | undefined>;
   presentHandle(tx: Tx, hash: string, now: number): Promise<boolean>;
+  // An actor's root (#1691 §4): its live root's handle and row through the one-root index, else the handle of its
+  // latest ended root while retained (pruneHandles), else undefined. One indexed query.
+  actorRoot(r: Read, actorId: string): Promise<HandleLookup | undefined>;
+  // Of `sessions`, the actor each one's handle was minted under (#1691 §4, peer_list's `actor`); a session minted
+  // actor-less, or with no retained handle, is absent. One read on the handles' session_id key.
+  actorsOf(r: Read, sessions: readonly string[]): Promise<Map<string, string>>;
   pruneHandles(tx: Tx, endedBefore: number): Promise<number>;
   // The authContext of the root whose idle end last released `address` (#1690 §7, hosted_idle_rebind_total): when the
   // name's latest bound, moved or released binding event is a release with reason idle at or after `since`, and that

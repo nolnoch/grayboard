@@ -173,10 +173,10 @@ const logoutElsewhere = () => storeLogin(srv, stateDir, CLIENT).logout();
 // stored handle (#1690 §2: a session is reached only by its handle).
 async function elsewhere(shares?: string): Promise<ToolProxy> {
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, SCOPES, Date.now(), CLIENT);
-  const handle = shares ? await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, CLIENT, shares))).get(shares) : undefined;
+  const handle = shares ? await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, CLIENT, shares)), async () => {}).get(shares) : undefined;
   return new ToolProxy({
     wire: { url: srv.resource, client: { name: CLIENT, version: "1.0.0" } },
-    sessions: memorySessions(new Map(handle ? [[shares!, handle]] : [])),
+    sessions: memorySessions(new Map(handle ? [[shares!, handle]] : []), CLIENT),
     harness: "pi", loginAction: "run /grayboard login", auth: { token: async () => token }, report: () => {},
   });
 }
@@ -510,7 +510,9 @@ test("130 sequential children under one root each register and end, so the root 
     expect(await childRow("capped", `cap-child-${n}`)).not.toBeNull();
     await child.ext.shutdown("quit");
   }
-  expect(await sqlRow<{ n: number }>(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE root_session_id = ?", await rootId("capped"))).toEqual({ n: 0 });
+  // The last end can commit after its response on Postgres, and an actor's subscriber bucket can hold it a moment.
+  const id = await rootId("capped");
+  await until(async () => (await sqlRow<{ n: number }>(srv, "SELECT count(*) AS n FROM hosted_sessions WHERE root_session_id = ?", id))?.n === 0, 10_000, "every child's row ended");
 }, 120_000);
 
 test("the same session opened twice: the second runs tools-only, says so in its first tool result and in status, and takes delivery when the first quits", async () => {

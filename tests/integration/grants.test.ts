@@ -1,5 +1,6 @@
 // The per-grant list and revoke (#930): a user lists and revokes their own OAuth grants and CLI tokens one at a time,
-// an org admin another user's; revoking one leaves the rest serving.
+// an org admin another user's; revoking one leaves the rest serving. The same routes list, revoke and restore a user's
+// actors (#1691 §2).
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -11,6 +12,7 @@ import { issueOAuth, rotateOAuth } from "../helpers/oauth.ts";
 import { hostedServer, upstreamLeg } from "../support/hosted_oauth.ts";
 import { Browser, consentForm, submitConsent } from "../support/oauth_browser.ts";
 import { drained, rows } from "../support/repo_sql.ts";
+import { seed } from "../support/seed.ts";
 import { TestServer } from "../support/server.ts";
 
 const A = "alice@example.com", B = "bob@example.com", ROOT = "root@example.com";
@@ -111,6 +113,97 @@ test("a service credential's grant lists as credential and its revoke here is a 
 });
 
 const login = (email: string) => srv.login(email);
+
+// An actor of `email`'s under `clientId`, as the header's resolution creates it.
+let actors = 0;
+async function actor(email: string, label: string, clientId = "grayboard-pi") {
+  const user = await srv.app.repo.users.findByEmail(srv.app.repo.read, email);
+  const r = await seed(srv.app.repo, tx => srv.app.repo.oauth.createActor(tx, { id: `act_${(++actors).toString(16).padStart(16, "0")}`, userId: user!.id, clientId, label,
+    limits: { cap: 64, activeSince: 0 } }, Date.now()));
+  if (r.status !== "ok") throw new Error(`actor ${label}: ${r.status}`);
+  return r.value.actor;
+}
+type ListedActor = { id: string; client_id: string; label: string; revoked_at: number | null; revoked_by: string | null; session: string | null };
+
+test("the grant list carries the user's actors; a user revokes and restores their own, audited; another user's is 404", async () => {
+  const alice = await login(A), bob = await login(B);
+  await issue(A, "grayboard-pi");
+  const a = await actor(A, "run-1"), b = await actor(A, "run-2", "grayboard-omp"), bobs = await actor(B, "run-1");
+  const listed = async (token = alice) => (await api(token, "GET", "/api/grants")).body.actors as ListedActor[];
+  expect((await listed()).map(x => [x.id, x.client_id, x.label, x.revoked_at, x.session]).sort()).toEqual([[a.id, "grayboard-pi", "run-1", null, null], [b.id, "grayboard-omp", "run-2", null, null]].sort());
+  expect(Object.keys((await listed())[0]!).sort()).toEqual(["client_id", "created_at", "id", "label", "last_used_at", "revoked_at", "revoked_by", "session"]);
+
+  expect(await api(alice, "POST", "/api/grants/revoke", { actor: a.id })).toEqual({ status: 200, body: { ok: true, actor: a.id } });
+  expect((await listed()).find(x => x.id === a.id)).toMatchObject({ revoked_at: expect.any(Number), revoked_by: A });
+  // Revoked once: a second revoke, and a restore of the unrevoked one, find nothing.
+  expect((await api(alice, "POST", "/api/grants/revoke", { actor: a.id })).status).toBe(404);
+  expect((await api(alice, "POST", "/api/grants/restore", { actor: b.id })).status).toBe(404);
+  // Another user's actor, either way: 404, and it stays as it was.
+  expect((await api(alice, "POST", "/api/grants/revoke", { actor: bobs.id })).status).toBe(404);
+  expect((await listed(bob))[0]).toMatchObject({ id: bobs.id, revoked_at: null });
+  expect(await api(alice, "POST", "/api/grants/restore", { actor: a.id })).toEqual({ status: 200, body: { ok: true, actor: a.id } });
+  expect((await listed()).find(x => x.id === a.id)).toMatchObject({ revoked_at: null, revoked_by: null });
+
+  // A revoke names a grant or an actor, not both and not neither; a restore names an actor.
+  for (const body of [{ id: "x", actor: a.id }, {}, { actor: "nope" }, { actor: 5 }, { actor: "" }]) {
+    expect((await api(alice, "POST", "/api/grants/revoke", body)).status).toBe(400);
+  }
+  for (const body of [{}, { actor: "nope" }, { id: a.id }]) expect((await api(alice, "POST", "/api/grants/restore", body)).status).toBe(400);
+
+  const detail = { actor: a.id, label: "run-1", client: "grayboard-pi", user: A, by: A };
+  expect(await audits("oauth.actor_revoked")).toEqual([{ actor: A, target: a.id, detail }]);
+  expect(await audits("oauth.actor_restored")).toEqual([{ actor: A, target: a.id, detail }]);
+});
+
+test("the admin routes revoke and restore another user's actor, audited with the admin; a non-admin gets 403", async () => {
+  const root = await login(ROOT), alice = await login(A);
+  const a = await actor(A, "run-1");
+  for (const path of ["/api/admin/grants/revoke", "/api/admin/grants/restore"]) expect((await api(alice, "POST", path, { email: A, actor: a.id })).status).toBe(403);
+  expect(((await api(root, "GET", `/api/admin/grants?email=${A}`)).body.actors as ListedActor[]).map(x => x.id)).toEqual([a.id]);
+  // The actor is alice's: under another email it is not found.
+  expect((await api(root, "POST", "/api/admin/grants/revoke", { email: ROOT, actor: a.id })).status).toBe(404);
+  expect((await api(root, "POST", "/api/admin/grants/revoke", { email: "nobody@example.com", actor: a.id })).status).toBe(404);
+  expect(await api(root, "POST", "/api/admin/grants/revoke", { email: A, actor: a.id })).toEqual({ status: 200, body: { ok: true, actor: a.id } });
+  expect(((await api(alice, "GET", "/api/grants")).body.actors as ListedActor[])[0]).toMatchObject({ revoked_by: ROOT });
+  expect((await api(root, "POST", "/api/admin/grants/revoke", { email: A, id: "x", actor: a.id })).status).toBe(400);
+  expect(await api(root, "POST", "/api/admin/grants/restore", { email: A, actor: a.id })).toEqual({ status: 200, body: { ok: true, actor: a.id } });
+  const detail = { actor: a.id, label: "run-1", client: "grayboard-pi", user: A, by: ROOT };
+  expect(await audits("oauth.actor_revoked")).toEqual([{ actor: ROOT, target: a.id, detail }]);
+  expect(await audits("oauth.actor_restored")).toEqual([{ actor: ROOT, target: a.id, detail }]);
+});
+
+test("the CLI lists actors and revokes and restores one with --actor, its own and (--user) another user's", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-grants-actors-"));
+  try {
+    const creds = async (email: string) => {
+      const path = join(dir, `${email}.credentials`);
+      writeFileSync(path, JSON.stringify({ session_token: await login(email), server: srv.base, user_email: email }), { mode: 0o600 });
+      return path;
+    };
+    const as: Record<string, string> = { [A]: await creds(A), [ROOT]: await creds(ROOT) };
+    const cli = (email: string, ...args: string[]) => runCli(args, { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: as[email]! }) });
+    const a = await actor(A, "run-1");
+    const text = await cli(A, "grants", "list");
+    expect(text.code, text.err).toBe(0);
+    expect(text.out).toContain(`${a.id}  agent run-1  grayboard-pi  last used `);
+    expect(text.out).toContain("no session");
+    const own = await cli(A, "--json", "grants", "revoke", "--actor", a.id);
+    expect(own.code, own.err).toBe(0);
+    expect(JSON.parse(own.out)).toEqual({ ok: true, actor: a.id });
+    expect((await cli(A, "grants", "list")).out).toContain(`revoked ${new Date().toISOString().slice(0, 10)} by ${A}`);
+    expect((await cli(ROOT, "grants", "restore", "--actor", a.id, "--user", A)).code).toBe(0);
+    expect((await cli(A, "grants", "list")).out).toContain("no session");
+    // Name one sign-in or one actor: both, or neither, is refused before any request.
+    for (const args of [["grants", "revoke"], ["grants", "revoke", "x", "--actor", a.id]]) {
+      const r = await cli(A, ...args);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("Name one sign-in id or one --actor id.");
+    }
+    const missing = await cli(A, "grants", "restore", "--actor", a.id);
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain(`no revoked agent ${a.id}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("the CLI lists and revokes, its own and (--user) another user's", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gb-grants-cli-"));

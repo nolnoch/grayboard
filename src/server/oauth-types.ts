@@ -67,6 +67,31 @@ export type OAuthTokenPair = OAuthBinding & {
 export type GrantSummary = { id: string; clientId: string; createdAt: number; expiresAt: number; lastUsedAt: number; credential: boolean };
 // The most grants one list returns, newest use first: a user consents once per harness and machine, so far fewer.
 export const GRANT_LIST_MAX = 500;
+// An actor (#1691 §2): one agent under one (user, client), named by its harness's X-Grayboard-Actor label and created on
+// first use. A row, not a token: it and its public ID (act_ + 16 hex) outlive token renewal, harness restarts and
+// re-consent. A revoked one stays, and refuses its label, until an explicit restore.
+export type OAuthActor = {
+  id: string; userId: number; clientId: string; label: string; createdAt: number; lastUsedAt: number;
+  revokedAt: number | null; revokedBy: string | null;
+};
+// A new actor's public ID: act_ + 16 random hex (64 bits; the unique key, not the ID's entropy, keeps two apart).
+export function newActorId(draw: () => Buffer = () => randomBytes(8)): string {
+  return `act_${draw().toString("hex")}`;
+}
+// last_used_at moves at most once per this interval (§2), by the first request after it: never on every call.
+export const ACTOR_TOUCH_MS = 60 * 60_000;
+// createActor's admission (§2): at most `cap` active actors per (user, client), an actor being active while it has a
+// live handle or was last used at or after `activeSince` (now less the handle retention). Revoked ones don't count.
+export type ActorLimits = { cap: number; activeSince: number };
+// The server's actor bounds (#1691 §2-3): the active cap per (user, client), a person's client's and a service's, and
+// the creation bucket per (user, client) that only new labels spend. GRAYBOARD_ACTORS_PER_CLIENT,
+// GRAYBOARD_ACTORS_PER_SERVICE, GRAYBOARD_ACTOR_CREATES_PER_MINUTE.
+export type ActorCaps = { perClient: number; perService: number; createsPerMinute: number };
+export const DEFAULT_ACTOR_CAPS: ActorCaps = { perClient: 1024, perService: 4096, createsPerMinute: 600 };
+// One actor as `grayboard grants` lists it (§2): its row, and its live root session's ID, if it has one.
+export type ActorSummary = OAuthActor & { session: string | null };
+// The most actors one list returns, newest use first: past a person's clients' caps, services' runs aside.
+export const ACTOR_LIST_MAX = 5000;
 export type GrantCapabilityMigration = { writeCapable: number; readOnly: number; codesDropped: number };
 export type OAuthFailure = { status: "invalid" | "not_found" | "replay" | "capacity" };
 export type OAuthResult<T> = { status: "ok"; value: T } | OAuthFailure;
@@ -131,4 +156,23 @@ export interface OAuthStore {
   // bucket and the cap (capacity when either is spent); its expiry is the credential's lifetime clamped to
   // limits.maxSeconds and to the grant's expiry. Audited oauth.token_issued (client, secret_id, expiry).
   mintServiceToken(tx: Tx, input: { clientId: string; secretId: number; tokenHash: string; scopes: string[]; limits: ServiceTokenLimits }, now: number): Promise<OAuthResult<{ expiresAt: number }>>;
+  // Actors (#1691 §2). findActor: the (user, client, label) row by its unique key, revoked or not; Repo's is the auth
+  // cache's wrapper (store/auth_cache.ts). createActor: get-or-create in one write. A row that exists (another request's
+  // winner included: ON CONFLICT DO NOTHING, then a re-read) is returned with created false and spends nothing; a new
+  // one is admitted under `limits`, counted in its INSERT (capacity past the cap), and audited oauth.actor_created
+  // (actor, label, client). touchActor: sets last_used_at to now if it is at least ACTOR_TOUCH_MS old and returns the
+  // row's last_used_at after it, or undefined when the row is gone. listActors: the user's actors, revoked ones
+  // included, newest use first, at most ACTOR_LIST_MAX. pruneActors: deletes every unrevoked actor inactive under
+  // `activeSince` (ActorLimits' rule) and says how many; audit rows keep their IDs and labels. revokeActor: sets
+  // revoked_at and revoked_by (`by`, the revoker's email) on one of userId's unrevoked actors and ends its sessions with
+  // reason actor_revoked, in this transaction; not_found unless the actor is userId's and unrevoked. restoreActor:
+  // clears both on one of userId's revoked actors; not_found unless it is userId's and revoked. The caller audits both
+  // (it knows who acted).
+  findActor(r: Read, userId: number, clientId: string, label: string): Promise<OAuthActor | undefined>;
+  createActor(tx: Tx, input: { id: string; userId: number; clientId: string; label: string; limits: ActorLimits }, now: number): Promise<OAuthResult<{ actor: OAuthActor; created: boolean }>>;
+  touchActor(tx: Tx, actorId: string, now: number): Promise<number | undefined>;
+  listActors(r: Read, userId: number): Promise<ActorSummary[]>;
+  pruneActors(tx: Tx, activeSince: number): Promise<number>;
+  revokeActor(tx: Tx, userId: number, actorId: string, by: string, now: number): Promise<OAuthResult<OAuthActor>>;
+  restoreActor(tx: Tx, userId: number, actorId: string): Promise<OAuthResult<OAuthActor>>;
 }

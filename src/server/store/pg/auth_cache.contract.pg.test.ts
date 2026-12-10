@@ -34,7 +34,8 @@ const pgAuthCacheBackend: AuthCacheBackend = {
       },
       reads() {
         const base = { ...pod.counts };
-        return { users: () => pod.counts.users - base.users, accesses: () => pod.counts.accesses - base.accesses, restore() {} };
+        return { users: () => pod.counts.users - base.users, accesses: () => pod.counts.accesses - base.accesses,
+          actors: () => pod.counts.actors - base.actors, restore() {} };
       },
       async close() { await pod.close(); await db[Symbol.asyncDispose](); },
     };

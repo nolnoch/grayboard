@@ -20,6 +20,7 @@ import { OAUTH_TTL } from "./oauth-types.ts";
 import { mint, type Minted } from "../../tests/support/hosted_mint.ts";
 import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { DEFAULT_MCP_LIMITS, type McpLimits } from "./config.ts";
+import { actorRefusalCount } from "./metrics.ts";
 import { stubAuthRead } from "../../tests/support/auth_stub.ts";
 import { isTx, type Read } from "./store/tx.ts";
 import { sessionEndPort } from "./session_end.ts";
@@ -2205,4 +2206,29 @@ test("a listen stream outlives the request deadline and still delivers (#1591)",
     await listen.close();
   } finally { log.restore(); }
   expect(log.lines.filter(l => l.includes("hosted MCP"))).toEqual([]);
+});
+
+// #1691 §5: an actor's listen share sits under its authContext's: a full actor is refused, its refusals audited once a
+// window and counted, while a sibling actor of the same grant listens. Mutation: key actorCapacity by the context (the
+// sibling is refused), or reserve the actor before the context check (a refused call holds a share).
+test("an actor's listen share is its own under one grant: a full actor is refused, its sibling listens", async () => {
+  await fairCapacity({ ...fairLimits, listen: { global: 8, perContext: 4, perActor: 1 } });
+  const as = (label: string) => connect(undefined, undefined, new Headers({ "X-Grayboard-Actor": label }), undefined, null);
+  const a = await as("a"), b = await as("b");
+  expect((await a.callTool({ name: "bind", arguments: { name: "agent-a", create: true } })).isError).not.toBe(true);
+  expect((await b.callTool({ name: "bind", arguments: { name: "agent-b", create: true } })).isError).not.toBe(true);
+  expect((await a.callTool({ name: "board_create", arguments: { name: "fair", purpose: "actor shares" } })).isError).not.toBe(true);
+  const filter = { resourceSubscriptions: ["grayboard://boards/fair"] };
+  const held = await a.listen(filter);
+  const before = actorRefusalCount("mcp_listen");
+  for (let i = 0; i < 3; i++) await expect(a.listen(filter)).rejects.toThrow();
+  expect(actorRefusalCount("mcp_listen") - before).toBe(3);
+  const sibling = await b.listen(filter);
+  expect(hosted.activeListens).toBe(2);
+  const refused = (await capacityRows()).map(r => JSON.parse(r.detail));
+  expect(refused).toEqual([{ kind: "listen", scope: "actor", client_id: OPENCODE_CLIENT, actor: expect.stringMatching(/^act_[0-9a-f]{16}$/), actor_label: "a" }]);
+  await held.close();
+  const replacement = await a.listen(filter);
+  await replacement.close(); await sibling.close();
+  expect(hosted.activeListens).toBe(0);
 });

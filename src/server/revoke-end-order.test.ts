@@ -62,7 +62,7 @@ async function issue(email: string, clientId = OPENCODE_CLIENT) {
     const r = await repo.oauth.redeemCode(tx, { ...binding, codeHash: code.codeHash, grantId, grantExpiresAt: now + OAUTH_TTL.grant, tokens }, now);
     if (r.status !== "ok") throw new Error(`issue: ${r.status}`);
     const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, writable: true,
-      grantId, accessHash: tokens.accessHash, accessExpiry: tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
+      grantId, accessHash: tokens.accessHash, accessExpiry: tokens.accessExpiresAt, scopes: ["tools", "delivery"], actor: null };
     return { principal, binding, tokens, codeHash: code.codeHash, refreshToken, userId: user.id, grantId };
   });
 }

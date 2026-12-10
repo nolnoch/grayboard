@@ -1063,3 +1063,107 @@ async fn requests_match_the_reference_clients_recording() {
     sub.close().await;
     took("listen_and_close");
 }
+
+fn actor_client(fake: &Fake, label: &str) -> Result<Client, Error> {
+    Client::new(
+        &fake.url,
+        StaticBearer::new("tok-1"),
+        ClientInfo::new("rust-sdk-test", "0.0.1"),
+    )
+    .unwrap()
+    .with_timeouts(fast())
+    .with_actor(label)
+}
+
+// #1691 §7: every request of both connections names the actor; a client without one sends no header.
+#[tokio::test]
+async fn the_actor_rides_every_request_of_both_connections() {
+    let fake = Fake::start(false, |req, _| {
+        if req.body["params"]["name"] == "bind" {
+            return Reply::result(
+                req,
+                json!({"content": [{"type": "text", "text": "ok"}], "structuredContent": {"session": HANDLE, "actor": "act_0000000000000001"}}),
+            );
+        }
+        Reply::result(req, json!({"content": [{"type": "text", "text": "{}"}]}))
+    })
+    .await;
+    let s = actor_client(&fake, "ci:job-7.agent_2")
+        .unwrap()
+        .session("s-1", DeliveryMode::push("rust-sdk-test").unwrap());
+    let bound = s.call_raw("bind", json!({"name": "w-1"})).await.unwrap();
+    assert!(!bound.is_error);
+    s.call_subscriber("whoami", json!({})).await.unwrap();
+    let reqs = fake.requests();
+    assert!(
+        reqs.iter()
+            .any(|r| r.headers.contains_key("x-grayboard-client"))
+    );
+    for req in &reqs {
+        assert_eq!(req.headers["x-grayboard-actor"], "ci:job-7.agent_2");
+    }
+    let plain = Fake::start(false, |req, _| ok_text(req)).await;
+    session(&plain)
+        .call_raw("board_post", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        plain
+            .requests()
+            .iter()
+            .all(|r| !r.headers.contains_key("x-grayboard-actor"))
+    );
+}
+
+#[tokio::test]
+async fn an_actor_label_outside_the_grammar_is_refused_before_anything_is_sent() {
+    let fake = Fake::start(false, |req, _| ok_text(req)).await;
+    for label in ["", "has space", "a/b", &"x".repeat(65)] {
+        assert!(matches!(
+            actor_client(&fake, label),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert!(actor_client(&fake, &"x".repeat(64)).is_ok());
+    assert!(fake.requests().is_empty());
+}
+
+// #1691 §10: an older server ignores the header and answers a bind with no `actor`: terminal, the handle not kept.
+#[tokio::test]
+async fn a_bind_answered_without_the_actor_is_server_too_old() {
+    let fake = Fake::start(false, |req, _| {
+        Reply::result(
+            req,
+            json!({"content": [{"type": "text", "text": "ok"}], "structuredContent": {"session": HANDLE}}),
+        )
+    })
+    .await;
+    let s = actor_client(&fake, "agent-1")
+        .unwrap()
+        .session("s-1", DeliveryMode::push("rust-sdk-test").unwrap());
+    match s.call_raw("bind", json!({"name": "w-1"})).await {
+        Err(Error::ServerTooOld { minimum }) => assert_eq!(minimum, crate::ACTOR_MIN_SERVER),
+        other => panic!("expected ServerTooOld, got {other:?}"),
+    }
+    // Without an actor the same answer is a bind.
+    assert!(
+        !session(&fake)
+            .call_raw("bind", json!({"name": "w-1"}))
+            .await
+            .unwrap()
+            .is_error
+    );
+}
+
+// #1691 §2: the revoked agent's 403 is its own terminal error, not a scope refusal.
+#[tokio::test]
+async fn a_revoked_agents_403_is_agent_revoked() {
+    let fake = Fake::start(false, |_, _| {
+        Reply::json(json!({"code": "forbidden", "message": "agent revoked"})).with_status(403)
+    })
+    .await;
+    assert!(matches!(
+        session(&fake).call_raw("board_post", json!({})).await,
+        Err(Error::AgentRevoked)
+    ));
+}

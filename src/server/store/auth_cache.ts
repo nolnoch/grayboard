@@ -8,7 +8,7 @@
 // module here reaches db.ts or bun:sqlite.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { testPauseAsync } from "../../shared/testpause.ts";
-import type { OAuthAccess, OAuthStore } from "../oauth-types.ts";
+import type { OAuthAccess, OAuthActor, OAuthStore } from "../oauth-types.ts";
 import type { User, UsersStore } from "./identity.ts";
 import type { Read } from "./tx_base.ts";
 
@@ -19,6 +19,8 @@ export type AuthPeek = {
   generation: string;
   access(tokenHash: string, resource: string, now: number): OAuthAccess | undefined;
   user(userId: number): User | null | undefined;
+  // The actor cache's row for (user, client, label) under that generation (#1691 §3), revoked or not; undefined on a miss.
+  actor(userId: number, clientId: string, label: string): OAuthActor | undefined;
 };
 
 // Where the generation comes from, per backend.
@@ -37,6 +39,8 @@ export interface AuthGenerationSource {
 // The uncached reads the caches sit over, on the caller's handle.
 export type AuthReads = {
   findActiveAccess: OAuthStore["findActiveAccess"];
+  findActor: OAuthStore["findActor"];
+  touchActor: OAuthStore["touchActor"];
   userById(r: Read, userId: number): Promise<User | undefined>;
   // Resolves the handle (SQLite: sqliteOf), so a kept Tx is refused on a cache hit too.
   check(r: Read): void;
@@ -49,6 +53,8 @@ export type AuthCache = {
   authGeneration(): string | undefined;
   commitGeneration(): string | undefined;
   findActiveAccess: OAuthStore["findActiveAccess"];
+  findActor: OAuthStore["findActor"];
+  touchActor: OAuthStore["touchActor"];
   isDisabled: UsersStore["isDisabled"];
   active: UsersStore["active"];
 };
@@ -127,6 +133,38 @@ export function makeAuthCache(source: AuthGenerationSource, reads: AuthReads): A
     }
     return scoped(a, requiredScopes);
   };
+  // An actor row by (user, client, label) (#1691 §3): found rows only, revoked ones included (a revoked label's refusal
+  // reads nothing). A miss is never held: an INSERT doesn't move the generation, so a held miss would hide a creation.
+  // A revoke, restore or prune moves it (the oauth_actors triggers). last_used_at doesn't (its hourly write would clear
+  // every cache): touchActor's wrapper writes its answer into the held row instead, so a held row is touched once an
+  // hour, not once a call. A touch its transaction rolls back leaves the held row ahead of the table by up to an hour,
+  // which only delays the next touch.
+  let actorGeneration: string | undefined;
+  const actors = new Map<string, OAuthActor>();
+  const actorKeys = new Map<string, string>(); // id → key, for touchActor
+  const actorKey = (userId: number, clientId: string, label: string) => `${userId}\n${clientId}\n${label}`;
+  const heldActor = (g: string, key: string) => g === actorGeneration ? actors.get(key) : undefined;
+  const findActor: OAuthStore["findActor"] = async (r, userId, clientId, label) => {
+    reads.check(r);
+    const g = authGeneration();
+    if (g === undefined) return reads.findActor(r, userId, clientId, label);
+    const key = actorKey(userId, clientId, label);
+    const hit = heldActor(g, key);
+    if (hit) return hit;
+    const a = await reads.findActor(r, userId, clientId, label);
+    await testPauseAsync("auth:actor:read");
+    const kept = fills(g, actorGeneration, () => { actors.clear(); actorKeys.clear(); });
+    if (kept === g) { actorGeneration = g; if (a) { actors.set(key, a); actorKeys.set(a.id, key); } }
+    return a;
+  };
+  const touchActor: OAuthStore["touchActor"] = async (tx, actorId, now) => {
+    const at = await reads.touchActor(tx, actorId, now);
+    if (at === undefined) return at;
+    const key = actorKeys.get(actorId);
+    const a = key === undefined ? undefined : actors.get(key);
+    if (key !== undefined && a?.id === actorId) actors.set(key, { ...a, lastUsedAt: at });
+    return at;
+  };
   return {
     async authRead<T>(fn: () => T | Promise<T>): Promise<T> {
       if (pinned() !== undefined || source.ownsTx()) return fn();
@@ -140,11 +178,14 @@ export function makeAuthCache(source: AuthGenerationSource, reads: AuthReads): A
       try { g = authGeneration(); } catch (error) { console.error("[grayboard] auth generation read failed:", error); return undefined; }
       if (g === undefined) return undefined;
       const generation = g;
-      return { generation, access: (h, resource, now) => heldAccess(generation, `${resource}\n${h}`, now), user: (userId) => heldUser(generation, userId) };
+      return { generation, access: (h, resource, now) => heldAccess(generation, `${resource}\n${h}`, now), user: (userId) => heldUser(generation, userId),
+        actor: (userId, clientId, label) => heldActor(generation, actorKey(userId, clientId, label)) };
     },
     authGeneration,
     commitGeneration: () => source.commit(),
     findActiveAccess,
+    findActor,
+    touchActor,
     async isDisabled(r, userId) {
       return (await cachedUser(r, userId))?.disabled_at != null;
     },

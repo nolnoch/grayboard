@@ -6,7 +6,7 @@ import { createIdpRecheck, type IdpRecheck } from "./idp_recheck.ts";
 import type { AuthPeek, Repo, User } from "./db.ts";
 import type { Read, Tx } from "./store/tx.ts";
 import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, writeTrusted, type OAuthClient } from "./oauth-config.ts";
-import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
+import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type OAuthActor, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
 import { isValidEmail } from "../shared/addressing.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import { CimdUnavailable, createCimdResolver, type CimdOptions } from "./oauth-cimd.ts";
@@ -17,13 +17,15 @@ import { isTrustedOrigin } from "./origin.ts";
 import { SITE_LIMIT_FACTOR } from "./auth_gate.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
+import { createActorResolver, type RequestActor } from "./actors.ts";
 
 // `writable` (#1683 B): the grant's consent-time bit AND writeTrusted under the startup config; a pure function of the
 // grant, the client ID and, for a service credential, its source (#270 D3), which the access read carries. `source`
-// is a service credential's source, null (or absent) for any other client.
+// is a service credential's source, null (or absent) for any other client. `actor` (#1691 §3): the agent the request's
+// X-Grayboard-Actor header names, null when it names none.
 export type OAuthPrincipal = {
   authed: AuthedUser; grantId: string; clientId: string; writable: boolean; scopes: string[]; accessHash: string; accessExpiry: number;
-  source?: CredentialSource | null;
+  source?: CredentialSource | null; actor: RequestActor | null;
 };
 export type OAuthOptions = {
   now?: () => number;
@@ -147,6 +149,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   const cimdWrite = new Set(parseCimdWriteClients((config.oauthCimdWriteClients ?? []).join(",") || undefined, [...cimdClients], operatorClients));
   const trusted = (clientId: string, source: CredentialSource | null = null) => writeTrusted(clientId, clients, cimdWrite, source);
   const now = options.now ?? Date.now;
+  const actors = createActorResolver({ repo, caps: config.actors, handleRetentionSeconds: config.hostedHandleRetentionSeconds, now });
   const recheck = options.recheck ?? createIdpRecheck(repo, providers, recheckConfig(config),
     { disconnectUser() {}, userChanged() {}, background: (what, run) => void run().catch(e => console.error(`[grayboard] ${what} failed:`, e)) }, now);
   // Before any request (the server's `ready` waits for it, #807 P3 A4), and only once the config parsed: a grant an
@@ -264,7 +267,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     for (const [id, at] of mintBackoff) if (at + STREAK_MS < t) mintBackoff.delete(id);
     // The store's cleanup is async (#807 P3 A6c), so its failure arrives as a rejection: caught here, as the timer
     // catches a synchronous one, so neither reaches a log that prints the error itself.
-    atSite("oauth", () => repo.write(tx => repo.oauth.cleanup(tx, t))).catch(e => hostedFailure("oauth.sweep", e));
+    atSite("oauth", () => repo.write(async tx => { await repo.oauth.cleanup(tx, t); await actors.prune(tx); })).catch(e => hostedFailure("oauth.sweep", e));
   };
   // A failed housekeeping transaction is retried next tick, never treated as credential failure.
   const timer = setInterval(() => { try { sweep(); } catch (e) { hostedFailure("oauth.sweep", e); } }, 60_000);
@@ -412,7 +415,9 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     const path = prefix && u.pathname.startsWith(prefix + "/") ? u.pathname.slice(prefix.length) : u.pathname;
     const prm = [metadataPath, "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"];
     const as = "/.well-known/oauth-authorization-server" + prefix;
-    if (req.method === "GET" && (prm.includes(u.pathname) || prm.includes(path))) return json({ resource, authorization_servers: [issuer], scopes_supported: OAUTH_SCOPES, bearer_methods_supported: ["header"] });
+    if (req.method === "GET" && (prm.includes(u.pathname) || prm.includes(path))) return json({ resource, authorization_servers: [issuer], scopes_supported: OAUTH_SCOPES, bearer_methods_supported: ["header"],
+      // RFC 9728 §2 extension (#1691 §3): the header that names an agent under a grant's or run token's principal.
+      grayboard_actor_header: "X-Grayboard-Actor" });
     if (req.method === "GET" && (u.pathname === as || (prefix && path === as))) return json({ issuer,
       authorization_endpoint: endpoint("/oauth/authorize"), token_endpoint: endpoint("/oauth/token"), revocation_endpoint: endpoint("/oauth/revoke"),
       response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"], scopes_supported: OAUTH_SCOPES,
@@ -784,7 +789,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     if (u.searchParams.has("access_token") || !auth || !/^Bearer [A-Za-z0-9_-]{43}$/i.test(auth)) return bearerError(401, auth ? "invalid_token" : undefined, requiredScopes);
     return hashToken(auth.slice(7));
   }
-  function principalOf(found: Found | undefined, accessHash: string, requiredScopes: string[]): OAuthPrincipal | Response {
+  function principalOf(found: Found | undefined, accessHash: string, requiredScopes: string[]): Omit<OAuthPrincipal, "actor"> | Response {
     if (!found) return bearerError(401, "invalid_token", requiredScopes);
     const { access, email, kind } = found;
     if (!requiredScopes.every(s => access.scopes.includes(s))) return bearerError(403, "insufficient_scope", requiredScopes);
@@ -795,6 +800,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   function authorizedBy(principal: OAuthPrincipal, a: OAuthAccess | undefined): boolean {
     return !!a && principal.scopes.every(s => a.scopes.includes(s)) && a.grantId === principal.grantId && a.userId === principal.authed.user_id && a.clientId === principal.clientId && a.expiresAt === principal.accessExpiry;
   }
+  // The principal's actor still stands (#1691 §2: revocation is checked on every call): the same row, unrevoked.
+  const actorStands = (principal: OAuthPrincipal, a: OAuthActor | undefined) => !!a && a.id === principal.actor!.id && a.revokedAt === null;
   return {
     // Settles once the startup revocations above have committed; the server serves nothing before it.
     ready,
@@ -816,7 +823,11 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
       const access = await activeAccess(accessHash, r);
       // Closed while the read awaited: refused as bearer() refuses before it.
       if (closed) return bearerError(401, "invalid_token", requiredScopes);
-      return principalOf(access, accessHash, requiredScopes);
+      const principal = principalOf(access, accessHash, requiredScopes);
+      if (principal instanceof Response) return principal;
+      const actor = await actors.resolve(req, principal, r);
+      if (closed) return bearerError(401, "invalid_token", requiredScopes);
+      return actor instanceof Response ? actor : { ...principal, actor };
     },
     // The dashboard's bearer (#1651 D4): a live access token of grayboard-admin's, for ADMIN_SCOPE, and its enabled
     // user; undefined for any other token or none, which the caller answers as any unauthenticated /api request. It
@@ -833,7 +844,10 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     async isAuthorized(principal: OAuthPrincipal, r?: Read): Promise<boolean> {
       if (closed || principal.accessExpiry <= now()) return false;
       const a = (await activeAccess(principal.accessHash, r))?.access;
-      return !closed && authorizedBy(principal, a);
+      if (closed || !authorizedBy(principal, a)) return false;
+      if (!principal.actor) return true;
+      const actor = await repo.authRead(() => repo.oauth.findActor(r ?? repo.read, principal.authed.user_id, principal.clientId, principal.actor!.label));
+      return !closed && actorStands(principal, actor);
     },
     // isAuthorized from the auth cache alone (Repo.authPeek, #807 P3 A7d): undefined on a miss of the token or (#807
     // P3 A7u2) its user, which the caller checks in full with isAuthorized. It reads nothing.
@@ -843,7 +857,10 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
       if (!a) return undefined;
       const u = peek.user(a.userId);
       if (u === undefined) return undefined;
-      return u !== null && u.disabled_at === null && authorizedBy(principal, a);
+      if (u === null || u.disabled_at !== null || !authorizedBy(principal, a)) return false;
+      if (!principal.actor) return true;
+      const actor = peek.actor(principal.authed.user_id, principal.clientId, principal.actor.label);
+      return actor === undefined ? undefined : actorStands(principal, actor);
     },
     close() { closed = true; cimd.close(); clearInterval(timer); flows.clear(); upstream.clear(); },
   };

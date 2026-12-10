@@ -22,10 +22,12 @@ import { pgOf } from "./tx.ts";
 export type PgHostedEnds = {
   endForGrant(tx: Tx, grantId: string, now: number): Promise<void>;
   endForUser(tx: Tx, userId: number, reason: Extract<HostedEnd, "revoked" | "disabled">, now: number): Promise<void>;
+  // An actor's revoke (#1691 §2): its live roots, found by their handles, after the revoke locked the actor row.
+  endForActor(tx: Tx, actorId: string, now: number): Promise<void>;
 };
 
 // For stores whose tests don't exercise hosted sessions: ends nothing.
-export const noHosted: PgHostedEnds = { endForGrant: async () => {}, endForUser: async () => {} };
+export const noHosted: PgHostedEnds = { endForGrant: async () => {}, endForUser: async () => {}, endForActor: async () => {} };
 
 // The session end the Postgres hosted store ends a released child's ID through (#807 P3 C8 decision 7): the server's
 // end composed over the Repo's groups (src/server/session_end.ts sessionEndPort), injected so the store imports no
@@ -58,6 +60,10 @@ export function makePgHostedEnds(store: HostedStore): PgHostedEnds {
     async endForUser(tx, userId, reason, now) {
       await endAll(tx, await pgOf(tx)`SELECT session_id FROM hosted_sessions
         WHERE user_id = ${userId} AND root_session_id IS NULL ORDER BY session_id FOR UPDATE`, reason, now);
+    },
+    async endForActor(tx, actorId, now) {
+      await endAll(tx, await pgOf(tx)`SELECT s.session_id FROM hosted_sessions s JOIN hosted_handles h ON h.session_id = s.session_id
+        WHERE h.actor_id = ${actorId} AND h.ended_at IS NULL AND h.root_session_id IS NULL ORDER BY s.session_id FOR UPDATE OF s`, "actor_revoked", now);
     },
   };
 }

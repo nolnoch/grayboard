@@ -12,6 +12,7 @@ import { GRAYBOARD_ALIAS_LOST_META } from "../shared/session_meta.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import { ApplicationError, UNBOUND_READS, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
+import { actorDetail } from "./actors.ts";
 import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
@@ -25,11 +26,11 @@ import { hostedFailure } from "./hosted-diagnostics.ts";
 import { diagnosticOrigin, failureDiagnostic, type FailureSource } from "./diagnostics.ts";
 import { atSite, RequestAbortedError } from "./store/queue.ts";
 import { permitsOrigin } from "./origin.ts";
-import { rowBudget } from "./rate_limit.ts";
-import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
+import { rateLimitedResponse, rowBudget } from "./rate_limit.ts";
+import { actorShare, DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
-import { countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
+import { countActorRefusal, countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
 
@@ -52,7 +53,9 @@ function takeSession(args: unknown): unknown {
   return handle;
 }
 // The `session` argument's schema in a writable grant's tools/list (#1690 §2).
-const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call." };
+// Optional on every tool (#1691 §4): the server enforces need, and a call under an actor without it is the actor's root's.
+// A schema that said required would make schema-following clients send it, so the actor path would never run.
+const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one." };
 // Subscriber calls that end a session: their selection runs even after the request aborts (#1535).
 const ENDING_CALLS = new Set<unknown>(["session_end", "delivery_release"]);
 export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"];
@@ -65,16 +68,10 @@ class RequestDeadlineError extends Error { override name = "RequestDeadlineError
 type CallToolResult = z.infer<typeof CallToolResultSchema>;
 const id = z.number().int().positive();
 const ids = z.array(id);
-// A request or exchange capacity refusal (#1536): the JSON-RPC `rate_limited` body admission's 429 uses, with a
-// jittered `retry_after_ms`, so hosted-core's wire retries it and a refused connect burst spreads out. A plain-text 429
-// on a connect's `server/discover` reads to the MCP SDK as a legacy server and fails as a causeless
-// ERA_NEGOTIATION_FAILED. The listen cap stays plain text: hosted-core's `listenCapacity` matches that body (#1394).
-// The caller counts the refusal. `id` is null: the body hasn't been read.
-function capacityRefused(message: string): Response {
-  const retryAfterMs = 500 + Math.floor(Math.random() * 1000);
-  return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message, data: { code: "rate_limited", retry_after_ms: retryAfterMs } } },
-    { status: 429, headers: { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) } });
-}
+// A request or exchange capacity refusal (#1536): rateLimitedResponse with a jittered `retry_after_ms`, so a refused
+// connect burst spreads out. The listen cap stays plain text: hosted-core's `listenCapacity` matches that body (#1394).
+// The caller counts the refusal.
+const capacityRefused = (message: string): Response => rateLimitedResponse(message, 500 + Math.floor(Math.random() * 1000));
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
 const LEGACY_GET_PRIME = ": keepalive\n\n";
 type Context = { request: Request; principal: OAuthPrincipal; sessionContext: SessionContext; stamp?: { ownership: number; generation: number; holding: boolean }; verdict?: Verdict; role: HostedRole; session: ApplicationSession; info: IdentityInfo; finish(): void };
@@ -110,26 +107,38 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   const limits = opts.limits ?? DEFAULT_MCP_LIMITS, caps = opts.caps ?? DEFAULT_HOSTED_CAPS;
   // Dormant legacy sessions hold no admission; their own bound reuses the legacy limits (#476).
   type CapacityKind = keyof McpLimits | "dormant";
-  // Counted per authContext (#1690 §2), under each kind's global count.
+  // Counted per authContext (#1690 §2), under each kind's global count, and per actor (#1691 §5) under that.
   const capacity: Record<CapacityKind, Map<string, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
+  const actorCapacity: Record<CapacityKind, Map<string, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
   const used: Record<CapacityKind, number> = { listen: 0, legacy: 0, post: 0, dormant: 0 };
-  // `detail` adds to the refusal row; a dormant session's rehydration names its `ref` (#494).
+  // An actor's refusal row is written once per actor and kind per window: its loop would otherwise write one per call.
+  const actorRefusalRow = rowBudget(now);
+  // `detail` adds to the refusal row; a dormant session's rehydration names its `ref` (#494). All three tiers are
+  // checked before any is counted, so a refused call holds nothing.
   function reserve(kind: CapacityKind, principal: OAuthPrincipal, detail: Record<string, unknown> = {}): (() => void) | undefined {
     const counts = capacity[kind], key = contextKey(authContext(principal)), limit = limits[kind === "dormant" ? "legacy" : kind];
     const count = counts.get(key) ?? 0;
-    const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context" : undefined;
+    const actor = principal.actor?.id, actorCounts = actorCapacity[kind], actorCount = actor === undefined ? 0 : actorCounts.get(actor) ?? 0;
+    const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context"
+      : actor !== undefined && actorCount >= actorShare(limit.perActor, DEFAULT_MCP_LIMITS[kind === "dormant" ? "legacy" : kind].perActor!, limit.perContext) ? "actor" : undefined;
     if (scope) {
       countRefusal(`mcp_${kind}`);
-      writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...detail });
+      if (scope === "actor" && kind !== "dormant") countActorRefusal(`mcp_${kind}`);
+      if (scope !== "actor" || actorRefusalRow(`${actor}\n${kind}`))
+        writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...actorDetail(principal), ...detail });
       return undefined;
     }
     used[kind]++; counts.set(key, count + 1);
+    if (actor !== undefined) actorCounts.set(actor, actorCount + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true; used[kind]--;
       const remaining = counts.get(key)! - 1;
       if (remaining) counts.set(key, remaining); else counts.delete(key);
+      if (actor === undefined) return;
+      const left = actorCounts.get(actor)! - 1;
+      if (left) actorCounts.set(actor, left); else actorCounts.delete(actor);
     };
   }
   function isolatedBus(): ServerEventBus {
@@ -362,11 +371,13 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       await testPauseAsync("mcp:select:refused");
       return refuse(principal);
     }
-    setRequestClient(principal.clientId);
+    setRequestClient(principal.clientId, principal.actor?.id ?? null);
     const routing = await route(request, principal, role, requestFacts(principal, exchanges.getStore()?.meta));
     let selected: Awaited<ReturnType<typeof hosted.snapshot>>;
     try {
-      if (admit) application.admitHosted(principal.authed, principal.clientId, "id" in routing ? routing.id : null, role);
+      // A request carrying a lease it opened is that lease's upkeep, in its own per-actor bucket (#1691 §5).
+      const leased = role === "subscriber" && delivery.sessionOf(principal, request.headers.get("X-Grayboard-Lease")) !== undefined;
+      if (admit) application.admitHosted(principal, "id" in routing ? routing.id : null, role, leased);
       // A native tool call's end is touched by its tool's gate, which also reuses this selection's verdict (#907). A
       // subscriber's ending call admits no unknown ID (#1097): ending must never start a session.
       const exchange = exchanges.getStore();
@@ -376,9 +387,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       const exchange = exchanges.getStore();
       if (exchange && error instanceof ApplicationError && error.code === "rate_limited" && typeof error.extra.retry_after_ms === "number" && Number.isFinite(error.extra.retry_after_ms) && error.extra.retry_after_ms > 0) {
         const retryAfterMs = error.extra.retry_after_ms;
-        exchange.refusal = Response.json({ jsonrpc: "2.0", id: exchange.id ?? null,
-          error: { code: -32000, message: "too many connections; retry after the indicated delay", data: { code: "rate_limited", retry_after_ms: retryAfterMs } },
-        }, { status: 429, headers: { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) } });
+        exchange.refusal = rateLimitedResponse("too many connections; retry after the indicated delay", retryAfterMs, exchange.id ?? null);
       }
       if (error instanceof ApplicationError && error.code === "rate_limited" && !exchange?.refusal) throw new ApplicationError("internal", "internal error");
       if (!closed && !request.signal.aborted && error instanceof ApplicationError && error.code === "unauthenticated") {
@@ -1008,7 +1017,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     }
     if (role !== "subscriber") registerNativeTools(server, application, hosted, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
     if (!context.principal.writable) server.gateTools(READ_ONLY_TOOLS[role], tool => writeRefused(context, tool));
-    else server.listSession(sessionRequired);
+    else server.listSession();
     return server;
   }
   const modernFactory = async () => {
@@ -1074,7 +1083,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   }
   function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.events_refused" | "hosted.write_refused", detail: Record<string, unknown>) {
     if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
-    else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId });
+    else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId, ...actorDetail(context.principal) });
   }
   // Legacy lifecycle transitions are audited with a per-session random ref, never the sid (#476).
   function legacyAudit(legacy: Legacy, action: "hosted.legacy_dormant" | "hosted.legacy_rehydrated" | "hosted.legacy_dropped", detail: Record<string, unknown>) {
@@ -1615,10 +1624,10 @@ export class HostedMcpServer extends McpServer {
       return call(request, ctx);
     });
   }
-  // A writable grant's tools/list gives each tool its `session` handle argument (#1690 §2), required where the tool
-  // needs a session (`required`). The registered validation schemas stay session-free: the exchange took the
-  // argument out of the call before the SDK validates it (takeSession).
-  listSession(required: (name: string) => boolean) {
+  // A writable grant's tools/list gives each tool its optional `session` handle argument (#1690 §2, #1691 §4). The
+  // registered validation schemas stay session-free: the exchange took the argument out of the call before the SDK
+  // validates it (takeSession).
+  listSession() {
     const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
     const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
     if (!(handlers instanceof Map) || typeof list !== "function") throw new Error(`@modelcontextprotocol/server ${pkg.dependencies["@modelcontextprotocol/server"]} stores no tools/list handler in Server._requestHandlers: the #1690 session argument in src/server/mcp.ts needs updating for this SDK`);
@@ -1629,7 +1638,6 @@ export class HostedMcpServer extends McpServer {
         inputSchema: {
           ...tool.inputSchema,
           properties: { session: SESSION_ARGUMENT, ...tool.inputSchema.properties },
-          ...(required(tool.name) ? { required: ["session", ...(tool.inputSchema.required ?? [])] } : {}),
         },
       })) };
     });

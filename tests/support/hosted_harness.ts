@@ -17,6 +17,7 @@ import { row as sqlRow } from "./repo_sql.ts";
 import { serviceRun } from "./service_token.ts";
 import { SERVICE_CLIENT } from "../../adapters/hosted-core/src/static.ts";
 import { expectNoHandle, expectNoHandleUnder } from "./handles.ts";
+import { actorLabel } from "../../adapters/hosted-core/src/wire.ts";
 import { until } from "./until.ts";
 
 // `env`: extra environment for the harness process (a static run's launcher variables, BUS_IDENTITY).
@@ -93,6 +94,13 @@ export function withHosted(h: HostedHarness, dir: string, rules: Rule[], run: (h
       expectNoHandle(`${h.name}'s model requests`, JSON.stringify(model.requests));
       for (const p of started) expectNoHandle(`${h.name}'s stderr`, p.stderr);
       expectNoHandleUnder(dir, [h.stateDir(dir)]);
+      // #1691 test 17: the proxy names each call's session and agent itself, so no grayboard tool the model is
+      // offered takes a `session` argument.
+      for (const r of model.requests) for (const t of r.body.tools ?? []) {
+        if (!t.function.name.startsWith(h.prefix)) continue;
+        const params = (t.function as { parameters?: { properties?: Record<string, unknown>; required?: string[] } }).parameters;
+        expect(Object.keys(params?.properties ?? {}), `${t.function.name}'s parameters`).not.toContain("session");
+      }
     } finally {
       await stopAll(procs);
       await peer?.close();
@@ -105,6 +113,18 @@ export function withHosted(h: HostedHarness, dir: string, rules: Rule[], run: (h
 // A declaration, not a const: pi.ts and omp.ts call it while loading, inside an import cycle.
 export function loginNotice(harness: string): string {
   return `grayboard: Signed out of grayboard in ${harness}; run /grayboard login`;
+}
+
+// #1691 §12 test 17: harness session `raw`'s root is its own agent's: its handle names the actor hosted-core labels
+// from the session, and another user's peer_list shows that actor beside the root's ID. Answers the actor's ID.
+export async function expectActorOf(h: HostedHarness, srv: HostedServer, peer: Peer, dir: string, raw: string): Promise<string> {
+  const id = (await serverSession(srv, h.stateDir(dir), h.client, raw))!;
+  const actor = (await sqlRow<{ id: string; label: string }>(srv,
+    "SELECT a.id, a.label FROM hosted_handles h JOIN oauth_actors a ON a.id = h.actor_id WHERE h.session_id = ? AND h.root_session_id IS NULL", id))!;
+  expect(actor.label).toBe(actorLabel(h.client, raw));
+  const listed = await peer.call("peer_list", { include_offline: true }) as { peers: { id?: string; actor?: string }[] };
+  expect(listed.peers.find((p) => p.id === id)).toMatchObject({ actor: actor.id });
+  return actor.id;
 }
 
 // /fork is a new root with its own lease that carries the name; /new carries
@@ -127,6 +147,7 @@ export function hostedCarryScenario(h: HostedHarness, dir: string): Promise<void
     };
     await proc.command({ type: "prompt", message: "bind" });
     const firstId = (await until(() => leasedAs(srv, first.sessionId), 30_000, `first session leased as ${name}`))!;
+    const firstActor = await expectActorOf(h, srv, peer, dir, first.sessionId);
     const p1 = await ping();
     const firstOwnership = (await hostedRow(srv, firstId))!.ownership_id;
 
@@ -135,6 +156,9 @@ export function hostedCarryScenario(h: HostedHarness, dir: string): Promise<void
     const forked = await proc.command({ type: "get_state" });
     expect(forked.sessionId).not.toBe(first.sessionId);
     const forkId = (await until(() => leasedAs(srv, forked.sessionId), 15_000, `fork leased as ${name}`))!;
+    // Each harness session is its own agent.
+    const forkActor = await expectActorOf(h, srv, peer, dir, forked.sessionId);
+    expect(forkActor).not.toBe(firstActor);
     expect(await hostedRow(srv, firstId)).toBeUndefined();
     expect(await ownershipEnded(srv, firstOwnership)).toBe(true);
     expect((await hostedRow(srv, forkId))!.ownership_id).not.toBe(firstOwnership);
@@ -146,6 +170,7 @@ export function hostedCarryScenario(h: HostedHarness, dir: string): Promise<void
     const fresh = await proc.command({ type: "get_state" });
     expect([first.sessionId, forked.sessionId]).not.toContain(fresh.sessionId);
     const freshId = (await until(() => leasedAs(srv, fresh.sessionId), 15_000, `new session leased as ${name}`))!;
+    expect([firstActor, forkActor]).not.toContain(await expectActorOf(h, srv, peer, dir, fresh.sessionId));
     expect(await hostedRow(srv, forkId)).toBeUndefined();
     expect(await ownershipEnded(srv, forkOwnership)).toBe(true);
     const p3 = await ping();
@@ -154,6 +179,8 @@ export function hostedCarryScenario(h: HostedHarness, dir: string): Promise<void
     await proc.command({ type: "switch_session", sessionPath: first.sessionFile });
     expect((await proc.command({ type: "get_state" })).sessionId).toBe(first.sessionId);
     const resumedId = (await until(() => leasedAs(srv, first.sessionId), 15_000, `resumed first session leased as ${name}`))!;
+    // The resumed session is the same agent again: its root is found through the actor it had.
+    expect(await expectActorOf(h, srv, peer, dir, first.sessionId)).toBe(firstActor);
     expect(await hostedRow(srv, freshId)).toBeUndefined();
     const p4 = await ping();
     expect(grayboardDescendants(proc.pid)).toEqual([]);
@@ -181,7 +208,7 @@ export function hostedRefreshLogoutScenario(h: HostedHarness, dir: string): Prom
     scripted("bind a", [{ tool: `${h.prefix}bind`, args: { name: nameA, create: true } }]),
     scripted("bind b", [{ tool: `${h.prefix}bind`, args: { name: nameB, create: true } }]),
     scripted("check", [{ tool: `${h.prefix}whoami`, args: {} }]),
-  ], async ({ srv, start }) => {
+  ], async ({ srv, peer, start }) => {
     const seeded = await seedGrant(srv, h.stateDir(dir), h.client, "alice@example.com", -60_000);
     const refreshTokens = async () => (await sqlRow<{ n: number; spent: number }>(srv,
       "SELECT count(*) AS n, count(spent_at) AS spent FROM oauth_tokens WHERE grant_id = ? AND kind = 'refresh'", seeded.grantId))!;
@@ -203,6 +230,8 @@ export function hostedRefreshLogoutScenario(h: HostedHarness, dir: string): Prom
     await a.command({ type: "prompt", message: "bind a" });
     await b.command({ type: "prompt", message: "bind b" });
     await until(async () => await nameOf(srv, sa.sessionId) === nameA && await nameOf(srv, sb.sessionId) === nameB && srv.app.mcp.activeLeases === 2, 30_000, "both leased");
+    // One grant, two harness sessions: two agents.
+    expect(await expectActorOf(h, srv, peer, dir, sa.sessionId)).not.toBe(await expectActorOf(h, srv, peer, dir, sb.sessionId));
     expect(await refreshTokens()).toEqual({ n: 2, spent: 1 });
     expect(tokens()).toEqual(["refresh_token"]);
     await Promise.all([h.idle(a), h.idle(b)]);

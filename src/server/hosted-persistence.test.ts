@@ -34,7 +34,7 @@ async function open() {
 async function close() { delivery.close(); await hosted.close(); await application.stopExpiry(); database.db.close(); }
 async function issue(email = "you@example.com") {
   const issued = await issueOAuth(database.repo, resource, email, ["grayboard:tools", "grayboard:delivery"], now, OPENCODE_CLIENT);
-  const principal: OAuthPrincipal = { authed: issued.authed, clientId: OPENCODE_CLIENT, writable: true, grantId: issued.grantId, accessHash: hashToken(issued.token), accessExpiry: issued.tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
+  const principal: OAuthPrincipal = { authed: issued.authed, clientId: OPENCODE_CLIENT, writable: true, grantId: issued.grantId, accessHash: hashToken(issued.token), accessExpiry: issued.tokens.accessExpiresAt, scopes: ["tools", "delivery"], actor: null };
   return { ...issued, principal };
 }
 beforeEach(async () => { dir = mkdtempSync(join(tmpdir(), "gb-hosted-durable-")); now = Date.now(); await open(); });

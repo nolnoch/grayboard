@@ -258,7 +258,7 @@ test("the native fetcher asks whoami under the root's handle on a sessionless na
     const suggested = controller.port.suggested?.("R");
     expect(principalCalls).toEqual([{ name: "whoami", args: suggested ? { suggested } : {}, handle: undefined }]);
     // A bind minted R's handle: whoami under it, on a native connection with no subscriber header.
-    await f.ctx.storage.set("handle:R", HANDLE_R);
+    await f.ctx.storage.set("root:R", HANDLE_R);
     expect(await fetch("R", new AbortController().signal)).toBe(bound);
     expect(seen).toEqual([{ name: "whoami", args: {}, handle: HANDLE_R, headers: [] }]);
     const changed: string[] = [];
@@ -439,7 +439,7 @@ test("the native fetcher registers a subagent under its enrolled root's handle b
     expect(await controller.childRoot("U")).toBeUndefined();
     expect(order).toEqual([]);
     expect((await controller.enroll("R")).state).toBe("unbound");
-    await f.ctx.storage.set("handle:R", HANDLE_R);
+    await f.ctx.storage.set("root:R", HANDLE_R);
     expect(await controller.childRoot("R")).toBeUndefined();
     expect(await controller.childRoot("G")).toEqual({ sessionID: "G", root: "R", via: ["C"] });
     expect(await fetch("G", new AbortController().signal)).toBe("child text");

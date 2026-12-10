@@ -42,6 +42,8 @@ export type HostedOptions = {
   clientName?: string;
   // Whether the minted session declares a launcher (BUS_LAUNCHER=1, #473); default false.
   launcher?: true;
+  // The agent every request names in X-Grayboard-Actor (#1691 §7), as hosted-core's harness session does; default none.
+  actor?: string;
 };
 
 // One item of the lease's inbox: { id, actionable, event } and the lease
@@ -119,7 +121,8 @@ export class HostedSession {
     const auth = { token: opts.token ?? (async () => token) };
     this.wireOptions = options;
     this.native = new NativeWire(options, auth, this.abort.signal);
-    this.subscriber = new Wire(options, auth, this.abort.signal);
+    // The subscriber wire names the actor on every request; the native one per call, as hosted-core's shared one does.
+    this.subscriber = new Wire({ ...options, ...(opts.actor !== undefined ? { actor: opts.actor } : {}) }, auth, this.abort.signal);
   }
 
   private get label(): string {
@@ -137,7 +140,7 @@ export class HostedSession {
   // A native tool's result untouched: content, structuredContent, isError, _meta.
   callRaw(tool: string, args: Record<string, unknown> = {}): Promise<CallToolResult> {
     const { session, rest } = this.withSession(args);
-    return this.native.callTool(tool, rest, session);
+    return this.native.callTool(tool, rest, session, this.opts.actor);
   }
 
   // A subscriber tool's answer, the session's handle passed as `session`.
@@ -213,7 +216,7 @@ export class HostedSession {
   // One request to the hosted attachment routes, its response unchecked. `path`
   // follows `<url>/attachments`: `?filename=…` or `/<id>`.
   attachmentRaw(method: "POST" | "GET" | "DELETE", path: string, body?: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>): Promise<Response> {
-    const headers = new Headers({ Authorization: `Bearer ${this.token}`, ...(this.handle === undefined ? {} : { "X-Grayboard-Session": this.handle }) });
+    const headers = new Headers({ Authorization: `Bearer ${this.token}`, ...(this.handle === undefined ? {} : { "X-Grayboard-Session": this.handle }), ...(this.opts.actor === undefined ? {} : { "X-Grayboard-Actor": this.opts.actor }) });
     if (body) headers.set("Content-Type", "application/octet-stream");
     return fetch(`${this.wireOptions.url}/attachments${path}`, { method, headers, ...(body ? { body } : {}) });
   }

@@ -18,12 +18,14 @@ import { Login } from "../../adapters/hosted-core/src/login.ts";
 import { DeliveryHeldElsewhere, Refusal, type Item } from "../../adapters/hosted-core/src/model.ts";
 import { failure, ToolProxy } from "../../adapters/hosted-core/src/proxy.ts";
 import { RootDelivery, type RootOptions } from "../../adapters/hosted-core/src/root.ts";
-import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
+import { deliveryPath, FileStorage, sessionPath } from "../../adapters/hosted-core/src/storage.ts";
+import { actorLabel } from "../../adapters/hosted-core/src/wire.ts";
 import { hostedServer, seedGrant, storeLogin as sharedStore, type HostedServer } from "../support/hosted_oauth.ts";
 import { until } from "../support/until.ts";
 import { holderOf, hostedRowCount } from "../support/hosted_rows.ts";
 import { end, register } from "../../adapters/hosted-core/src/children.ts";
 import { row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
+import { accessAudits } from "../support/audit.ts";
 import { memorySessions } from "../support/sessions.ts";
 
 const CLIENT = "grayboard-pi";
@@ -525,22 +527,22 @@ test("ending-only wires admit nothing for no handle, an unknown one or an ended 
   const logs: { message: string; level: Level }[] = [];
   const c = client(logs);
   const start = await audits();
-  await c.endSession(undefined, "never-seen");
-  await expect(end(c.temporary, BOGUS, "id:" + "0".repeat(13))).rejects.toMatchObject({ code: "session_unknown" });
+  await c.endSession(undefined, "never-seen", c.actor("never-seen"));
+  await expect(end(c.temporary(undefined), BOGUS, "id:" + "0".repeat(13))).rejects.toMatchObject({ code: "session_unknown" });
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual([...start, "hosted.handle_refused"]);
 
-  const root = await c.temporary(undefined, wire => wire.call("bind", { name: "reg-root", create: true })) as { session: string };
-  const child = await register(c.temporary, root.session, { via: [], child: "reg-child" });
+  const root = await c.temporary(c.actor("reg-root"))(undefined, wire => wire.call("bind", { name: "reg-root", create: true })) as { session: string };
+  const child = await register(c.temporary(c.actor("reg-root")), root.session, { via: [], child: "reg-child" });
   expect(await hostedRowCount(srv)).toBe(2);
   expect((await audits()).slice(start.length)).toContain("id.registered");
-  await end(c.temporary, root.session, child.id);
+  await end(c.temporary(c.actor("reg-root")), root.session, child.id);
   expect(await hostedRowCount(srv)).toBe(1);
-  await c.endSession(root.session, "reg-root");
+  await c.endSession(root.session, "reg-root", c.actor("reg-root"));
   expect(await hostedRowCount(srv)).toBe(0);
   const ended = await audits();
-  await c.endSession(root.session, "reg-root");
-  await expect(end(c.temporary, root.session, child.id)).rejects.toMatchObject({ code: "session_ended" });
+  await c.endSession(root.session, "reg-root", c.actor("reg-root"));
+  await expect(end(c.temporary(c.actor("reg-root")), root.session, child.id)).rejects.toMatchObject({ code: "session_ended" });
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual(ended);
   // The second end of the ended root is said, as every failed end is.
@@ -554,7 +556,7 @@ test("the Controller's release and child end under a session the server already 
   expect((await a.root.call("whoami", {}, undefined, { child: "release-child" })).isError).toBeUndefined();
   expect(await hostedRowCount(srv)).toBe(2);
   const child = (await controller.handles.child("release-child"))!;
-  await a.client.endSession(child.handle, "release-child");
+  await a.client.endSession(child.handle, "release-child", controller.actor("release-child"));
   expect(await hostedRowCount(srv)).toBe(1);
   const before = await audits();
   await controller.ended("release-child");
@@ -578,4 +580,52 @@ test("the Controller's release and child end under a session the server already 
   expect(failed).toEqual([]);
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual(released);
+}, 30_000);
+
+// #1691 §10, §12 test 17: an upgraded adapter holds a #1690 handle (minted actor-less, stored as `handle:`) for its
+// session. Its first start retires that root with a session_end naming no actor, then binds under the session's actor:
+// the name is free at once, so the bind meets no alias_held, and the old key is gone.
+test("an upgraded adapter switches its #1690 root over to its actor without alias_held", async () => {
+  const id = "switch-1", name = "switcher";
+  const c = client([]);
+  const old = await c.temporary(undefined)(undefined, wire => wire.call("bind", { name, create: true })) as { session: string; id: string };
+  expect(await holderOf(srv, `${EMAIL}/${name}`)).toBe(old.id);
+  const storage = new FileStorage(sessionPath(stateDir, c.login.resource, c.login.stateKey, id));
+  await storage.set(`handle:${id}`, old.session);
+
+  const r = await live(id, name);
+  const holder = (await holderOf(srv, `${EMAIL}/${name}`))!;
+  expect(holder).not.toBe(old.id);
+  expect(await sqlRow(srv, "SELECT a.label FROM hosted_handles h JOIN oauth_actors a ON a.id = h.actor_id WHERE h.session_id = ? AND h.root_session_id IS NULL", holder))
+    .toEqual({ label: actorLabel(CLIENT, id) });
+  // The old root ended: only the new one is left, and the legacy key with it.
+  expect(await hostedRowCount(srv)).toBe(1);
+  expect(await storage.get(`handle:${id}`)).toBeUndefined();
+  expect(r.logs.filter(l => l.message.includes("alias_held"))).toEqual([]);
+}, 30_000);
+
+// #1691 §4: a bind that finds the actor's root already live answers without a handle, so a process can hold a bound
+// root and no handle (a lost first answer, its state gone, another process of the same harness session). Its subagent
+// still registers, under the actor's root, and posts as its own child session, never as the root.
+test("a tools-only root whose handle was lost registers its subagent under its actor's root, which posts as itself", async () => {
+  const id = "lost-handle", name = "losthandle";
+  const r = rig(id, { push: false });
+  await r.root.start();
+  expect((await r.root.call("bind", { name, create: true })).isError).toBeUndefined();
+  const rootId = (await holderOf(srv, `${EMAIL}/${name}`))!;
+  const storage = new FileStorage(sessionPath(stateDir, r.client.login.resource, r.client.login.stateKey, id));
+  await storage.set(`root:${id}`, undefined);
+  // The root's names again: the same root, answered without a handle.
+  const again = await r.root.call("bind", { name, create: true });
+  expect(again.isError, texts(again).join("\n")).toBeUndefined();
+  expect(await storage.get(`root:${id}`)).toBeUndefined();
+
+  expect((await r.root.call("board_create", { name: "lost", purpose: "lost handle" })).isError).toBeUndefined();
+  const posted = await r.root.call("board_post", { board: "lost", body: "from the subagent" }, undefined, { child: "sub-1" });
+  expect(posted.isError, texts(posted).join("\n")).toBeUndefined();
+  const child = await storage.get("child:sub-1") as { id: string; root: string };
+  expect(child.root).toBe("actor");
+  expect(await sqlRow(srv, "SELECT root_session_id FROM hosted_sessions WHERE session_id = ?", child.id)).toEqual({ root_session_id: rootId });
+  const write = (await accessAudits(srv, "hosted.write")).find(a => a.detail.tool === "board_post")!;
+  expect(write.detail).toMatchObject({ session: child.id, root: rootId, actor_label: actorLabel(CLIENT, id) });
 }, 30_000);

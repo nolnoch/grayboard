@@ -1613,6 +1613,8 @@ export type Peer = {
   self?: true;
   // The session the row's facts come from (#284 S13; ALIAS_SESSION_SQL).
   id?: string;
+  // The actor that session acts for (#1691 §4): server mode, a session minted under an actor; shown where `id` is.
+  actor?: string;
   mode?: SubMode;
   where?: string;
   status?: string;
@@ -1669,7 +1671,7 @@ export function viewers(db: Database): (handle: string) => boolean {
 
 // A live session with no name yet (#182), addressed by its session ID
 // (#284), with the status it set as that ID.
-export type UnboundPeer = { session_id: string; unbound: true; online: true; where?: string; status?: string; status_age?: string; self?: true; launcher?: true } & SessionFacts;
+export type UnboundPeer = { session_id: string; actor?: string; unbound: true; online: true; where?: string; status?: string; status_age?: string; self?: true; launcher?: true } & SessionFacts;
 
 // `you` is left out only for a viewer, which nothing can address.
 export type WhoResult = { you?: string; peers: Peer[]; unbound_sessions?: UnboundPeer[]; offline_hidden?: number };

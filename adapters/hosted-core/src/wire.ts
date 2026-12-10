@@ -1,9 +1,49 @@
 import { Client, InsufficientScopeError, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, type AuthProvider, type CallToolResult, type Tool } from "@modelcontextprotocol/client";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect as tcpConnect, type LookupFunction, type Socket } from "node:net";
+import { createHash } from "node:crypto";
 
-// A session is named by its handle, a tool argument (#1690 §2): nothing rides in a request's `_meta`.
-export type WireOptions = { url: string; client: { name: string; version: string } };
+// A session is named by its handle, a tool argument (#1690 §2): nothing rides in a request's `_meta`. `actor`: the
+// agent every request names in X-Grayboard-Actor (#1691 §7), the harness session's label (actorLabel); none for a
+// connection no agent owns.
+export type WireOptions = { url: string; client: { name: string; version: string }; actor?: string };
+export const ACTOR_HEADER = "X-Grayboard-Actor";
+// The first server that resolves X-Grayboard-Actor (#1691 §10). An older one ignores the header, so an adapter that
+// sent it and gets a bind answer without `actor` stops, naming this version: there is no actor-less fallback.
+export const ACTOR_MIN_SERVER = "4.1.0";
+const LABEL = /^[A-Za-z0-9._:-]{1,64}$/;
+// One harness session's actor label (#1691 §2): `<harness>:<session ID>`, the namespace that makes a harness's own
+// session ID unique across its instances; the harness is its client's name less `grayboard-` (`pi`, `claude-code`,
+// `opencode`). An ID the grammar can't carry whole is named by its SHA-256 instead, so the label stays stable for
+// that session.
+export function actorLabel(client: string, sessionID: string): string {
+  const harness = client.replace(/^grayboard-/, "");
+  const label = `${harness}:${sessionID}`;
+  return LABEL.test(label) ? label : `${harness}:${createHash("sha256").update(sessionID).digest("hex").slice(0, 40)}`;
+}
+// The server refused the agent this connection names (`grants revoke --actor`). Terminal: only the user's
+// `grayboard grants restore` undoes it, so nothing retries, rebinds or signs in again (#1691 §2).
+export class AgentRevoked extends Error {
+  constructor() { super("Grayboard refused this agent: it was revoked (grayboard grants list shows it; grayboard grants restore --actor <id> undoes it)"); }
+}
+// The server answered a bind without the actor the request named: it predates per-agent identity (#1691 §10).
+export class ServerTooOld extends Error {
+  constructor() { super(`This Grayboard server predates per-agent identity; upgrade it to ${ACTOR_MIN_SERVER} or later, then reconnect`); }
+}
+// A bind's answer under an actor carries it; one without is an older server's.
+export function actorChecked(tool: string, actor: string | undefined, structured: unknown): void {
+  if (tool === "bind" && actor !== undefined && typeof (structured as { actor?: unknown } | undefined)?.actor !== "string") throw new ServerTooOld();
+}
+function revokedIn(error: unknown): AgentRevoked | undefined {
+  for (let e = error, depth = 0; e && depth < 8; e = (e as { cause?: unknown }).cause, depth++) if (e instanceof AgentRevoked) return e;
+  return undefined;
+}
+// A refused request's body says "agent revoked" (`src/server/actors.ts`): that one 403 is AgentRevoked, never a scope refusal.
+export async function agentRevoked(response: Response): Promise<boolean> {
+  if (response.status !== 403) return false;
+  const body = await response.clone().json().catch(() => undefined) as { message?: unknown } | undefined;
+  return body?.message === "agent revoked";
+}
 // The `session` argument a call sends: the handle the caller holds, never one the model supplied.
 export function withHandle(args: Record<string, unknown>, handle: string | undefined): Record<string, unknown> {
   const { session: _, ...rest } = args;
@@ -265,6 +305,7 @@ abstract class Connection {
           signal.throwIfAborted();
           const response = await fetch(request.clone(), { headers: outgoing, redirect: "error", signal });
           this.answeredAt = performance.now();
+          if (await agentRevoked(response)) throw new AgentRevoked();
           if (connecting && !response.ok && ![401, 403, 429].includes(response.status) && !gatewayStatuses.has(response.status)) {
             this.refusal = new ConnectRefused(response.status, (await response.clone().text().catch(() => "")).slice(0, 4096));
           }
@@ -289,13 +330,17 @@ abstract class Connection {
       catch (error) { throw this.refusal ?? (!this.signal.aborted || (this.signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError" ? this.busy : undefined) ?? error; }
     };
   }
-  // Role headers.
-  protected abstract decorate(headers: Headers): void;
+  // Role headers, and the connection's actor.
+  protected decorate(headers: Headers): void {
+    if (this.wireOptions.actor !== undefined) headers.set(ACTOR_HEADER, this.wireOptions.actor);
+  }
   // An abort of this wire's own signal is the controller stopping, never an outage.
   protected async reachable<T>(pending: Promise<T>): Promise<T> {
     try { return await pending; }
     catch (error) {
       capServerText(error);
+      const revoked = revokedIn(error);
+      if (revoked) throw revoked;
       if (!(error instanceof ConnectRefused) && scopeRefusal(error)) throw new InsufficientScope(error);
       throw !this.signal.aborted && !(error instanceof ServerUnreachable) && unreachable(error) ? new ServerUnreachable(error) : error;
     }
@@ -314,7 +359,8 @@ export class Wire extends Connection {
   constructor(options: WireOptions, authProvider: AuthProvider, signal: AbortSignal, public handle?: string, beforeRetry?: () => Promise<void>) {
     super(options, authProvider, signal, beforeRetry);
   }
-  protected decorate(headers: Headers) {
+  protected override decorate(headers: Headers) {
+    super.decorate(headers);
     headers.set("X-Grayboard-Client", "subscriber");
     if (this.capability) headers.set("X-Grayboard-Lease", this.capability);
   }
@@ -333,6 +379,7 @@ export class Wire extends Connection {
       throw subscriberError(value.structuredContent, name.startsWith("delivery_"));
     }
     if (value.structuredContent) {
+      actorChecked(name, this.wireOptions.actor, value.structuredContent);
       const minted = (value.structuredContent as { session?: unknown }).session;
       if (name === "bind" && typeof minted === "string") this.handle = minted;
       return value.structuredContent;
@@ -363,14 +410,14 @@ export class Wire extends Connection {
 }
 
 // The native role (no subscriber header): the agent-facing tool surface. Each call names its session by the handle
-// its caller passes; the connection's own requests (initialize, tools/list) name none, so its instructions are the
-// principal's (a session's come from whoami or its bind).
+// its caller passes, and its agent by the actor it passes (one connection serves every harness session); the
+// connection's own requests (initialize, tools/list) name neither, so its instructions are the principal's (a
+// session's come from whoami or its bind).
 export class NativeWire extends Connection {
   constructor(options: WireOptions, authProvider: AuthProvider, signal: AbortSignal, beforeRetry?: () => Promise<void>) {
     super(options, authProvider, signal, beforeRetry);
     this.probes = true;
   }
-  protected decorate() {}
   instructions(): string | undefined { return this.client.getInstructions(); }
   async listTools(): Promise<Tool[]> {
     const tools: Tool[] = [];
@@ -386,8 +433,8 @@ export class NativeWire extends Connection {
   // Called on a connected wire, so an outage here may have come after the
   // request left: OutcomeUnknown unless the socket never opened (or the connect probe failed, so it never tried).
   // `timeout`: an agent's call forwarded for a host runs under the host's execution limit, not this wire's 10 s.
-  async callTool(name: string, args: Record<string, unknown>, handle: string | undefined, signal?: AbortSignal, timeout?: number): Promise<CallToolResult> {
-    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, this.options(signal, timeout));
+  async callTool(name: string, args: Record<string, unknown>, handle: string | undefined, actor: string | undefined, signal?: AbortSignal, timeout?: number): Promise<CallToolResult> {
+    const call = this.client.callTool({ name, arguments: withHandle(args, handle) }, { ...this.options(signal, timeout), ...(actor !== undefined ? { headers: { [ACTOR_HEADER]: actor } } : {}) });
     return this.reachable(call.catch(error => { throw this.signal.aborted ? error : outcome(error); }));
   }
 }

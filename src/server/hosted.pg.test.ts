@@ -71,7 +71,7 @@ describePg("hosted delivery across two instances (Postgres)", () => {
     await using b = await instance(db.url, "b");
     const user = await seed(a.repo, tx => a.repo.users.upsertByEmail(tx, ME, null));
     await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"], actor: null };
     // fe and be, so the root keeps a hold (and its holder session) after fe goes.
     const root = await mint(a.hosted, principal, "fe");
     const rootId = root.id;
@@ -187,7 +187,7 @@ type Instance = Awaited<ReturnType<typeof keyedInstance>>;
 
 async function principalOf(x: Instance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], grant: string): Promise<OAuthPrincipal> {
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"], actor: null };
 }
 // The sessions a test opened, by the source name it gave each: a bind mints a root and a registration a child, each
 // named by its handle after (#1690 §2, §4). `ctx` is the context a call naming that handle resolves to. Per test.
@@ -388,14 +388,15 @@ const RESOURCE = `${ORIGIN}/hosted/mcp`;
 // once settle has locked its rows. `defer`: while set, a write queued at a timer site (the timer's sweep and
 // reconcile) waits on it before it queues, so a test's clock moves reach its own requests first. `beforePrior`: run once
 // as the next prior body (withPrior's keyed body) is queued, after its checks outside the body. `priorHold`: a keyed
-// prior body waits on it at its first row read, after its authorization and grant reads.
+// prior body waits on it at its first row read, after its authorization and grant reads. `toolHold`: a board_post's tool
+// body (keyed or exclusive) waits on it after its post's insert.
 async function gateInstance(url: string, opts: { oauth?: boolean; keyedGate?: false; side?: string; idleSeconds?: number; caps?: { perContext: number; global: number } } = {}) {
   const blobDir = mkdtempSync(join(tmpdir(), "gb-pg-blobs-"));
   let clock = T0;
   const repo: PgRepo = await makePgRepo(url, { blobDir, applicationName: `gb-test-gate-${opts.side ?? "a"}`, max: 4, now: () => clock });
   const store = repo.hosted;
   const state = { hold: undefined as Gate | undefined, held: 0, keyedQueued: 0, defer: undefined as Gate | undefined, exclusive: [] as Array<{ site: string | undefined; startedHeld?: boolean }>,
-    beforePrior: undefined as (() => Promise<void>) | undefined, priorHold: undefined as Gate | undefined, absent: new Map<string, number>(), onAbsent: undefined as ((id: string) => void) | undefined, denyNext: false };
+    beforePrior: undefined as (() => Promise<void>) | undefined, priorHold: undefined as Gate | undefined, toolHold: undefined as Gate | undefined, absent: new Map<string, number>(), onAbsent: undefined as ((id: string) => void) | undefined, denyNext: false };
   const isKeyed = (tx: unknown) => (tx as { txn?: { keys?: ReadonlySet<string> } }).txn?.keys !== undefined;
   const get = store.get.bind(store);
   store.get = (async (r: Parameters<typeof store.get>[0], id: string) => {
@@ -411,6 +412,12 @@ async function gateInstance(url: string, opts: { oauth?: boolean; keyedGate?: fa
     if (keyed && currentSite() === "gate" && state.hold) { state.held++; try { await state.hold.wait; } finally { state.held--; } }
     return row;
   };
+  const insertPost = repo.boards.insertPost;
+  repo.boards.insertPost = (async (tx: Tx, row: Parameters<typeof insertPost>[1]) => {
+    const out = await insertPost(tx, row);
+    if (currentSite() === "tool" && state.toolHold) { state.held++; try { await state.toolHold.wait; } finally { state.held--; } }
+    return out;
+  }) as typeof insertPost;
   // Keyed gate bodies queued and not yet started.
   const writeKeyed = store.writeKeyed;
   store.writeKeyed = ((keys: readonly string[], fn: (tx: Tx) => unknown, committed?: (v: unknown) => unknown) => {
@@ -441,14 +448,14 @@ async function gateInstance(url: string, opts: { oauth?: boolean; keyedGate?: fa
   // Delivery on the same authorization, for the subscriber calls' verdict reuse (#1537 C5, C7).
   const delivery = createDelivery(hosted, { isAuthorized: (p, r) => oauth ? oauth.isAuthorized(p, r) : true });
   return {
-    repo, hosted, delivery, state, oauth, q: repo.writeQueue,
+    repo, application, hosted, delivery, state, oauth, q: repo.writeQueue,
     advance(ms: number) { clock += ms; },
     get clock() { return clock; },
     // Every write queued so far committed (an exclusive body waits for the keyed ones ahead of it): the posted audits
     // and close touches among them.
     drain: () => atSite("other", () => repo.write(() => {})),
     async [Symbol.asyncDispose]() {
-      state.hold?.open(); state.defer?.open(); state.priorHold?.open();
+      state.hold?.open(); state.defer?.open(); state.priorHold?.open(); state.toolHold?.open();
       try { delivery.close(); await hosted.close(); await application.stopExpiry(); oauth?.close(); await repo.close(); }
       finally { rmSync(blobDir, { recursive: true, force: true }); }
     },
@@ -859,7 +866,7 @@ describePg("hosted gate keyed fast path (Postgres)", () => {
     const script = async (x: GateInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"]) => {
       const user = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, ME, null));
       await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES ('G1', ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-      const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+      const p: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: "G1", accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"], actor: null };
       x.state.defer = gate();
       const d = delta();
       await open(x, p, "root-a"); x.advance(10);
@@ -975,7 +982,7 @@ async function leaseInstance(url: string, opts: { keyed?: false; keyedTools?: fa
 type LeaseInstance = Awaited<ReturnType<typeof leaseInstance>>;
 const leasePrincipal = async (x: LeaseInstance, sql: Awaited<ReturnType<typeof pgDatabase>>["sql"], grant = "G1"): Promise<OAuthPrincipal> => {
   await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${grant}, ${x.user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb) ON CONFLICT DO NOTHING`;
-  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+  return { authed: { user_id: x.user.id, user_email: x.user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: grant, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"], actor: null };
 };
 // A root `source` bound to `name` with an open lease; `changed` counts the lease's wakes.
 async function leased(x: LeaseInstance, p: OAuthPrincipal, source: string, name: string) {
@@ -3281,7 +3288,7 @@ describePg("an attach racing the old grant's revoke (Postgres, #1690 test 17)", 
     const user = await seed(x.repo, tx => x.repo.users.upsertByEmail(tx, ME, null));
     const grant = async (id: string): Promise<OAuthPrincipal> => {
       await db.sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${id}, ${user.id}, ${Number.MAX_SAFE_INTEGER}, '{}'::jsonb)`;
-      return { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: id, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"] };
+      return { authed: { user_id: user.id, user_email: user.email, kind: "user", session_id: 0 }, clientId: OPENCODE_CLIENT, writable: true, grantId: id, accessHash: "test", accessExpiry: Number.MAX_SAFE_INTEGER, scopes: ["tools", "delivery"], actor: null };
     };
     const g1 = await grant("G1"), g2 = await grant("G2");
     const root = await mint(x.hosted, g1, "fe");
@@ -3326,5 +3333,68 @@ describePg("an attach racing the old grant's revoke (Postgres, #1690 test 17)", 
     expect(await live(db.sql)).toEqual([]);
     expect(await accessAudits(w.x.repo, "hosted.grant_attached")).toEqual([]);
     expect(waitEvent).not.toBeNull();
+  });
+});
+
+// #1691 spec test 8: an actor's revoke from another process races a write on the actor's root. The revoke updates the
+// actor row, then ends its roots (store/pg/hosted_port.ts endForActor: each root FOR UPDATE); a write's body locks its
+// row and root before it writes (hosted.ts fence). So a write whose body holds the root commits first and the revoke
+// ends the root after it, and a write that reaches the root while the revoke holds it reads it ended and writes
+// nothing. The revoke runs on a second instance's pool, so the first's write queue can't order the two.
+describePg("an actor's revoke races a write on its root (#1691) (Postgres)", () => {
+  async function actorWorld(db: PgDatabase) {
+    const x = await gateInstance(db.url, { oauth: true });
+    const b = await instance(db.url, "b");
+    const { access } = await issued(x);
+    const p = await x.oauth!.authenticate(new Request(RESOURCE, { headers: { Authorization: `Bearer ${access}`, "X-Grayboard-Actor": "a" } }), ["grayboard:tools"]);
+    if (p instanceof Response) throw new Error(`actor auth refused ${p.status}`);
+    const c = await open(x, p, "root-a");
+    await x.hosted.run(p, c, "board_create", (s, tx) => x.application.call(tx, s, "board_create", { name: "b1", purpose: "race" }));
+    const revoke = (tx: Tx) => b.repo.oauth.revokeActor(tx, p.authed.user_id, p.actor!.id, ME, x.clock);
+    const posts = async () => (await db.sql`SELECT body FROM posts WHERE board = 'b1' ORDER BY id`).map((r: { body: string }) => r.body);
+    return { x, b, p, c, revoke, posts, async [Symbol.asyncDispose]() { await b[Symbol.asyncDispose](); await x[Symbol.asyncDispose](); } };
+  }
+
+  // Mutation: fence without store.lock (the revoke commits while the post is held, and the post lands on an ended root).
+  test("a write whose body holds the root commits first; the revoke waits for it, then ends the root", async () => {
+    await using db = await pgDatabase({ max: 3 });
+    await using w = await actorWorld(db);
+    w.x.state.toolHold = gate();
+    const posted = w.x.hosted.boardPost(w.p, w.c, { board: "b1", body: "before the revoke" });
+    await until(() => w.x.state.held === 1, 10_000, "the post's tool body held after its insert");
+    let revoked = false;
+    const revoke = atSite("other", () => w.b.repo.write(w.revoke)).then(r => { revoked = true; return r; });
+    await until(async () => await lockWaiters(db.sql) >= 1, 10_000, "the revoke waiting on the root's row lock");
+    expect(revoked).toBe(false);
+    w.x.state.toolHold.open();
+    const [result, r] = await Promise.all([posted, revoke]);
+    expect(result).toMatchObject({ board: "b1", post_id: expect.any(Number) });
+    expect(r.status).toBe("ok");
+    expect(await w.posts()).toEqual(["before the revoke"]);
+    expect(await w.x.repo.hosted.get(w.x.repo.read, w.c.id)).toBeUndefined();
+    expect((await db.sql`SELECT end_reason FROM hosted_handles WHERE session_id = ${w.c.id}`)[0]).toEqual({ end_reason: "actor_revoked" });
+  });
+
+  // Mutation: isAuthorized without its actor check (oauth.ts actorStands): the root's lock, then its end, refuse it
+  // instead (session_ended), still writing nothing.
+  test("a write that reaches the root while the revoke holds it is refused and writes nothing", async () => {
+    await using db = await pgDatabase({ max: 3 });
+    await using w = await actorWorld(db);
+    const held = gate(), release = gate();
+    const revoke = atSite("other", () => w.b.repo.write(async tx => { const r = await w.revoke(tx); held.open(); await release.wait; return r; }));
+    await held.wait;
+    let settled = false;
+    const posted = w.x.hosted.boardPost(w.p, w.c, { board: "b1", body: "after the revoke" }).finally(() => { settled = true; });
+    try { await until(async () => settled || await lockWaiters(db.sql) >= 1, 10_000, "the post waiting on the root's row lock"); }
+    finally { release.open(); }
+    expect(settled).toBe(false);
+    expect((await revoke).status).toBe("ok");
+    // Its body's authorization, read after the revoke committed, finds the actor revoked: refused as a grant revoke
+    // refuses a body (unauthenticated), before its fence.
+    await expect(posted).rejects.toHaveProperty("code", "unauthenticated");
+    expect(await w.posts()).toEqual([]);
+    // Every later request naming the label is refused before it reaches a body.
+    const again = await w.x.oauth!.authenticate(new Request(RESOURCE, { headers: { Authorization: `Bearer ${(await issued(w.x)).access}`, "X-Grayboard-Actor": "a" } }), ["grayboard:tools"]);
+    expect(again instanceof Response ? again.status : "admitted").toBe(403);
   });
 });

@@ -117,7 +117,7 @@ test("an existing pre-OAuth database opens additively without losing old data", 
     expect((await reopened.repo.aliases.listForScope(reopened.repo.read, "person", user.email)).map(i => i.name)).toEqual(["fe"]);
     expect((await reopened.repo.messages.history(reopened.repo.read, ["you@example.com/fe"]))[0]?.body).toBe("preserved");
     expect(await reopened.repo.oauth.isGrantActive(reopened.repo.read, "missing", Date.now())).toBe(false);
-    expect(reopened.db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'oauth_%'").all()).toHaveLength(5);
+    expect(reopened.db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'oauth_%'").all()).toHaveLength(6);
   } finally {
     reopened.db.close();
     rmSync(dir, { recursive: true, force: true });

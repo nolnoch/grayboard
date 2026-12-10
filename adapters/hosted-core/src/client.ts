@@ -16,9 +16,9 @@ import { failureMessage } from "./diagnostics.js";
 import type { SignIn } from "./login.js";
 import { accessExpiry } from "./model.js";
 import { CallAborted, failure, ToolProxy, type CallHooks, type NativeTool } from "./proxy.js";
-import type { SessionSource } from "./handles.js";
-import type { SessionFacts } from "./port.js";
-import { SubscriberError, Wire, type WireOptions } from "./wire.js";
+import { Handles, type SessionSource } from "./handles.js";
+import type { KeyValueStorage, SessionFacts } from "./port.js";
+import { actorLabel, SessionEnded, SubscriberError, Wire, type WireOptions } from "./wire.js";
 
 export type Level = "info" | "warning" | "error";
 export type Disposable = { dispose(): void };
@@ -90,19 +90,29 @@ export class HostedClient {
     }
   };
 
-  // One short-lived subscriber wire carrying `handle` (a child's register and end, a session's end).
-  temporary: Temporary = async (handle, run) => {
-    const wire = new Wire(this.wireOptions(), this.auth, AbortSignal.timeout(10_000), handle);
-    try { await wire.connect(); return await run(wire); }
-    finally { await wire.close().catch(() => {}); }
-  };
+  // The actor label of a harness session (#1691 §7): every request for that root or its children names it.
+  actor(rootSessionID: string): string { return actorLabel(this.options.clientId, rootSessionID); }
+
+  // Short-lived subscriber wires naming `actor` (none only for a handle minted before actors), each carrying a handle
+  // (a child's register and end, a session's end).
+  temporary(actor: string | undefined): Temporary {
+    return async (handle, run) => {
+      const wire = new Wire({ ...this.wireOptions(), ...(actor !== undefined ? { actor } : {}) }, this.auth, AbortSignal.timeout(10_000), handle);
+      try { await wire.connect(); return await run(wire); }
+      finally { await wire.close().catch(() => {}); }
+    };
+  }
+  // A root's handles in `storage`. One minted before actors ends over a wire naming none, as it was minted (#1691 §10).
+  handles(storage: KeyValueStorage): Handles {
+    return new Handles(storage, (_, handle) => this.temporary(undefined)(handle, wire => wire.call("session_end")).then(() => {}, error => { if (!(error instanceof SessionEnded)) throw error; }));
+  }
 
   // session_end for a session no lease ends (an unattributed child, a tools-only root whose calls bound it): frees
   // what it bound now, not at the server's idle sweep. No handle: nothing was minted, so nothing to end. Every
   // failure is said, a sign-out included: the session then stays bound until that sweep.
-  async endSession(handle: string | undefined, label: string): Promise<void> {
+  async endSession(handle: string | undefined, label: string, actor: string): Promise<void> {
     if (handle === undefined) return;
-    try { await this.temporary(handle, wire => wire.call("session_end")); }
+    try { await this.temporary(actor)(handle, wire => wire.call("session_end")); }
     catch (error) { this.options.log(endFailedText(label, error), "warning"); }
   }
 
