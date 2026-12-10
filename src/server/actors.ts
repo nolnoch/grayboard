@@ -3,15 +3,16 @@
 // bucket and the active cap; a miss inside a body (`r` given) refuses, since a body never creates. Every refusal is an
 // HTTP answer before any tool runs, audited oauth.actor_refused once per (caller, reason) per window.
 import type { Repo } from "./db.ts";
-import type { Read } from "./store/tx.ts";
+import type { Read, Tx } from "./store/tx.ts";
 import { CLI_CLIENT_ID } from "./oauth-config.ts";
 import { actorLabel } from "./oauth-rules.ts";
-import { DEFAULT_ACTOR_CAPS, newActorId, type ActorCaps } from "./oauth-types.ts";
+import { ACTOR_TOUCH_MS, DEFAULT_ACTOR_CAPS, newActorId, type ActorCaps } from "./oauth-types.ts";
 import { DEFAULT_HANDLE_RETENTION_SECONDS } from "./retention.ts";
 import { callerKey, rateLimitedResponse, RateLimiter, rowBudget } from "./rate_limit.ts";
 import { writeAudit } from "./audit.ts";
 import { atSite } from "./store/queue.ts";
 import type { AuthedUser } from "./auth.ts";
+import { hostedFailure } from "./hosted-diagnostics.ts";
 
 export const ACTOR_HEADER = "x-grayboard-actor";
 // The actor a request names: its public ID and its label.
@@ -32,6 +33,21 @@ const capRetryMs = () => 60_000 + Math.floor(Math.random() * 10_000);
 export function createActorResolver({ repo, caps = DEFAULT_ACTOR_CAPS, handleRetentionSeconds = DEFAULT_HANDLE_RETENTION_SECONDS, now }: ActorResolverOptions) {
   const creates = new RateLimiter({ burst: caps.createsPerMinute, perSec: caps.createsPerMinute / 60 }, { start() {}, end() {} }, now, 10_000);
   const audited = rowBudget(now);
+  const retentionMs = handleRetentionSeconds * 1000;
+  // last_used_at (§2): written by the first request an hour after the last write, never per call. One write per actor
+  // at a time: a fleet's concurrent calls past the hour wait on the same one. It is housekeeping, so its failure is
+  // reported and the request goes on; the next request retries it.
+  const touching = new Map<string, Promise<void>>();
+  function touch(id: string): Promise<void> {
+    let p = touching.get(id);
+    if (!p) {
+      p = atSite("oauth", () => repo.write(tx => repo.oauth.touchActor(tx, id, now())))
+        .then(() => {}, e => hostedFailure("oauth.actor_touch", e))
+        .finally(() => touching.delete(id));
+      touching.set(id, p);
+    }
+    return p;
+  }
   // `r`: a body's Read, whose Tx the audit row goes on; outside one, the row is posted.
   function refuse(p: ActorCaller, reason: ActorRefusal, label: string | null, answer: Response, r?: Read): Response {
     if (audited(`${callerKey(p.authed.user_email, p.clientId)}\n${reason}`))
@@ -50,7 +66,12 @@ export function createActorResolver({ repo, caps = DEFAULT_ACTOR_CAPS, handleRet
       if (!p.writable) return refuse(p, "read_only", label, refusal(403, "forbidden", "a read-only grant can't name an agent"), r);
       const userId = p.authed.user_id;
       const found = await repo.authRead(() => repo.oauth.findActor(r ?? repo.read, userId, p.clientId, label));
-      if (found) return found.revokedAt === null ? { id: found.id, label } : refuse(p, "revoked", label, refusal(403, "forbidden", "agent revoked"), r);
+      if (found?.revokedAt === null) {
+        // A body's re-check (`r`) is the same request's: the boundary's resolve already touched.
+        if (!r && found.lastUsedAt <= now() - ACTOR_TOUCH_MS) await touch(found.id);
+        return { id: found.id, label };
+      }
+      if (found) return refuse(p, "revoked", label, refusal(403, "forbidden", "agent revoked"), r);
       if (r) return refuse(p, "unknown", label, refusal(403, "forbidden", "agent unknown"), r);
       const key = callerKey(p.authed.user_email, p.clientId);
       const room = creates.check(key);
@@ -58,13 +79,19 @@ export function createActorResolver({ repo, caps = DEFAULT_ACTOR_CAPS, handleRet
       const t = now();
       const cap = p.authed.kind === "service" ? caps.perService : caps.perClient;
       const made = await atSite("oauth", () => repo.write(tx => repo.oauth.createActor(tx, { id: newActorId(), userId, clientId: p.clientId, label,
-        limits: { cap, activeSince: t - handleRetentionSeconds * 1000 } }, t)));
+        limits: { cap, activeSince: t - retentionMs } }, t)));
       if (made.status === "capacity") return refuse(p, "cap", label, rateLimitedResponse(`active agent cap reached (${cap})`, capRetryMs()));
       if (made.status !== "ok") throw new Error(`actor create failed: ${made.status}`);
       const { actor, created } = made.value;
       if (created) creates.spend(key);
       // A concurrent request may have created it and another revoked it since: the row decides.
       return actor.revokedAt === null ? { id: actor.id, label } : refuse(p, "revoked", label, refusal(403, "forbidden", "agent revoked"));
+    },
+    // Retention (§2), in the OAuth sweep's write: every unrevoked actor with no live handle and no use within the handle
+    // retention is deleted, and the count audited. Its audit rows keep its ID and label; the label later creates anew.
+    async prune(tx: Tx): Promise<void> {
+      const pruned = await repo.oauth.pruneActors(tx, now() - retentionMs);
+      if (pruned) writeAudit(repo, tx, "oauth.actors_pruned", null, null, { count: pruned });
     },
   };
 }

@@ -1,6 +1,6 @@
 // #1691 §3: the X-Grayboard-Actor header, resolved by oauth.authenticate over a real repo: get-or-create, the refusals,
 // the creation bucket and the active cap, and isAuthorized's per-call revocation check.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { openDatabase } from "./db.ts";
 import { createOAuthServer, type OAuthPrincipal } from "./oauth.ts";
 import { createActorResolver } from "./actors.ts";
 import { CLI_CLIENT_ID, OPENCODE_CLIENT } from "./oauth-config.ts";
-import { DEFAULT_ACTOR_CAPS, type ActorCaps } from "./oauth-types.ts";
+import { ACTOR_TOUCH_MS, DEFAULT_ACTOR_CAPS, type ActorCaps } from "./oauth-types.ts";
 import { DEFAULT_HANDLE_RETENTION_SECONDS } from "./retention.ts";
 import { issueOAuth, rotateOAuth, type IssuedOAuth } from "../../tests/helpers/oauth.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
@@ -207,4 +207,56 @@ test("a service principal counts against the service cap, a person's client agai
   const other = await issueOAuth(store.repo, resource, "carol@example.com", ["grayboard:tools"], now, OPENCODE_CLIENT);
   expect(await ask("p-1", other.authed)).toMatchObject({ label: "p-1" });
   expect(((await ask("p-2", other.authed)) as Response).status).toBe(429);
+});
+
+// Spec test 3's tail (#1691 §2): a launcher with a new label per run fills nothing. 1000 actors on day one go inactive;
+// the sweep's prune deletes them (audited with the count), never a revoked one, and day two's 1000 new labels are all
+// admitted under a 1000 cap. Mutation: prune with activeSince = now (day two's actors go too), or drop the revoked guard.
+test("2000 labels across two days at 1000 active stay admissible; the prune takes the inactive and keeps the revoked", async () => {
+  open({ ...DEFAULT_ACTOR_CAPS, perClient: 1000, createsPerMinute: 1_000_000 });
+  const resolver = createActorResolver({ repo: store.repo, caps: { ...DEFAULT_ACTOR_CAPS, perClient: 1000 }, now: () => now });
+  const day = async (d: number) => { for (let i = 0; i < 1000; i++) await principal(`run-${d}-${i}`); };
+  await day(1);
+  expect(await refused(auth(["run-1-extra"]))).toMatchObject({ status: 429 });
+  await revoke(actorRows().find(a => a.label === "run-1-0")!.id);
+  now += DEFAULT_HANDLE_RETENTION_SECONDS * 1000 + 1;
+  issued = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now, OPENCODE_CLIENT);
+  await store.repo.write(tx => resolver.prune(tx));
+  expect(actorRows().map(a => a.label)).toEqual(["run-1-0"]);
+  expect((await audits("oauth.actors_pruned")).map(a => a.detail)).toEqual([{ count: 999 }]);
+  await day(2);
+  expect(actorRows()).toHaveLength(1001);
+  // A prune with nothing inactive deletes nothing and writes no row.
+  await store.repo.write(tx => resolver.prune(tx));
+  expect(await audits("oauth.actors_pruned")).toHaveLength(1);
+}, 60_000);
+
+// Spec test 11's last_used_at clause (#1691 §2): written at creation, then by the first request an hour after, once
+// however many requests race past the hour; a body's re-check never writes. Mutation: touch on every resolve (the spy
+// counts each call), or drop the single-flight (ten concurrent calls write ten times).
+test("last_used_at moves at most once an hour, by one write however many calls race past the hour", async () => {
+  const touches = spyOn(store.repo.oauth, "touchActor");
+  try {
+    const created = now;
+    const a = await principal("run-1");
+    const lastUsed = () => actorRows().length && store.db.query<{ last_used_at: number }, [string]>("SELECT last_used_at FROM oauth_actors WHERE id = ?").get(a.actor!.id)!.last_used_at;
+    expect(lastUsed()).toBe(created);
+    now += ACTOR_TOUCH_MS - 1;
+    for (let i = 0; i < 5; i++) await principal("run-1");
+    expect(touches).toHaveBeenCalledTimes(0);
+    now += 1;
+    issued = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now, OPENCODE_CLIENT);
+    await Promise.all(Array.from({ length: 10 }, () => principal("run-1")));
+    expect(touches).toHaveBeenCalledTimes(1);
+    expect(lastUsed()).toBe(now);
+    for (let i = 0; i < 5; i++) await principal("run-1");
+    // A body's re-check (`r`) reads the label and never writes.
+    now += ACTOR_TOUCH_MS;
+    issued = await issueOAuth(store.repo, resource, "alice@example.com", ["grayboard:tools"], now, OPENCODE_CLIENT);
+    expect(await oauth.authenticate(request(issued.token, "run-1"), ["grayboard:tools"], store.repo.read)).not.toBeInstanceOf(Response);
+    expect(touches).toHaveBeenCalledTimes(1);
+    await principal("run-1");
+    expect(touches).toHaveBeenCalledTimes(2);
+    expect(lastUsed()).toBe(now);
+  } finally { touches.mockRestore(); }
 });

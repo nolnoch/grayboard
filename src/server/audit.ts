@@ -75,6 +75,7 @@ export type AuditAction =
   | "oauth.actor_refused"
   | "oauth.actor_revoked"
   | "oauth.actor_restored"
+  | "oauth.actors_pruned"
   | "oauth.authorize"
   | "oauth.authorize_refused"
   | "oauth.builtin_client_grant_revoked"

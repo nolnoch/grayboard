@@ -267,7 +267,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     for (const [id, at] of mintBackoff) if (at + STREAK_MS < t) mintBackoff.delete(id);
     // The store's cleanup is async (#807 P3 A6c), so its failure arrives as a rejection: caught here, as the timer
     // catches a synchronous one, so neither reaches a log that prints the error itself.
-    atSite("oauth", () => repo.write(tx => repo.oauth.cleanup(tx, t))).catch(e => hostedFailure("oauth.sweep", e));
+    atSite("oauth", () => repo.write(async tx => { await repo.oauth.cleanup(tx, t); await actors.prune(tx); })).catch(e => hostedFailure("oauth.sweep", e));
   };
   // A failed housekeeping transaction is retried next tick, never treated as credential failure.
   const timer = setInterval(() => { try { sweep(); } catch (e) { hostedFailure("oauth.sweep", e); } }, 60_000);
