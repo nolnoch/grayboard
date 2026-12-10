@@ -299,9 +299,10 @@ export function createHostedSessions(application: Application, options: { now?: 
   // don't, so ending one is never refused for capacity.
   // Security audit F-01 (#851): a hosted row of another user or client reads as missing, and its refusal is an
   // `authz.decision` row, handed to `later` (the throw rolls back a row written inside). `from`: the requesting
-  // session, when it isn't the row itself.
-  function ownRow(p: OAuthPrincipal, row: HostedSession, later: (write: RefusalRow) => void, from = row.session_id) {
-    const req: PureRequest = { verb: "hosted.session", session: row.session_id, user: p.authed.user_id, client: p.clientId, row: { user: row.user_id, client: row.client_id } };
+  // session, when it isn't the row itself. `rowActor`: the agent whose handle names the row (#1691 §4); a row reached
+  // through the caller's own resolved context is the caller's agent's.
+  function ownRow(p: OAuthPrincipal, row: HostedSession, later: (write: RefusalRow) => void, from = row.session_id, rowActor = p.actor?.id ?? null) {
+    const req: PureRequest = { verb: "hosted.session", session: row.session_id, user: p.authed.user_id, client: p.clientId, actor: p.actor?.id ?? null, row: { user: row.user_id, client: row.client_id, actor: rowActor } };
     const d = decidePure({}, req);
     if (d.allow) return;
     later(w => recordDecision(repo, w, { user: p.authed.user_email, session: from }, req, d));
@@ -1149,13 +1150,13 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (!p.writable) throw new ApplicationError("read_only", "this grant is read-only: its calls are reads, which take no session");
       const hash = typeof raw === "string" && SESSION_HANDLE.test(raw) ? handleHash(raw) : undefined;
       const found = hash === undefined ? undefined : await store.handle(repo.read, hash);
-      const unknown = async (foreign?: HostedSession) => {
+      const unknown = async (foreign?: HostedSession, foreignActor: string | null = null) => {
         countHostedRefusal("session_unknown");
         if (handleRefusals(p.grantId)) {
           let decided = false;
           if (foreign) {
             const rows = refusalRows();
-            try { ownRow(p, foreign, rows.defer); } catch (e) { if (!(e instanceof ApplicationError)) throw e; decided = true; } // the caller sees session_unknown
+            try { ownRow(p, foreign, rows.defer, foreign.session_id, foreignActor); } catch (e) { if (!(e instanceof ApplicationError)) throw e; decided = true; } // the caller sees session_unknown
             await rows.flushQueued();
           }
           if (!decided) writeAudit(repo, repo.read, "hosted.handle_refused", p.authed.user_email, null, { client_id: p.clientId, grant: p.grantId, tool, ...actorDetail(p) });
@@ -1164,7 +1165,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       };
       if (!found) throw await unknown();
       const { handle, session } = found;
-      if (!sameAuthContext(handle, authContext(p))) throw await unknown(session);
+      if (!sameAuthContext(handle, authContext(p))) throw await unknown(session, handle.actor_id);
       if (handle.ended_at !== null) throw sessionEnded(handle, now());
       if (!session) throw await unknown();
       // The first valid call that carries it presents it (#1690 §2): from then on a bind of its names never takes them

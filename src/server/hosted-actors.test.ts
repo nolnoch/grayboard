@@ -65,9 +65,11 @@ test("spec test 4: a handle minted under an actor is session_unknown under anoth
   const sub = await child(hosted, a, root, "sub-1");
   expect((await resolved(hosted, a, sub.session)).id).toBe(sub.id);
   await expect(hosted.resolve(b, sub.session, "dm_send")).rejects.toHaveProperty("code", "session_unknown");
-  // The refusals are audited with the caller's actor.
-  const refused = await audits("hosted.handle_refused");
-  expect(refused.some(r => r.detail.actor === b.actor.id && r.detail.actor_label === "b" && r.actor_id === null)).toBe(true);
+  // Another agent's handle of the same grant is a policy refusal on the triple: its row names both agents. The
+  // grant's row budget (one per ten seconds) spent on it, the later refusals write none.
+  const decided = (await audits("authz.decision")).filter(r => r.detail.verb === "hosted.session");
+  expect(decided.map(r => [r.target, r.detail.allow, r.detail.rule, r.detail.actor])).toEqual([[root.id, false, "hosted.other_actor", b.actor.id]]);
+  expect(await audits("hosted.handle_refused")).toEqual([]);
 });
 
 test("spec test 5: bind without a session is get-or-create on the actor's one root, and calls without one are that root's", async () => {

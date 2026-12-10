@@ -58,7 +58,7 @@ export type AuthzRequest =
   | { verb: "alias.bind"; principal: Principal; scope: ActScope; name: string }
   | { verb: "act_as"; principal: Principal; address: string; name: string; scope: ActScope | null }
   | { verb: "session.act"; user: string; session: string; row: SessionFacts | undefined }
-  | { verb: "hosted.session"; session: string; user: number; client: string; row: { user: number; client: string } }
+  | { verb: "hosted.session"; session: string; user: number; client: string; actor: string | null; row: { user: number; client: string; actor: string | null } }
   | { verb: "attachment.read"; identity: string; attachment: string; reach: AttachmentReach | undefined }
   | { verb: "team.read" | "team.manage" | "team.leave"; user: SignedIn; team: Team | undefined }
   | { verb: "admin"; user: SignedIn }
@@ -208,6 +208,8 @@ export function* decide(ctx: PolicyContext, req: AuthzRequest): Rule<Decision> {
       // Another user's row and another client's of the same user read alike, as missing (#851).
       if (req.row.user !== req.user) return deny("hosted.other_user", "session not found", "not_found");
       if (req.row.client !== req.client) return deny("hosted.other_client", "session not found", "not_found");
+      // Another agent's of the same grant too (#1691 §4): the authContext is the triple.
+      if (req.row.actor !== req.actor) return deny("hosted.other_actor", "session not found", "not_found");
       return allow("hosted.own");
     case "attachment.read": {
       // Anything unreadable reads as missing, not forbidden (docs/attachments.md).
@@ -277,7 +279,7 @@ function subject(req: AuthzRequest): { target: string | null; detail: Record<str
     case "session.act":
       return { target: req.session, detail: { session_requested: req.session } };
     case "hosted.session":
-      return { target: req.session, detail: { session_requested: req.session, client: req.client } };
+      return { target: req.session, detail: { session_requested: req.session, client: req.client, ...(req.actor === null ? {} : { actor: req.actor }) } };
     case "attachment.read":
       return { target: `attachment:${req.attachment}`, detail: { identity: req.identity } };
     case "team.read":
