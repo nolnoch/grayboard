@@ -14,7 +14,7 @@ import { isTx, type Read } from "./store/tx.ts";
 import { addressParts, type ScopeKind } from "../core/addresses.ts";
 import type { AttachmentReach } from "../core/attachments.ts";
 import type { Principal } from "../core/resolver.ts";
-import { HUMAN_NAME, HUMAN_RESERVED } from "../shared/addressing.ts";
+import { HUMAN_NAME, HUMAN_RESERVED, isValidIdentityName } from "../shared/addressing.ts";
 import { writeAudit } from "./audit.ts";
 import type { InvokeBinding, PrincipalRow, Repo, Team, User } from "./db.ts";
 import { RateLimiter, type RateLimit } from "./rate_limit.ts";
@@ -49,6 +49,9 @@ export type ActScope = { scope_kind: ScopeKind; scope_ref: string };
 // address's, and the reading address's), which wake.service_invoke judges (#270 D6).
 // alias.see: whether principal p may see that an alias of a scope exists (a
 // filter for listings and name suggestions, #348).
+// service.manage: whether a signed-in user may manage service `service`'s
+// credentials and federations (#1699 S1; the name lowercased): its owner, or an
+// org admin.
 // service.invoke: whether principal p (the acting address's: a team-scoped
 // name's is the team) may post on service `service`'s board `board` (#270 D6):
 // requested by a post, a filter for the board's visibility.
@@ -65,7 +68,8 @@ export type AuthzRequest =
   | { verb: "msg.wake"; from_user: string; to_user: string; post?: WakePost }
   | { verb: "delegate.to"; from_user: string; to_user: string }
   | { verb: "alias.see"; principal: Principal; scope: ActScope }
-  | { verb: "service.invoke"; principal: Principal | null; service: string; board: string };
+  | { verb: "service.invoke"; principal: Principal | null; service: string; board: string }
+  | { verb: "service.manage"; user: SignedIn; service: string };
 
 // A board post's facts for msg.wake (#270 D6): its board and the board's scope, and the acting principal of each
 // side, the writer's (its author address's) and the reader's (null: the address names none).
@@ -93,7 +97,7 @@ export type Decision =
 
 // The roles (#927): each fixes its scope's kind (null: the org) and the principal kinds that may hold it.
 // A row whose role isn't here grants nothing: every lookup names its role. service_owner (#270 D1) is a service's
-// accountability record and carries no power yet: no rule reads it. service_invoke (#270 D6) is the right to post on
+// accountability record and manages its credentials and federations (service.manage, #1699 S1). service_invoke (#270 D6) is the right to post on
 // a service's board and be woken by its replies; a team's binding counts for its members, so a whole team is
 // grantable (a service is never a team member, so it holds only directly).
 export type Role = "org_admin" | "team_owner" | "service_owner" | "service_invoke";
@@ -127,6 +131,8 @@ export interface PolicyReads {
   roleBinding(userId: number, role: Role, teamId: number | null): Promise<number | undefined>;
   // A principal's service_invoke binding on a service, its own or a team's it's a member of (#270 D6).
   invokeBinding(holder: Principal, service: string): Promise<InvokeBinding | undefined>;
+  // A user's service_owner binding id on a service, if held (#1699 S1).
+  ownerBinding(userId: number, service: string): Promise<number | undefined>;
   shareAny(userA: number, userB: number): Promise<boolean>;
   shareCollaborative(userA: number, userB: number): Promise<boolean>;
   shareDelegating(userA: number, userB: number): Promise<boolean>;
@@ -164,6 +170,7 @@ export function policyReads(repo: PolicyStores, r: Read): PolicyReads {
     isMember: (teamId, userId) => repo.teams.isMember(r, teamId, userId),
     roleBinding: (userId, role, teamId) => repo.roles.bindingOf(r, userId, role, teamId),
     invokeBinding: (holder, service) => repo.roles.invokeBinding(r, holder, service),
+    ownerBinding: (userId, service) => repo.roles.ownerBinding(r, userId, service),
     shareAny: (userA, userB) => repo.teams.shareAny(r, userA, userB),
     shareCollaborative: (userA, userB) => repo.teams.shareCollaborative(r, userA, userB),
     shareDelegating: (userA, userB) => repo.teams.shareDelegating(r, userA, userB),
@@ -242,6 +249,16 @@ export function* decide(ctx: PolicyContext, req: AuthzRequest): Rule<Decision> {
       return yield* wakeRule(req.from_user, req.to_user, req.post);
     case "service.invoke":
       return yield* invokeRule(req.principal, req.service);
+    case "service.manage": {
+      // A missing service and one the caller may not manage read alike (principle 9), as a team does to a non-member.
+      const missing = deny("service.manage", `no service named "${req.service}"`, "not_found");
+      if (!isValidIdentityName(req.service)) return missing;
+      // A service never manages itself or another (server-services.md §1: it holds no role).
+      if (req.user.kind === "service") return missing;
+      const owner = yield* ask("ownerBinding", req.user.id, req.service);
+      if (owner !== undefined) return allow("role.service_owner", { binding: owner, role: "service_owner", scope: req.service });
+      return (yield* orgAdmin(ctx, req.user)) ?? missing;
+    }
     case "delegate.to":
       return yield* delegateRule(req.from_user, req.to_user);
     case "alias.see":
@@ -292,6 +309,8 @@ function subject(req: AuthzRequest): { target: string | null; detail: Record<str
       return { target: req.to_user, detail: { from_user: req.from_user, to_user: req.to_user, ...(req.post ? { board: req.post.board } : {}) } };
     case "delegate.to":
       return { target: req.to_user, detail: { from_user: req.from_user, to_user: req.to_user } };
+    case "service.manage":
+      return { target: `service:${req.service}`, detail: { service: req.service } };
     case "service.invoke":
       return { target: `service:${req.service}`, detail: { principal: req.principal?.name ?? null, principal_kind: req.principal?.kind ?? null, board: req.board } };
     case "alias.see":
