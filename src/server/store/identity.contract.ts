@@ -813,7 +813,7 @@ function services(it: It): void {
     expect(await h.write(tx => h.services.orphanedBy(tx, alice.id))).toEqual(["ingest", "other"]);
   });
 
-  it("services.rotateFor names each service a user owns with its live client IDs in order, or only the one asked for", async h => {
+  it("services.rotateFor names each service a user owns with its live client IDs in order", async h => {
     const { asAdmin } = await cast(h);
     const now = 1_800_000_000_000;
     const [ingest, other, third] = await h.write(async tx => {
@@ -842,11 +842,39 @@ function services(it: It): void {
       { service: "ingest", client_ids: [id("a"), id("b")] },
       { service: "other", client_ids: [id("e")] },
     ]);
-    expect(await h.write(tx => h.services.rotateFor(tx, A, now + 10, "other"))).toEqual([{ service: "other", client_ids: [id("e")] }]);
-    expect(await h.services.rotateFor(h.read, A, now + 10, "third")).toEqual([]);
+    expect(await h.write(tx => h.services.rotateFor(tx, B, now + 10))).toEqual([{ service: "third", client_ids: [id("f")] }]);
     // A service with no live credential has nothing to rotate.
     await h.write(tx => h.oauth.revokeServiceCredential(tx, other!.id, id("e"), now));
     expect(await h.services.rotateFor(h.read, A, now + 10)).toEqual([{ service: "ingest", client_ids: [id("a"), id("b")] }]);
     expect(await h.services.rotateFor(h.read, C, now)).toEqual([]);
+  });
+
+  it("roles.revoke of a service_owner names the service's live client IDs, in the answer and the role.revoked row", async h => {
+    const { asAdmin } = await cast(h);
+    const ingest = await h.write(async tx => {
+      const s = await h.services.create(tx, "ingest");
+      for (const holder of [A, B, D]) await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin);
+      return s;
+    });
+    const live = Date.now() + 86_400_000;
+    const id = (c: string) => `svc_${c.repeat(32)}`;
+    let n = 0;
+    const add = (clientId: string) => h.write(async tx => {
+      const r = await h.oauth.addServiceCredential(tx, { userId: ingest.id, clientId, grantId: `svcgrant_${String(++n).padStart(12, "0")}`, resource: "https://example.com/mcp",
+        source: "generic", tokenSeconds: 3600, expiresAt: live, secretHash: String(n).repeat(64).slice(0, 64) }, Date.now());
+      if (r.status !== "ok") throw new Error(`addServiceCredential answered ${r.status}`);
+    });
+    // No live credential: nothing to rotate, and the row carries no rotate.
+    expect(await h.write(tx => revokeRole(h, tx, spec(D, "service_owner", "ingest"), asAdmin, false))).not.toHaveProperty("rotate");
+    for (const c of ["b", "a", "c"]) await add(id(c));
+    await h.write(tx => h.oauth.revokeServiceCredential(tx, ingest.id, id("c"), Date.now()));
+    const b = (await h.roles.find(h.read, B, "service_owner", "ingest"))!;
+    const rotate = [{ service: "ingest", client_ids: [id("a"), id("b")] }];
+    expect(await h.write(tx => revokeRole(h, tx, spec(B, "service_owner", "ingest"), asAdmin, false, { as_admin: true })))
+      .toEqual({ binding: b, changed: true, rotate });
+    const rows = await h.audits("role.revoked");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.detail).not.toHaveProperty("rotate");
+    expect(rows[1]!.detail).toMatchObject({ binding: b.id, role: "service_owner", scope: "ingest", rotate, as_admin: true });
   });
 }

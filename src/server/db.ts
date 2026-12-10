@@ -52,7 +52,7 @@ import type { WriteReceipt, WriteReceiptsStore } from "./store/write_receipts.ts
 import { AUDIT_WRITE_ON_READ, type AccessLogRow, type AuditStore } from "./store/audit.ts";
 import type { SlackLink, SlackProgress, SlackStore, SlackThread } from "./store/slack.ts";
 import { jsonTextSafe, textSafeOrNull } from "./store/json_safe.ts";
-import { DEV_SESSION_LABEL, TEAM_POLICIES, type User, type IdpSignIn, type Session, type PrincipalRow, type Team, type TeamPolicy, type TeamMember, type RoleBinding, type InvokeBinding, type RoleAuthority, type RoleRevoke, type MemberAuthority, type ServiceRow, type UsersStore, type SessionsStore, type PrincipalsStore, type TeamsStore, type RolesStore, type ServicesStore } from "./store/identity.ts";
+import { DEV_SESSION_LABEL, TEAM_POLICIES, type User, type IdpSignIn, type Session, type PrincipalRow, type Team, type TeamPolicy, type TeamMember, type RoleBinding, type InvokeBinding, type RoleAuthority, type RoleRevoke, type RevokedBinding, type RotateEntry, type MemberAuthority, type ServiceRow, type UsersStore, type SessionsStore, type PrincipalsStore, type TeamsStore, type RolesStore, type ServicesStore } from "./store/identity.ts";
 // The identity groups' row types and interfaces live in store/identity.ts for the Postgres store (#807 P3 C3a);
 // re-exported for every importer.
 export { DEV_SESSION_LABEL, NO_MEMBER_AUTHORITY, TEAM_POLICIES } from "./store/identity.ts";
@@ -1065,7 +1065,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
   // One binding deleted by ids, if the granter's authority holds, with its role.revoked row carrying the whole
   // binding. A team_owner revoke that leaves a team with members and no owner throws LastOwner (security audit F-02)
   // and rolls back: a sole member may give it up; a team that already has no owner has nothing to guard.
-  const revokeBinding = (db: Database, principalId: number, role: string, scopeId: number | null, r: Pick<RoleRevoke, "byUser" | "authority" | "actor" | "audit">): RoleBinding | null =>
+  const revokeBinding = (db: Database, principalId: number, role: string, scopeId: number | null, r: Pick<RoleRevoke, "byUser" | "authority" | "actor" | "audit">): RevokedBinding | null =>
     db.transaction(() => {
       const auth = authoritySql(r.authority, "role_bindings.scope_id");
       const before = db.query<RoleBinding, (number | string)[]>(
@@ -1093,9 +1093,24 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         ).get(scopeId, scopeId);
         if (c && c.owners === 0) throw new LastOwner(c.name, "service");
       }
-      insertAudit(db, clock(), r.actor, "role.revoked", before.principal, JSON.stringify({ ...bindingDetail(before), ...r.audit }));
-      return before;
+      const at = clock();
+      // #1699 S4b: the owner leaving may keep a secret of the service; the revoke ends none (the server can't tell which,
+      // and ending its run tokens unasked is an outage), so the row and the answer name the live credentials to rotate.
+      const rotate = role === "service_owner" && scopeId !== null ? serviceRotate(db, scopeId, at) : [];
+      insertAudit(db, at, r.actor, "role.revoked", before.principal, JSON.stringify({ ...bindingDetail(before), ...(rotate.length ? { rotate } : {}), ...r.audit }));
+      return { binding: before, rotate };
     })();
+  // A service's live client IDs in order, as a rotate list: empty when it has none.
+  const serviceRotate = (db: Database, serviceId: number, now: number): RotateEntry[] => {
+    const row = db.query<{ service: string; client_ids: string }, [number, number]>(
+      `SELECT s.name AS service, (SELECT json_group_array(x.client_id) FROM (SELECT c.client_id FROM service_credentials c
+                JOIN oauth_grants g ON g.id = c.grant_id
+               WHERE c.user_id = s.user_id AND g.revoked_at IS NULL AND g.expires_at > ?2 ORDER BY c.client_id) x) AS client_ids
+         FROM principals s WHERE s.id = ?1 AND s.kind = 'service'`,
+    ).get(serviceId, now);
+    const ids = row ? JSON.parse(row.client_ids) as string[] : [];
+    return ids.length ? [{ service: row!.service, client_ids: ids }] : [];
+  };
   // Whether a membership change's authority holds on the team (`teamId`), as of the statement it's spliced into: its
   // placeholders take `args`, in order.
   const teamAuthority = (by: MemberAuthority, teamId: number): { sql: string; args: (number | null)[] } => {
@@ -1652,7 +1667,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
             `SELECT (SELECT id FROM principals WHERE kind = 'user' AND user_id = ?) AS pu, (SELECT id FROM principals WHERE kind = 'team' AND team_id = ?) AS pt`,
           ).get(userId, teamId)!;
           const revoked = ids.pu !== null && ids.pt !== null
-            ? revokeBinding(db, ids.pu, "team_owner", ids.pt, { byUser: by.byUser, authority: by.authority, actor: by.actor, audit: by.audit })
+            ? revokeBinding(db, ids.pu, "team_owner", ids.pt, { byUser: by.byUser, authority: by.authority, actor: by.actor, audit: by.audit })?.binding ?? null
             : null;
           db.run("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", [teamId, userId]);
           return revoked;
@@ -1768,17 +1783,17 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
             ORDER BY s.name`,
         ).all(userId).map((row) => row.name);
       },
-      async rotateFor(r, holder, now, service) {
-        return sqliteOf(r).query<{ service: string; client_ids: string }, [string, number, string | null]>(
+      async rotateFor(r, holder, now) {
+        return sqliteOf(r).query<{ service: string; client_ids: string }, [string, number]>(
           `SELECT s.name AS service, (SELECT json_group_array(x.client_id) FROM (SELECT c.client_id FROM service_credentials c
                     JOIN oauth_grants g ON g.id = c.grant_id
                    WHERE c.user_id = s.user_id AND g.revoked_at IS NULL AND g.expires_at > ?2 ORDER BY c.client_id) x) AS client_ids
              FROM role_bindings b
              JOIN principals h ON h.id = b.principal_id AND h.kind = 'user'
              JOIN principals s ON s.id = b.scope_id AND s.kind = 'service'
-            WHERE b.role = 'service_owner' AND h.name = ?1 AND (?3 IS NULL OR s.name = ?3)
+            WHERE b.role = 'service_owner' AND h.name = ?1
             ORDER BY s.name`,
-        ).all(holder, now, service ?? null)
+        ).all(holder, now)
           .map((row) => ({ service: row.service, client_ids: JSON.parse(row.client_ids) as string[] }))
           .filter((e) => e.client_ids.length > 0);
       },

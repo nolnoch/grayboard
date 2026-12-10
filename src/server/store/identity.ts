@@ -170,8 +170,10 @@ export interface RolesStore {
   // authority gone). The caller's follow-up reads say which.
   grant(tx: Tx, g: RoleGrant): Promise<RoleBinding | null>;
   // One DELETE ... RETURNING: the binding deleted, or null when there was none or the granter's authority is gone.
-  // Rejects with LastOwner rather than leave a team with members and no owner.
-  revoke(tx: Tx, r: RoleRevoke): Promise<RoleBinding | null>;
+  // Rejects with LastOwner rather than leave a team with members and no owner. A service_owner revoke also reads the
+  // service's live client IDs after its DELETE (#1699 S4b): on Postgres the DELETE waited for any owner's held
+  // credential write, so the read sees what that write committed. They go in the role.revoked row and the answer.
+  revoke(tx: Tx, r: RoleRevoke): Promise<RevokedBinding | null>;
   // The binding a principal holds, by names.
   find(r: Read, holder: string, role: string, scope: string | null): Promise<RoleBinding | undefined>;
   // A user's binding id for a role on the org (teamId null) or a team: a decision's one indexed lookup.
@@ -203,12 +205,14 @@ export interface ServicesStore {
   // The services this user owns whose every owner is now disabled: what disabling them left without an
   // accountable owner; an admin grants the replacement (no automatic pick).
   orphanedBy(r: Read, userId: number): Promise<string[]>;
-  // #1699 S4b: the services `holder` (a user's email) owns, or only `service`, that have a live credential, each with
-  // its live client IDs in order: what an owner leaving could still hold a secret of, so the answer says what to rotate.
-  rotateFor(r: Read, holder: string, now: number, service?: string): Promise<RotateEntry[]>;
+  // #1699 S4b: the services `holder` (a user's email) owns that have a live credential, each with its live client IDs
+  // in order: what an owner leaving could still hold a secret of, so the answer says what to rotate.
+  rotateFor(r: Read, holder: string, now: number): Promise<RotateEntry[]>;
 }
 
 export type RotateEntry = { service: string; client_ids: string[] };
+// A revoked binding, with what to rotate: empty but on a service_owner revoke whose service has a live credential.
+export type RevokedBinding = { binding: RoleBinding; rotate: RotateEntry[] };
 
 // The groups as the Postgres store implements them: users.setDisabled and sessions.revokeAllForUser came with the OAuth
 // store (C4b); users.isDisabled and users.active port with the auth cache (C9).
