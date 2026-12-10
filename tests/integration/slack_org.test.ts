@@ -296,7 +296,7 @@ test("another user's agents reach a human only as teammates", async () => {
   expect(blocked.unresolved).toEqual(["alice@example.com/human"]);
 
   expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  await api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" });
+  await api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" });
 
   expect((await fe.call<SendResult>("dm_send", { to: "alice@example.com/human", body: "hi alice" })).delivered_now).toBe(true);
   const dm = await until(() => slack.posts().find((p) => p.markdown_text?.endsWith("hi alice")));
@@ -365,7 +365,7 @@ test("a thread reply reaches a human only as a DM could", async () => {
   expect(posted("not a teammate")).toBe(false);
 
   expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  await api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" });
+  await api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" });
   await fe.call("board_post", { board: "e2e", body: "now a teammate", parent_id: root });
   await until(() => posted("now a teammate"));
   expect(posted("not a teammate")).toBe(false);
@@ -935,7 +935,7 @@ test("disabling a user takes their human offline; enabling brings it back", asyn
   await link(alice);
   // A teammate's agent, since disabling alice also closes her own agents' connections.
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" });
+  await api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" });
   const fe = await hosted("bob@example.com", "fe");
   expect((await api(root, "POST", "/api/admin/disable-user", { email: "alice@example.com" })).status).toBe(200);
   expect(await fe.call("dm_send", { to: "alice@example.com/human", body: "while disabled" })).toMatchObject({ delivered_now: false });
@@ -951,7 +951,7 @@ test("a relink skips mail queued for the earlier link's human without stamping i
   const [alice, , root] = await Promise.all(["alice", "bob", "root"].map((n) => login(`${n}@example.com`)));
   await link(alice);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" });
+  await api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" });
   const fe = await hosted("bob@example.com", "fe");
   expect((await api(root, "POST", "/api/admin/disable-user", { email: "alice@example.com" })).status).toBe(200);
   const queued = await fe.call<SendResult>("dm_send", { to: "alice@example.com/human", body: "while disabled" });

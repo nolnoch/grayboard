@@ -43,7 +43,7 @@ test("H-A: a recipient that closes while the wake decision awaits gets the queue
 test("H-A: a team alias's holder that closes while the wake decision awaits takes its wake note with it", async () => {
   const [alice, bob] = await Promise.all([srv.login(A), srv.login(B)]);
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
   const bfe = await srv.connected(bob, "eng/fe");
   const abe = await srv.connected(alice, "eng/be");
   // Held, the open team's holder is another user's agent that won't wake.
@@ -69,7 +69,7 @@ for (const point of ["bind:target:decided", "bind:alias:created"]) {
 test("a malformed delegate naming another user's launcher writes no decision row: core refuses before it asks reach", async () => {
   const [alice, bob] = await Promise.all([srv.login(A), srv.login(B)]);
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
   await srv.connected(bob, "eng/launcher", { launcher: true });
   const sim = await srv.connected(alice, "eng/sim");
   expect((await refusal(sim.delegate({ persona: "p", task: "", to: "eng/launcher" }))).code).toBe("bad_request");

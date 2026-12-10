@@ -103,7 +103,7 @@ test("a lease replaced within one ownership (a bind) doesn't drain withheld item
 
 test("a team alias revoked by another user doesn't replay withheld items as a drain", async () => {
   expect((await srv.api(await srv.login(B), "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(await srv.login(B), "POST", "/api/teams/eng/add", { email: A })).status).toBe(200);
+  expect((await srv.api(await srv.login(B), "POST", "/api/teams/eng/add", { member: A })).status).toBe(200);
   const abe = await srv.hosted(A, "be", { context: false });
   await abe.bind("eng/x");
   await abe.none(any);
@@ -111,7 +111,7 @@ test("a team alias revoked by another user doesn't replay withheld items as a dr
   await bfe.call("dm_send", { to: `${A}/be`, body: "before revoke" });
   await abe.none(dm("before revoke"), 300);
   // Bob's removal revokes eng/x: bind_gen moves and the lease closes; the session opens a new one.
-  expect((await srv.api(await srv.login(B), "POST", "/api/teams/eng/remove", { email: A })).status).toBe(200);
+  expect((await srv.api(await srv.login(B), "POST", "/api/teams/eng/remove", { member: A })).status).toBe(200);
   await abe.bind("be");
   await abe.none(dm("before revoke"), 300);
 });
