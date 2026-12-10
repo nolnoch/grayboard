@@ -92,7 +92,7 @@ flowchart TD
 | Capability parity across harnesses and modes: the parity matrix, its gap cells, the maintaining-parity rule | `docs/parity.md` |
 | Parity proof and reasons, rows 1–8 (tools, delivery, names, child sessions) | `docs/parity-delivery.md` |
 | Parity proof and reasons, rows 9–16 (sign-in, attachments, humans, setup, update) | `docs/parity-access.md` |
-| Parity proof and reasons, rows 17–25 (repo names, cross-user grants, roles, services, sign-ins, actors, agent teams) | `docs/parity-server.md` |
+| Parity proof and reasons, rows 17–26 (repo names, cross-user grants, roles, services, sign-ins, actors, agent teams, client releases) | `docs/parity-server.md` |
 | The opt-in factory module (orchestration outside the core): boundary, authority, store, asking, limits | `docs/factory.md` |
 | Factory children: spawning, working directories, thread commands, relayed bus tools, tree claims | `docs/factory-children.md` |
 | Factory fleets and projects: fan-out, rounds, reload | `docs/factory-fleets.md` |
