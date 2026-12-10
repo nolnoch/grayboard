@@ -1099,8 +1099,8 @@ async function serviceCredentialList(name: string, url: URL, authed: AuthedUser,
 // credential instead, leaving its client ID, grant and sessions as they are. The secret is in this answer only:
 // stored as SHA-256, never in an audit row or a log. The body is read before the transaction (F-02), but nothing it
 // says is answered until the decision allows: its refusals name the server's token ceiling.
-type CredentialAddBody = { source?: unknown; token_seconds?: unknown; expires_at?: unknown; rotate?: unknown };
-async function serviceCredentialAdd(name: string, body: CredentialAddBody | null, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+async function serviceCredentialAdd(name: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  const body = await parseBody<{ source?: unknown; token_seconds?: unknown; expires_at?: unknown; rotate?: unknown }>(req);
   const input = credentialInput(body, config);
   const secret = randomBytes(32).toString("base64url");
   const out = await repo.write(async tx => {
@@ -1133,7 +1133,7 @@ type CredentialInput = { rotate: string } | { source: CredentialSource; tokenSec
 
 // An add's body, checked: a rotation names only the credential; a new credential's source, lifetime (default the
 // default, under a lower ceiling the ceiling, #270 audit L-2) and expiry.
-function credentialInput(body: CredentialAddBody | null, config: Config): CredentialInput | Response {
+function credentialInput(body: { source?: unknown; token_seconds?: unknown; expires_at?: unknown; rotate?: unknown } | null, config: Config): CredentialInput | Response {
   const ceiling = (config.serviceTokens ?? DEFAULT_SERVICE_TOKEN_LIMITS).maxSeconds;
   const rotate = body?.rotate;
   if (rotate !== undefined) {
@@ -1157,57 +1157,31 @@ function credentialInput(body: CredentialAddBody | null, config: Config): Creden
 // Revoke a credential (its grant: every session attached to it ends in this transaction, D2) or, with `secret`, one
 // of its secrets and that secret's tokens, leaving the grant and the sessions that present a token from the other.
 // Each store write is scoped to the path's service: another service's client ID or secret reads as none (S4).
-type CredentialRevokeBody = { client_id?: unknown; secret?: unknown };
-async function serviceCredentialRevoke(name: string, body: CredentialRevokeBody | null, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const ref = revokeInput(body);
+async function serviceCredentialRevoke(name: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  const body = await parseBody<{ client_id?: unknown; secret?: unknown }>(req);
+  const byClient = typeof body?.client_id === "string" && body.client_id !== "";
+  const invalid = byClient === (body?.secret !== undefined) ? badRequest("give client_id, or secret (a secret's id), not both")
+    : !byClient && !Number.isSafeInteger(body?.secret) ? badRequest("secret must be a secret's id") : null;
   return repo.write(async tx => {
     const managed = await managedService(tx, name, authed, repo, config);
     if (managed instanceof Response) return managed;
-    if (ref instanceof Response) return ref;
+    if (invalid) return invalid;
     const { svc, audit } = managed;
     const now = Date.now();
-    if ("clientId" in ref) {
-      const { clientId } = ref;
+    if (byClient) {
+      const clientId = body!.client_id as string;
       const r = await repo.oauth.revokeServiceCredential(tx, svc.id, clientId, now);
       if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live credential ${clientId}`, 404);
       writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc.email, { client_id: clientId, ...audit });
       return json({ ok: true, client_id: clientId });
     }
-    const { secretId } = ref;
+    const secretId = body!.secret as number;
     const r = await repo.oauth.revokeServiceSecret(tx, svc.id, secretId, now);
     if (r.status === "invalid") return conflict(`secret ${secretId} is its credential's only live secret; revoke the credential instead`);
     if (r.status !== "ok") return jsonErr("not_found", `service ${svc.email} has no live secret ${secretId}`, 404);
     writeAudit(repo, tx, "service.credential_revoked", authed.user_email, svc.email, { client_id: r.value.clientId, secret_id: secretId, ...audit });
     return json({ ok: true, client_id: r.value.clientId, secret_id: secretId });
   });
-}
-
-// A revoke's body, checked: a credential's client ID, or a secret's id.
-function revokeInput(body: CredentialRevokeBody | null): { clientId: string } | { secretId: number } | Response {
-  const byClient = typeof body?.client_id === "string" && body.client_id !== "";
-  if (byClient === (body?.secret !== undefined)) return badRequest("give client_id, or secret (a secret's id), not both");
-  if (byClient) return { clientId: body!.client_id as string };
-  return Number.isSafeInteger(body?.secret) ? { secretId: body!.secret as number } : badRequest("secret must be a secret's id");
-}
-
-// The 4.0.x CLI's `admin service credential add` and `revoke` (#1734): kept, behind the /api/admin/ gate, until
-// 5.0.0. Each runs the /api/services/ handler above under its own service.manage decision. Add's body names the
-// service; revoke's names only a client ID or a secret's id, so the service is read from it, and one that names no
-// credential or secret answers the 4.0.x 404.
-async function adminCredentialAdd(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const body = await parseBody<CredentialAddBody & { service?: unknown }>(req);
-  if (typeof body?.service !== "string" || body.service === "") return badRequest("name required");
-  const { service, ...rest } = body;
-  return serviceCredentialAdd(service, rest, authed, repo, config);
-}
-
-async function adminCredentialRevoke(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
-  const body = await parseBody<CredentialRevokeBody>(req);
-  const ref = revokeInput(body);
-  if (ref instanceof Response) return ref;
-  const service = await repo.oauth.credentialService(repo.read, ref);
-  if (service === undefined) return jsonErr("not_found", "clientId" in ref ? `no live credential ${ref.clientId}` : `no live secret ${ref.secretId}`, 404);
-  return serviceCredentialRevoke(service, body, authed, repo, config);
 }
 
 // A credential's federation rule (#1691 §6b): a CI platform's token whose iss is one of the operator's configured
@@ -1418,8 +1392,8 @@ export async function handleHttp(
   if (serviceOp) {
     const [, serviceName, action] = serviceOp;
     if (action === "credentials" && method === "GET")  return serviceCredentialList(serviceName, url, authed, repo, config);
-    if (action === "credentials" && method === "POST") return serviceCredentialAdd(serviceName, await parseBody(req), authed, repo, config);
-    if (action === "credentials/revoke" && method === "POST") return serviceCredentialRevoke(serviceName, await parseBody(req), authed, repo, config);
+    if (action === "credentials" && method === "POST") return serviceCredentialAdd(serviceName, req, authed, repo, config);
+    if (action === "credentials/revoke" && method === "POST") return serviceCredentialRevoke(serviceName, req, authed, repo, config);
     if (action === "credentials/federations" && method === "POST") return serviceFederationAdd(serviceName, req, authed, repo, config);
     if (action === "credentials/federations/revoke" && method === "POST") return serviceFederationRevoke(serviceName, req, authed, repo, config);
   }
@@ -1467,9 +1441,6 @@ export async function handleHttp(
   if (path === "/api/admin/services/enable"  && method === "POST") return adminServiceSetDisabled(req, authed, repo, false, sessions.disconnectUser);
   if (path === "/api/admin/services/delete-alias" && method === "POST") return adminServiceDeleteAlias(req, authed, repo);
   if (path === "/api/admin/services/create-alias" && method === "POST") return adminServiceCreateAlias(req, authed, repo, config, gate!);
-  // 4.0.x credential routes, removed in 5.0.0 (#1734).
-  if (path === "/api/admin/services/credentials" && method === "POST") return adminCredentialAdd(req, authed, repo, config);
-  if (path === "/api/admin/services/credentials/revoke" && method === "POST") return adminCredentialRevoke(req, authed, repo, config);
 
   return notFound();
 }

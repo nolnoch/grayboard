@@ -169,14 +169,11 @@ export interface OAuthStore {
   // it in the transaction. revokeSecret: the secret and its tokens, not the grant; invalid when it is the credential's
   // last live method (a secret or a federation rule). find: a live credential. list: a service's live credentials in
   // client-ID order after `after`, at most `limit`, with their live secrets and rules and never a hash.
-  // credentialService: the email of the service that a credential (by client ID) or a secret (by id) belongs to,
-  // live or not; only the 4.0.x admin credential routes read it, to name the service their body leaves out.
   addServiceCredential(tx: Tx, input: { userId: number; clientId: string; grantId: string; resource: string; source: CredentialSource; tokenSeconds: number; expiresAt: number; secretHash: string }, now: number): Promise<OAuthResult<{ secretId: number }>>;
   rotateServiceCredential(tx: Tx, input: { serviceId: number; clientId: string; secretHash: string }, now: number): Promise<OAuthResult<{ secretId: number; source: CredentialSource; tokenSeconds: number }>>;
   revokeServiceCredential(tx: Tx, serviceId: number, clientId: string, now: number): Promise<OAuthResult<{ clientId: string }>>;
   revokeServiceSecret(tx: Tx, serviceId: number, secretId: number, now: number): Promise<OAuthResult<{ clientId: string }>>;
   findServiceCredential(r: Read, clientId: string, now: number): Promise<ServiceCredential | undefined>;
-  credentialService(r: Read, ref: { clientId: string } | { secretId: number }): Promise<string | undefined>;
   listServiceCredentials(r: Read, serviceId: number, after: string | null, limit: number, now: number): Promise<ServiceCredentialSummary[]>;
   // One run token under a live credential's grant, minted with a live secret or a live federation rule, in one
   // INSERT that also checks the bucket and the cap (capacity when either is spent); its expiry is the credential's

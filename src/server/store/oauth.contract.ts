@@ -808,17 +808,6 @@ function serviceCredentials(it: It): void {
     expect(await h.oauth.findServiceCredential(h.read, SVC_CLIENT, start)).toBeUndefined();
   });
 
-  it("credentialService names a credential's or a secret's service, live or not, and none for an unknown one", async h => {
-    const { svc, secretId } = await added(h);
-    expect(await h.oauth.credentialService(h.read, { clientId: SVC_CLIENT })).toBe("ingest");
-    expect(await h.oauth.credentialService(h.read, { secretId })).toBe("ingest");
-    expect(await h.oauth.credentialService(h.read, { clientId: `svc_${"b".repeat(32)}` })).toBeUndefined();
-    expect(await h.oauth.credentialService(h.read, { secretId: secretId + 1 })).toBeUndefined();
-    expect(await h.oauth.credentialService(h.read, { secretId: 1.5 })).toBeUndefined();
-    expect(await status(h.write(tx => h.oauth.revokeServiceCredential(tx, svc.id, SVC_CLIENT, start)))).toBe("ok");
-    expect(await h.oauth.credentialService(h.read, { clientId: SVC_CLIENT })).toBe("ingest");
-  });
-
   it("rotateServiceCredential adds a second live secret, refuses a third, a bad input and a dead credential", async h => {
     const { svc, secretId } = await added(h);
     const rotate = (secret: string, clientId = SVC_CLIENT, now = start + 1) => h.write(tx => h.oauth.rotateServiceCredential(tx, { serviceId: svc.id, clientId, secretHash: sha(secret) }, now));
