@@ -5,10 +5,13 @@ import { CoreError, notAPostText } from "../../core/errors.ts";
 // A revoke that would leave a team with members and no owner, or a service with no owner at all (#270 D1: every
 // service has an owner binding held by a user). `scope` is the team's or service's name.
 export class LastOwner extends Error {
-  constructor(readonly scope: string, readonly kind: "team" | "service") {
-    super(kind === "team"
-      ? `the last owner of team "${scope}" can't leave while others remain; make another member an owner first: grayboard team add ${scope} <email> --role owner`
-      : `service "${scope}" must keep an owner; grant another first: grayboard admin role grant service_owner <email> --scope ${scope}`);
+  // `agent`: the last owner is an agent's binding, which keeps the team even as its sole member (#1698 §6).
+  constructor(readonly scope: string, readonly kind: "team" | "service", agent = false) {
+    super(kind === "service"
+      ? `service "${scope}" must keep an owner; grant another first: grayboard admin role grant service_owner <email> --scope ${scope}`
+      : agent
+        ? `the last owner of team "${scope}" is an agent, and stays its owner until it hands over or the team is archived: grayboard team add ${scope} <member> --role owner, or grayboard team archive ${scope}`
+        : `the last owner of team "${scope}" can't leave while others remain; make another member an owner first: grayboard team add ${scope} <email> --role owner`);
   }
 }
 
@@ -24,6 +27,13 @@ export class PrincipalTaken extends Error {
 export class AuthorityLost extends Error {
   constructor() {
     super("the role that allowed this membership change is no longer held");
+  }
+}
+
+// A membership or invitation write into an archived team (#1698 §6a): an archived team takes no new members.
+export class TeamArchived extends Error {
+  constructor(readonly team: string) {
+    super(`team "${team}" is archived; it takes no new members or invitations`);
   }
 }
 

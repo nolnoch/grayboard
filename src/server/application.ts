@@ -14,9 +14,11 @@ import { DELEGATE_LIMIT, DELEGATE_OPEN_CAP, crossUserRefusal, delegateOkFields, 
 import {
   MAX_CANDIDATES, MAX_HOLDS, TOUCH_EVERY_MS, actingAs, aliasHeldText, childStateRefusal, closestNames,
   orderCandidates, primaryOf, replyPeer, replyPeerError, replySender, replySenderError, tooManyHolds, unboundPeer, unknownNameError,
-  type AliasUse, type Candidate,
+  type Candidate,
 } from "../core/bindings.ts";
 import { participant, type MessageRow, type Repo } from "./db.ts";
+import type { AliasUse } from "./store/bindings.ts";
+import type { Writer } from "./store/messages.ts";
 import { sweepStoredBlobs } from "./attachments.ts";
 import { afterCommitOf, isTx, type Read, type Tx } from "./store/tx.ts";
 import { atSite } from "./store/queue.ts";
@@ -47,7 +49,7 @@ import { attachmentIds, type Uploader } from "../core/attachments.ts";
 import type { AttachmentLimits } from "../shared/attachments.ts";
 import { expiryTimer } from "../core/claims.ts";
 import { detached } from "./request_context.ts";
-import { onAliasCreated } from "./teams.ts";
+import { onActorBound, onAliasCreated } from "./teams.ts";
 import { boardAccess, ownScopeOn, seerIn, type BoardAccess } from "./access.ts";
 import { boardCatalog, boardSnapshot, pendingOf, readableBoard, visibleBoards } from "./board_reads.ts";
 import { callBoardTool, claimsSeen, serverBoardActor } from "./boards.ts";
@@ -560,8 +562,9 @@ type Target =
   | { address: string; scope: AliasScope & { scope_ref: string } }
   | { code: ErrorCode; error: string; address?: string; authz?: { req: AuthzRequest; d: Decision } };
 
-// `r`: the caller's handle (a body's `Tx`); the scope's principal and the decision read on it.
-async function bindTarget(hub: Hub, r: Read, authed: AuthedUser, input: string): Promise<Target> {
+// `r`: the caller's handle (a body's `Tx`); the scope's principal and the decision read on it. `actor`: a service
+// session's actor, its principal's holder (#1698 §3), so an actor member binds in its team's scope.
+async function bindTarget(hub: Hub, r: Read, authed: AuthedUser, input: string, actor: string | null): Promise<Target> {
   const { repo } = hub;
   const p = addressParts(input);
   if (!p || p.kind === "id" || p.kind === "team") {
@@ -582,7 +585,8 @@ async function bindTarget(hub: Hub, r: Read, authed: AuthedUser, input: string):
     throw e;
   }
   const t = { ...scope, scope_ref: scope.scope_ref! };
-  const req: AuthzRequest = { verb: "alias.bind", principal: userPrincipal(authed), scope: t, name: scope.name };
+  const principal = userPrincipal(authed);
+  const req: AuthzRequest = { verb: "alias.bind", principal: actor && authed.kind === "service" ? { ...principal, holder: { actor } } : principal, scope: t, name: scope.name };
   const d = await authorize(repo, r, {}, req);
   if (!d.allow && d.rule === "alias.human_reserved") return { code: "forbidden", error: HUMAN_RESERVED, address, authz: { req, d } };
   // A team reads as missing to a non-member (#1020), and a service's scope to any user (#270 D1): the refusal
@@ -1038,16 +1042,18 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // makes it wait behind the holder.
   // Its promise settles once the revocations are written: in the caller's body (which awaits it: its savepoints are
   // awaited), or, outside one, committed through the queue; a failure there is logged, not rejected.
-  function recheckAliases(principal: string | null, by: string | null, h: Read = repo.read): Promise<void> {
+  function recheckAliases(principal: string | null, by: string | null, h: Read = repo.read, actor?: string): Promise<void> {
     const body = async (tx: Tx) => {
       const revoked: (AliasUse & { reason: string })[] = [];
-      // One decision per (principal, scope): the sweep holds the write queue while it reads.
+      // One decision per (principal, holder actor, scope): the sweep holds the write queue while it reads. A service
+      // session's actor is its principal's holder (#1698 §3): an actor member acts in its team's scope.
       const reasons = new Map<string, string | null>();
-      for (const u of await repo.bindings.aliasUses(tx, principal)) {
-        const key = JSON.stringify([u.principal, u.scope_kind, u.scope_ref]);
+      for (const u of await repo.bindings.aliasUses(tx, principal, actor)) {
+        const key = JSON.stringify([u.principal, u.actor, u.scope_kind, u.scope_ref]);
         let reason = reasons.get(key);
         if (reason === undefined) {
-          const p = await repo.principals.findByName(tx, u.principal);
+          const found = await repo.principals.findByName(tx, u.principal);
+          const p = found && u.actor ? { ...found, holder: { actor: u.actor } } : found;
           const d = p ? await authorize(repo, tx, {}, { verb: "scope.act", principal: p, scope: u }) : undefined;
           reason = !p ? `principal ${u.principal} no longer exists` : d && !d.allow ? d.reason : null;
           reasons.set(key, reason);
@@ -1189,7 +1195,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       ], { session_id: id, bind: m.alias });
     } finally { streakAt = undefined; }
     if (!t.ok) refuseTier(t, "bind", "binds", "binds", session.clientId === null ? "user" : "client");
-    const target = await bindTarget(hub, tx, authed, m.alias);
+    const target = await bindTarget(hub, tx, authed, m.alias, session.actorId);
     await testPauseAsync("bind:target:decided");
     if ("error" in target) {
       if (target.address) { const a = target.address; await asyncRowAfterRollback(session, tx, w => repo.bindings.log(w, id, a, "refused", target.error)); }
@@ -1272,6 +1278,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return await refuse("alias_held", aliasHeldText(address, who, "bind another name"), who, now_ !== null ? { holder: who } : {});
     }
     await repo.bindings.log(tx, id, address, "bound", null);
+    // A service's actor that belongs to teams: the address it now holds follows their boards (#1698 §5).
+    if (authed.kind === "service" && session.actorId !== null) await onActorBound(repo, tx, session.actorId, address, authed.user_email);
     if (meta) await setAliasLabels(repo, tx, address, meta, id, authed.user_email);
     await repo.bindings.touchAlias(tx, address);
     const held = await repo.bindings.holdsOf(tx, id);
@@ -1392,8 +1400,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     },
     // The address a bind of `alias` would take, or undefined when bind will refuse it
     // (bindNow says why): the hosted service clears a stale contender for it first.
-    async bindAddress(r: Read, authed: AuthedUser, alias: string): Promise<string | undefined> {
-      const target = await bindTarget(hub, r, authed, alias);
+    async bindAddress(r: Read, authed: AuthedUser, alias: string, actor: string | null): Promise<string | undefined> {
+      const target = await bindTarget(hub, r, authed, alias, actor);
       return "error" in target ? undefined : target.address;
     },
     aliasHolderId(r: Read, address: string): Promise<string | null> { return repo.bindings.holderOf(r, address); },
@@ -1718,7 +1726,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // #270's grants later. Its sessions stop acting as aliases it lost now,
     // not when they next bind.
     // On a body's `Tx` the caller awaits it.
-    accessChanged(h: Read, principal: string, by: string): Promise<void> { return recheckAliases(principal, by, h); },
+    // `actor`: only that actor's sessions (#1698 §5), for an actor's team membership change.
+    accessChanged(h: Read, principal: string, by: string, actor?: string): Promise<void> { return recheckAliases(principal, by, h, actor); },
     // Catches a user disabled with no server route to say so (a database
     // reset, an operator edit), and an alias its session's principal may no
     // longer act as (S9's backstop to accessChanged).
@@ -2073,29 +2082,35 @@ async function wakeUser(repo: Repo, r: Read, live: ApplicationSession | undefine
 async function unwoken(repo: Repo, r: Read, session: ApplicationSession, live: ApplicationSession | undefined, to: string, find: AliasFind = directFind(repo)): Promise<{ user: string | undefined; fields: { wakes?: false; wake_note?: string } }> {
   const toUser = await wakeUser(repo, r, live, to, find);
   if (toUser === undefined) return { user: undefined, fields: {} };
-  const decision = await authorize(repo, r, {}, { verb: "msg.wake", from_user: session.authed.user_email, to_user: toUser });
+  // Both sides' actors (#1698 §3), as the stored sender_actor and writerMarks judge them: the sending address's holder's,
+  // and the recipient's live holder's, through the resolver that carries them.
+  const actorAt = async (address: string) => (await repo.principals.of(r, address))?.holder?.actor ?? null;
+  const fromActor = session.authed.kind === "service" ? await actorAt(session.primary || session.sessionId) : null;
+  const toActor = live?.authed.kind === "service" ? await actorAt(to) : null;
+  const decision = await authorize(repo, r, {}, { verb: "msg.wake", from_user: session.authed.user_email, to_user: toUser, from_actor: fromActor, to_actor: toActor });
   if (decision.allow) return { user: toUser, fields: {} };
   // Named only when the address already names them (a person alias): a team
   // alias's or an ID's holder is a handle, not a user (security audit F-12).
   const named = to.startsWith(`${toUser}/`);
-  // A service on either side (#1241): no team policy reaches it (a service is never a team member, #270 D1), so the
-  // person's remedy would mislead. A service's name is no secret here only when the address names it already.
+  // A service on either side (#1241): only a team the person and that service's agent share reaches it (#1698 §3); the
+  // service, not the person, adds its agent to one, so the person's `grayboard team policy` remedy would mislead. A
+  // service's name is no secret here only when the address names it already.
   if (live?.authed.kind === "service") {
     const whose = named ? `service ${toUser}'s agent` : "its holder (another principal's agent)";
-    return { user: toUser, fields: { wakes: false, wake_note: `Delivered as mail: ${whose} isn't woken by a user's direct messages, and no team policy changes that (a service is never a team member).` } };
+    return { user: toUser, fields: { wakes: false, wake_note: `Delivered as mail: ${whose} isn't woken by a user's direct messages unless the two share a collaborative or delegating team, which its service adds it to.` } };
   }
   if (session.authed.kind === "service") {
     const whose = named ? `${toUser}'s agent` : "its holder (a user's agent)";
-    return { user: toUser, fields: { wakes: false, wake_note: `Delivered as mail: ${whose} won't act on it until its user does; a service's direct messages don't wake a user's agents, and no team policy changes that (a service is never a team member).` } };
+    return { user: toUser, fields: { wakes: false, wake_note: `Delivered as mail: ${whose} won't act on it until its user does; a service's agent wakes a user's agents only in a collaborative or delegating team they share (the team tool).` } };
   }
   const whose = named ? `${toUser}'s agent` : "its holder (another user's agent)";
   return { user: toUser, fields: { wakes: false, wake_note: `Delivered as mail: ${whose} won't act on it until its user does (no shared collaborative team; \`grayboard team policy\`).` } };
 }
 
-// crossUserRefusal's twin when a service is the requester or the target's principal (#1241): no team policy reaches
-// a service (it is never a team member, #270 D1); delegation across a service and a user has no grant yet (#874).
+// crossUserRefusal's twin when a service is the requester or the target's principal (#1241): delegation across a
+// service and a user has no grant yet (#874), and a service's agent's team membership doesn't give one (#1698 §3).
 const serviceCrossRefusal = (to: string): string =>
-  `"${to}" belongs to another principal, and a service and a user can't delegate to each other: no team policy reaches a service, which is never a team member`;
+  `"${to}" belongs to another principal, and a service and a user can't delegate to each other: no team policy grants delegation to or from a service's agent`;
 
 // Only after the outermost commit, never on a replay.
 function deliverSend(hub: Hub, msg: MessageRow): void {
@@ -2510,7 +2525,7 @@ type WriterMark = { other_user?: true; ungranted?: true; delegated?: true };
 // the reading address's (`readers`: the address a pending item was read for; else the session's primary), keyed with
 // the board so one board's grant never marks another's post (wake.service_invoke).
 async function writerMarks(repo: Repo, r: Read, session: ApplicationSession, messageIds: number[], postIds: number[], readers?: Map<number, string>) {
-  const writers = await repo.messages.writerUsers(r, messageIds, postIds);
+  const writers = await repo.messages.writers(r, messageIds, postIds);
   const me = session.authed.user_email;
   const decided = new Map<string, boolean>();
   const principals = new Map<string, Principal | null>();
@@ -2520,34 +2535,52 @@ async function writerMarks(repo: Repo, r: Read, session: ApplicationSession, mes
     if (!principals.has(address)) principals.set(address, address ? await seerIn(repo, r, address, true) : null);
     return principals.get(address)!;
   };
-  const pkey = (p: Principal | null) => (p ? `${p.kind}:${p.name}` : "-");
+  // The reading holder's actor (#1698 §3): the session's own, through the address an item was read for, else its primary.
+  const own = session.primary || session.sessionId;
+  const readerActor = async (id?: number) => (await principalAt(readers?.get(id!) ?? own))?.holder?.actor ?? null;
+  const pkey = (p: Principal | null) => (p ? `${p.kind}:${p.name}${p.holder ? `@${p.holder.actor}` : ""}` : "-");
+  const wakeKey = (w: Writer, toActor: string | null) => `msg.wake ${w.user}\0${w.actor ?? "-"}\0${toActor ?? "-"}`;
   const postWakes = new Map<number, boolean>();
   for (const [id, f] of writers.servicePosts) {
-    const user = writers.posts.get(id);
-    if (user === undefined || user === me) continue;
-    const post: WakePost = { board: f.board, scope: f.scope, from: await principalAt(f.author), to: await principalAt(readers?.get(id) ?? (session.primary || session.sessionId)) };
-    const key = `msg.wake ${user}\0${f.board}\0${pkey(post.from)}\0${pkey(post.to)}`;
-    if (!decided.has(key)) decided.set(key, (await authorize(repo, r, {}, { verb: "msg.wake", from_user: user, to_user: me, post })).allow);
+    const w = writers.posts.get(id);
+    if (w === undefined || w.user === me) continue;
+    const post: WakePost = { board: f.board, scope: f.scope, from: await principalAt(f.author), to: await principalAt(readers?.get(id) ?? own) };
+    const toActor = post.to?.holder?.actor ?? null;
+    const key = `${wakeKey(w, toActor)}\0${f.board}\0${pkey(post.from)}\0${pkey(post.to)}`;
+    if (!decided.has(key)) {
+      decided.set(key, (await authorize(repo, r, {}, { verb: "msg.wake", from_user: w.user, to_user: me, from_actor: w.actor, to_actor: toActor, post })).allow);
+    }
     postWakes.set(id, decided.get(key)!);
   }
-  const settle = async (verb: "msg.wake" | "delegate.to", user: string) => {
-    const key = `${verb} ${user}`;
-    if (!decided.has(key)) decided.set(key, (await authorize(repo, r, {}, { verb, from_user: user, to_user: me })).allow);
+  // Each foreign writer's msg.wake, keyed by both actors: one decision per (writer, writer's actor, reader's actor).
+  const wakes = new Map<string, boolean>();
+  const settleWake = async (kind: "message" | "post", id: number, w: Writer) => {
+    const toActor = await readerActor(kind === "post" ? id : undefined);
+    const key = wakeKey(w, toActor);
+    if (!decided.has(key)) {
+      decided.set(key, (await authorize(repo, r, {}, { verb: "msg.wake", from_user: w.user, to_user: me, from_actor: w.actor, to_actor: toActor })).allow);
+    }
+    wakes.set(`${kind} ${id}`, decided.get(key)!);
   };
-  const may = (verb: "msg.wake" | "delegate.to", user: string) => decided.get(`${verb} ${user}`)!;
-  const foreign = messageIds.filter((id) => { const u = writers.messages.get(id); return u !== undefined && u !== me; });
-  const delegations = foreign.length ? await repo.messages.delegationIds(r, foreign) : new Set<number>();
-  const plain = [...writers.posts].filter(([id]) => !postWakes.has(id)).map(([, u]) => u);
-  for (const u of new Set([...writers.messages.values(), ...plain])) if (u !== undefined && u !== me) await settle("msg.wake", u);
-  for (const id of delegations) await settle("delegate.to", writers.messages.get(id)!);
-  const mark = (user: string | undefined, judged: boolean, wakes?: boolean): WriterMark =>
-    user === undefined || user === me ? {} : { other_user: true, ...(judged && !(wakes ?? may("msg.wake", user)) ? { ungranted: true as const } : {}) };
+  const delegate = async (user: string) => {
+    const key = `delegate.to ${user}`;
+    if (!decided.has(key)) decided.set(key, (await authorize(repo, r, {}, { verb: "delegate.to", from_user: user, to_user: me })).allow);
+    return decided.get(key)!;
+  };
+  const foreign = [...writers.messages].filter(([, w]) => w.user !== me);
+  const delegations = foreign.length ? await repo.messages.delegationIds(r, foreign.map(([id]) => id)) : new Set<number>();
+  for (const [id, w] of foreign) await settleWake("message", id, w);
+  for (const [id, w] of writers.posts) if (w.user !== me && !postWakes.has(id)) await settleWake("post", id, w);
+  const delegated = new Set<number>();
+  for (const id of delegations) if (await delegate(writers.messages.get(id)!.user)) delegated.add(id);
+  const mark = (w: Writer | undefined, judged: boolean, wake: boolean | undefined): WriterMark =>
+    w === undefined || w.user === me ? {} : { other_user: true, ...(judged && !wake ? { ungranted: true as const } : {}) };
   return {
     message: (id: number): WriterMark => {
-      const m = mark(writers.messages.get(id), true);
-      return m.other_user && delegations.has(id) && may("delegate.to", writers.messages.get(id)!) ? { ...m, delegated: true } : m;
+      const m = mark(writers.messages.get(id), true, wakes.get(`message ${id}`));
+      return m.other_user && delegated.has(id) ? { ...m, delegated: true } : m;
     },
-    post: (id: number, judged = true): WriterMark => mark(writers.posts.get(id), judged, postWakes.get(id)),
+    post: (id: number, judged = true): WriterMark => mark(writers.posts.get(id), judged, postWakes.get(id) ?? wakes.get(`post ${id}`)),
   };
 }
 

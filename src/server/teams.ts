@@ -50,3 +50,29 @@ export async function onAliasCreated(repo: Repo, tx: Tx, userId: number, handle:
     await follow(repo, tx, handle, team);
   }
 }
+
+// A service actor's equivalents (#1698 §5): the addresses its live root holds follow the team's board in digest mode
+// on a join, and drop it on a leave or removal. A dormant actor holds nothing; what it binds later follows through
+// onActorBound. An address that has since moved delivers nothing: canSee is re-decided at delivery with its holder.
+async function actorAddresses(repo: Repo, tx: Tx, actorId: string): Promise<string[]> {
+  const root = await repo.hosted.actorRoot(tx, actorId);
+  return root?.session ? repo.bindings.holdsOf(tx, root.handle.session_id) : [];
+}
+
+export async function onActorTeamJoined(repo: Repo, tx: Tx, team: Team, actorId: string, by: string): Promise<void> {
+  await ensureTeamBoard(repo, tx, team, by);
+  for (const address of await actorAddresses(repo, tx, actorId)) await follow(repo, tx, address, team);
+}
+
+export async function onActorTeamLeft(repo: Repo, tx: Tx, team: { name: string }, actorId: string): Promise<void> {
+  for (const address of await actorAddresses(repo, tx, actorId)) await repo.boards.unsubscribeScope(tx, address, teamScope(team.name));
+}
+
+// A member service actor's address bound after its join (#1698 §5): it follows each of the actor's teams' boards, as
+// a join would have made it. `by`: the binding user, recorded as the board's creator if this is its first use.
+export async function onActorBound(repo: Repo, tx: Tx, actorId: string, address: string, by: string): Promise<void> {
+  for (const team of await repo.actorTeams.teamsOf(tx, actorId)) {
+    await ensureTeamBoard(repo, tx, team, by);
+    await follow(repo, tx, address, team);
+  }
+}

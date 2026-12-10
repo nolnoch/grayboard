@@ -45,6 +45,16 @@ async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {
       await sql`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at, ended_at, end_reason)
         VALUES (${r.hash}, ${r.sessionId}, ${r.rootSessionId}, ${r.userId}, ${r.clientId}, ${r.actorId}, 0, ${r.endedAt}, ${r.endedAt === null ? null : "ended"})`;
     },
+    async pin(actorId, userId, team, how) {
+      const [{ id: teamId }] = await sql`INSERT INTO teams (name, created_by, created_at) VALUES (${team}, ${userId}, 0) RETURNING id`;
+      if (how === "member") {
+        await sql`INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) VALUES (${teamId}, ${actorId}, ${userId}, 0)`;
+        return;
+      }
+      const [{ id: scope }] = await sql`INSERT INTO principals (kind, name, team_id, created_at) VALUES ('team', ${`team:${team}`}, ${teamId}, 0) RETURNING id`;
+      const [{ id: holder }] = await sql`INSERT INTO principals (kind, name, user_id, created_at) VALUES ('user', ${`pin:${team}`}, ${userId}, 0) RETURNING id`;
+      await sql`INSERT INTO role_bindings (principal_id, role, scope_id, granted_at, actor_id) VALUES (${holder}, 'team_owner', ${scope}, 0, ${actorId})`;
+    },
     async dropGrantBit(grantId) { await sql`UPDATE oauth_grants SET data = data - 'writeCapable' WHERE id = ${grantId}`; },
     // to_jsonb renders int8 as JSON numbers and keeps `data` an object; data_type is the database's jsonb_typeof.
     async rows(table) {

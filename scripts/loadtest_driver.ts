@@ -24,7 +24,9 @@ import { LeaseUnavailable } from "../adapters/hosted-core/src/wire.ts";
 
 // service: one of the service's workers (its run token, its queue board as `board`), which sends no scheduled traffic.
 // actor: the label its requests name in X-Grayboard-Actor (#1691 §7), one per session under --actors; else none.
-export type DriverSession = { index: number; email: string; token: string; name: string; address: string; board: string; service?: true; actor?: string };
+// team: a worker whose actor is a member of this team (#1698 §11.15; it always names an actor): once told, it
+// reconnects, binding <team>/<name> beside its own name and reading its teams in whoami; again on each reconnect.
+export type DriverSession = { index: number; email: string; token: string; name: string; address: string; board: string; service?: true; actor?: string; team?: string };
 export type DriverConfig = {
   driver: number;
   url: string;
@@ -136,6 +138,8 @@ export const lapses = () => ({ lapsed, lapsedFirst: [...lapsedFirst] });
 type Live = {
   spec: DriverSession;
   s: HostedSession;
+  // A member worker's team traffic held as it connected (joinTeam); undefined before the "teams" command.
+  teamed?: boolean;
   stopWatch?: () => Promise<void>;
   dirty: boolean;
   wake?: () => void;
@@ -167,6 +171,8 @@ const lapsedFirst: string[] = [];
 let sending = true;
 
 let svcBoard: string | null = null;
+// Set by the "teams" command, once the coordinator has added the member workers' actors to their teams.
+let teamsOn = false;
 
 function itemsOf(read: unknown): { id: string; event: unknown }[] {
   if (!read || typeof read !== "object" || !("items" in read) || !Array.isArray(read.items)) throw new Error(`the inbox read answered ${JSON.stringify(read)?.slice(0, 200)}`);
@@ -276,6 +282,8 @@ async function openOnce(spec: DriverSession, url: string): Promise<Live> {
 async function opened(spec: DriverSession, s: HostedSession): Promise<Live> {
   const l: Live = { spec, s, dirty: true, stop: false, nextSend: 0, seq: 0, reads: spec.index % SVC_READS.length, invoked: new Map() };
   await s.connect();
+  // Before the delivery loop and its listen start: the bind closes the lease connect opened, and opens another.
+  if (teamsOn && spec.team) l.teamed = await joinTeam(l);
   // board_create subscribes its creator; whoever loses the race subscribes. A worker's board is the service's queue.
   try { await s.call("board_create", { name: spec.board, purpose: "load test", ...(spec.service ? { kind: "queue" } : {}) }); }
   catch (e) {
@@ -293,6 +301,18 @@ async function opened(spec: DriverSession, s: HostedSession): Promise<Live> {
   // The session's connect time includes this round trip.
   if (svcBoard) await timed("catalog_connect", () => catalog(l, svcBoard!, "catalog_connect"));
   return l;
+}
+
+// A member worker's team traffic (#1698 §11.15): binding <team>/<name> takes actIn's actor branch, and the name puts the
+// worker among its team's holders for every fan-out on the service's board; whoami must list the team. The bind closes
+// the session's lease, and HostedSession.bind opens another, as a hosted client does. Answers whether both held; a
+// failure is a client error, which fails the run.
+async function joinTeam(l: Live): Promise<boolean> {
+  const team = l.spec.team!;
+  const bound = await timed("team_bind", () => l.s.bind(`${team}/${l.spec.name}`, { create: true }));
+  const me = await timed("whoami", () => l.s.call<{ teams?: string[] }>("whoami", {}));
+  if (me && !me.teams?.includes(team)) noteError("whoami", new Error(`${l.spec.address}'s whoami lists teams ${JSON.stringify(me.teams)}, not ${team}`));
+  return bound !== undefined && me?.teams?.includes(team) === true;
 }
 
 // Reads started from the first report on are proved: by then every driver is ready, so the service's board exists (a
@@ -498,6 +518,18 @@ async function main() {
     if (cmd === "report") {
       report(Number(arg));
       proving = true;
+    } else if (cmd === "teams") {
+      // Each member worker reconnects, as an agent restarts once its team admits it: the bind comes before its listen.
+      teamsOn = true;
+      const members = [...live.values()].filter(l => l.spec.team);
+      const joined = await Promise.all(members.map(async (l) => {
+        live.delete(l.spec.index);
+        await timed("close", () => close(l));
+        const fresh = await timed("connect", () => open(l.spec, config.url));
+        if (fresh) live.set(l.spec.index, fresh);
+        return fresh?.teamed === true;
+      }));
+      emit({ type: "teamed", driver: config.driver, want: members.length, teamed: joined.filter(Boolean).length });
     } else if (cmd === "churn") {
       churning = churning.then(() => churn(Number(arg)));
     } else if (cmd === "quiesce") {

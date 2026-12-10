@@ -8,8 +8,12 @@
 //   team:name  → the team
 import { addressParts } from "./addresses.ts";
 
-/** A scope owner: a user (name = email), a team or a service principal. */
-export type Principal = { kind: "user" | "team" | "service"; name: string };
+/**
+ * A scope owner: a user (name = email), a team or a service principal. `holder` (server only, #1698 §3): the actor of
+ * the live service session that holds the address or is the ID, whatever the principal's kind; a person's session
+ * never carries one, and a dormant name has none.
+ */
+export type Principal = { kind: "user" | "team" | "service"; name: string; holder?: { actor: string } };
 
 export interface Resolver {
   /** The principal `address` acts for, or null when it names none (malformed, unknown, or a bare local name). */

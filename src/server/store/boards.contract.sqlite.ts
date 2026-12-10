@@ -48,6 +48,12 @@ export const sqliteBoardsBackend: BoardsBackend = {
           "INSERT INTO attachments (sha256, filename, type, size, uploader, uploader_principal, created_at) VALUES (?, 'f.txt', 'text/plain', ?, ?, ?, 0) RETURNING id",
         ).get(sha, size, uploader, principal)!.id;
       }),
+      handle: (session, actor) => repo.write(async tx => {
+        const db = sqliteOf(tx);
+        db.run("INSERT OR IGNORE INTO users (email, created_at) VALUES ('handle@example.com', 0)");
+        db.run(`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id)
+          VALUES (?, ?, (SELECT id FROM users WHERE email = 'handle@example.com'), 'client', 0, ?)`, [`hash-${session}`, session, actor]);
+      }),
       subscription: async (board, handle) => all<{ mode: string; cursor: number; notified_id: number }>(
         "SELECT mode, cursor, notified_id FROM subscriptions WHERE board = ? AND handle = ?", [board, handle])[0],
       outboxRows: async () => all<{ handle: string; post_id: number; reason: string; wake: number; delivered: number }>(
@@ -58,6 +64,7 @@ export const sqliteBoardsBackend: BoardsBackend = {
       muteRows: async () => all("SELECT handle, root_id FROM thread_mutes ORDER BY handle, root_id"),
       postRow: async id => all<{ parent_id: number | null; human: number | null }>("SELECT parent_id, human FROM posts WHERE id = ?", [id])
         .map(r => ({ parent_id: r.parent_id, human: bool(r.human) }))[0],
+      authorActor: async id => all<{ author_actor: string | null }>("SELECT author_actor FROM posts WHERE id = ?", [id])[0]?.author_actor,
       claimRows: async () => all("SELECT key, holder, note, board, acquired_at, expires_at, holder_user FROM claims ORDER BY key"),
       eventRows: async () => all("SELECT key, handle, event, note, board, at FROM claim_events ORDER BY id"),
       watchRows: async () => all("SELECT key, handle FROM claim_watches ORDER BY key, handle"),

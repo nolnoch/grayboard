@@ -911,7 +911,7 @@ test("#807 P1c-14b: the messages reads and aliases.seen run on the handle they'r
   const settled = /used after its transaction settled/;
   const streams = [{ type: "direct" as const, ref: id, since: 0 }];
   await expect(m.getById(kept, root.id)).rejects.toThrow(settled);
-  await expect(m.writerUsers(kept, [root.id], [])).rejects.toThrow(settled);
+  await expect(m.writers(kept, [root.id], [])).rejects.toThrow(settled);
   await expect(m.delegationIds(kept, [root.id])).rejects.toThrow(settled);
   await expect(m.bouncesFrom(kept, id)).rejects.toThrow(settled);
   await expect(m.history(kept, [id])).rejects.toThrow(settled);
@@ -927,7 +927,7 @@ test("#807 P1c-14b: the messages reads and aliases.seen run on the handle they'r
   // The pool reads what the body committed.
   const r = repo.read;
   expect((await m.getById(r, root.id))?.body).toBe("root");
-  expect((await m.writerUsers(r, [root.id], [])).messages.size).toBe(0);
+  expect((await m.writers(r, [root.id], [])).messages.size).toBe(0);
   expect((await m.delegationIds(r, [root.id])).size).toBe(0);
   expect((await m.bouncesFrom(r, id))).toEqual([]);
   expect((await m.thread(r, root.id)).map(x => x.id)).toEqual([root.id, reply.id]);

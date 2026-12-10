@@ -37,7 +37,7 @@ export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]):
 // Hosted MCP tool calls refused by the grant, not the call (#1683 B): `read_only`, a write tool called under a grant
 // that isn't writable; `session_unknown`, a `session` handle that is malformed, unknown or another authContext's
 // (#1690 §7). Every refusal counts here, past the audit-row budget too.
-export const HOSTED_REFUSALS = ["read_only", "session_unknown"] as const;
+export const HOSTED_REFUSALS = ["read_only", "session_unknown", "not_service_actor"] as const;
 const hostedRefusals = new Map<typeof HOSTED_REFUSALS[number], number>(HOSTED_REFUSALS.map(k => [k, 0]));
 export function countHostedRefusal(kind: typeof HOSTED_REFUSALS[number]) { hostedRefusals.set(kind, hostedRefusals.get(kind)! + 1); }
 export function hostedRefusalCount(kind: typeof HOSTED_REFUSALS[number]): number { return hostedRefusals.get(kind)!; }

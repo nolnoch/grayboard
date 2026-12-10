@@ -184,7 +184,7 @@ export interface OAuthStore {
   // (actor, label, client). touchActor: sets last_used_at to now if it is at least ACTOR_TOUCH_MS old and returns the
   // row's last_used_at after it, or undefined when the row is gone. listActors: the user's actors, revoked ones
   // included, newest use first, at most ACTOR_LIST_MAX. pruneActors: deletes every unrevoked actor inactive under
-  // `activeSince` (ActorLimits' rule) and says how many; audit rows keep their IDs and labels. revokeActor: sets
+  // `activeSince` (ActorLimits' rule) that no team pins (an owner binding or a membership, #1698) and says how many; audit rows keep their IDs and labels. revokeActor: sets
   // revoked_at and revoked_by (`by`, the revoker's email) on one of userId's unrevoked actors and ends its sessions with
   // reason actor_revoked, in this transaction; not_found unless the actor is userId's and unrevoked. restoreActor:
   // clears both on one of userId's revoked actors; not_found unless it is userId's and revoked. The caller audits both

@@ -107,19 +107,31 @@ export function makePgBindings({ clock, aliases }: { clock: () => number; aliase
       const rows: Row[] = await pgOf(r)`SELECT id, status, status_at FROM ids WHERE status IS NOT NULL AND id = ANY(${ids}::text[])`;
       return new Map(rows.map(x => [x.id as string, { status: x.status as string, status_at: int8OrNull(x.status_at) }]));
     },
-    // core aliasUses.
-    async aliasUses(r, principal) {
-      const rows: Row[] = await pgOf(r)`SELECT * FROM (
+    // core aliasUses, each with its session's holder actor (#1698 §3), as db.ts HOLDER_ACTOR_SQL: every use's session is
+    // unended, so the live service handle's actor.
+    async aliasUses(r, principal, actor) {
+      const rows: Row[] = actor !== undefined ? await pgOf(r)`SELECT u.*, ${actor}::text AS actor FROM (
+          SELECT h.id, i.principal, a.address, a.scope_kind, a.scope_ref, true AS held FROM hosted_handles hh
+            JOIN alias_holds h ON h.id = hh.session_id JOIN ids i ON i.id = h.id JOIN aliases a ON a.address = h.address JOIN principals sp ON sp.name = i.principal AND sp.kind = 'service'
+           WHERE hh.actor_id = ${actor} AND hh.ended_at IS NULL AND i.ended_at IS NULL AND i.principal IS NOT NULL
+          UNION ALL
+          SELECT i.id, i.principal, a.address, a.scope_kind, a.scope_ref, false FROM hosted_handles hh
+            JOIN ids i ON i.id = hh.session_id JOIN aliases a ON a.address = i.writes_as JOIN principals sp ON sp.name = i.principal AND sp.kind = 'service'
+           WHERE hh.actor_id = ${actor} AND hh.ended_at IS NULL AND i.ended_at IS NULL AND i.principal IS NOT NULL) u
+        WHERE ${principal}::text IS NULL OR u.principal = ${principal}::text` : await pgOf(r)`SELECT u.*, (SELECT h.actor_id FROM hosted_handles h
+            JOIN principals sp ON sp.name = u.principal AND sp.kind = 'service'
+           WHERE h.session_id = u.id AND h.actor_id IS NOT NULL AND h.ended_at IS NULL) AS actor FROM (
           SELECT h.id, i.principal, a.address, a.scope_kind, a.scope_ref, true AS held FROM alias_holds h
             JOIN ids i ON i.id = h.id JOIN aliases a ON a.address = h.address
            WHERE i.ended_at IS NULL AND i.principal IS NOT NULL
           UNION ALL
           SELECT i.id, i.principal, a.address, a.scope_kind, a.scope_ref, false FROM ids i JOIN aliases a ON a.address = i.writes_as
            WHERE i.ended_at IS NULL AND i.principal IS NOT NULL) u
-        WHERE ${principal}::text IS NULL OR principal = ${principal}::text`;
+        WHERE ${principal}::text IS NULL OR u.principal = ${principal}::text`;
       return rows.map((x): AliasUse => ({
         id: x.id as string, principal: x.principal as string, address: x.address as string,
         scope_kind: x.scope_kind as AliasUse["scope_kind"], scope_ref: x.scope_ref as string, held: x.held === true,
+        actor: x.actor as string | null,
       }));
     },
     // core lastSeen per handle, in one statement: an ID's from its ids row, any other handle's from its alias row.

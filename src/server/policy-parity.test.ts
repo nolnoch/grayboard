@@ -24,7 +24,9 @@ type Fixture = { repo: Repo; db: CoreDb; a: User; b: User; c: User; d: User; svc
 // Users a, b, c, d; eng collaborative (a owner, b), ops delegating (a owner, c), x open (d owner); an ID registered
 // by a; aliases a@example.com/x and eng/bot; a service principal, svc, owned by a (#270), and another, ci;
 // c holds org_admin by a binding (#927); service_invoke on svc is held by b directly, by team x (d's) and by
-// the service ci (#270 D6).
+// the service ci (#270 D6). svc has three actors (#1698): ACT_IN, an actor member of eng and x, ACT_OUT, of none, and
+// ACT_OWN, an actor member of ops that svc's team_owner binding on ops names.
+const ACT_IN = "act_00000000000000a1", ACT_OUT = "act_00000000000000a2", ACT_OWN = "act_00000000000000a3";
 async function fixture(): Promise<Fixture> {
   const { repo, db } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
   const id = idAddress("a".repeat(64));
@@ -57,6 +59,13 @@ async function fixture(): Promise<Fixture> {
   });
   await seed(db, () => {
     registerId(db, { id, principal: "a@example.com", launcher: false });
+    for (const actor of [ACT_IN, ACT_OUT, ACT_OWN]) {
+      db.run("INSERT INTO oauth_actors (id, user_id, client_id, label, created_at, last_used_at) SELECT ?, id, 'svc-client', ?, 0, 0 FROM users WHERE email = 'svc'", [actor, actor]);
+    }
+    db.run("INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) SELECT t.id, ?, t.created_by, 0 FROM teams t WHERE t.name IN ('eng', 'x')", [ACT_IN]);
+    db.run("INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) SELECT t.id, ?, t.created_by, 0 FROM teams t WHERE t.name = 'ops'", [ACT_OWN]);
+    db.run(`INSERT INTO role_bindings (principal_id, role, scope_id, granted_by, granted_at, actor_id)
+      SELECT p.id, 'team_owner', t.id, NULL, 0, ? FROM principals p, principals t WHERE p.name = 'svc' AND t.kind = 'team' AND t.name = 'ops'`, [ACT_OWN]);
     db.run("INSERT INTO role_bindings (principal_id, role, scope_id, granted_by, granted_at) SELECT id, 'org_admin', NULL, NULL, 0 FROM principals WHERE name = 'c@example.com'");
     for (const h of ["b@example.com", "x", "ci"]) {
       db.run("INSERT INTO role_bindings (principal_id, role, scope_id, granted_by, granted_at) SELECT h.id, 'service_invoke', s.id, NULL, 0 FROM principals h, principals s WHERE h.name = ? AND s.name = 'svc'", [h]);
@@ -93,6 +102,10 @@ function rows(f: Fixture): Row[] {
     { name: "service in its own scope", req: { verb: "scope.act", principal: svc, scope: serviceScope("svc") }, allow: true, rule: "scope.own_service" },
     { name: "service binds in its own scope", req: { verb: "alias.bind", principal: svc, scope: serviceScope("svc"), name: "w-1" }, allow: true, rule: "scope.own_service" },
     { name: "service in a team's scope", req: { verb: "scope.act", principal: svc, scope: teamScope("eng") }, allow: false, rule: "scope.own_service" },
+    { name: "service actor in its member team's scope", req: { verb: "scope.act", principal: { ...svc, holder: { actor: ACT_IN } }, scope: teamScope("eng") }, allow: true, rule: "scope.actor_member" },
+    { name: "service actor binds in its member team", req: { verb: "alias.bind", principal: { ...svc, holder: { actor: ACT_IN } }, scope: teamScope("eng"), name: "w-1" }, allow: true, rule: "scope.actor_member" },
+    { name: "service actor in a team it isn't in", req: { verb: "scope.act", principal: { ...svc, holder: { actor: ACT_OUT } }, scope: teamScope("eng") }, allow: false, rule: "scope.own_service" },
+    { name: "service actor in a missing team", req: { verb: "scope.act", principal: { ...svc, holder: { actor: ACT_IN } }, scope: teamScope("nope") }, allow: false, rule: "scope.own_service" },
     { name: "service in a person's scope", req: { verb: "alias.bind", principal: svc, scope: personScope(A), name: "w-1" }, allow: false, rule: "scope.own_service" },
     { name: "service in another service's scope", req: { verb: "scope.act", principal: svc, scope: serviceScope("ci") }, allow: false, rule: "scope.own_service" },
     { name: "service binds human", req: { verb: "alias.bind", principal: svc, scope: serviceScope("svc"), name: "human" }, allow: false, rule: "alias.human_reserved" },
@@ -145,6 +158,29 @@ function rows(f: Fixture): Row[] {
     { name: "stranger manages", req: { verb: "team.manage", user: ud, team: f.eng }, allow: false, rule: "team.member" },
     { name: "missing team managed", req: { verb: "team.manage", user: ua, team: undefined }, allow: false, rule: "team.member" },
     { name: "service in the admin list manages", ctx: { admins: ["svc"] }, req: { verb: "team.manage", user: us, team: f.eng }, allow: false, rule: "team.member" },
+    { name: "actor owner manages", req: { verb: "team.manage", user: us, team: f.ops, actor: ACT_OWN }, allow: true, rule: "role.team_owner" },
+    { name: "member actor manages", req: { verb: "team.manage", user: us, team: f.eng, actor: ACT_IN }, allow: false, rule: "role.team_owner" },
+    { name: "non-member actor manages", req: { verb: "team.manage", user: us, team: f.ops, actor: ACT_IN }, allow: false, rule: "team.member" },
+    // #1698 §3: adding a service's actor is the service's decision; removing one is open to more callers.
+    { name: "owner who owns the service adds its actor", req: { verb: "team.add_actor", user: ua, team: f.eng, target: { actor: ACT_OUT, service: "svc" } }, allow: true, rule: "role.team_owner" },
+    { name: "owner who doesn't own the service adds its actor", req: { verb: "team.add_actor", user: ud, team: f.x, target: { actor: ACT_OUT, service: "svc" } }, allow: false, rule: "team.actor_service" },
+    { name: "owner who is an admin adds another service's actor", ctx: { admins: [D] }, req: { verb: "team.add_actor", user: ud, team: f.x, target: { actor: ACT_OUT, service: "svc" } }, allow: true, rule: "admin.env" },
+    { name: "owner actor adds its service's actor", req: { verb: "team.add_actor", user: us, team: f.ops, actor: ACT_OWN, target: { actor: ACT_OUT, service: "svc" } }, allow: true, rule: "role.team_owner" },
+    { name: "owner actor adds another service's actor", req: { verb: "team.add_actor", user: us, team: f.ops, actor: ACT_OWN, target: { actor: "act_ci", service: "ci" } }, allow: false, rule: "team.actor_service" },
+    { name: "member adds an actor", req: { verb: "team.add_actor", user: ub, team: f.eng, target: { actor: ACT_OUT, service: "svc" } }, allow: false, rule: "role.team_owner" },
+    { name: "service owner outside the team hands ownership over", req: { verb: "team.add_actor", user: ua, team: f.x, target: { actor: ACT_OUT, service: "svc", handover: true } }, allow: true, rule: "role.service_owner" },
+    { name: "service owner outside the team adds its actor", req: { verb: "team.add_actor", user: ua, team: f.x, target: { actor: ACT_OUT, service: "svc" } }, allow: false, rule: "team.member" },
+    { name: "member actor reads", req: { verb: "team.read", user: us, team: f.eng, actor: ACT_IN }, allow: true, rule: "team.member" },
+    { name: "non-member actor reads", req: { verb: "team.read", user: us, team: f.eng, actor: ACT_OUT }, allow: false, rule: "team.member" },
+    { name: "actor removes itself", req: { verb: "team.remove_actor", user: us, team: f.eng, actor: ACT_IN, target: { actor: ACT_IN, service: "svc" } }, allow: true, rule: "team.self" },
+    { name: "service owner outside the team removes its actor", req: { verb: "team.remove_actor", user: ua, team: f.x, target: { actor: ACT_IN, service: "svc" } }, allow: true, rule: "role.service_owner" },
+    // Neither the actor itself nor its service's owner learns whether a team it isn't in exists (#1728 audit item 2).
+    { name: "actor removes itself from a team it isn't in", req: { verb: "team.remove_actor", user: us, team: f.ops, actor: ACT_IN, target: { actor: ACT_IN, service: "svc" } }, allow: false, rule: "team.member" },
+    { name: "service owner outside the team removes a non-member actor", req: { verb: "team.remove_actor", user: ua, team: f.x, target: { actor: ACT_OUT, service: "svc" } }, allow: false, rule: "team.member" },
+    { name: "stranger removes an actor", req: { verb: "team.remove_actor", user: ub, team: f.x, target: { actor: ACT_IN, service: "svc" } }, allow: false, rule: "team.member" },
+    { name: "member actor leaves", req: { verb: "team.leave", user: us, team: f.eng, actor: ACT_IN }, allow: true, rule: "team.member" },
+    { name: "non-member actor leaves", req: { verb: "team.leave", user: us, team: f.eng, actor: ACT_OUT }, allow: false, rule: "team.member" },
+    { name: "service without an actor leaves", req: { verb: "team.leave", user: us, team: f.eng }, allow: false, rule: "team.member" },
     { name: "service in the admin list reads", ctx: { admins: ["svc"] }, req: { verb: "team.read", user: us, team: f.eng }, allow: false, rule: "team.member" },
     // admin
     { name: "admin", ctx: { admins: [A] }, req: { verb: "admin", user: ua }, allow: true, rule: "admin.env" },
@@ -175,6 +211,7 @@ function rows(f: Fixture): Row[] {
     { name: "direct holder invokes", req: { verb: "service.invoke", principal: user(B), service: "svc", board: "jobs" }, allow: true, rule: "role.service_invoke" },
     { name: "holding team's member invokes", req: { verb: "service.invoke", principal: user(D), service: "svc", board: "jobs" }, allow: true, rule: "role.service_invoke" },
     { name: "holding team invokes", req: { verb: "service.invoke", principal: { kind: "team", name: "x" }, service: "svc", board: "jobs" }, allow: true, rule: "role.service_invoke" },
+    { name: "holding team's name held by an actor doesn't invoke", req: { verb: "service.invoke", principal: { kind: "team", name: "x", holder: { actor: ACT_IN } }, service: "svc", board: "jobs" }, allow: false, rule: "role.service_invoke" },
     { name: "a holder's team doesn't invoke", req: { verb: "service.invoke", principal: { kind: "team", name: "eng" }, service: "svc", board: "jobs" }, allow: false, rule: "role.service_invoke" },
     { name: "holding service invokes", req: { verb: "service.invoke", principal: { kind: "service", name: "ci" }, service: "svc", board: "jobs" }, allow: true, rule: "role.service_invoke" },
     { name: "owner doesn't invoke", req: { verb: "service.invoke", principal: user(A), service: "svc", board: "jobs" }, allow: false, rule: "role.service_invoke" },
@@ -183,6 +220,10 @@ function rows(f: Fixture): Row[] {
     { name: "another service's board", req: { verb: "service.invoke", principal: svc, service: "ci", board: "ci-jobs" }, allow: false, rule: "role.service_invoke" },
     { name: "service sees a person's", req: { verb: "alias.see", principal: svc, scope: personScope(A) }, allow: true, rule: "alias.see_person" },
     { name: "service wakes a user", req: { verb: "msg.wake", from_user: "svc", to_user: A }, allow: false, rule: "wake.cross_user" },
+    { name: "member actor wakes a teammate", req: { verb: "msg.wake", from_user: "svc", to_user: B, from_actor: ACT_IN }, allow: true, rule: "wake.team_policy" },
+    { name: "teammate wakes a member actor", req: { verb: "msg.wake", from_user: B, to_user: "svc", to_actor: ACT_IN }, allow: true, rule: "wake.team_policy" },
+    { name: "non-member actor wakes a user", req: { verb: "msg.wake", from_user: "svc", to_user: B, from_actor: ACT_OUT }, allow: false, rule: "wake.cross_user" },
+    { name: "a person's actor doesn't count", req: { verb: "msg.wake", from_user: D, to_user: B, from_actor: ACT_IN }, allow: false, rule: "wake.cross_user" },
     { name: "service's board post wakes an invoker", req: { verb: "msg.wake", from_user: "svc", to_user: B, post: { board: "jobs", scope: "service:svc", from: svc, to: user(B) } }, allow: true, rule: "wake.service_invoke" },
     { name: "invoker's post wakes the service", req: { verb: "msg.wake", from_user: D, to_user: "svc", post: { board: "jobs", scope: "service:svc", from: user(D), to: svc } }, allow: true, rule: "wake.service_invoke" },
     { name: "service's board post to a non-invoker", req: { verb: "msg.wake", from_user: "svc", to_user: A, post: { board: "jobs", scope: "service:svc", from: svc, to: user(A) } }, allow: false, rule: "wake.cross_user" },
@@ -195,9 +236,10 @@ function rows(f: Fixture): Row[] {
 
 const READS: Record<string, Record<string, string>> = {
   principals: { findByName: "principalByName", of: "principalOf" },
-  teams: { findByName: "teamByName", isMember: "isMember", shareAny: "shareAny", shareCollaborative: "shareCollaborative", shareDelegating: "shareDelegating", listForUser: "teamsOf" },
+  teams: { findByName: "teamByName", isMember: "isMember", shareAny: "shareAny", shareDelegating: "shareDelegating", listForUser: "teamsOf" },
   roles: { bindingOf: "roleBinding", invokeBinding: "invokeBinding" },
   users: { findByEmail: "userByEmail" },
+  actorTeams: { isMember: "isActorMember", shareTeam: "shareTeam" },
 };
 
 // A copy of the Repo whose policy reads log their read name and arguments (less the handle) to

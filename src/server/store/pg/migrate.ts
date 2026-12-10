@@ -18,6 +18,7 @@ import hostedGrantExpiry from "./migrations/0005_hosted_grant_expiry.sql" with {
 import hostedHandles from "./migrations/0006_hosted_handles.sql" with { type: "text" };
 import actors from "./migrations/0007_actors.sql" with { type: "text" };
 import federation from "./migrations/0008_federation.sql" with { type: "text" };
+import actorTeams from "./migrations/0009_actor_teams.sql" with { type: "text" };
 
 export type Migration = { version: number; name: string; sql: string };
 
@@ -31,6 +32,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 6, name: "0006_hosted_handles", sql: hostedHandles },
   { version: 7, name: "0007_actors", sql: actors },
   { version: 8, name: "0008_federation", sql: federation },
+  { version: 9, name: "0009_actor_teams", sql: actorTeams },
 ];
 
 // pg_advisory_xact_lock's key: any constant; advisory locks are per database.

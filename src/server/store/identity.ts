@@ -3,6 +3,7 @@
 // It imports nothing at runtime, so a module under pg/ may import it (pg/isolation.test.ts); db.ts re-exports every
 // name. Its two consts are the only runtime values.
 import type { Principal } from "../../core/resolver.ts";
+import type { ActorTeamsStore } from "./actor_teams.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 // Row types
@@ -29,7 +30,8 @@ export type Session  = { id: number; user_id: number; token_hash: string; create
 // A scope owner (#284 decision 5): a user (name = email), a team or a service principal.
 export type PrincipalRow = { id: number; kind: Principal["kind"]; name: string; user_id: number | null; team_id: number | null; parent_id: number | null; created_at: number };
 
-export type Team     = { id: number; name: string; created_by: number; policy: string; created_at: number };
+// archived_at/by (#1698 §6a): an archived team keeps its name, board and history and takes no new members.
+export type Team     = { id: number; name: string; created_by: number; policy: string; created_at: number; archived_at: number | null; archived_by: string | null };
 // A team's wake policy (#806): 'open' (the default) isolates members' agents
 // from each other's wakes, as from anyone's; 'collaborative' grants members'
 // agents a wake across users (vision.md principle 9); 'delegating' (#256)
@@ -47,6 +49,8 @@ export type TeamMember = { user_id: number; email: string; role: TeamRole };
 export type RoleBinding = {
   id: number; principal_id: number; principal: string; role: string;
   scope_id: number | null; scope: string | null; granted_by: number | null; granter: string | null; granted_at: number;
+  // The actor a service's team_owner binding names (#1698 §2); null on every other binding.
+  actor_id: string | null;
 };
 // The service_invoke binding that carries a principal's right on a service (#270 D6): its id, and the team that holds
 // it when the right is a member's through their team (null for the principal's own binding).
@@ -58,7 +62,8 @@ export type RoleAuthority = "none" | "org_admin" | "owner_or_admin";
 // Who changes a team's membership and the authority the write re-checks, as a grant's `byUser` and `authority`
 // (owner_or_admin: their team_owner binding on the team, or org_admin). Required, as a grant's is (#1247), so a route
 // that forgets it can't skip the re-check: a caller with no actor to check passes NO_MEMBER_AUTHORITY.
-export type MemberAuthority = { byUser: number | null; authority: RoleAuthority };
+// byActor: the caller's actor when the caller is a service (#1698 §3): its team_owner binding must name that actor.
+export type MemberAuthority = { byUser: number | null; byActor?: string | null; authority: RoleAuthority };
 // A removal's authority, and its role.revoked row's actor and the fields its detail carries beside the binding.
 export type MemberRemoval = MemberAuthority & { actor: string | null; audit?: AuditFields };
 // "none", explicitly: a team's creator joining it, a member leaving it, a fixture.
@@ -75,12 +80,14 @@ export type RoleGrant = {
   member: boolean;
   // The granter's principal name, recorded as granted_by; their user id, whose bindings `authority` checks (the
   // same key as roles.ts's follow-up read, so the two can't disagree on who the granter is).
-  by: string; byUser: number | null; authority: RoleAuthority;
+  by: string; byUser: number | null; byActor?: string | null; authority: RoleAuthority;
+  // The actor a service holder's binding names (#1698 §2): required for a service's team_owner, null otherwise.
+  holderActor?: string | null;
   // The audit row's actor, and fields its detail carries beside the binding (as_admin).
   actor: string; audit?: AuditFields;
 };
 // byUser: the revoking user's id, whose bindings `authority` checks (null with authority "none").
-export type RoleRevoke = { holder: string; role: string; scope: string | null; byUser: number | null; authority: RoleAuthority; actor: string | null; audit?: AuditFields };
+export type RoleRevoke = { holder: string; role: string; scope: string | null; byUser: number | null; byActor?: string | null; authority: RoleAuthority; actor: string | null; audit?: AuditFields };
 export type RoleFilter = { role?: string; principal?: string; scope?: string };
 // A service principal as the admin list shows it (#270 D1): id is its principals row's.
 export type ServiceRow = { id: number; name: string; created_at: number; disabled_at: number | null; owners: string[] };
@@ -153,9 +160,6 @@ export interface TeamsStore {
   isMember(r: Read, teamId: number, userId: number): Promise<boolean>;
   // The previous policy, or null when the team is gone.
   setPolicy(tx: Tx, teamId: number, policy: TeamPolicy): Promise<TeamPolicy | null>;
-  // Whether two users share a team whose policy is 'collaborative' or
-  // 'delegating': the grant under which one's agents may wake the other's (#806).
-  shareCollaborative(r: Read, userA: number, userB: number): Promise<boolean>;
   // Whether two users share a team whose policy is 'delegating': the grant
   // under which one's session may delegate to the other's launcher (#256).
   shareDelegating(r: Read, userA: number, userB: number): Promise<boolean>;
@@ -176,10 +180,15 @@ export interface RolesStore {
   find(r: Read, holder: string, role: string, scope: string | null): Promise<RoleBinding | undefined>;
   // A user's binding id for a role on the org (teamId null) or a team: a decision's one indexed lookup.
   bindingOf(r: Read, userId: number, role: string, teamId: number | null): Promise<number | undefined>;
+  // The twin of bindingOf for a service's actor (#1698 §2): the binding id of the actor's service's role on a team, when
+  // that binding names this actor. One probe of the unique (principal_id, role, scope_id) index.
+  actorRoleBinding(r: Read, actorId: string, role: string, teamId: number): Promise<number | undefined>;
+  // A user's service_owner binding id on the service named `service` (#1698 §3: who adds or removes its actors).
+  serviceOwnerBinding(r: Read, userId: number, service: string): Promise<number | undefined>;
   // The service_invoke binding a principal holds on a service (#270 D6): its own, else, for a user, one a team it's a
   // member of holds (`team` names that team), the lowest team name first. One statement driven from the holder:
   // 1 + its team count probes of the unique (principal_id, role, scope_id) index, never a scan of the service's
-  // holders (principle 13); membership read live (principle 11). A service is never a team member (D1), and a team
+  // holders (principle 13); membership read live (principle 11). A service's actor members never count (#1698 §3, R8), and a team
   // principal holds only by its own binding.
   invokeBinding(r: Read, holder: Principal, service: string): Promise<InvokeBinding | undefined>;
   // Bindings with ids above `after`, in id order, at most `limit`, filtered by role, holder name and scope name.
@@ -207,4 +216,5 @@ export type IdentityGroups = {
   teams: TeamsStore;
   roles: RolesStore;
   services: ServicesStore;
+  actorTeams: ActorTeamsStore;
 };
