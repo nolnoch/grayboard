@@ -16,6 +16,7 @@ import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { TestServer } from "../support/server.ts";
 import { RELEASE } from "../../src/shared/release.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
 
 const FIXTURE = join(import.meta.dir, "../../sdk/rust/schema/wire/listen-capacity.json");
 const REQUESTS = join(import.meta.dir, "../../sdk/rust/schema/wire/requests.json");
@@ -39,7 +40,8 @@ test("the Rust SDK's listen-cap fixture is the response a real server sends past
   open.push(await wire.listen());
   // A second listen, as the Rust SDK sends it (its recorded request), from the same user.
   const [listen] = JSON.parse(readFileSync(REQUESTS, "utf8")).operations.listen_and_close as { headers: Record<string, string>; body: Record<string, unknown> }[];
-  const headers = { ...listen.headers, authorization: `Bearer ${token}`, "x-grayboard-lease": wire.capability! };
+  // The fixture's placeholders become this request's real values: the bearer, the lease and this tree's release.
+  const headers = { ...listen.headers, authorization: `Bearer ${token}`, "x-grayboard-lease": wire.capability!, [RELEASE_HEADER.toLowerCase()]: RELEASE };
   const response = await fetch(`${srv.base}/mcp`, { method: "POST", headers, body: JSON.stringify({ ...listen.body, id: 1 }) });
   const real = { status: response.status, headers: { "content-type": response.headers.get("content-type") }, body: await response.text() };
   expect(real).toEqual(JSON.parse(readFileSync(FIXTURE, "utf8")));

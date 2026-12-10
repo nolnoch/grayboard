@@ -2,7 +2,7 @@
 
 use crate::credential::Credential;
 use crate::error::AuthError;
-use crate::transport::Timeouts;
+use crate::transport::{RELEASE_HEADER, Timeouts};
 use crate::{Client, ClientInfo, DeliveryMode, Error, StaticBearer};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -959,6 +959,8 @@ fn normalized(req: &Req) -> Value {
         let value = match name.as_str() {
             "authorization" => "Bearer <token>".to_owned(),
             "x-grayboard-lease" => "<lease>".to_owned(),
+            // The release moves with every version bump; the fixture holds a placeholder (#1735).
+            RELEASE_HEADER => "<release>".to_owned(),
             _ => value.clone(),
         };
         headers.insert(name.clone(), Value::String(value));
