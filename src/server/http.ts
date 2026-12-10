@@ -466,7 +466,7 @@ async function teamList(authed: AuthedUser, repo: Repo): Promise<Response> {
 const callerOf = (authed: AuthedUser): TeamCaller => ({ user: signedIn(authed), actor: null });
 const rendered = (o: OpResult): Response => "refused" in o ? jsonErr(o.refused.code, o.refused.message, o.refused.status) : json(o.body, o.status ?? 200);
 // A member as a body names it: `member` (an email, actor:<id> or an agent's address), or `email`, which CLIs before
-// #1698 send.
+// #1698 send. The `email` fallback goes in 5.0.0 (#1731).
 const memberOf = (body: { member?: unknown; email?: unknown } | null): unknown => body?.member ?? body?.email;
 
 async function teamCreate(req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
