@@ -39,7 +39,7 @@ test("one write per (credential, release) an hour: a repeat inside the hour writ
   clock.t = T0 + CLIENT_RELEASE_TOUCH_MS;
   await r.record(cli, "4.1.0");
   expect(rows()[0]!.seen_at).toBe(T0 + CLIENT_RELEASE_TOUCH_MS);
-  repo.close();
+  await repo.close();
 });
 
 test("a credential records at most eight releases an hour; a ninth waits until one of them ages out", async () => {
@@ -58,7 +58,7 @@ test("a credential records at most eight releases an hour; a ninth waits until o
   clock.t = T0 + CLIENT_RELEASE_TOUCH_MS;
   await r.record(pi, "4.2.0");
   expect(rows().some(x => x.credential_id === "g1" && x.release === "4.2.0")).toBe(true);
-  repo.close();
+  await repo.close();
 });
 
 test("a failed write is owed again: the next request retries it rather than waiting out the hour", async () => {
@@ -73,7 +73,7 @@ test("a failed write is owed again: the next request retries it rather than wait
   fail = false;
   await r.record(cli, "4.1.0");
   expect(rows().map(x => x.release)).toEqual(["4.1.0"]);
-  repo.close();
+  await repo.close();
 });
 
 test("sweep forgets credentials with nothing written in the last hour", async () => {
@@ -88,7 +88,7 @@ test("sweep forgets credentials with nothing written in the last hour", async ()
   const again = r.record(cli, "4.1.0");
   expect(again).toBeInstanceOf(Promise);
   await again;
-  repo.close();
+  await repo.close();
 });
 
 test("the view marks groups below the floor, counts their credentials, and says when it was cut at the group cap", async () => {
@@ -113,5 +113,5 @@ test("the view marks groups below the floor, counts their credentials, and says 
   const cut = await clientReleasesView(repo, "4.1.0", T0);
   expect(cut.truncated).toBe(true);
   expect(cut.groups.length).toBe(CLIENT_RELEASE_GROUPS_MAX);
-  repo.close();
+  await repo.close();
 });
