@@ -197,6 +197,28 @@ test("the creation bucket spends only on creations: a known label's calls never 
   expect((await principal("run-3")).actor!.label).toBe("run-3");
 });
 
+// Audit 3 of #1710: the bucket is taken before the create's write, so concurrent new labels can't all pass one check.
+// Mutation: check, await the write, then spend (six concurrent labels all create).
+test("concurrent new labels create no more than the creation bucket holds", async () => {
+  open({ ...DEFAULT_ACTOR_CAPS, createsPerMinute: 2 });
+  const results = await Promise.all(Array.from({ length: 6 }, (_, i) => auth([`burst-${i}`])));
+  expect(results.filter(r => r instanceof Response).map(r => (r as Response).status)).toEqual([429, 429, 429, 429]);
+  expect(actorRows()).toHaveLength(2);
+});
+
+// Audit 8 of #1710: last_used_at moves at most hourly, so a handle retention under an hour would prune an actor in use.
+// Actor retention is at least two touch intervals. Mutation: retention = the handle retention (the actor is pruned).
+test("a handle retention under an hour doesn't prune an actor used within two touch intervals", async () => {
+  const resolver = createActorResolver({ repo: store.repo, handleRetentionSeconds: 60, now: () => now });
+  await principal("busy");
+  now += 30 * 60_000;
+  await store.repo.write(tx => resolver.prune(tx));
+  expect(actorRows().map(a => a.label)).toEqual(["busy"]);
+  now += 2 * ACTOR_TOUCH_MS;
+  await store.repo.write(tx => resolver.prune(tx));
+  expect(actorRows()).toEqual([]);
+});
+
 test("a service principal counts against the service cap, a person's client against the client cap", async () => {
   const resolver = createActorResolver({ repo: store.repo, caps: { perClient: 1, perService: 2, createsPerMinute: 600 }, now: () => now });
   const service = { ...issued.authed, kind: "service" as const };
