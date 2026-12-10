@@ -398,8 +398,10 @@ function* orgAdmin(ctx: PolicyContext, user: SignedIn): Rule<Decision | null> {
 // Whether principal p may act in a scope: bind an alias there, or write as
 // one (#284 S9). Keyed by principal, not by email: a user acts in its own
 // person scope and in the teams it belongs to; a service acts in its own
-// service scope and nowhere else, and no user acts in a service's scope, its
-// owners included (#270 D1, principle 9): the names' mail is the service's.
+// service scope and nowhere else, and no user's session acts in a service's
+// scope (#270 D1, principle 9): the names' mail is the service's. An owner or
+// admin holding one of the service's secrets acts as the service, not as
+// itself, accountable through the credential's audit rows (#1699 S4b).
 function* actIn(p: Principal, scope: ActScope): Rule<Decision> {
   const ref = scope.scope_ref;
   if (p.kind === "service") {

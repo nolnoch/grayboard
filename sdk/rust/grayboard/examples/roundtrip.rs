@@ -8,7 +8,7 @@
 //!   cargo run --example roundtrip -- w-1 work
 //! ```
 //!
-//! In a GitHub Actions job with `permissions: id-token: write`, leave out the secret: with `GRAYBOARD_CLIENT_ID` and the job's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, it mints with the job's OIDC token instead (`Federated`, #1691), requesting a fresh one per mint with the bus's issuer as its audience. The credential needs a federation rule for the job (`grayboard admin service credential federate add`), and the server must list `https://token.actions.githubusercontent.com` in `GRAYBOARD_FEDERATION_ISSUERS`. Nothing is revoked at the end: the run token lapses at its expiry.
+//! In a GitHub Actions job with `permissions: id-token: write`, leave out the secret: with `GRAYBOARD_CLIENT_ID` and the job's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, it mints with the job's OIDC token instead (`Federated`, #1691), requesting a fresh one per mint with the bus's issuer as its audience. The credential needs a federation rule for the job (`grayboard service credential federate add <service> <client_id>`, by one of its owners), and the server must list `https://token.actions.githubusercontent.com` in `GRAYBOARD_FEDERATION_ISSUERS`. Nothing is revoked at the end: the run token lapses at its expiry.
 //!
 //! With `GRAYBOARD_RUN_TOKEN` in place of the issuer, client ID and secret, it uses that token as given (`StaticBearer`).
 //!
