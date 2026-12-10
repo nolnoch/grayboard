@@ -238,7 +238,7 @@ test("an agent team's lifecycle: last-owner removal refused, handover to a perso
   await orch.call("team", { op: "create", team: "solo" });
   expect((await roster(orch2, "moved")).actors.find(a => a.owner)).toMatchObject({ actor: `actor:${orch2.id}` });
   // An unplanned revoke of the old credential answers what it strands: solo, not moved.
-  const revoked = await api(ROOT, "POST", "/api/admin/services/credentials/revoke", { client_id: run.clientId });
+  const revoked = await api(ROOT, "POST", "/api/services/ingest/credentials/revoke", { client_id: run.clientId });
   expect(revoked.body).toEqual({ ok: true, client_id: run.clientId, stranded_teams: [{ team: "solo", actor: `actor:${orch.id}`, label: "orch" }] });
   expect((await audits(s, "service.credential_revoked")).at(-1)).toMatchObject({ detail: { client_id: run.clientId, stranded_teams: [{ team: "solo" }] } });
   // Archive removes agents and invitations and keeps people.

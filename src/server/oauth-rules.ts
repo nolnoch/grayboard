@@ -31,12 +31,18 @@ export const MINT_WINDOW_MS = SERVICE_TOKEN_MIN_SECONDS * 1000;
 export const lookup = (h: string, now: number) => time(now) && hash(h);
 // findActiveAccess: a lookup whose required scopes are an array (an empty one requires nothing).
 export const accessLookup = (h: string, requiredScopes: string[], now: number) => lookup(h, now) && Array.isArray(requiredScopes);
-// A service credential named by client ID, and a secret by its id.
+// A service credential named by client ID.
 export const clientLookup = (clientId: string, now: number) => time(now) && typeof clientId === "string";
-export const secretLookup = (secretId: number, now: number) => time(now) && Number.isSafeInteger(secretId);
-export const federationLookup = secretLookup;
 // A user's grants (#930): listed by user id, one revoked by user id and grant id.
 export const userLookup = (userId: number, now: number) => time(now) && Number.isSafeInteger(userId);
+// A service's credential, secret or federation rule, named under the service that acts (#1699 S4).
+export const serviceClientLookup = (serviceId: number, clientId: string, now: number) => userLookup(serviceId, now) && typeof clientId === "string";
+export const serviceSecretLookup = (serviceId: number, secretId: number, now: number) => userLookup(serviceId, now) && Number.isSafeInteger(secretId);
+export const serviceFederationLookup = serviceSecretLookup;
+// listServiceCredentials (#1699 S4): a page after a client ID (or from the start) of 1 to CREDENTIAL_PAGE_MAX.
+export const CREDENTIAL_PAGE_MAX = 100;
+export const credentialPage = (serviceId: number, after: string | null, limit: number, now: number) =>
+  userLookup(serviceId, now) && (after === null || typeof after === "string") && Number.isSafeInteger(limit) && limit >= 1 && limit <= CREDENTIAL_PAGE_MAX;
 export const userGrantLookup = (userId: number, grantId: string, now: number) => userLookup(userId, now) && typeof grantId === "string" && grantId !== "";
 // An actor's label (#1691 §2): 1-64 of [A-Za-z0-9._:-]; no @ or /, so a label can't pass for an address in audit.
 export const actorLabel = (label: unknown): label is string => typeof label === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(label);
@@ -136,8 +142,8 @@ export const serviceCredentialInput = (input: { clientId: string; grantId: strin
   time(now) && hash(input.secretHash) && serviceClientId(input.clientId) && grantId(input.grantId) &&
   (CREDENTIAL_SOURCES as readonly string[]).includes(input.source) && Number.isSafeInteger(input.tokenSeconds) && input.tokenSeconds >= SERVICE_TOKEN_MIN_SECONDS &&
   time(input.expiresAt) && input.expiresAt > now && binding({ clientId: input.clientId, resource: input.resource, scopes: [...OAUTH_SCOPES] });
-export const serviceSecretInput = (input: { clientId: string; secretHash: string }, now: number) =>
-  clientLookup(input.clientId, now) && hash(input.secretHash);
+export const serviceSecretInput = (input: { serviceId: number; clientId: string; secretHash: string }, now: number) =>
+  serviceClientLookup(input.serviceId, input.clientId, now) && hash(input.secretHash);
 // A federation rule's parts (#1691 §6b): an issuer URL and a subject, each bounded, and at most 16 claims, each a
 // claim name (the JWT claim names CI platforms use) to an exact string value. `issuer` must also be in the operator's
 // GRAYBOARD_FEDERATION_ISSUERS, which the caller checks: the store has no config. A registered claim is the verifier's,
@@ -147,8 +153,8 @@ export const federationText = (v: unknown, max: number): v is string => typeof v
 export const federationClaims = (c: unknown): c is Record<string, string> => typeof c === "object" && c !== null && !Array.isArray(c) &&
   Object.getPrototypeOf(c) === Object.prototype && Object.keys(c).length <= FEDERATION_CLAIMS &&
   Object.entries(c).every(([k, v]) => /^[A-Za-z0-9_.:-]{1,64}$/.test(k) && !["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "__proto__"].includes(k) && federationText(v, 1024));
-export const federationInput = (input: { clientId: string; issuer: string; subject: string; claims: Record<string, string> }, now: number) =>
-  clientLookup(input.clientId, now) && federationText(input.issuer, 2048) && federationText(input.subject, 1024) && federationClaims(input.claims);
+export const federationInput = (input: { serviceId: number; clientId: string; issuer: string; subject: string; claims: Record<string, string> }, now: number) =>
+  serviceClientLookup(input.serviceId, input.clientId, now) && federationText(input.issuer, 2048) && federationText(input.subject, 1024) && federationClaims(input.claims);
 // The clock skew an assertion's exp, iat and nbf are allowed (#1691 §6b). A spent jti is kept that long past its exp,
 // so a node whose clock runs behind the pruning one's still finds it (#1724 item 3).
 export const ASSERTION_SKEW_SECONDS = 60;

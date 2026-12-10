@@ -6,6 +6,7 @@ import { describePg, pgDatabase } from "../../../../tests/support/pg.ts";
 import { identityContract, type IdentityBackend, type IdentityStore } from "../identity.contract.ts";
 import { noHosted } from "./hosted_port.ts";
 import { makePgIdentity } from "./identity.ts";
+import { makePgOAuth } from "./oauth.ts";
 import { int8OrNull } from "./sql.ts";
 import { makePgTransactions } from "./tx.ts";
 
@@ -19,6 +20,7 @@ const pgIdentityBackend: IdentityBackend = {
     const sql = db.sql;
     return {
       ...g,
+      oauth: makePgOAuth({ hosted: noHosted }),
       write: fn => s.write(fn),
       read: s.read,
       async disable(userId) { await sql`UPDATE users SET disabled_at = ${Date.now()} WHERE id = ${userId}`; },

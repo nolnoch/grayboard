@@ -22,10 +22,13 @@ import { grantRole, revokeRole, type Granter, type RoleSpec } from "../roles.ts"
 import { authorize, type AuthzRequest } from "../policy.ts";
 import { AuthorityLost, LastOwner, PrincipalTaken, TeamArchived } from "./errors.ts";
 import { NO_MEMBER_AUTHORITY, type IdentityGroups, type MemberAuthority, type TeamPolicy, type TeamsStore, type User } from "./identity.ts";
+import type { OAuthStore } from "../oauth-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 // One store, fresh per row.
 export type IdentityStore = IdentityGroups & {
+  // The credential writes services.rotateFor reads (#1699 S4b).
+  oauth: Pick<OAuthStore, "addServiceCredential" | "revokeServiceCredential">;
   write<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
   read: Read;
   // Fixture writes, each in its own transaction.
@@ -641,6 +644,46 @@ function roles(it: It): void {
     expect(await h.roles.invokeBinding(h.read, { kind: "user", name: A }, "ingest")).toEqual({ id: want, team: "qa-z" });
   });
 
+  it("roles.serviceOwnerBinding: a user's own service_owner binding on that service, read live; nothing else counts", async h => {
+    const { admin, alice, bob, asAdmin } = await cast(h);
+    await h.write(async tx => {
+      for (const s of ["ingest", "ci"]) await h.services.create(tx, s);
+      for (const holder of [A, B]) expect(await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin)).toMatchObject({ changed: true });
+      // A team's invoke binding and alice's own invoke binding on ci are not ownership.
+      expect(await grantRole(h, tx, spec("eng", "service_invoke", "ci"), asAdmin)).toMatchObject({ changed: true });
+      expect(await grantRole(h, tx, spec(A, "service_invoke", "ci"), asAdmin)).toMatchObject({ changed: true });
+    });
+    const id = async (holder: string) => (await h.roles.find(h.read, holder, "service_owner", "ingest"))!.id;
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "ingest")).toBe(await id(A));
+    expect(await h.roles.serviceOwnerBinding(h.read, bob.id, "ingest")).toBe(await id(B));
+    // Another service, an unknown one, a team's name, and the org admin, who owns nothing: undefined.
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "ci")).toBeUndefined();
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "nope")).toBeUndefined();
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "eng")).toBeUndefined();
+    expect(await h.roles.serviceOwnerBinding(h.read, admin.id, "ingest")).toBeUndefined();
+    // Read live: the revoke ends it.
+    await h.write(tx => revokeRole(h, tx, spec(A, "service_owner", "ingest"), asAdmin, false));
+    expect(await h.roles.serviceOwnerBinding(h.read, alice.id, "ingest")).toBeUndefined();
+    expect(await h.roles.serviceOwnerBinding(h.read, bob.id, "ingest")).toBe(await id(B));
+  });
+
+  it("roles.hold: true for a live binding of an enabled holder inside the caller's transaction, false once it's revoked or the holder disabled", async h => {
+    const { alice, bob, asAdmin } = await cast(h);
+    await h.write(async tx => {
+      await h.services.create(tx, "ingest");
+      for (const holder of [A, B]) await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin);
+    });
+    const held = (await h.roles.serviceOwnerBinding(h.read, alice.id, "ingest"))!;
+    expect(await h.write(tx => h.roles.hold(tx, held))).toBe(true);
+    await h.write(tx => revokeRole(h, tx, spec(A, "service_owner", "ingest"), asAdmin, false));
+    expect(await h.write(tx => h.roles.hold(tx, held))).toBe(false);
+    expect(await h.write(tx => h.roles.hold(tx, 0))).toBe(false);
+    const bobs = (await h.roles.serviceOwnerBinding(h.read, bob.id, "ingest"))!;
+    expect(await h.write(tx => h.roles.hold(tx, bobs))).toBe(true);
+    await h.disable(bob.id);
+    expect(await h.write(tx => h.roles.hold(tx, bobs))).toBe(false);
+  });
+
   it("roles.revoke deletes the binding and writes a role.revoked row carrying all of it", async h => {
     const { bob, eng, asAdmin } = await cast(h);
     await h.write(async tx => {
@@ -784,6 +827,71 @@ function services(it: It): void {
     expect((await h.services.list(h.read, 0, 100))[0]!.disabled_at).toEqual(expect.any(Number));
     // Read on a write's Tx too: the groups take either handle.
     expect(await h.write(tx => h.services.orphanedBy(tx, alice.id))).toEqual(["ingest", "other"]);
+  });
+
+  it("services.rotateFor names each service a user owns with its live client IDs in order", async h => {
+    const { asAdmin } = await cast(h);
+    const now = 1_800_000_000_000;
+    const [ingest, other, third] = await h.write(async tx => {
+      const s = [await h.services.create(tx, "ingest"), await h.services.create(tx, "other"), await h.services.create(tx, "third")];
+      await grantRole(h, tx, spec(A, "service_owner", "ingest"), asAdmin);
+      await grantRole(h, tx, spec(A, "service_owner", "other"), asAdmin);
+      await grantRole(h, tx, spec(B, "service_owner", "third"), asAdmin);
+      return s;
+    });
+    let n = 0;
+    const add = (userId: number, clientId: string, expiresAt = now + 86_400_000) => h.write(async tx => {
+      const r = await h.oauth.addServiceCredential(tx, { userId, clientId, grantId: `svcgrant_${String(++n).padStart(12, "0")}`, resource: "https://example.com/mcp",
+        source: "generic", tokenSeconds: 3600, expiresAt, secretHash: String(n).repeat(64).slice(0, 64) }, now);
+      if (r.status !== "ok") throw new Error(`addServiceCredential answered ${r.status}`);
+    });
+    const id = (c: string) => `svc_${c.repeat(32)}`;
+    await add(ingest!.id, id("b"));
+    await add(ingest!.id, id("a"));
+    await add(ingest!.id, id("c"));
+    await add(ingest!.id, id("d"), now + 5);
+    await add(other!.id, id("e"));
+    await add(third!.id, id("f"));
+    await h.write(tx => h.oauth.revokeServiceCredential(tx, ingest!.id, id("c"), now));
+    // Revoked and expired credentials aren't live; a service of B's isn't A's.
+    expect(await h.services.rotateFor(h.read, A, now + 10)).toEqual([
+      { service: "ingest", client_ids: [id("a"), id("b")] },
+      { service: "other", client_ids: [id("e")] },
+    ]);
+    expect(await h.write(tx => h.services.rotateFor(tx, B, now + 10))).toEqual([{ service: "third", client_ids: [id("f")] }]);
+    // A service with no live credential has nothing to rotate.
+    await h.write(tx => h.oauth.revokeServiceCredential(tx, other!.id, id("e"), now));
+    expect(await h.services.rotateFor(h.read, A, now + 10)).toEqual([{ service: "ingest", client_ids: [id("a"), id("b")] }]);
+    expect(await h.services.rotateFor(h.read, C, now)).toEqual([]);
+  });
+
+  it("roles.revoke of a service_owner names the service's live client IDs, in the answer and the role.revoked row", async h => {
+    const { asAdmin } = await cast(h);
+    const ingest = await h.write(async tx => {
+      const s = await h.services.create(tx, "ingest");
+      for (const holder of [A, B, D]) await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin);
+      return s;
+    });
+    const live = Date.now() + 86_400_000;
+    const id = (c: string) => `svc_${c.repeat(32)}`;
+    let n = 0;
+    const add = (clientId: string) => h.write(async tx => {
+      const r = await h.oauth.addServiceCredential(tx, { userId: ingest.id, clientId, grantId: `svcgrant_${String(++n).padStart(12, "0")}`, resource: "https://example.com/mcp",
+        source: "generic", tokenSeconds: 3600, expiresAt: live, secretHash: String(n).repeat(64).slice(0, 64) }, Date.now());
+      if (r.status !== "ok") throw new Error(`addServiceCredential answered ${r.status}`);
+    });
+    // No live credential: nothing to rotate, and the row carries no rotate.
+    expect(await h.write(tx => revokeRole(h, tx, spec(D, "service_owner", "ingest"), asAdmin, false))).not.toHaveProperty("rotate");
+    for (const c of ["b", "a", "c"]) await add(id(c));
+    await h.write(tx => h.oauth.revokeServiceCredential(tx, ingest.id, id("c"), Date.now()));
+    const b = (await h.roles.find(h.read, B, "service_owner", "ingest"))!;
+    const rotate = [{ service: "ingest", client_ids: [id("a"), id("b")] }];
+    expect(await h.write(tx => revokeRole(h, tx, spec(B, "service_owner", "ingest"), asAdmin, false, { as_admin: true })))
+      .toEqual({ binding: b, changed: true, rotate });
+    const rows = await h.audits("role.revoked");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.detail).not.toHaveProperty("rotate");
+    expect(rows[1]!.detail).toMatchObject({ binding: b.id, role: "service_owner", scope: "ingest", rotate, as_admin: true });
   });
 }
 

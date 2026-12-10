@@ -66,7 +66,7 @@ async function service(name = SVC): Promise<string> {
   return root;
 }
 async function credential(root: string, body: Record<string, unknown> = {}): Promise<Credential> {
-  const r = await api(root, "POST", "/api/admin/services/credentials", { service: SVC, ...body });
+  const r = await api(root, "POST", `/api/services/${SVC}/credentials`, body);
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return r.body as Credential;
 }
@@ -81,7 +81,7 @@ const refusedText = async (p: Promise<unknown>) => {
 describe("add: the secret reaches the launcher only", () => {
   test("add answers the secret once, no-store; the store keeps only its SHA-256 and no audit row carries it", async () => {
     const root = await service();
-    const r = await fetch(`${srv.base}/api/admin/services/credentials`, { method: "POST", headers: { Authorization: `Bearer ${root}` }, body: JSON.stringify({ service: SVC }) });
+    const r = await fetch(`${srv.base}/api/services/${SVC}/credentials`, { method: "POST", headers: { Authorization: `Bearer ${root}` }, body: "{}" });
     expect(r.status).toBe(201);
     expect(r.headers.get("cache-control")).toBe("no-store");
     const c = (await r.json()) as Credential;
@@ -91,7 +91,7 @@ describe("add: the secret reaches the launcher only", () => {
     expect(c.client_secret.length).toBeGreaterThanOrEqual(43);
     expect(await row(srv, "SELECT hash FROM service_credential_secrets WHERE id = ?", c.secret_id)).toEqual({ hash: sha256(c.client_secret) });
     expect(await accessAudits(srv, "service.credential_added")).toEqual([expect.objectContaining({ actor: ROOT, target: SVC,
-      detail: { client_id: c.client_id, secret_id: c.secret_id, source: "generic", token_seconds: 3600 } })]);
+      detail: { client_id: c.client_id, secret_id: c.secret_id, source: "generic", token_seconds: 3600, as_admin: true } })]);
     // A run token and a session later, still nowhere in the database.
     await session(await token(srv.base, c));
     const rotated = await credential(root, { rotate: c.client_id });
@@ -113,18 +113,18 @@ describe("add: the secret reaches the launcher only", () => {
     expect(await row(srv, "SELECT (SELECT count(*) FROM service_credentials) AS c, (SELECT count(*) FROM oauth_grants) AS g")).toEqual({ c: 0, g: 0 });
   });
 
-  test("the routes are org_admin's: an owner is refused with a deny row, and nothing is written", async () => {
-    await service();
-    const alice = await srv.login(A);
-    expect((await api(alice, "POST", "/api/admin/services/credentials", { service: SVC })).status).toBe(403);
-    expect((await api(alice, "POST", "/api/admin/services/credentials/revoke", { client_id: "svc_x" })).status).toBe(403);
+  test("the old admin routes are gone: 404, and nothing is written", async () => {
+    const root = await service();
+    for (const path of ["", "/revoke", "/federations", "/federations/revoke"]) {
+      expect((await api(root, "POST", `/api/admin/services/credentials${path}`, { service: SVC })).status).toBe(404);
+    }
     expect(await row(srv, "SELECT count(*) AS n FROM service_credentials")).toEqual({ n: 0 });
   });
 
   test("add refuses a user, a disabled service, a bad source or lifetime; rotate refuses another service's credential and a third secret", async () => {
     const root = await service();
-    const add = (body: Record<string, unknown>) => api(root, "POST", "/api/admin/services/credentials", { service: SVC, ...body });
-    expect((await api(root, "POST", "/api/admin/services/credentials", { service: A })).status).toBe(404);
+    const add = (body: Record<string, unknown>) => api(root, "POST", `/api/services/${SVC}/credentials`, body);
+    expect((await api(root, "POST", `/api/services/${A}/credentials`, {})).status).toBe(404);
     expect((await add({ source: "pi" })).status).toBe(400);
     expect((await add({ token_seconds: 59 })).status).toBe(400);
     expect((await add({ token_seconds: 86_401 })).status).toBe(400);
@@ -132,12 +132,12 @@ describe("add: the secret reaches the launcher only", () => {
     const c = await credential(root);
     expect((await add({ rotate: c.client_id, source: "opencode" })).status).toBe(400);
     expect((await api(root, "POST", "/api/admin/services", { name: "other", owners: [A] })).status).toBe(201);
-    expect((await api(root, "POST", "/api/admin/services/credentials", { service: "other", rotate: c.client_id })).status).toBe(404);
+    expect((await api(root, "POST", "/api/services/other/credentials", { rotate: c.client_id })).status).toBe(404);
     const second = await credential(root, { rotate: c.client_id });
     expect(second.client_id).toBe(c.client_id);
     expect((await add({ rotate: c.client_id })).status).toBe(409);
     // The only live secret can't be revoked alone: that's the credential's revoke.
-    const revokeSecret = (id: number) => api(root, "POST", "/api/admin/services/credentials/revoke", { secret: id });
+    const revokeSecret = (id: number) => api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { secret: id });
     expect((await revokeSecret(c.secret_id)).status).toBe(200);
     expect((await revokeSecret(second.secret_id)).status).toBe(409);
     expect((await api(root, "POST", "/api/admin/services/disable", { name: SVC })).status).toBe(200);
@@ -360,7 +360,7 @@ describe("the token route", () => {
     const root = await service();
     const live = await credential(root);
     const revoked = await credential(root);
-    expect((await api(root, "POST", "/api/admin/services/credentials/revoke", { client_id: revoked.client_id })).status).toBe(200);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { client_id: revoked.client_id })).status).toBe(200);
     const answer = async (clientId: string) => {
       const q = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: "http://127.0.0.1:9/cb", state: "s", code_challenge: "x".repeat(43), code_challenge_method: "S256" });
       const a = await fetch(`${srv.base}/oauth/authorize?${q}`, { redirect: "manual" });
@@ -394,8 +394,8 @@ describe("the token route", () => {
     const c = await credential(root);
     const rotated = await credential(root, { rotate: c.client_id });
     const m = await hostedPause("oauth:mint:before-write", () => mint(srv.base, c.client_id, c.client_secret), async () => {
-      const r = revoke === "credential" ? await api(root, "POST", "/api/admin/services/credentials/revoke", { client_id: c.client_id })
-        : revoke === "secret" ? await api(root, "POST", "/api/admin/services/credentials/revoke", { secret: c.secret_id })
+      const r = revoke === "credential" ? await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { client_id: c.client_id })
+        : revoke === "secret" ? await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { secret: c.secret_id })
         : revoke === "disable" ? await api(root, "POST", "/api/admin/services/disable", { name: SVC })
         // An operator's UPDATE on another connection: the service disabled, its grants not revoked.
         : (() => {
@@ -520,7 +520,7 @@ describe("sessions", () => {
     expect(await refusedText(alice.call("delegate", { persona: "p", task: "t", to: lx.id }))).toContain("a service and a user can't delegate");
     // Another service's session is refused too: no team grant reaches a service.
     expect((await api(root, "POST", "/api/admin/services", { name: "other", owners: [A] })).status).toBe(201);
-    const oc = await api(root, "POST", "/api/admin/services/credentials", { service: "other" });
+    const oc = await api(root, "POST", "/api/services/other/credentials", {});
     const ow = await session(await token(srv.base, oc.body as Credential), "o-1");
     expect(await refusedText(ow.call("delegate", { persona: "p", task: "t" }))).toContain("no live launcher session of service other");
     expect(await refusedText(ow.call("delegate", { persona: "p", task: "t", to: `${SVC}/lx` }))).toBe(`no agent "${SVC}/lx" has ever connected; peer_list shows exact handles`);
@@ -578,7 +578,7 @@ describe("sessions", () => {
     const s = await session(await token(srv.base, c));
     const kept = await session(await token(srv.base, other), "w-2");
     expect(await hostedRowCount(srv)).toBe(2);
-    const r = await api(root, "POST", "/api/admin/services/credentials/revoke", { client_id: c.client_id });
+    const r = await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { client_id: c.client_id });
     expect(r).toMatchObject({ status: 200, body: { ok: true, client_id: c.client_id } });
     // No await between the answer and this read: the row went in the revoke's transaction, not a later sweep.
     expect(await hostedRowCount(srv)).toBe(1);
@@ -586,8 +586,8 @@ describe("sessions", () => {
     expect(await mint(srv.base, c.client_id, c.client_secret)).toEqual({ status: 401, body: { error: "invalid_client" } });
     // The service's other credential, and its session, are untouched.
     expect(await kept.call("whoami")).toMatchObject({ primary: `${SVC}/w-2` });
-    expect(await accessAudits(srv, "service.credential_revoked")).toEqual([expect.objectContaining({ actor: ROOT, target: SVC, detail: { client_id: c.client_id } })]);
-    expect((await api(root, "POST", "/api/admin/services/credentials/revoke", { client_id: c.client_id })).status).toBe(404);
+    expect(await accessAudits(srv, "service.credential_revoked")).toEqual([expect.objectContaining({ actor: ROOT, target: SVC, detail: { client_id: c.client_id, as_admin: true } })]);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { client_id: c.client_id })).status).toBe(404);
   });
 
   test("disable revokes every credential and ends their sessions; enable revives none", async () => {
@@ -612,7 +612,7 @@ describe("sessions", () => {
     const rotated = await credential(root, { rotate: c.client_id });
     current = await token(srv.base, { client_id: c.client_id, client_secret: rotated.client_secret });
     expect(await s.call("whoami")).toMatchObject({ primary: `${SVC}/w-1` });
-    expect((await api(root, "POST", "/api/admin/services/credentials/revoke", { secret: c.secret_id })).status).toBe(200);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { secret: c.secret_id })).status).toBe(200);
     expect((await accessAudits(srv, "service.credential_revoked")).at(-1)).toMatchObject({ detail: { client_id: c.client_id, secret_id: c.secret_id } });
     // The session on the new secret's token lives; the one still on an old-secret token is refused at its next call.
     expect(await s.call("whoami")).toMatchObject({ primary: `${SVC}/w-1` });
@@ -631,7 +631,7 @@ describe("sessions", () => {
     try {
       for (let i = 0; i < 5; i++) await token(srv.base, c);
       expect(full).toBe(0);
-      expect((await api(root, "POST", "/api/admin/services/credentials/revoke", { secret: rotated.secret_id })).status).toBe(200);
+      expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { secret: rotated.secret_id })).status).toBe(200);
       await until(() => full > 0, 5000, "the secret revoke's change notice");
     } finally { unsubscribe(); }
   });
@@ -717,7 +717,7 @@ describe("sessions", () => {
     const c = await credential(root);
     await token(srv.base, c);
     await credential(root, { rotate: c.client_id });
-    expect((await api(root, "POST", "/api/admin/services/credentials/revoke", { secret: c.secret_id })).status).toBe(200);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { secret: c.secret_id })).status).toBe(200);
     const count = async () => (await row(srv, "SELECT count(*) AS n FROM service_credential_secrets") as { n: number }).n;
     await srv.app.repo.write(tx => srv.app.repo.oauth.cleanup(tx, Date.now()));
     expect(await count()).toBe(2);
@@ -784,9 +784,11 @@ test("no server statement updates a principal's kind or a credential's row", () 
   expect(hits).toEqual([]);
 });
 
-// #270 criterion 2 and 3 against the compiled server: the CLI adds a credential, the launcher mints with no browser,
-// its agent binds and posts; the CLI's revoke and the admin disable each end the live session and refuse the next call.
-test("against the compiled server: the CLI's credential, client_credentials with no browser, bind and post; revoke and disable end the session", async () => {
+// #270 criterion 2 and 3 against the compiled server, driven by the service's owner (#1699 AC1): the CLI adds a
+// credential, the launcher mints with no browser, its agent binds and posts; the owner lists, rotates and revokes a
+// secret, then the credential; the admin disable ends the next one's session. Every write is the owner's own, under
+// role.service_owner, with no as_admin.
+test("against the compiled server: an owner's CLI credential, client_credentials with no browser, bind and post; list, rotate, revoke and disable", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gb-svc-cred-"));
   let server: ServerProcess | undefined;
   const local: HostedSession[] = [];
@@ -795,12 +797,16 @@ test("against the compiled server: the CLI's credential, client_credentials with
     server = await ServerProcess.start(bin, { dbPath: join(dir, "bus.db") }, { GRAYBOARD_ADMINS: ROOT, GRAYBOARD_HOSTED_REQUEST_SERVICE_BURST: "10000", GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE_BURST: "10000" });
     const base = server.base;
     const root = await server.login(ROOT);
-    await server.login(A);
+    const owner = await server.login(A);
     const call = (method: string, path: string, body: unknown) => fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${root}` }, body: JSON.stringify(body) });
     expect((await call("POST", "/api/admin/services", { name: SVC, owners: [A] })).status).toBe(201);
-    const creds = join(dir, "root.credentials");
-    writeFileSync(creds, JSON.stringify({ session_token: root, server: base, user_email: ROOT }), { mode: 0o600 });
-    const cli = (...args: string[]) => runCli(["admin", "service", "credential", ...args], { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
+    const creds = join(dir, "owner.credentials");
+    writeFileSync(creds, JSON.stringify({ session_token: owner, server: base, user_email: A }), { mode: 0o600 });
+    const run = (...args: string[]) => runCli(args, { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
+    const cli = (...args: string[]) => run("service", "credential", ...args);
+    const owned = await run("--json", "service", "list");
+    expect(owned.code, owned.err).toBe(0);
+    expect(JSON.parse(owned.out)).toEqual({ services: [{ name: SVC, binding: expect.any(Number) }] });
     const added = await cli("add", SVC);
     expect(added.code, added.err).toBe(0);
     expect(added.err).toContain("shown once");
@@ -808,6 +814,7 @@ test("against the compiled server: the CLI's credential, client_credentials with
       client_id: /client_id:\s+(\S+)/.exec(added.out)![1]!,
       client_secret: /client_secret:\s+(\S+)/.exec(added.out)![1]!,
     };
+    const firstSecret = Number(/secret_id:\s+(\d+)/.exec(added.out)![1]);
     const agent = async (identity: string) => {
       const s = new HostedSession(`${base}/mcp`, await token(base, c), identity, { delivery: false });
       local.push(s);
@@ -819,26 +826,66 @@ test("against the compiled server: the CLI's credential, client_credentials with
     await s.call("board_create", { name: "svc-out", purpose: "runs" });
     await s.call("board_post", { board: "svc-out", body: "posted by a service" });
 
-    const revoked = await cli("revoke", c.client_id);
+    // Rotate: a second secret on the same client ID; the list shows both ids and never a secret; the first revoked.
+    const rotated = await run("--json", "service", "credential", "add", SVC, "--rotate", c.client_id);
+    expect(rotated.code, rotated.err).toBe(0);
+    const second = JSON.parse(rotated.out) as Credential & { secret_id: number };
+    expect(second.client_id).toBe(c.client_id);
+    const listed = await run("--json", "service", "credential", "list", SVC);
+    expect(listed.code, listed.err).toBe(0);
+    expect(JSON.parse(listed.out)).toEqual({ credentials: [expect.objectContaining({ client_id: c.client_id,
+      secrets: [{ id: firstSecret, created_at: expect.any(Number) }, { id: second.secret_id, created_at: expect.any(Number) }], federations: [] })] });
+    expect(listed.out).not.toContain(c.client_secret);
+    const text = await cli("list", SVC);
+    expect(text.out).toContain(`secret ${second.secret_id}`);
+    const dropped = await cli("revoke", SVC, "--secret", String(firstSecret));
+    expect(dropped.code, dropped.err).toBe(0);
+    expect((await mint(base, c.client_id, c.client_secret)).status).toBe(401);
+    expect((await mint(base, c.client_id, second.client_secret)).status).toBe(200);
+
+    const revoked = await cli("revoke", SVC, c.client_id);
     expect(revoked.code, revoked.err).toBe(0);
     await expect(s.call("whoami")).rejects.toBeInstanceOf(Error);
-    expect((await mint(base, c.client_id, c.client_secret)).status).toBe(401);
+    expect((await mint(base, c.client_id, second.client_secret)).status).toBe(401);
 
     // --json is a global flag: before the command.
-    const again = await runCli(["--json", "admin", "service", "credential", "add", SVC, "--source", "opencode"], { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
+    const again = await run("--json", "service", "credential", "add", SVC, "--source", "opencode");
     expect(again.code, again.err).toBe(0);
     expect(JSON.parse(again.out)).toMatchObject({ service: SVC, source: "opencode" });
+    const secrets = [c.client_secret, second.client_secret];
     Object.assign(c, JSON.parse(again.out) as Credential);
+    secrets.push(c.client_secret);
     const t = await agent("w-2");
     expect(await t.call("whoami")).toMatchObject({ primary: `${SVC}/w-2` });
     expect((await call("POST", "/api/admin/services/disable", { name: SVC })).status).toBe(200);
     await expect(t.call("whoami")).rejects.toBeInstanceOf(Error);
+    // A disabled service takes no new secret from its owner (AC8).
+    const refused = await cli("add", SVC);
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toContain("disabled");
 
-    // The secrets reached the CLI's output only: not the server's log, not a row.
     await Promise.allSettled(local.map(x => x.drop()));
     await server.stop();
+    // Every write is the owner's, under its binding, with no as_admin (AC1).
+    const db = new Database(join(dir, "bus.db"), { readonly: true });
+    try {
+      const audit = (action: string) => (db.query("SELECT actor, target, detail FROM access_log WHERE action = ? ORDER BY id").all(action) as { actor: string; target: string; detail: string }[])
+        .map(r => ({ actor: r.actor, target: r.target, detail: JSON.parse(r.detail) as Record<string, unknown> }));
+      const writes = [...audit("service.credential_added"), ...audit("service.credential_revoked")];
+      expect(writes).toHaveLength(5);
+      for (const w of writes) {
+        expect({ actor: w.actor, target: w.target }).toEqual({ actor: A, target: SVC });
+        expect(w.detail).not.toHaveProperty("as_admin");
+      }
+      const binding = (JSON.parse(owned.out) as { services: { binding: number }[] }).services[0]!.binding;
+      const allows = audit("authz.decision").filter(d => d.detail.verb === "service.manage" && d.detail.allow === true);
+      expect(allows).toHaveLength(6); // the five writes and the disabled add
+      for (const d of allows) expect(d.detail).toMatchObject({ rule: "role.service_owner", binding, user: A });
+    } finally { db.close(); }
+
+    // The secrets reached the CLI's output only: not the server's log, not a row.
     const rows = everyRow(join(dir, "bus.db"));
-    for (const secret of [/client_secret:\s+(\S+)/.exec(added.out)![1]!, c.client_secret]) {
+    for (const secret of secrets) {
       expect(server.log()).not.toContain(secret);
       expect(rows).not.toContain(secret);
     }

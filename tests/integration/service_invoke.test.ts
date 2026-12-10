@@ -45,7 +45,7 @@ const revoke = async (principal: string) => expect((await api(root, "POST", "/ap
 
 // A run token for the service, minted as a launcher does (client credentials).
 async function runToken(service = SVC): Promise<string> {
-  const c = await api(root, "POST", "/api/admin/services/credentials", { service });
+  const c = await api(root, "POST", `/api/services/${service}/credentials`, {});
   expect(c.status, JSON.stringify(c.body)).toBe(201);
   const r = await fetch(`${srv.base}/oauth/token`, {
     method: "POST",

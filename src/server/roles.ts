@@ -5,7 +5,7 @@ import type { Repo } from "./db.ts";
 import { ROLES, type Decision, type Role } from "./policy.ts";
 import { LastOwner } from "./store/errors.ts";
 import { writeAudit } from "./audit.ts";
-import type { AuditFields, RoleAuthority, RoleBinding, RoleGrant } from "./store/identity.ts";
+import type { AuditFields, RevokedBinding, RoleAuthority, RoleBinding, RoleGrant, RotateEntry } from "./store/identity.ts";
 import type { Tx } from "./store/tx_base.ts";
 
 // holderActor: the actor a service holder's team_owner binding names (#1698 §2); absent for every other binding.
@@ -19,7 +19,8 @@ export type Refusal = { status: number; code: string; message: string; rule?: st
 // An operation's answer, for its surface to render (an HTTP response, a tool result): a body and its status (200 when
 // absent), or the refusal.
 export type OpResult = { body: unknown; status?: number } | { refused: Refusal };
-export type RoleOutcome = { binding: RoleBinding; changed: boolean } | { refused: Refusal };
+// `rotate`: a service_owner revoke's live client IDs of the service (#1699 S4b), when it has any.
+export type RoleOutcome = { binding: RoleBinding; changed: boolean; rotate?: RotateEntry[] } | { refused: Refusal };
 // The store groups a grant or revoke reads and writes: a Repo's, or another backend's without one (#807 P3 C3a).
 export type RoleStores = Pick<Repo, "roles" | "principals" | "teams">;
 
@@ -154,14 +155,14 @@ export async function grantRole(repo: RoleStores, tx: Tx, spec: RoleSpec, g: Gra
 // Revokes the role: the deleted binding, or the refusal (404 when it isn't held, 409 for the last owner of a team
 // with members). `bootstrap`: whether the holder is a GRAYBOARD_ADMINS email, whose org_admin no revoke removes.
 export async function revokeRole(repo: RoleStores, tx: Tx, spec: RoleSpec, g: Granter, bootstrap: boolean, audit: AuditFields = {}): Promise<RoleOutcome> {
-  let b: RoleBinding | null;
+  let b: RevokedBinding | null;
   try {
     b = await repo.roles.revoke(tx, { holder: spec.holder, role: spec.role, scope: spec.scope, byUser: g.userId, byActor: g.byActor ?? null, authority: g.authority, actor: g.email, audit });
   } catch (e) {
     if (e instanceof LastOwner) return refuse(409, "conflict", e.message);
     throw e;
   }
-  if (b) return { binding: b, changed: true };
+  if (b) return { binding: b.binding, changed: true, ...(b.rotate.length ? { rotate: b.rotate } : {}) };
   if (!(await authorityHolds(repo, tx, g, spec))) return refuse(403, "forbidden", `${g.email} no longer holds the role that allowed this revoke`);
   if (bootstrap && spec.role === "org_admin") {
     return refuse(409, "conflict", `${spec.holder} is an admin by the server's GRAYBOARD_ADMINS, not by a binding; remove the email there and restart the server`);

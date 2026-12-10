@@ -206,6 +206,15 @@ function rows(f: Fixture): Row[] {
     { name: "holding team's member sees a service's", req: { verb: "alias.see", principal: user(D), scope: serviceScope("svc") }, allow: true, rule: "alias.see_service" },
     { name: "service sees another's", req: { verb: "alias.see", principal: { kind: "service", name: "ci" }, scope: serviceScope("svc") }, allow: true, rule: "alias.see_service" },
     { name: "service sees one it can't invoke", req: { verb: "alias.see", principal: svc, scope: serviceScope("ci") }, allow: false, rule: "alias.see_service" },
+    // service.manage (#1699 S1)
+    { name: "owner manages its service", req: { verb: "service.manage", user: ua, service: "svc" }, allow: true, rule: "role.service_owner" },
+    { name: "owner manages another service", req: { verb: "service.manage", user: ua, service: "ci" }, allow: false, rule: "service.manage" },
+    { name: "invoker manages", req: { verb: "service.manage", user: ub, service: "svc" }, allow: false, rule: "service.manage" },
+    { name: "admin manages a service", ctx: { admins: [D] }, req: { verb: "service.manage", user: ud, service: "svc" }, allow: true, rule: "admin.env" },
+    { name: "org admin by binding manages a service", req: { verb: "service.manage", user: uc, service: "ci" }, allow: true, rule: "role.org_admin" },
+    { name: "missing service managed", req: { verb: "service.manage", user: ua, service: "nope" }, allow: false, rule: "service.manage" },
+    { name: "invalid service name managed", ctx: { admins: [D] }, req: { verb: "service.manage", user: ud, service: "Bad Name!" }, allow: false, rule: "service.manage" },
+    { name: "service manages itself", ctx: { admins: ["svc"] }, req: { verb: "service.manage", user: us, service: "svc" }, allow: false, rule: "service.manage" },
     // service.invoke (#270 D6)
     { name: "service posts on its own board", req: { verb: "service.invoke", principal: svc, service: "svc", board: "jobs" }, allow: true, rule: "service.own" },
     { name: "direct holder invokes", req: { verb: "service.invoke", principal: user(B), service: "svc", board: "jobs" }, allow: true, rule: "role.service_invoke" },
@@ -237,7 +246,7 @@ function rows(f: Fixture): Row[] {
 const READS: Record<string, Record<string, string>> = {
   principals: { findByName: "principalByName", of: "principalOf" },
   teams: { findByName: "teamByName", isMember: "isMember", shareAny: "shareAny", shareDelegating: "shareDelegating", listForUser: "teamsOf" },
-  roles: { bindingOf: "roleBinding", invokeBinding: "invokeBinding" },
+  roles: { bindingOf: "roleBinding", invokeBinding: "invokeBinding", serviceOwnerBinding: "serviceOwner" },
   users: { findByEmail: "userByEmail" },
   actorTeams: { isMember: "isActorMember", shareTeam: "shareTeam" },
 };
