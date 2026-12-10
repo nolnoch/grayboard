@@ -11,7 +11,7 @@
 import { afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { Subprocess } from "bun";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startSlackBridge, type BridgeHandle } from "../../src/bridge/slack.ts";
@@ -27,7 +27,11 @@ import { CLI } from "../support/paths.ts";
 import { newer } from "../../src/shared/semver.ts";
 import { ReleaseHostedSession } from "../support/release_hosted.ts";
 import { releaseToken } from "../support/release_token.ts";
-import { latestRelease, releaseBinaries, type ReleaseBinaries } from "../support/releases.ts";
+import { latestRelease, releaseBinaries, releaseSource, type ReleaseBinaries } from "../support/releases.ts";
+import { issueOAuth } from "../helpers/oauth.ts";
+import { browse, hostedServer } from "../support/hosted_oauth.ts";
+import { outdatedMessage } from "../../src/server/client_gate.ts";
+import { MIN_CLIENT_RELEASE } from "../../src/shared/release.ts";
 import { keep } from "../support/run_dir.ts";
 import { accessAudits } from "../support/audit.ts";
 import { ServerProcess, TestServer } from "../support/server.ts";
@@ -599,6 +603,55 @@ test(`server: ${FROM}'s \`mcp --mode server\` gets no session from this tree's s
     if (!(r instanceof Error)) expect(r.code, r.err).not.toBe(0);
   }
   expect((srv.app.db.prepare(`SELECT COUNT(*) AS n FROM ids`).get() as { n: number }).n).toBe(0);
+}, 30_000);
+
+// #1735: a release before 4.1.0 sends no Grayboard-Release, so this tree's server finds it below every floor. Its CLI
+// prints the server's message, which names `grayboard update`, on a command and on `login`: the browser sign-in
+// succeeds, and its whoami is refused before the credentials are written.
+test.if(newer("v4.1.0", FROM))(`server: ${FROM}'s CLI is told to run \`grayboard update\` on a command and on login`, async () => {
+  label = "outdated-cli";
+  const hosted = await hostedServer({}, "alice@example.com");
+  srv = hosted;
+  const message = outdatedMessage(null, MIN_CLIENT_RELEASE);
+  const token = await hosted.login("alice@example.com");
+  const creds = join(dir, "alice-credentials");
+  writeFileSync(creds, JSON.stringify({ session_token: token, server: hosted.issuer, user_email: "alice@example.com" }));
+  const command = await runCli(["whoami"], { bin: rel.cli, cwd: dir, env: serverEnv(dir, hosted.issuer, token, null, { GRAYBOARD_CREDENTIALS: creds }) });
+  expect(command.code, command.out).not.toBe(0);
+  expect(command.err).toContain(message);
+  // The CLI's browser (`xdg-open`; `open` on macOS) records the authorize URL for a scripted browser to walk.
+  const bin = join(dir, "bin"), opened = join(dir, "opened");
+  mkdirSync(bin);
+  for (const name of ["open", "xdg-open"]) {
+    writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s' "$1" > '${opened}.tmp' && mv '${opened}.tmp' '${opened}'\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  const fresh = join(dir, "fresh-credentials");
+  const login = runCli(["login", "--server", hosted.issuer], { bin: rel.cli, cwd: dir, env: { PATH: `${bin}:${process.env.PATH}`, HOME: join(dir, "home"), GRAYBOARD_CREDENTIALS: fresh, NO_COLOR: "1" }, timeoutMs: 30_000 });
+  await until(() => existsSync(opened), 20_000, "the release's CLI to open the authorize URL");
+  expect(await browse(hosted.issuer, readFileSync(opened, "utf8"), "the CLI")).toContain("Signed in to grayboard");
+  const result = await login;
+  expect(result.code, result.out).not.toBe(0);
+  expect(result.err).toContain(message);
+  expect(existsSync(fresh)).toBe(false);
+}, 60_000);
+
+// #1735: a hosted adapter before 4.1.0 (pi, omp and the Claude Code plugin share its hosted core) meets the floor's
+// /mcp answer as a refused connect. It retries that (only 4.1.0 on stops), but what it shows the user and the model is
+// the server's message: the release's own wire and failure text, from its source, against this tree's server.
+test.if(newer("v4.1.0", FROM))(`server: ${FROM}'s hosted adapter shows the server's \`grayboard update\` message`, async () => {
+  label = "outdated-hosted";
+  srv = await TestServer.open({ dbPath: join(dir, "grayboard.db") });
+  const core = join(await releaseSource(FROM, ["adapters/hosted-core", "src", "package.json"]), "adapters/hosted-core");
+  const { Wire } = await import(join(core, "src/wire.ts")) as { Wire: new (...args: unknown[]) => { connect(): Promise<void>; close(): Promise<void> } };
+  const { failureText } = await import(join(core, "src/client.ts")) as { failureText(error: unknown, hint: string): string };
+  const { token } = await issueOAuth(srv.app.repo, srv.app.oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), "grayboard-pi");
+  const wire = new Wire({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: FROM.slice(1) } }, { token: async () => token }, AbortSignal.timeout(10_000));
+  try {
+    const refused = await wire.connect().then(() => null, (error: unknown) => error) as { status?: number } | null;
+    expect(refused?.status).toBe(426);
+    expect(failureText(refused, "run /grayboard login")).toContain(outdatedMessage(null, MIN_CLIENT_RELEASE));
+  } finally { await wire.close().catch(() => {}); }
 }, 30_000);
 
 test(`local: a bus ${FROM} wrote opens and reads back`, async () => {
