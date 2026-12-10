@@ -27,6 +27,7 @@ import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 import { createTeamOps } from "./team_ops.ts";
 import { createClientGate } from "./client_gate.ts";
+import { createClientReleaseRecorder } from "./client_releases.ts";
 import { MIN_CLIENT_RELEASE, RELEASE } from "../shared/release.ts";
 import { SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import type { HeartbeatBounds } from "./events.ts";
@@ -130,8 +131,10 @@ export function startServer(config: Config, opts: StartOptions = {}) {
   });
   // The client release floor (#1735): judged at the three authenticated sites, handleHttp, mcp.fetch and attachments.
   const release = opts.release ?? RELEASE;
-  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, ...(opts.now ? { now: opts.now } : {}) });
-  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); clientGate.sweep(); };
+  // The connected releases the dashboard shows (#1735 S4), recorded from the gate's passing requests.
+  const clientReleases = createClientReleaseRecorder(repo);
+  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, onRelease: (caller, declared) => { void clientReleases.record(caller, declared); }, ...(opts.now ? { now: opts.now } : {}) });
+  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); clientGate.sweep(); clientReleases.sweep(); };
 
   // The deferred session-touch queue this server owns; stop() cancels it
   // before closing the db (a fired-after-close touch is an unhandled crash).

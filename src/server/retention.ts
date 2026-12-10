@@ -7,6 +7,7 @@ import { WRITE_DEDUP_WINDOW_MS } from "../shared/dedup.ts";
 import { logReclaimed, RECLAIM_PAGES_PER_RUN } from "../core/sqlite.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import { atSite } from "./store/queue.ts";
+import { CLIENT_RELEASE_RETENTION_MS } from "./client_releases.ts";
 
 export { RECLAIM_PAGES_PER_RUN };
 
@@ -74,6 +75,8 @@ export async function runRetention(repo: Repo, config: Config, now = Date.now(),
   await step("team invitations", () => atSite("retention", () => repo.write(tx => repo.actorTeams.pruneDecided(tx, now - config.auditRetentionDays * 86_400_000))));
   await step("unbound uploads", () => atSite("retention", () => repo.write(tx => repo.attachments.pruneUnbound(tx, now - UNBOUND_TTL_MS))));
   await step("write receipts", () => atSite("retention", () => repo.write(tx => repo.writeReceipts.prune(tx, now - WRITE_DEDUP_WINDOW_MS))));
+  // Client releases (#1735 S4) not seen for 30 days.
+  await step("client releases", () => atSite("retention", () => repo.write(tx => repo.clientReleases.prune(tx, now - CLIENT_RELEASE_RETENTION_MS))));
   if (stopped()) return;
   // Also finishes any sweep a crash or a failed delete left.
   const swept = await sweepStoredBlobs(repo, stopped);

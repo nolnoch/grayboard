@@ -3,6 +3,7 @@
 // content and write an `admin.read` row (D5). The gate's allow row and `admin.read` are written once per admin, route
 // and target per ADMIN_ROW_WINDOW_MS (`AdminRows`), so a polling page doesn't write a row per refresh; a deny is
 // always written (http.ts).
+import { clientReleasesView } from "./client_releases.ts";
 import { ADMIN_PAGE_MAX, type AuditCursor, type AuditFilter } from "./store/admin.ts";
 import { writeAudit } from "./audit.ts";
 import type { Repo } from "./db.ts";
@@ -87,7 +88,8 @@ export type AdminOverview = {
 // What a read route may need beyond the store: the Overview's getters, the bootstrap admins (GRAYBOARD_ADMINS, listed
 // as org_admin bindings with no id, as /api/admin/roles lists them) and the CLI token idle window (a token unused
 // past it is dead, so the grants list leaves it out).
-export type AdminContext = { overview?: () => Promise<AdminOverview>; admins?: readonly string[]; cliIdleDays?: number };
+// `floor`: the client release floor (#1735), for the client releases view.
+export type AdminContext = { overview?: () => Promise<AdminOverview>; admins?: readonly string[]; cliIdleDays?: number; floor?: string };
 
 type Route = {
   // The target the gate's and admin.read's dedup key on: what the page is about, not where in it.
@@ -103,6 +105,12 @@ const ROUTES: Record<string, Route> = {
   overview: { target: () => "", async run(_url, _repo, ctx) {
     if (!ctx.overview) throw new NotServed("overview not served here");
     return { rows: [await ctx.overview()], next: null };
+  } },
+  // Live credentials seen in the last week by (client, release), against the floor (#1735 S4): one row, a bounded
+  // GROUP BY of its own, so the O(1) Overview stays as it is.
+  "client-releases": { target: () => "", async run(_url, repo, ctx) {
+    if (!ctx.floor) throw new NotServed("client releases not served here");
+    return { rows: [await clientReleasesView(repo, ctx.floor, repo.now())], next: null };
   } },
   // Role bindings in id order, filtered by role, principal or scope as /api/admin/roles is; the first page leads with
   // the bootstrap admins.
