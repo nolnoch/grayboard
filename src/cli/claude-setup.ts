@@ -87,7 +87,7 @@ export function installClaudePlugin(run: ClaudeCli, server: string, which: (cmd:
 export type PluginReport = { notes: string[]; problem?: string };
 
 /**
- * Server mode, plugin installed and enabled: fetch the marketplace's current
+ * Plugin installed and enabled, whatever the CLI's mode (#1719): fetch the marketplace's current
  * catalog, update the plugin to it, then check the versions
  * ({@link pluginVersions}). Throws on a failed update command; a failed check
  * comes back as the problem, after the update's own report. A running

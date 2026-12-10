@@ -13,12 +13,28 @@ export function expectNoHandle(where: string, text: string): void {
 }
 
 // Every file under `root`, read as text, except under `skip` (an adapter's state dir, where handles persist by design).
+// A path that vanishes mid-walk holds no handle: Claude Code renames its plugins/marketplaces/*.staging dirs while the
+// walk runs (#1716). Any other error still fails.
 export function expectNoHandleUnder(root: string, skip: string[]): void {
-  for (const name of readdirSync(root)) {
+  const names = unlessGone(() => readdirSync(root));
+  for (const name of names ?? []) {
     const path = join(root, name);
     if (skip.includes(path)) continue;
     const st = statSync(path, { throwIfNoEntry: false });
     if (st?.isDirectory()) expectNoHandleUnder(path, skip);
-    else if (st?.isFile()) expectNoHandle(path, readFileSync(path, "latin1"));
+    else if (st?.isFile()) {
+      const text = unlessGone(() => readFileSync(path, "latin1"));
+      if (text !== null) expectNoHandle(path, text);
+    }
+  }
+}
+
+// The read's result, or null if its path no longer exists.
+function unlessGone<T>(read: () => T): T | null {
+  try {
+    return read();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw e;
   }
 }
