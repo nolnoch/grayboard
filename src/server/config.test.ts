@@ -34,7 +34,7 @@ const KEYS = [
   "GRAYBOARD_BLOB_S3_BUCKET", "GRAYBOARD_BLOB_S3_REGION", "GRAYBOARD_BLOB_S3_PREFIX", "GRAYBOARD_BLOB_S3_ENDPOINT",
   "AWS_REGION", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL_STS",
   "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "S3_SESSION_TOKEN",
-  "GRAYBOARD_DATABASE_CONNECT_SECONDS", "GRAYBOARD_DATABASE_WRITERS", "SLACK_APP_TOKEN", "SLACK_BOT_TOKEN", ...FILE_SECRETS.map(name => `${name}_FILE`),
+  "GRAYBOARD_DATABASE_CONNECT_SECONDS", "GRAYBOARD_DATABASE_WRITERS", "SLACK_APP_TOKEN", "SLACK_BOT_TOKEN", "GRAYBOARD_SLACK_COMMAND", ...FILE_SECRETS.map(name => `${name}_FILE`),
 ];
 
 describe("loadConfig", () => {
@@ -294,10 +294,20 @@ describe("loadConfig", () => {
 
       process.env.SLACK_APP_TOKEN_FILE = file("app", "xapp-1\n");
       process.env.SLACK_BOT_TOKEN_FILE = file("bot", "xoxb-1\n");
-      expect(loadConfig().slack).toEqual({ appToken: "xapp-1", botToken: "xoxb-1" });
+      expect(loadConfig().slack).toEqual({ appToken: "xapp-1", botToken: "xoxb-1", command: "/grayboard" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("GRAYBOARD_SLACK_COMMAND names the org app's slash command, and a malformed one refuses startup (#1736)", () => {
+    process.env.GRAYBOARD_DEV_AUTH = "1";
+    process.env.SLACK_APP_TOKEN = "xapp-1";
+    process.env.SLACK_BOT_TOKEN = "xoxb-1";
+    process.env.GRAYBOARD_SLACK_COMMAND = "/gb-dev";
+    expect(loadConfig().slack?.command).toBe("/gb-dev");
+    process.env.GRAYBOARD_SLACK_COMMAND = "gb";
+    expect(() => loadConfig()).toThrow(/GRAYBOARD_SLACK_COMMAND "gb" isn't a slash command name/);
   });
 
   // #928 D6/D8: one pair. The primary is required only when the MCP pair is absent; with both set (a Desktop

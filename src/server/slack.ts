@@ -12,6 +12,7 @@ import { randomInt } from "node:crypto";
 import { refOf } from "../core/boards.ts";
 import { boardNotification, dmNotification } from "../shared/notifications.ts";
 import { HUMAN_NAME } from "../shared/addressing.ts";
+import { DEFAULT_COMMAND } from "../bridge/commands.ts";
 import { Relay, fromSlack, type Bus, type ChannelParams, type RelayStore } from "../bridge/relay.ts";
 import { SocketMode } from "../bridge/socket.ts";
 import { SlackError, SlackWeb } from "../bridge/web.ts";
@@ -51,6 +52,8 @@ export type SlackBridgeOptions = {
   appToken: string;
   botToken: string;
   apiUrl?: string;
+  /** The slash command the org app's manifest declares (#1736); DEFAULT_COMMAND without one. */
+  command?: string;
   log?: (msg: string) => void;
   /** Detail for checking Slack's behavior live (GRAYBOARD_SLACK_DEBUG). */
   debug?: (msg: string) => void;
@@ -277,7 +280,7 @@ export class SlackBridge implements SlackLinker {
     await this.say(
       channel,
       ts,
-      `Linked to \`${user.email}\`. Your agents reach you here as "${HUMAN_NAME}"; each conversation gets its own thread, and your reply in it goes back to that conversation. To start one, begin a message with "@agent" or "#board". \`unlink\` stops it.`,
+      `Linked to \`${user.email}\`. Your agents reach you here as "${HUMAN_NAME}"; each conversation gets its own thread, and your reply in it goes back to that conversation. To start one, use \`${this.o.command ?? DEFAULT_COMMAND}\`, or begin a message with "@agent" or "#board". \`unlink\` stops it.`,
     );
   }
 
@@ -497,6 +500,7 @@ export class SlackBridge implements SlackLinker {
         this.detach(link.user_id);
       },
       retryMs: this.o.retryMs,
+      command: this.o.command,
       label: (h) => (h.startsWith(prefix) ? h.slice(prefix.length) : h),
       attachmentLimits: repo.attachmentLimits,
       onFileSent: (f) => void atSite("slack", () => repo.post(tx =>

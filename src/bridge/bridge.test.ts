@@ -91,6 +91,15 @@ test("config: env overrides tokens; handle is lowercased; wrong token kinds are 
   expect(() => loadConfig(cfgEnv())).toThrow(/missing "owner"/);
 });
 
+test("config: the slash command defaults to /grayboard; a malformed one is refused (#1736)", () => {
+  writeCfg(GOOD);
+  expect(loadConfig(cfgEnv()).command).toBe("/grayboard");
+  writeCfg({ ...GOOD, command: "/gb" });
+  expect(loadConfig(cfgEnv()).command).toBe("/gb");
+  writeCfg({ ...GOOD, command: "/Not Ok" });
+  expect(() => loadConfig(cfgEnv())).toThrow(/isn't a slash command name/);
+});
+
 test("config: a file group or others can read is refused", () => {
   writeCfg(GOOD, 0o640);
   expect(() => loadConfig(cfgEnv())).toThrow(/chmod 600/);

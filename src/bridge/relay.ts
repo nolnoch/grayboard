@@ -16,6 +16,7 @@ import {
   type AttachmentFile, type AttachmentInfo, type AttachmentLimits,
 } from "../shared/attachments.ts";
 import { sha256Hex } from "../shared/hash.ts";
+import { DEFAULT_COMMAND, help, hint, parseCommand } from "./commands.ts";
 import { viaLabel } from "../shared/notifications.ts";
 import type { SendResult } from "../shared/protocol.ts";
 import type { Store, ThreadRow } from "./store.ts";
@@ -65,6 +66,8 @@ export type RelayOptions = {
   onFileRefused?: (f: Refused) => void;
   /** How long to look in files.info for the message a file share made, which can lag the share. */
   shareWaitMs?: number;
+  /** The configured slash command, named in the hint and the help (#1736). */
+  command?: string;
 };
 
 // via: the child session (a harness subagent, #523) that wrote it under `from`, from the channel meta.
@@ -97,8 +100,6 @@ const MAX_NOTE = 3_000;
 const SHARE_POLLS = 10;
 const CHECK = "white_check_mark";
 
-const HINT =
-  'To start a conversation, begin a message with "@handle" (a direct message to that agent) or "#board" (a post on that board). To answer an agent, reply in its thread. To make a board: "new #board what it\'s for"; to archive or reopen one: "archive #board", "reopen #board".';
 
 export class Relay {
   private draining = false;
@@ -111,6 +112,7 @@ export class Relay {
   private readonly retryMs: number;
   private readonly limits: AttachmentLimits;
   private readonly shareWaitMs: number;
+  private readonly command: string;
   // Slack → bus events, one at a time in arrival order: a reply reads its
   // thread's last_id, which the message before it may still be sending.
   private inbound: Promise<void> = Promise.resolve();
@@ -130,6 +132,7 @@ export class Relay {
     this.retryMs = o.retryMs ?? 5000;
     this.limits = o.attachmentLimits ?? DEFAULT_ATTACHMENT_LIMITS;
     this.shareWaitMs = o.shareWaitMs ?? 10_000;
+    this.command = o.command ?? DEFAULT_COMMAND;
   }
 
   stop(): void {
@@ -480,7 +483,7 @@ export class Relay {
       row = await this.store.byTs(threadTs);
     }
     if (!row) {
-      await this.say(threadTs, `This thread isn't connected to a grayboard conversation. ${HINT}`);
+      await this.say(threadTs, `This thread isn't connected to a grayboard conversation. ${hint(this.command)}`);
       return;
     }
     if (row.kind === "dm") await this.sendDm(row.peer!, text, files, row.last_id, ts, row);
@@ -489,17 +492,27 @@ export class Relay {
 
   // With files attached, "@handle" or "#board" alone is a whole message.
   private async start(ts: string, text: string, files: Record<string, any>[]): Promise<void> {
-    // A bare handle, or on a server user@org/name for someone else's agent.
-    const dm = /^@((?:[a-z0-9._%+-]+@[a-z0-9.-]+\/)?[a-z0-9_-]{1,32})(?:[\s:,]+(\S[\s\S]*))?$/i.exec(text);
-    if (dm && (dm[2] || files.length)) return this.sendDm(dm[1]!.toLowerCase(), dm[2] ?? "", files, undefined, ts, null);
-    const nb = /^new\s+#([a-z0-9_-]{1,32})(?:[\s:,]+(\S[\s\S]*))?$/i.exec(text);
-    if (nb && files.length) return this.say(ts, `⚠️ not created: files don't come along when making a board; make #${nb[1]!.toLowerCase()} first, then post them with "#${nb[1]!.toLowerCase()} …"`);
-    if (nb) return this.createBoard(nb[1]!.toLowerCase(), nb[2], ts);
-    const ar = /^(archive|reopen)\s+#([a-z0-9_-]{1,32})\s*$/i.exec(text);
-    if (ar && !files.length) return this.archiveBoard(ar[2]!.toLowerCase(), ar[1]!.toLowerCase() === "archive", ts);
-    const bp = /^#([a-z0-9_-]{1,32})(?:\s+(\S[\s\S]*))?$/i.exec(text);
-    if (bp && (bp[2] || files.length)) return this.sendPost(bp[1]!.toLowerCase(), bp[2] ?? "", files, undefined, ts, null);
-    await this.say(ts, HINT);
+    const p = parseCommand(text, "message", this.command);
+    if (!p.ok) return this.say(ts, p.error);
+    const c = p.command;
+    switch (c.verb) {
+      case "dm":
+        if (c.text || files.length) return this.sendDm(c.to!, c.text, files, undefined, ts, null);
+        break;
+      case "post":
+        if (c.text || files.length) return this.sendPost(c.board!, c.text, files, undefined, ts, null);
+        break;
+      case "new":
+        if (files.length) return this.say(ts, `⚠️ not created: files don't come along when making a board; make #${c.board} first, then post them with "#${c.board} …"`);
+        return this.createBoard(c.board, c.purpose || undefined, ts);
+      case "archive":
+      case "reopen":
+        if (!files.length) return this.archiveBoard(c.board, c.verb === "archive", ts);
+        break;
+      case "help":
+        return this.say(ts, help(this.command));
+    }
+    await this.say(ts, hint(this.command));
   }
 
   // The owner's Slack files, downloaded and checked, carried on the bus call
