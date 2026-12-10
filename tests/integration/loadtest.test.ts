@@ -9,7 +9,7 @@ import { capsEnv, options, parseMetrics, perUserRate, combineQueue, quantile, qu
 import { BUCKETS, lapses, leaseOp, opMix, type Hist } from "../../scripts/loadtest_driver.ts";
 import { LeaseUnavailable, SubscriberError } from "../../adapters/hosted-core/src/wire.ts";
 import { LATENCY_BUCKETS } from "../../src/server/metrics.ts";
-import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
+import { DEFAULT_ACTOR_LIMITS, DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, DEFAULT_SERVICE_LIMITS } from "../../src/server/config.ts";
 import { DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT } from "../../src/server/rate_limit.ts";
 import { runCli } from "../support/cli.ts";
 import { SdkError, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
@@ -41,35 +41,50 @@ describe("loadtest sizing", () => {
       .toEqual({ board_post: 10, dm_send: 30 });
   });
 
-  test("the full profile fits both default per-user request buckets; the quick one raises the subscriber one", () => {
-    const full = options([]);
-    expect(perUserRate(full).total).toBeLessThan(10);
-    expect(capsEnv(full).GRAYBOARD_HOSTED_REQUEST_PER_SEC).toBeUndefined();
-    expect(capsEnv(full).GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC).toBeUndefined();
-    const quick = options(["--quick"]);
-    expect(Number(capsEnv(quick).GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC)).toBeGreaterThanOrEqual(Math.ceil(perUserRate(quick).subscriber * 2));
-    // Tool calls alone stay inside their default bucket even in the quick profile.
-    expect(perUserRate(quick).tools * 2).toBeLessThanOrEqual(DEFAULT_HOSTED_REQUEST_LIMIT.perSec);
-    expect(capsEnv(quick).GRAYBOARD_HOSTED_REQUEST_PER_SEC).toBeUndefined();
+  test("the full and quick profiles fit both default per-user request buckets", () => {
+    for (const o of [options([]), options(["--quick"])]) {
+      expect(perUserRate(o).tools * 2).toBeLessThanOrEqual(DEFAULT_HOSTED_REQUEST_LIMIT.perSec);
+      expect(perUserRate(o).subscriber * 2).toBeLessThanOrEqual(DEFAULT_HOSTED_SUBSCRIBER_LIMIT.perSec);
+      expect(capsEnv(o).GRAYBOARD_HOSTED_REQUEST_PER_SEC).toBeUndefined();
+      expect(capsEnv(o).GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC).toBeUndefined();
+    }
+    expect(perUserRate(options([])).total).toBeLessThan(10);
     // The caps cover the fleet with headroom, never below the shipped floors.
-    expect(Number(capsEnv(full).GRAYBOARD_DELIVERY_LEASES_GLOBAL)).toBe(1250);
-    expect(Number(capsEnv(quick).GRAYBOARD_DELIVERY_LEASES_GLOBAL)).toBe(256);
+    expect(Number(capsEnv(options([])).GRAYBOARD_DELIVERY_LEASES_GLOBAL)).toBe(1250);
+    expect(Number(capsEnv(options(["--quick"])).GRAYBOARD_DELIVERY_LEASES_GLOBAL)).toBe(256);
   });
 
   // #1690 §14 test 16: one grant (one authContext) driving 200 sessions at the full profile's cadence. Its tool calls
-  // fit the default request bucket and its sessions the default per-context cap; its delivery upkeep does not fit the
-  // default subscriber bucket (40/s, per authContext as it was per user), so the profile raises that bucket, as the
-  // quick one does. A connect storm of 200 sessions at once also outruns the default request (120) and bind (60) bursts:
-  // the run that holds this shape is scripts/loadtest.ts --sessions 204 --users 1 --env GRAYBOARD_HOSTED_REQUEST_BURST=4000
-  // --env GRAYBOARD_HELLO_BURST=400.
+  // fit the default request bucket and its sessions the default per-context cap; its delivery upkeep, at twice its
+  // estimate, does not fit the default subscriber bucket (160/s, per authContext), so the profile raises that bucket.
+  // With one actor per session the same grant fits every default (the test after this one).
   test("one grant driving 200 sessions: tool calls fit the default request bucket and the default session cap", () => {
     const grant = options(["--sessions", "1004", "--users", "5"]);
     expect(userSessions(grant) / grant.users).toBe(200);
     expect(perUserRate(grant).tools * 2).toBeLessThanOrEqual(DEFAULT_HOSTED_REQUEST_LIMIT.perSec);
     expect(capsEnv(grant).GRAYBOARD_HOSTED_REQUEST_PER_SEC).toBeUndefined();
     expect(200).toBeLessThanOrEqual(DEFAULT_HOSTED_CAPS.sessions.perContext);
-    expect(perUserRate(grant).subscriber).toBeGreaterThan(DEFAULT_HOSTED_SUBSCRIBER_LIMIT.perSec);
+    expect(perUserRate(grant).subscriber * 2).toBeGreaterThan(DEFAULT_HOSTED_SUBSCRIBER_LIMIT.perSec);
     expect(Number(capsEnv(grant).GRAYBOARD_HOSTED_SUBSCRIBER_PER_SEC)).toBeGreaterThanOrEqual(Math.ceil(perUserRate(grant).subscriber * 2));
+  });
+
+  // #1691 §12 test 20: the same grant with one actor per session, at default limits. The grant's sessions fit its
+  // aggregate (a person's now takes the service defaults), and each session its actor's request, subscriber and lease
+  // buckets, so the profile raises no bucket; the run that holds it is scripts/loadtest.ts --sessions 204 --users 1 --actors.
+  test("one grant with one actor per session: every bucket at its default, the aggregate's and each actor's", () => {
+    const o = options(["--sessions", "204", "--users", "1", "--actors"]);
+    expect(o.actors).toBe(true);
+    const caps = capsEnv(o);
+    for (const k of Object.keys(caps)) expect(k).not.toMatch(/_PER_SEC$|_BURST$|_PER_ACTOR$/);
+    const rate = perUserRate(o), perSession = userSessions(o) / o.users;
+    expect(rate.tools * 2).toBeLessThanOrEqual(DEFAULT_SERVICE_LIMITS.hostedRequest.perSec);
+    expect(rate.subscriber * 2).toBeLessThanOrEqual(DEFAULT_SERVICE_LIMITS.hostedSubscriber.perSec);
+    expect(rate.tools / perSession * 2).toBeLessThanOrEqual(DEFAULT_ACTOR_LIMITS.hostedRequest.perSec);
+    // A session's upkeep is its lease's (renew, read, receipt), under the actor's lease bucket.
+    expect(rate.subscriber / perSession * 2).toBeLessThanOrEqual(DEFAULT_ACTOR_LIMITS.hostedLease.perSec);
+    // The simultaneous start: every session's bind fits the aggregate's bind burst.
+    expect(o.sessions).toBeLessThanOrEqual(DEFAULT_SERVICE_LIMITS.bind.burst);
+    expect(options(["--sessions", "204", "--users", "1"]).actors).toBe(false);
   });
 
   test("capsEnv never lowers a shipped default, and no per-context cap exceeds its global", () => {

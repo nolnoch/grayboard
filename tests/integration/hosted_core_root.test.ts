@@ -18,7 +18,8 @@ import { Login } from "../../adapters/hosted-core/src/login.ts";
 import { DeliveryHeldElsewhere, Refusal, type Item } from "../../adapters/hosted-core/src/model.ts";
 import { failure, ToolProxy } from "../../adapters/hosted-core/src/proxy.ts";
 import { RootDelivery, type RootOptions } from "../../adapters/hosted-core/src/root.ts";
-import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
+import { deliveryPath, FileStorage, sessionPath } from "../../adapters/hosted-core/src/storage.ts";
+import { actorLabel } from "../../adapters/hosted-core/src/wire.ts";
 import { hostedServer, seedGrant, storeLogin as sharedStore, type HostedServer } from "../support/hosted_oauth.ts";
 import { until } from "../support/until.ts";
 import { holderOf, hostedRowCount } from "../support/hosted_rows.ts";
@@ -578,4 +579,26 @@ test("the Controller's release and child end under a session the server already 
   expect(failed).toEqual([]);
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual(released);
+}, 30_000);
+
+// #1691 §10, §12 test 17: an upgraded adapter holds a #1690 handle (minted actor-less, stored as `handle:`) for its
+// session. Its first start retires that root with a session_end naming no actor, then binds under the session's actor:
+// the name is free at once, so the bind meets no alias_held, and the old key is gone.
+test("an upgraded adapter switches its #1690 root over to its actor without alias_held", async () => {
+  const id = "switch-1", name = "switcher";
+  const c = client([]);
+  const old = await c.temporary(undefined)(undefined, wire => wire.call("bind", { name, create: true })) as { session: string; id: string };
+  expect(await holderOf(srv, `${EMAIL}/${name}`)).toBe(old.id);
+  const storage = new FileStorage(sessionPath(stateDir, c.login.resource, c.login.stateKey, id));
+  await storage.set(`handle:${id}`, old.session);
+
+  const r = await live(id, name);
+  const holder = (await holderOf(srv, `${EMAIL}/${name}`))!;
+  expect(holder).not.toBe(old.id);
+  expect(await sqlRow(srv, "SELECT a.label FROM hosted_handles h JOIN oauth_actors a ON a.id = h.actor_id WHERE h.session_id = ? AND h.root_session_id IS NULL", holder))
+    .toEqual({ label: actorLabel(CLIENT, id) });
+  // The old root ended: only the new one is left, and the legacy key with it.
+  expect(await hostedRowCount(srv)).toBe(1);
+  expect(await storage.get(`handle:${id}`)).toBeUndefined();
+  expect(r.logs.filter(l => l.message.includes("alias_held"))).toEqual([]);
 }, 30_000);
