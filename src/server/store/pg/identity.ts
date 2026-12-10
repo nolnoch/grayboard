@@ -539,24 +539,27 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
       async archive(tx, teamId, by) {
         const sql = pgOf(tx);
         await roleLock(sql);
+        if (!(await authorityHolds(sql, by, teamId))) throw new AuthorityLost();
         const at = now();
-        const [team] = await sql`UPDATE teams SET archived_at = ${at}, archived_by = ${by} WHERE id = ${teamId} AND archived_at IS NULL RETURNING name`;
+        const [team] = await sql`UPDATE teams SET archived_at = ${at}, archived_by = ${by.actor} WHERE id = ${teamId} AND archived_at IS NULL RETURNING name`;
         if (!team) return null;
+        // The boards before the memberships, a post's order (board_post postGateOn: lockForPost, then lockMember).
+        await sql`SELECT 1 FROM boards WHERE scope = ${`team:${str(team.name)}`} AND archived_at IS NULL ORDER BY name FOR UPDATE`;
         // db.ts archive: the actors' bindings go without the last-owner guard; person owners and members stay.
         const owned = (await sql`${bindingFrom(sql)} WHERE b.role = 'team_owner' AND b.actor_id IS NOT NULL
           AND b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ${teamId})`).map(toBinding);
         for (const b of owned) {
           await sql`DELETE FROM role_bindings WHERE id = ${b.id}`;
-          await insertAudit(sql, at, by, "role.revoked", b.principal, { ...bindingDetail(b), reason: "team_archived" });
+          await insertAudit(sql, at, by.actor, "role.revoked", b.principal, { ...bindingDetail(b), reason: "team_archived" });
         }
         const removed: RemovedActor[] = (await sql`DELETE FROM team_actor_members tam WHERE tam.team_id = ${teamId}
           RETURNING tam.team_id, ${str(team.name)}::text AS team, tam.actor_id, (SELECT label FROM oauth_actors WHERE id = tam.actor_id) AS label,
             (SELECT p.name FROM oauth_actors a JOIN principals p ON p.kind = 'service' AND p.user_id = a.user_id WHERE a.id = tam.actor_id) AS service`).map(toRemoved);
         removed.sort((x, y) => x.actor_id < y.actor_id ? -1 : x.actor_id > y.actor_id ? 1 : 0);
         for (const m of removed) {
-          await insertAudit(sql, at, by, "team.member_removed", m.team, { member: `actor:${m.actor_id}`, member_label: m.label, service: m.service, reason: "team_archived" });
+          await insertAudit(sql, at, by.actor, "team.member_removed", m.team, { member: `actor:${m.actor_id}`, member_label: m.label, service: m.service, reason: "team_archived" });
         }
-        await settleInvitations(sql, sql.fragment`i.team_id = ${teamId}`, "voided", at, by, "team_archived");
+        await settleInvitations(sql, sql.fragment`i.team_id = ${teamId}`, "voided", at, by.actor, "team_archived");
         return removed;
       },
       async archivedAt(r, teamId) {
@@ -595,7 +598,7 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
         const [row] = await sql`UPDATE team_invitations SET decided_at = ${at}, decision = ${decision} WHERE id = ${id} AND decided_at IS NULL RETURNING id`;
         return row ? (await invitationById(sql, int8(row.id)))! : null;
       },
-      voidByInviter: (tx, teamId, actorId, at, actor) => voidByInviter(pgOf(tx), teamId, actorId, at, actor),
+      lockRoles: (tx) => roleLock(pgOf(tx)),
       async expire(tx, at) {
         const sql = pgOf(tx);
         return settleInvitations(sql, sql.fragment`i.expires_at <= ${at}`, "expired", at, null);

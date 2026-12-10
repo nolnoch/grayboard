@@ -894,9 +894,12 @@ function actorTeams(it: It): void {
   });
 
   it("actorTeams.remove revokes the binding naming the actor, voids its invitations and deletes its row; authority and LastOwner hold first", async h => {
-    const { eng, admin, bob, alice, add, ownBy, now } = await actorCast(h);
+    const { eng, admin, bob, alice, add, ownBy, now, asAlice } = await actorCast(h);
     for (const a of ["i1", "i2"]) await add(a);
     await ownBy("i1");
+    // Authority re-checked in the write, before any: bob owns nothing.
+    expect(await h.write(tx => caught(() => h.actorTeams.archive(tx, eng.id, { byUser: bob.id, authority: "owner_or_admin", actor: B })))).toBeInstanceOf(AuthorityLost);
+    expect(await h.actorTeams.archivedAt(h.read, eng.id)).toBeNull();
     await h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId: bob.id, role: "member", byUser: alice.id, byActor: "i1", byLabel: "ingest-i1", expiresAt: now + 60_000 }));
     // bob holds nothing: refused before any write.
     expect(await h.write(tx => caught(() => h.actorTeams.remove(tx, eng.id, "i1", { byUser: bob.id, authority: "owner_or_admin", actor: B })))).toBeInstanceOf(AuthorityLost);
@@ -929,19 +932,22 @@ function actorTeams(it: It): void {
   });
 
   it("actorTeams.archive removes every actor member and its ownership, voids invitations, keeps persons, and refuses new members and invitations", async h => {
-    const { eng, admin, bob, alice, add, ownBy, now } = await actorCast(h);
+    const { eng, admin, bob, alice, add, ownBy, now, asAlice } = await actorCast(h);
     for (const a of ["i1", "i2"]) await add(a);
     await ownBy("i1");
+    // Authority re-checked in the write, before any: bob owns nothing.
+    expect(await h.write(tx => caught(() => h.actorTeams.archive(tx, eng.id, { byUser: bob.id, authority: "owner_or_admin", actor: B })))).toBeInstanceOf(AuthorityLost);
+    expect(await h.actorTeams.archivedAt(h.read, eng.id)).toBeNull();
     await h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId: bob.id, role: "owner", byUser: alice.id, byActor: null, byLabel: null, expiresAt: now + 60_000 }));
     expect(await h.write(tx => h.actorTeams.activeCreatedBy(tx, admin.id))).toBe(1);
     expect(await h.actorTeams.shareTeam(h.read, { user: alice.id }, { actor: "i2" }, ["open"])).toBe(true);
     expect((await h.actorTeams.ownedByClient(h.read, "test-client")).map(o => o.team)).toEqual(["eng"]);
-    const removed = await h.write(tx => h.actorTeams.archive(tx, eng.id, D));
+    const removed = await h.write(tx => h.actorTeams.archive(tx, eng.id, { ...asAlice, actor: D }));
     expect(await h.actorTeams.ownedByClient(h.read, "test-client")).toEqual([]);
     expect(removed?.map(r => [r.team, r.actor_id, r.label]).sort()).toEqual([["eng", "i1", "ingest-i1"], ["eng", "i2", "ingest-i2"]]);
     expect(await h.actorTeams.archivedAt(h.read, eng.id)).toEqual(expect.any(Number));
     expect(await h.teams.findByName(h.read, "eng")).toMatchObject({ archived_by: D, archived_at: expect.any(Number) });
-    expect(await h.write(tx => h.actorTeams.archive(tx, eng.id, D))).toBeNull();
+    expect(await h.write(tx => h.actorTeams.archive(tx, eng.id, { ...asAlice, actor: D }))).toBeNull();
     expect(await h.actorTeams.members(h.read, eng.id)).toEqual([]);
     expect(await h.actorTeams.teamsOf(h.read, "i1")).toEqual([]);
     expect(await h.roles.find(h.read, "ingest", "team_owner", "eng")).toBeUndefined();
@@ -961,7 +967,7 @@ function actorTeams(it: It): void {
   });
 
   it("invitations: one pending per (team, person); listed while unexpired; decided once; expired and pruned by time", async h => {
-    const { eng, admin, bob, alice, now } = await actorCast(h);
+    const { eng, admin, bob, alice, now, add, asAlice } = await actorCast(h);
     const ask = (userId: number, expiresAt: number) =>
       h.write(tx => h.actorTeams.invite(tx, { teamId: eng.id, userId, role: "member", byUser: alice.id, byActor: "i1", byLabel: "ingest-i1", expiresAt }));
     const first = await ask(bob.id, now + 60_000);
@@ -986,7 +992,9 @@ function actorTeams(it: It): void {
     const again = await ask(bob.id, now + 60_000);
     expect(again.created).toBe(true);
     expect(again.invitation.id).not.toBe(first.invitation.id);
-    expect(await h.write(tx => h.actorTeams.voidByInviter(tx, eng.id, "i1", now, "ingest"))).toBe(1);
+    // The inviter's removal voids its pending invitations (remove's voidByInviter).
+    await add("i1");
+    expect(await h.write(tx => h.actorTeams.remove(tx, eng.id, "i1", { ...asAlice, actor: "ingest" }))).toBeNull();
     // The store's own decisions are audited per invitation; decide's are the caller's.
     const via = { invited_by_actor: "i1", invited_by_label: "ingest-i1" };
     expect(await h.audits("team.invitation_expired")).toEqual([{ actor: null, target: "eng", detail_type: "object", detail: { invitation: stale.invitation.id, email: D, role: "member", ...via } }]);
@@ -994,7 +1002,9 @@ function actorTeams(it: It): void {
       detail: { invitation: again.invitation.id, email: B, role: "member", ...via, reason: "inviter_lost_ownership" } }]);
     expect(await h.audits("team.invitation_accepted")).toEqual([]);
     expect(await h.write(tx => h.actorTeams.pruneDecided(tx, now))).toBe(0);
-    expect(await h.write(tx => h.actorTeams.pruneDecided(tx, now + 1))).toBe(3);
+    expect(await h.write(tx => h.actorTeams.pruneDecided(tx, now + 1))).toBe(2);
+    // The removal decided its void on the store's clock, after `now`.
+    expect(await h.write(tx => h.actorTeams.pruneDecided(tx, Date.now() + 1))).toBe(1);
     expect(await h.actorTeams.listForTeam(h.read, eng.id)).toEqual([]);
   });
 

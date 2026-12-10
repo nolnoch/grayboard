@@ -4,6 +4,7 @@
 import type { Repo } from "./db.ts";
 import { ROLES, type Decision, type Role } from "./policy.ts";
 import { LastOwner } from "./store/errors.ts";
+import { writeAudit } from "./audit.ts";
 import type { AuditFields, RoleAuthority, RoleBinding, RoleGrant } from "./store/identity.ts";
 import type { Tx } from "./store/tx_base.ts";
 
@@ -12,7 +13,9 @@ export type RoleSpec = { holder: string; role: Role; scope: string | null; holde
 // Who grants or revokes: their user, and the authority their write re-checks. byActor: the caller's actor when the
 // caller is a service (#1698 §3), whose team_owner authority is the service's binding only while it names that actor.
 export type Granter = { email: string; userId: number; byActor?: string | null; authority: RoleAuthority };
-export type Refusal = { status: number; code: string; message: string };
+// `rule`: a policy rule the store's statement enforces (R8's role.actor_owned_team), whose refusal the caller records
+// as an authz.decision row (recordRuleRefusal) on the transaction that commits.
+export type Refusal = { status: number; code: string; message: string; rule?: string };
 // An operation's answer, for its surface to render (an HTTP response, a tool result): a body and its status (200 when
 // absent), or the refusal.
 export type OpResult = { body: unknown; status?: number } | { refused: Refusal };
@@ -78,15 +81,27 @@ async function actorOwnedTeam(repo: RoleStores, tx: Tx, spec: RoleSpec): Promise
       actorOwned = page.some(b => b.actor_id !== null);
     }
     if (actorOwned) {
-      return { status: 409, code: "conflict", message: `team "${spec.holder}" has an agent owner, so it can't hold service_invoke (role.actor_owned_team)` };
+      return { status: 409, code: "conflict", message: `team "${spec.holder}" has an agent owner, so it can't hold service_invoke (role.actor_owned_team)`, rule: "role.actor_owned_team" };
     }
   }
   if (spec.role === "team_owner" && spec.holderActor && spec.scope !== null) {
     if ((await repo.roles.list(tx, { role: "service_invoke", principal: spec.scope }, 0, 1)).length) {
-      return { status: 409, code: "conflict", message: `team "${spec.scope}" holds service_invoke, so an agent can't own it (role.actor_owned_team)` };
+      return { status: 409, code: "conflict", message: `team "${spec.scope}" holds service_invoke, so an agent can't own it (role.actor_owned_team)`, rule: "role.actor_owned_team" };
     }
   }
   return null;
+}
+
+// A grant refused by a rule its statement enforces (Refusal.rule), as an authz.decision row (#1698 §8): verb
+// role.grant, the rule, and the binding asked for. Written by the caller on a transaction that commits, outside any
+// savepoint the refusal rolls back. No rule: nothing to record.
+export function recordRuleRefusal(repo: Repo, tx: Tx, user: string, spec: RoleSpec, r: Refusal, extra: AuditFields = {}): void {
+  if (!r.rule) return;
+  const kind = ROLES[spec.role].scope;
+  writeAudit(repo, tx, "authz.decision", user, kind !== null && spec.scope !== null ? `${kind}:${spec.scope}` : null, {
+    verb: "role.grant", allow: false, rule: r.rule, code: r.code, reason: r.message, role: spec.role, scope: spec.scope, holder: spec.holder,
+    ...(spec.holderActor ? { holder_actor: spec.holderActor } : {}), ...extra, user,
+  });
 }
 
 // Grants the role: the new binding, or the one already held (changed false: no second role.granted row, as teamAdd

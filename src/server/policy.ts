@@ -286,13 +286,16 @@ export function* decide(ctx: PolicyContext, req: AuthzRequest): Rule<Decision> {
     case "team.remove_actor": {
       // Removing one is open to more callers than adding one (#1698 §3): the actor itself, T's owners, an admin, and
       // an owner of the actor's service, whose one power here only ever reduces access.
+      // The actor itself and its service's owner see only teams the actor is in: past them, a team it isn't in reads
+      // as manageRule's refusal would, so neither can probe whether a private team exists.
       const { team, user, target } = req;
       const actor = req.actor ?? null;
-      if (team && user.kind === "service" && actor === target.actor && user.email === target.service) return allow("team.self", { actor });
+      const inTeam = function* () { return !!team && (yield* ask("isActorMember", team.id, target.actor)); };
+      if (team && user.kind === "service" && actor === target.actor && user.email === target.service && (yield* inTeam())) return allow("team.self", { actor });
       const m = yield* manageRule(ctx, team, user, actor);
       if (m.allow || !team || user.kind !== "user") return m;
       const binding = yield* ask("serviceOwner", user.id, target.service);
-      return binding !== undefined ? allow("role.service_owner", { binding, role: "service_owner", scope: target.service }) : m;
+      return binding !== undefined && (yield* inTeam()) ? allow("role.service_owner", { binding, role: "service_owner", scope: target.service }) : m;
     }
     case "msg.wake":
       return yield* wakeRule(req.from_user, req.to_user, req.post, req.from_actor ?? null, req.to_actor ?? null);
@@ -344,7 +347,9 @@ function subject(req: AuthzRequest): { target: string | null; detail: Record<str
       return { target: req.team ? `team:${req.team.name}` : null, detail: { team: req.team?.name ?? null } };
     case "team.add_actor":
     case "team.remove_actor":
-      return { target: req.team ? `team:${req.team.name}` : null, detail: { team: req.team?.name ?? null, member: `actor:${req.target.actor}`, service: req.target.service } };
+      return { target: req.team ? `team:${req.team.name}` : null, detail: {
+        team: req.team?.name ?? null, member: `actor:${req.target.actor}`, service: req.target.service, ...("handover" in req.target && req.target.handover ? { handover: true } : {}),
+      } };
     case "admin":
       return { target: null, detail: {} };
     case "msg.wake":

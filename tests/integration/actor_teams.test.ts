@@ -136,6 +136,31 @@ test("who may add and remove an agent: its service's owner, not another team own
   expect((await refusal(team(three, "remove", { member: `actor:${two.id}` }))).code).toBe("not_found");
   expect((await api(A, "POST", "/api/teams/squad/remove", { member: `actor:${two.id}` })).status).toBe(200);
   expect((await roster(one)).actors.map(a => a.actor)).toEqual([`actor:${one.id}`]);
+
+  // #1728 audit item 2: neither an agent nor its service's owner learns whether a team the agent isn't in exists.
+  // bob's eng is private to them; alice owns ingest. Each answer is the one for a team that doesn't exist.
+  const gone = (await refusal(team(two, "remove", { team: "nope", member: `actor:${two.id}` })));
+  expect(await refusal(team(two, "remove", { team: "eng", member: `actor:${two.id}` }))).toEqual(gone);
+  const missingTeam = await api(A, "POST", "/api/teams/nope/remove", { member: `actor:${two.id}` });
+  const privateTeam = await api(A, "POST", "/api/teams/eng/remove", { member: `actor:${two.id}` });
+  expect([privateTeam.status, privateTeam.body]).toEqual([missingTeam.status, missingTeam.body]);
+  expect(missingTeam.status).toBe(404);
+}, 60_000);
+
+// #1728 audit item 1. Mutation: answer an existing member's add in an agent team unchanged (invitePerson's early
+// return): alice's role never changes there but through admin role grant.
+test("in a team with an agent member, an owner's add with a role changes an existing member's role directly", async () => {
+  const { agent, api } = await fixture();
+  const one = await agent("run-1");
+  await team(one, "create");
+  expect(await team(one, "add", { member: A })).toMatchObject({ invited: true });
+  expect((await api(A, "POST", "/api/teams/squad/accept")).status).toBe(200);
+  expect(await team(one, "add", { member: A, role: "owner" })).toEqual({ ok: true });
+  expect((await roster(one)).members).toEqual([{ email: A, owner: true }]);
+  expect(await team(one, "add", { member: A, role: "member" })).toEqual({ ok: true });
+  expect((await roster(one)).members).toEqual([{ email: A, owner: false }]);
+  expect(await team(one, "add", { member: A })).toEqual({ ok: true });
+  expect((await roster(one)).invitations).toEqual([]);
 }, 60_000);
 
 // §11.7. Mutation: invite only when an agent asks (a person owner's or an admin's add into an agent team joins
@@ -149,10 +174,11 @@ test("an add into a team with an agent member invites whoever asks; expiry, a ha
 
   await team(one, "create");
   await team(one, "add", { member: `actor:${two.id}` });
-  // An owner invitation from one (bucket 1 of 2), then a handover to two voids it: accepting is refused 409.
+  // An owner invitation from one (bucket 1 of 2), then a handover to two voids it: nothing is pending, so accepting is 404.
   expect(await team(one, "add", { member: A, role: "owner" })).toMatchObject({ invited: true });
   await team(one, "add", { member: `actor:${two.id}`, role: "owner" });
   expect((await audits(s, "role.moved")).at(-1)).toMatchObject({ detail: { from_actor: one.id, to_actor: two.id } });
+  expect((await audits(s, "authz.decision")).filter(a => a.detail.verb === "team.add_actor").map(a => a.detail.handover ?? false)).toEqual([false, true]);
   expect((await audits(s, "team.invitation_voided")).map(a => [a.detail.email, a.detail.reason])).toEqual([[A, "inviter_lost_ownership"]]);
   expect((await api(A, "POST", "/api/teams/squad/accept")).status).toBe(404);
 

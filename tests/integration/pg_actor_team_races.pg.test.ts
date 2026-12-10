@@ -142,6 +142,26 @@ describePg("an actor's post against its removal from the team, on Postgres", () 
     expect(await actorMembers(w)).toEqual([own.id]);
     expect(r.waited).toBe(true);
   });
+
+  // #1728 audit item 3. Mutation: archive deleting the memberships before it locks the team's boards: A holds the board
+  // (lockForPost), B's archive deletes mem's membership and waits on the board, A's gate waits on that membership, 40P01.
+  test("an archive behind a post holding its board waits for the post, then archives", async () => {
+    await using w = await world();
+    const { own, mem } = await squad(w);
+    const access = w.srv.app.application.access;
+    const r = await raceThen(w,
+      tx => w.repo.boards.lockForPost(tx, "squad"),
+      async tx => {
+        const g = await postGateOn(w.repo, access, tx, mem.address, "squad", null);
+        return (await serverPost(w.repo, access, tx, mem.address, g.board, g.gate, { board: "squad", body: "last" }, { addresses: [mem.address] })).result.post_id;
+      },
+      () => w.team(own, "archive"));
+    expect(committed(r.a)).toEqual(expect.any(Number));
+    expect(outcome(r.b)).toMatchObject({ ok: true, actors_removed: 2 });
+    expect((await postsOn(w, "squad")).map(p => p.body)).toEqual(["last"]);
+    expect(await actorMembers(w)).toEqual([]);
+    expect(r.waited).toBe(true);
+  });
 });
 
 describePg("an invitation's answers against each other and its inviter's removal, on Postgres", () => {
@@ -214,6 +234,23 @@ describePg("an invitation's answers against each other and its inviter's removal
     expect(await invitations(w)).toEqual([{ email: A, decision: "accepted" }, { email: B, decision: "accepted" }]);
     expect(await personMembers(w)).toEqual([A, B]);
     expect(await actorMembers(w)).toEqual([mem.id]);
+    expect(r.waited).toBe(true);
+  });
+
+  // #1728 audit item 4. Mutation: answerInvitation reading inviterHolds before the role lock: B reads alice still an
+  // owner past A's uncommitted removal, then waits on the lock and grants bob owner from an inviter already gone.
+  test("an accept behind its person inviter's in-flight removal waits on the role lock, then voids the invitation", async () => {
+    await using w = await world();
+    const { own, teamId } = await invited(w);
+    expect((await w.api(A, "POST", "/api/teams/squad/withdraw", { member: B })).status).toBe(200);
+    expect(await w.api(A, "POST", "/api/teams/squad/add", { member: B, role: "owner" })).toMatchObject({ status: 200, body: { invited: true } });
+    const alice = await w.userId(A);
+    const r = await raceRequest(w.p, tx => w.repo.teams.removeMember(tx, teamId, alice, { ...NO_MEMBER_AUTHORITY, actor: own.address }),
+      () => w.api(B, "POST", "/api/teams/squad/accept"));
+    committed(r.a);
+    expect(outcome(r.b)).toMatchObject({ status: 409, body: { message: "the invitation's sender no longer owns this team" } });
+    expect((await invitations(w)).at(-1)).toEqual({ email: B, decision: "voided" });
+    expect(await personMembers(w)).toEqual([]);
     expect(r.waited).toBe(true);
   });
 });

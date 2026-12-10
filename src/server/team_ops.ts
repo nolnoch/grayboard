@@ -6,7 +6,7 @@
 import { AuthorityLost, LastOwner, NO_MEMBER_AUTHORITY, PrincipalTaken, TEAM_POLICIES, TeamArchived, type Repo, type Team, type TeamPolicy } from "./db.ts";
 import type { Config } from "./config.ts";
 import { authorize, byAdmin, recordDecision, type AuthzRequest, type Decision, type SignedIn } from "./policy.ts";
-import { authorityOf, grantRole, revokeRole, type Granter, type OpResult, type Refusal } from "./roles.ts";
+import { authorityOf, grantRole, recordRuleRefusal, revokeRole, type Granter, type OpResult, type Refusal } from "./roles.ts";
 import { actorDetail, type RequestActor } from "./actors.ts";
 import { writeAudit } from "./audit.ts";
 import { RateLimiter, rowBudget } from "./rate_limit.ts";
@@ -212,10 +212,9 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
     });
   }
 
-  // A person into a team with an actor member (§5): an invitation, whoever asks, since what needs consent is being in
-  // reach of a service's agents. Already a member: unchanged.
+  // A person not yet a member into a team with an actor member (§5): an invitation, whoever asks, since what needs
+  // consent is being in reach of a service's agents.
   async function invitePerson(tx: Tx, caller: TeamCaller, team: Team, userId: number, email: string, role: InvitationRole, audit: Record<string, unknown>): Promise<OpResult> {
-    if (await repo.teams.isMember(tx, team.id, userId)) return ok({ ok: true });
     const existing = await repo.actorTeams.pending(tx, team.id, userId);
     if (existing && existing.expires_at > now()) return ok({ invited: true, expires_at: existing.expires_at });
     if (isService(caller) && !invites.take(caller.user.email).ok) return limited(tx, caller, "invites", caller.user.email, team.name);
@@ -234,7 +233,7 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
     return ok({ invited: true, expires_at: invitation.expires_at });
   }
 
-  // A person added directly (#927's owner check), into a team with no actor member.
+  // A person added directly (#927's owner check) into a team with no actor member, or a member's role changed.
   async function addPerson(tx: Tx, caller: TeamCaller, managed: OwnedTeam, userId: number, email: string, role: TeamRole | undefined): Promise<OpResult> {
     const { team } = managed;
     // Ownership is a team_owner binding (#927), granted and revoked by the same store calls as the admin route's,
@@ -273,11 +272,13 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
     const asAdmin = byAdmin(d) ? { as_admin: true as const } : {};
     const writer = { ...asAdmin, ...actorDetail(caller) };
     const member = { member: actorMember(target.id), member_label: target.label, service: target.service };
+    const ownerSpec = { holder: target.service, role: "team_owner" as const, scope: t.name, holderActor: target.id };
+    // Before the savepoint, whose rollback would take the rate-limit row with it.
+    if (!(await repo.actorTeams.isMember(tx, t.id, target.id)) && await repo.actorTeams.count(tx, t.id) >= limits.actorMembersPerTeam) {
+      return limited(tx, caller, "actor_members", t.name, t.name, { cap: limits.actorMembersPerTeam });
+    }
     try {
       return await tx.savepoint(async (sp): Promise<OpResult> => {
-        if (!(await repo.actorTeams.isMember(sp, t.id, target.id)) && await repo.actorTeams.count(sp, t.id) >= limits.actorMembersPerTeam) {
-          throw new Refused(limited(sp, caller, "actor_members", t.name, t.name, { cap: limits.actorMembersPerTeam }));
-        }
         const by = { byUser: caller.user.id, byActor: caller.actor?.id ?? null, authority: authorityOf(d) };
         if (await repo.actorTeams.add(sp, t.id, target.id, { ...by, addedByUser: caller.user.id, addedByActor: caller.actor?.id ?? null })) {
           await onActorTeamJoined(repo, sp, t, target.id, caller.user.email);
@@ -289,7 +290,7 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
             const moved = await repo.actorTeams.moveOwner(sp, t.id, current.actor_id, target.id, { actor: caller.user.email, audit: writer });
             if (!moved) throw new Refused(refused(409, "conflict", `the ownership of team "${t.name}" changed while it was being handed over; try again`));
           } else if (!current) {
-            const out = await grantRole(repo, sp, { holder: target.service, role: "team_owner", scope: t.name, holderActor: target.id }, { ...by, email: caller.user.email, userId: caller.user.id }, writer);
+            const out = await grantRole(repo, sp, ownerSpec, { ...by, email: caller.user.email, userId: caller.user.id }, writer);
             if ("refused" in out) throw new Refused(out);
           }
         } else if (role === "member") {
@@ -303,6 +304,7 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
         return ok({ ok: true });
       });
     } catch (e) {
+      if (e instanceof Refused) recordRuleRefusal(repo, tx, caller.user.email, ownerSpec, e.result.refused, writer);
       return storeRefusal(e, t);
     }
   }
@@ -332,11 +334,17 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
       const user = await repo.users.findByEmail(tx, named.email);
       if (!user) return refused(404, "not_found", `${named.email} has never signed in to grayboard; they need to run grayboard login first`);
       if (user.kind === "service") return refused(400, "bad_request", `${named.email} is a service; name one of its agents actor:<id>`);
+      // Under the role lock, which an actor's add and an archive take: the consent check below (an actor member means
+      // an invitation) reads what they change, and a person added directly must not join a team an actor just entered.
+      await repo.actorTeams.lockRoles(tx);
       if (await repo.actorTeams.archivedAt(tx, team.id) !== null) return archived(new TeamArchived(team.name));
       try {
-        if (opts.inviteOnly || await repo.actorTeams.count(tx, team.id) > 0) {
+        // An existing member is already in reach: a role change needs no consent, so it goes through addPerson.
+        const member = await repo.teams.isMember(tx, team.id, user.id);
+        if (!member && (opts.inviteOnly || await repo.actorTeams.count(tx, team.id) > 0)) {
           return await invitePerson(tx, caller, team, user.id, named.email, role ?? "member", managed.audit);
         }
+        if (member && opts.inviteOnly) return ok({ ok: true });
         return await addPerson(tx, caller, managed, user.id, named.email, role);
       } catch (e) {
         return storeRefusal(e, team);
@@ -469,7 +477,12 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
       const managed = await ownedTeam(repo, tx, caller, teamName, config.admins);
       if ("refused" in managed) return managed;
       const { team } = managed;
-      const removed = await repo.actorTeams.archive(tx, team.id, caller.user.email);
+      let removed;
+      try {
+        removed = await repo.actorTeams.archive(tx, team.id, { byUser: caller.user.id, byActor: caller.actor?.id ?? null, authority: authorityOf(managed.decision), actor: caller.user.email });
+      } catch (e) {
+        return storeRefusal(e, team);
+      }
       if (removed === null) return refused(409, "conflict", `team "${team.name}" is already archived`);
       const boards = await repo.boards.archiveScope(tx, teamScope(team.name), caller.user.email, now());
       for (const r of removed) {
@@ -540,9 +553,13 @@ export function createTeamOps({ repo, config, accessChanged, now }: TeamOpsDeps)
         writeAudit(repo, tx, "team.invitation_declined", user.email, team.name, invitationAudit(d));
         return ok({ ok: true });
       }
+      // The inviter's ownership is read under the role lock its revocation takes, so a revoke in flight is seen.
+      await repo.actorTeams.lockRoles(tx);
       if (!(await inviterHolds(tx, team, pending))) {
         const v = await repo.actorTeams.decideInvitation(tx, pending.id, "voided", now());
-        if (v) writeAudit(repo, tx, "team.invitation_voided", user.email, team.name, invitationAudit(v, "inviter_lost_ownership"));
+        // Decided while this waited on the lock (an inviter's removal voids its own): nothing pending, as for any.
+        if (!v) return none;
+        writeAudit(repo, tx, "team.invitation_voided", user.email, team.name, invitationAudit(v, "inviter_lost_ownership"));
         return refused(409, "conflict", "the invitation's sender no longer owns this team");
       }
       const d = await repo.actorTeams.decideInvitation(tx, pending.id, "accepted", now());

@@ -18,7 +18,7 @@ import { actorRows, adminReadRoute, adminRows, grantRows, serveAdminRead, type A
 import { isLoopbackIp } from "./client_addr.ts";
 import { DEFAULT_LAG_GATE, lagSampler, lagVerdict, lagWindows, type LagGate, type LagSampler, type LagWindow } from "./metrics.ts";
 import { ROLES, authorize, byAdmin, decidePure, isRole, recordDecision, type AuthzRequest, type Decision, type PureRequest } from "./policy.ts";
-import { authorityOf, grantRole, revokeRole, roleSpec, type Granter, type OpResult, type Refusal } from "./roles.ts";
+import { authorityOf, grantRole, recordRuleRefusal, revokeRole, roleSpec, type Granter, type OpResult, type Refusal } from "./roles.ts";
 import type { TeamCaller, TeamOps } from "./team_ops.ts";
 import { createScopedAlias, deleteScopedAlias, scopedName } from "./scoped_alias.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, isValidEmail, isValidIdentityName } from "../shared/addressing.ts";
@@ -605,7 +605,10 @@ async function adminRoleGrant(req: Request, authed: AuthedUser, repo: Repo, gate
   await testPauseAsync("http:admin-role-grant:before-write");
   return repo.write(async tx => {
     const out = await grantRole(repo, tx, spec, { email: authed.user_email, userId: authed.user_id, authority: authorityOf(gate) });
-    if ("refused" in out) return refusedResponse(out);
+    if ("refused" in out) {
+      recordRuleRefusal(repo, tx, authed.user_email, spec, out.refused);
+      return refusedResponse(out);
+    }
     return json({ binding: out.binding, created: out.changed }, out.changed ? 201 : 200);
   });
 }

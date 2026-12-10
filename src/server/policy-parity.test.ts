@@ -24,7 +24,7 @@ type Fixture = { repo: Repo; db: CoreDb; a: User; b: User; c: User; d: User; svc
 // Users a, b, c, d; eng collaborative (a owner, b), ops delegating (a owner, c), x open (d owner); an ID registered
 // by a; aliases a@example.com/x and eng/bot; a service principal, svc, owned by a (#270), and another, ci;
 // c holds org_admin by a binding (#927); service_invoke on svc is held by b directly, by team x (d's) and by
-// the service ci (#270 D6). svc has three actors (#1698): ACT_IN, an actor member of eng, ACT_OUT, of none, and
+// the service ci (#270 D6). svc has three actors (#1698): ACT_IN, an actor member of eng and x, ACT_OUT, of none, and
 // ACT_OWN, an actor member of ops that svc's team_owner binding on ops names.
 const ACT_IN = "act_00000000000000a1", ACT_OUT = "act_00000000000000a2", ACT_OWN = "act_00000000000000a3";
 async function fixture(): Promise<Fixture> {
@@ -62,7 +62,7 @@ async function fixture(): Promise<Fixture> {
     for (const actor of [ACT_IN, ACT_OUT, ACT_OWN]) {
       db.run("INSERT INTO oauth_actors (id, user_id, client_id, label, created_at, last_used_at) SELECT ?, id, 'svc-client', ?, 0, 0 FROM users WHERE email = 'svc'", [actor, actor]);
     }
-    db.run("INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) SELECT t.id, ?, t.created_by, 0 FROM teams t WHERE t.name = 'eng'", [ACT_IN]);
+    db.run("INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) SELECT t.id, ?, t.created_by, 0 FROM teams t WHERE t.name IN ('eng', 'x')", [ACT_IN]);
     db.run("INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) SELECT t.id, ?, t.created_by, 0 FROM teams t WHERE t.name = 'ops'", [ACT_OWN]);
     db.run(`INSERT INTO role_bindings (principal_id, role, scope_id, granted_by, granted_at, actor_id)
       SELECT p.id, 'team_owner', t.id, NULL, 0, ? FROM principals p, principals t WHERE p.name = 'svc' AND t.kind = 'team' AND t.name = 'ops'`, [ACT_OWN]);
@@ -174,6 +174,9 @@ function rows(f: Fixture): Row[] {
     { name: "non-member actor reads", req: { verb: "team.read", user: us, team: f.eng, actor: ACT_OUT }, allow: false, rule: "team.member" },
     { name: "actor removes itself", req: { verb: "team.remove_actor", user: us, team: f.eng, actor: ACT_IN, target: { actor: ACT_IN, service: "svc" } }, allow: true, rule: "team.self" },
     { name: "service owner outside the team removes its actor", req: { verb: "team.remove_actor", user: ua, team: f.x, target: { actor: ACT_IN, service: "svc" } }, allow: true, rule: "role.service_owner" },
+    // Neither the actor itself nor its service's owner learns whether a team it isn't in exists (#1728 audit item 2).
+    { name: "actor removes itself from a team it isn't in", req: { verb: "team.remove_actor", user: us, team: f.ops, actor: ACT_IN, target: { actor: ACT_IN, service: "svc" } }, allow: false, rule: "team.member" },
+    { name: "service owner outside the team removes a non-member actor", req: { verb: "team.remove_actor", user: ua, team: f.x, target: { actor: ACT_OUT, service: "svc" } }, allow: false, rule: "team.member" },
     { name: "stranger removes an actor", req: { verb: "team.remove_actor", user: ub, team: f.x, target: { actor: ACT_IN, service: "svc" } }, allow: false, rule: "team.member" },
     { name: "member actor leaves", req: { verb: "team.leave", user: us, team: f.eng, actor: ACT_IN }, allow: true, rule: "team.member" },
     { name: "non-member actor leaves", req: { verb: "team.leave", user: us, team: f.eng, actor: ACT_OUT }, allow: false, rule: "team.member" },

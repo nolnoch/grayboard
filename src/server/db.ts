@@ -1876,10 +1876,11 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       async archive(tx, teamId, by) {
         const db = sqliteOf(tx);
         return db.transaction(() => {
+          if (!authorityHolds(db, by, teamId)) throw new AuthorityLost();
           const now = clock();
           const team = db.query<{ name: string }, [number, string, number]>(
             "UPDATE teams SET archived_at = ?, archived_by = ? WHERE id = ? AND archived_at IS NULL RETURNING name",
-          ).get(now, by, teamId);
+          ).get(now, by.actor, teamId);
           if (!team) return null;
           // The actors' team_owner bindings, each with its role.revoked row. Person owners and members stay, so the
           // last-owner guard doesn't apply: an archived team takes no membership change that would need an owner.
@@ -1888,15 +1889,15 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
           ).all(teamId);
           for (const b of owned) {
             db.run("DELETE FROM role_bindings WHERE id = ?", [b.id]);
-            insertAudit(db, now, by, "role.revoked", b.principal, JSON.stringify({ ...bindingDetail(b), reason: "team_archived" }));
+            insertAudit(db, now, by.actor, "role.revoked", b.principal, JSON.stringify({ ...bindingDetail(b), reason: "team_archived" }));
           }
           // Read, then deleted: SQLite's RETURNING sees no alias, and the transaction holds the single writer between.
           const removed = db.query<RemovedActor, [number]>(`${REMOVED_ACTOR_SQL} WHERE tam.team_id = ? ORDER BY tam.actor_id`).all(teamId);
           db.run("DELETE FROM team_actor_members WHERE team_id = ?", [teamId]);
           for (const m of removed) {
-            insertAudit(db, now, by, "team.member_removed", m.team, JSON.stringify({ member: `actor:${m.actor_id}`, member_label: m.label, service: m.service, reason: "team_archived" }));
+            insertAudit(db, now, by.actor, "team.member_removed", m.team, JSON.stringify({ member: `actor:${m.actor_id}`, member_label: m.label, service: m.service, reason: "team_archived" }));
           }
-          settleInvitations(db, "i.team_id = ?", [teamId], "voided", now, by, "team_archived");
+          settleInvitations(db, "i.team_id = ?", [teamId], "voided", now, by.actor, "team_archived");
           return removed;
         })();
       },
@@ -1933,10 +1934,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         ).get(now, decision, id);
         return row ? invitationById(db, row.id)! : null;
       },
-      async voidByInviter(tx, teamId, actorId, now, actor) {
-        const db = sqliteOf(tx);
-        return db.transaction(() => voidByInviter(db, teamId, actorId, now, actor))();
-      },
+      async lockRoles() {},
       async expire(tx, now) {
         const db = sqliteOf(tx);
         return db.transaction(() => settleInvitations(db, "i.expires_at <= ?", [now], "expired", now, null))();

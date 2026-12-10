@@ -21,7 +21,6 @@ export type OwnedTeam = { team: string; actor_id: string; label: string };
 
 export type InvitationRole = "member" | "owner";
 export type InvitationDecision = "accepted" | "declined" | "expired" | "withdrawn" | "voided";
-export const INVITATION_DECISIONS: readonly InvitationDecision[] = ["accepted", "declined", "expired", "withdrawn", "voided"];
 // A person's invitation into a team (§5). invited_by_actor is the inviting actor's ID with no foreign key, and the row
 // carries its label, so an invitation pins no actor.
 export type Invitation = {
@@ -72,7 +71,9 @@ export interface ActorTeamsStore {
   // AuthorityLost when the authority no longer holds, TeamArchived when the team is archived.
   add(tx: Tx, teamId: number, actorId: string, by: ActorAddition): Promise<boolean>;
   // Removes the actor: the service's team_owner binding first when it names this actor (through the roles revoke,
-  // whose LastOwner guard counts actor members), then its pending invitations are voided and its row deleted. Rejects
+  // whose LastOwner guard counts actor members), then its pending invitations are voided (each audited
+  // team.invitation_voided {reason: "inviter_lost_ownership"} as by.actor; moveOwner voids the old owner's the same way)
+  // and its row deleted. Rejects
   // with AuthorityLost before any write when `by`'s authority no longer holds. The revoked binding, or null.
   remove(tx: Tx, teamId: number, actorId: string, by: MemberRemoval): Promise<RoleBinding | null>;
   // The team's actor members, in actor id order.
@@ -85,8 +86,15 @@ export interface ActorTeamsStore {
   moveOwner(tx: Tx, teamId: number, fromActor: string, toActor: string, by: StoreAudit): Promise<RoleBinding | null>;
   // Archives the team (§6a) in the caller's transaction: archived_at/by, every actor membership removed (audited
   // team.member_removed {reason: "team_archived"}), pending invitations voided, the actors' team_owner bindings
-  // revoked (role.revoked). Null when the team was already archived or is gone. The caller archives the boards.
-  archive(tx: Tx, teamId: number, by: string): Promise<RemovedActor[] | null>;
+  // revoked (role.revoked). Under the role lock, conditional on `by`'s authority (AuthorityLost before any write, as
+  // remove), and on Postgres the team's boards locked FOR UPDATE before any membership is deleted: a post locks its
+  // board, then the actor's membership, so the same order here can't deadlock with one. Null when the team was already
+  // archived or is gone. The caller archives the boards.
+  archive(tx: Tx, teamId: number, by: MemberRemoval & { actor: string }): Promise<RemovedActor[] | null>;
+  // Takes the role-write lock to the transaction's end (Postgres; SQLite's one writer already serializes): a caller
+  // that reads what a role or membership write changes (an inviter's ownership, a team's actor count, its archive)
+  // and then writes on it reads it under the lock those writes take.
+  lockRoles(tx: Tx): Promise<void>;
   // Whether the team is archived, read on the caller's handle.
   archivedAt(r: Read, teamId: number): Promise<number | null>;
   // The unarchived teams a user (a service) created: GRAYBOARD_TEAMS_PER_SERVICE's count, under a lock on the creator
@@ -105,10 +113,6 @@ export interface ActorTeamsStore {
   // the role-write lock first (Postgres), the order every other invitation writer holds it in.
   // The caller audits it (team.invitation_<decision>): it knows who decided.
   decideInvitation(tx: Tx, id: number, decision: InvitationDecision, now: number): Promise<Invitation | null>;
-  // Voids the pending invitations an actor sent into the team (its ownership ended), each audited
-  // team.invitation_voided {reason: "inviter_lost_ownership"} as `actor`: how many. remove, moveOwner and archive void
-  // theirs the same way, archive's with reason "team_archived".
-  voidByInviter(tx: Tx, teamId: number, actorId: string, now: number, actor: string | null): Promise<number>;
   // Marks every pending invitation past its expiry `expired`, each audited team.invitation_expired with no actor: how
   // many. Prunes decided invitations older than `decidedBefore`: how many.
   expire(tx: Tx, now: number): Promise<number>;

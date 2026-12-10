@@ -7,7 +7,8 @@ import type { DeliveryEvent } from "../../src/server/application.ts";
 import { NO_MEMBER_AUTHORITY } from "../../src/server/store/identity.ts";
 import { HostedSession, HostedToolError } from "../support/hosted_session.ts";
 import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
-import { rows } from "../support/repo_sql.ts";
+import { accessAudits } from "../support/audit.ts";
+import { drained, rows } from "../support/repo_sql.ts";
 import { seed } from "../support/seed.ts";
 import { serviceRun, type ServiceRun } from "../support/service_token.ts";
 
@@ -176,6 +177,12 @@ test("a team's service_invoke reaches its people's T/x and never its agents' T/w
   await one.call("team", { op: "create", team: "crew" });
   const crew = await api(ROOT, "POST", "/api/admin/roles/grant", { role: "service_invoke", principal: "crew", scope: "ci" });
   expect([crew.status, JSON.stringify(crew.body)]).toEqual([409, expect.stringContaining("role.actor_owned_team")]);
+  // Each R8 refusal is an authz.decision row (#1698 §8), outside the savepoint the refusal rolled back.
+  await drained(s);
+  expect((await accessAudits(s, "authz.decision")).filter(a => a.detail.rule === "role.actor_owned_team").map(a => [a.actor, a.target, a.detail])).toEqual([
+    [A, "team:squad", expect.objectContaining({ verb: "role.grant", allow: false, code: "conflict", role: "team_owner", scope: "squad", holder: "ingest", holder_actor: two.id })],
+    [ROOT, "service:ci", expect.objectContaining({ verb: "role.grant", allow: false, code: "conflict", role: "service_invoke", scope: "ci", holder: "crew" })],
+  ]);
 }, 60_000);
 
 // §11.4. Mutation: drop the holder from recheckAliases' scope.act request (every member agent's T/w is revoked at the
