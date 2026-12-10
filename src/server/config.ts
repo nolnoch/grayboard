@@ -19,6 +19,7 @@ import { parseDirectoryCredential, type GoogleDirectoryConfig } from "./idp_goog
 import { keycloakRealm, type KeycloakDirectoryConfig } from "./idp_keycloak_directory.ts";
 import { oktaOrgUrl, parseOktaDirectoryKey, type OktaDirectoryConfig } from "./idp_okta_directory.ts";
 import { describeCredentials, type AwsCredentialSpec } from "./aws_credentials.ts";
+import { LOOPBACK } from "../shared/endpoint.ts";
 import type { RecheckConfig } from "./idp_recheck.ts";
 
 // The rate's floor caps one token's refill at 10s, so a limited caller is
@@ -64,6 +65,8 @@ export type IdpId = (typeof IDP_IDS)[number];
 export type OktaConfig = { issuer: string; clientId: string; clientSecret: string; allowedDomains: string[] };
 // Any other OpenID Connect issuer (#1418), one per server, under the chooser label it names: a confidential client, or
 // a public one (no secret) that the token endpoint knows by PKCE alone.
+export type FederationConfig = { issuers: string[]; maxAssertionSeconds: number };
+export const DEFAULT_MAX_ASSERTION_SECONDS = 600;
 export type OidcConfig = { issuer: string; clientId: string; clientSecret?: string; allowedDomains: string[]; label: string };
 
 // The server's database (#807): a SQLite file, or a Postgres URL. Both ship until the SQLite store is deleted after
@@ -159,6 +162,10 @@ export type Config = {
   // A service credential's run tokens (#270 D2): GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS (the lifetime ceiling),
   // GRAYBOARD_SERVICE_TOKEN_MINTS_PER_MINUTE and GRAYBOARD_SERVICE_TOKENS_UNEXPIRED (per credential).
   serviceTokens?: ServiceTokenLimits;
+  // Workload federation (#1691 §6b): GRAYBOARD_FEDERATION_ISSUERS, the exact issuer URLs whose tokens a credential's
+  // rules may match (https, or http on loopback); GRAYBOARD_FEDERATION_MAX_ASSERTION_SECONDS, an assertion's longest
+  // exp - iat (default 600). No issuers: the JWT-bearer grant refuses every assertion.
+  federation?: FederationConfig;
   // Actors (#1691 §2-3): GRAYBOARD_ACTORS_PER_CLIENT and GRAYBOARD_ACTORS_PER_SERVICE (active agents per user and client),
   // GRAYBOARD_ACTOR_CREATES_PER_MINUTE (new labels per user and client); defaults DEFAULT_ACTOR_CAPS.
   actors?: ActorCaps;
@@ -303,6 +310,7 @@ export function loadConfig(): Config {
       mintsPerMinute: positiveInt(process.env, "GRAYBOARD_SERVICE_TOKEN_MINTS_PER_MINUTE", DEFAULT_SERVICE_TOKEN_LIMITS.mintsPerMinute, CAP_CEILING, "tokens"),
       unexpired: positiveInt(process.env, "GRAYBOARD_SERVICE_TOKENS_UNEXPIRED", DEFAULT_SERVICE_TOKEN_LIMITS.unexpired, CAP_CEILING, "tokens"),
     },
+    federation: parseFederation(process.env),
     actors: {
       perClient: positiveInt(process.env, "GRAYBOARD_ACTORS_PER_CLIENT", DEFAULT_ACTOR_CAPS.perClient, CAP_CEILING, "agents"),
       perService: positiveInt(process.env, "GRAYBOARD_ACTORS_PER_SERVICE", DEFAULT_ACTOR_CAPS.perService, CAP_CEILING, "agents"),
@@ -333,6 +341,20 @@ function parseMcpLimits(env: Record<string, string | undefined>): McpLimits {
 }
 
 // At least the mint bucket's window (SERVICE_TOKEN_MIN_SECONDS), at most a year.
+function parseFederation(env: Record<string, string | undefined>): FederationConfig {
+  const raw = env.GRAYBOARD_FEDERATION_ISSUERS ?? "";
+  const issuers = raw.split(",").map(s => s.trim()).filter(Boolean);
+  for (const issuer of issuers) {
+    let u: URL;
+    try { u = new URL(issuer); } catch { throw new Error(`GRAYBOARD_FEDERATION_ISSUERS: "${issuer}" is not a URL`); }
+    if (!(u.protocol === "https:" || (u.protocol === "http:" && LOOPBACK.has(u.hostname))))
+      throw new Error(`GRAYBOARD_FEDERATION_ISSUERS: "${issuer}" must be https (http only on loopback)`);
+    if (u.search || u.hash || u.username || u.password) throw new Error(`GRAYBOARD_FEDERATION_ISSUERS: "${issuer}" must be a bare issuer URL`);
+  }
+  if (new Set(issuers).size !== issuers.length) throw new Error("GRAYBOARD_FEDERATION_ISSUERS lists an issuer twice");
+  return { issuers, maxAssertionSeconds: positiveInt(env, "GRAYBOARD_FEDERATION_MAX_ASSERTION_SECONDS", DEFAULT_MAX_ASSERTION_SECONDS, 24 * 60 * 60, "seconds") };
+}
+
 function serviceTokenCeiling(env: Record<string, string | undefined>): number {
   const n = positiveInt(env, "GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS", DEFAULT_SERVICE_TOKEN_LIMITS.maxSeconds, 366 * 24 * 60 * 60, "seconds");
   if (n < SERVICE_TOKEN_MIN_SECONDS) throw new Error(`GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS must be at least ${SERVICE_TOKEN_MIN_SECONDS} seconds`);

@@ -4,7 +4,7 @@
 owns: the unbuilt rest of the Rust client SDK for hosted MCP (#929): release and versioning (crates.io after a pilot), and the CI wiring's rationale
 invariants: the SDK speaks only modern MCP (`2026-07-28`) as raw JSON-RPC over HTTP, never `rmcp` or the legacy sessionful transport; its requests equal hosted-core's reference wire, checked against a recorded fixture, not against the SDK's own idea of the envelope; only a body-driven 429 (`rate_limited`) and one credential-replaced 401 retry, and a `tools/call` that times out, loses its connection or gets a gateway status is `OutcomeUnknown`, never retried; the crate version equals package.json's; the workflow and Dependabot edits are the maintainer's PR (principle 14)
 code-pointers: sdk/rust/grayboard/Cargo.toml, scripts/e2e.sh (rust-sdk), tests/integration/rust_sdk_version.test.ts, .github/workflows/hosted.yml (rust-sdk)
-companions: ../sdk-rust.md (the as-built SDK, its service credential included), ../server-hosted-mcp.md §2 (the server contract), ../vision.md (principles 2, 3, 10, 12, 14), ../parity.md
+companions: ../sdk-rust.md (the as-built SDK), ../sdk-rust-credentials.md (its service credential), ../server-hosted-mcp.md §2 (the server contract), ../vision.md (principles 2, 3, 10, 12, 14), ../parity.md
 trigger: a pilot service proves the API (D9)
 last-verified: 2026-11-19 (origin/master c247412e)
 ```
@@ -15,7 +15,7 @@ Rust platform services must join the bus as service principals (#270, #807 Stage
 
 ## Built (steps 1 to 6)
 
-The transport, raw calls, the delivery stream, the Stage 3 example, typed tools (a struct and method per native tool, and how a schema change fails CI), the conformance driver and the service credential (`ClientCredentials`, the example and the conformance run minting their own tokens) and the session handle `bind` mints (#1690): as-built in `../sdk-rust.md` (§4 for the driver, §5 for the credential) and the crate's docs.
+The transport, raw calls, the delivery stream, the Stage 3 example, typed tools (a struct and method per native tool, and how a schema change fails CI), the conformance driver and the service credential (`ClientCredentials`, the example and the conformance run minting their own tokens) and the session handle `bind` mints (#1690): as-built in `../sdk-rust.md` (§4 for the driver) and `../sdk-rust-credentials.md` and the crate's docs.
 
 ## D8. CI
 

@@ -34,6 +34,7 @@ test("shipped migrations keep their checksums", () => {
     ["0005_hosted_grant_expiry", "9ddc8a1f4432dec20482f8acca943fb39e2201ddeea090e4ee4f3b8462733b3a"],
     ["0006_hosted_handles", "4d1c21728fbf8cc4d07818d7bcf0053c2ba0aa3720de0200d9e87bee92c2b280"],
     ["0007_actors", "0b60e5ab84e9eb01393c8f0cdc980d08943135812c1d11c889ebe4854e0401e0"],
+    ["0008_federation", "f12914d19f4f429cedf90358891c2c1e7261138036c059c06cb7578674f55dd9"],
   ]);
 });
 

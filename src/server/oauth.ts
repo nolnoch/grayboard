@@ -1,12 +1,13 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { hashToken, mintToken, type AuthedUser } from "./auth.ts";
 import { callbackPath, defaultProviders, DomainRefused, idpSignIn, type IdentityProvider, type UpstreamIdentity } from "./idp.ts";
-import { checkIdpConfig, recheckConfig, type Config } from "./config.ts";
+import { checkIdpConfig, DEFAULT_MAX_ASSERTION_SECONDS, recheckConfig, type Config } from "./config.ts";
+import { createFederation, FederationUnavailable, JWT_BEARER } from "./federation.ts";
 import { createIdpRecheck, type IdpRecheck } from "./idp_recheck.ts";
 import type { AuthPeek, Repo, User } from "./db.ts";
 import type { Read, Tx } from "./store/tx.ts";
 import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, writeTrusted, type OAuthClient } from "./oauth-config.ts";
-import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type OAuthActor, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
+import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type ServiceMintMethod, type OAuthActor, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
 import { isValidEmail } from "../shared/addressing.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import { CimdUnavailable, createCimdResolver, type CimdOptions } from "./oauth-cimd.ts";
@@ -149,6 +150,10 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   const cimdWrite = new Set(parseCimdWriteClients((config.oauthCimdWriteClients ?? []).join(",") || undefined, [...cimdClients], operatorClients));
   const trusted = (clientId: string, source: CredentialSource | null = null) => writeTrusted(clientId, clients, cimdWrite, source);
   const now = options.now ?? Date.now;
+  // Workload federation (#1691 §6b): the JWT-bearer grant's verifier, over the configured issuers only. Every
+  // assertion's aud is this AS's issuer URL.
+  const federation = createFederation({ issuers: config.federation?.issuers ?? [], audience: issuer,
+    maxAssertionSeconds: config.federation?.maxAssertionSeconds ?? DEFAULT_MAX_ASSERTION_SECONDS, now });
   const actors = createActorResolver({ repo, caps: config.actors, handleRetentionSeconds: config.hostedHandleRetentionSeconds, now });
   const recheck = options.recheck ?? createIdpRecheck(repo, providers, recheckConfig(config),
     { disconnectUser() {}, userChanged() {}, background: (what, run) => void run().catch(e => console.error(`[grayboard] ${what} failed:`, e)) }, now);
@@ -259,12 +264,25 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   // A credential with no hold isn't single-flighted: a fleet's concurrent first mints all go to the store.
   const probing = new Set<string>();
   const STREAK_MS = 60_000;
+  // A credential's last oauth.assertion_refused row, by client ID: one row per credential per STREAK_MS, so a CI
+  // loop presenting a bad assertion writes one, not one per retry (#1691 §6b). Its request_refused rows stay budgeted
+  // by refusalRows as every refusal's are.
+  const assertionRefused = new Map<string, number>();
+  const refuseAssertion = (clientId: string, r: { reason: string; iss: string | null }) => {
+    const t = now(), last = assertionRefused.get(clientId);
+    if (last !== undefined && t <= last + STREAK_MS) return;
+    assertionRefused.set(clientId, t);
+    writeAudit(repo, repo.read, "oauth.assertion_refused", null, null, { credential: clientId, iss: r.iss, reason: r.reason });
+  };
+  // The last federation issuer failure logged: an issuer rethrows its cached failure until its retry, logged once.
+  let lastFederationFailure: unknown;
   let closed = false;
   const sweep = () => {
     const t = now();
     for (const [h, f] of flows) if (f.expiresAt <= t) { flows.delete(h); if (f.upstream) upstream.delete(f.upstream.stateHash); }
     globalLimit.sweep(); addressLimit.sweep(); tokenAddressLimit.sweep(); siteLimit.sweep(); tokenSiteLimit.sweep(); refusalRows.sweep();
     for (const [id, at] of mintBackoff) if (at + STREAK_MS < t) mintBackoff.delete(id);
+    for (const [id, at] of assertionRefused) if (at + STREAK_MS < t) assertionRefused.delete(id);
     // The store's cleanup is async (#807 P3 A6c), so its failure arrives as a rejection: caught here, as the timer
     // catches a synchronous one, so neither reaches a log that prints the error itself.
     atSite("oauth", () => repo.write(async tx => { await repo.oauth.cleanup(tx, t); await actors.prune(tx); })).catch(e => hostedFailure("oauth.sweep", e));
@@ -322,7 +340,9 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     if (!request) fail();
     return { h, f: live(), r: request!, c };
   };
-  const clientAuth = async (req: Request, p: URLSearchParams, defer: (row: Row) => void): Promise<OAuthClient> => {
+  // `assertion`: the form's grant is JWT-bearer (#1691 §6b), where a service credential names itself by client_id and
+  // the assertion, checked by the grant, authenticates it: no secret, and an Authorization header is refused.
+  const clientAuth = async (req: Request, p: URLSearchParams, defer: (row: Row) => void, assertion = false): Promise<OAuthClient> => {
     if (p.has("client_secret")) fail("invalid_client", 401);
     const auth = req.headers.get("authorization");
     if (auth && auth.length > 8192) fail("invalid_client", 401);
@@ -344,6 +364,10 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     if (c!.tokenEndpointAuthMethod === "none") {
       if (auth !== null) fail("invalid_client", 401);
     } else if (c!.credential) {
+      if (assertion) {
+        if (auth !== null) fail("invalid_client", 401);
+        return c!;
+      }
       // Every live secret is compared, in constant time and without an early exit; the match names the secret the
       // run token is minted with (#270 D2). Only the Basic header carries a secret here.
       if (password === undefined || auth === null) fail("invalid_client", 401);
@@ -420,7 +444,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
       grayboard_actor_header: "X-Grayboard-Actor" });
     if (req.method === "GET" && (u.pathname === as || (prefix && path === as))) return json({ issuer,
       authorization_endpoint: endpoint("/oauth/authorize"), token_endpoint: endpoint("/oauth/token"), revocation_endpoint: endpoint("/oauth/revoke"),
-      response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"], scopes_supported: OAUTH_SCOPES,
+      response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token", "client_credentials", JWT_BEARER], scopes_supported: OAUTH_SCOPES,
       code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none", "client_secret_basic"],
       revocation_endpoint_auth_methods_supported: ["none", "client_secret_basic"], client_id_metadata_document_supported: cimdClients.size > 0, authorization_response_iss_parameter_supported: true,
       // RFC 8414 §2 extensions: an adapter (#429) or the CLI (#991) tells an older server apart before it opens a browser.
@@ -600,14 +624,14 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
         strictQuery();
         const query = parameters(u.search.slice(1));
         const body = await form(req);
-        const securityFields = ["grant_type", "client_id", "client_secret", "access_token", "code", "code_verifier", "redirect_uri", "resource", "scope", "refresh_token", "token", "token_type_hint"];
+        const securityFields = ["grant_type", "client_id", "client_secret", "access_token", "assertion", "code", "code_verifier", "redirect_uri", "resource", "scope", "refresh_token", "token", "token_type_hint"];
         if ([...query].some(([k, v]) => v !== "" && securityFields.includes(k)) || [...query.keys()].some(k => body.has(k))) fail();
         if (body.has("resource") && !body.get("resource")) fail("invalid_grant");
         const submitted = withoutEmpty(body);
         if (submitted.has("access_token")) fail();
-        if (!req.headers.has("authorization") && !(path === "/oauth/token" ? ["code", "refresh_token"] : ["token"]).some(k => submitted.has(k))) fail();
+        if (!req.headers.has("authorization") && !(path === "/oauth/token" ? ["code", "refresh_token", "assertion"] : ["token"]).some(k => submitted.has(k))) fail();
         material = true;
-        const client = await clientAuth(req, submitted, r => { deferred.push(r); });
+        const client = await clientAuth(req, submitted, r => { deferred.push(r); }, path === "/oauth/token" && submitted.get("grant_type") === JWT_BEARER);
         if (path === "/oauth/revoke") {
           const p = recognized(submitted, ["token", "token_type_hint"]);
           const token = hashToken(required(p, "token"));
@@ -617,19 +641,39 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
           writeAudit(repo, repo.read, "oauth.revoke_requested", null, null, { client_id: client.clientId });
           return new Response(null, { status: 200, headers });
         }
-        const p = recognized(submitted, ["grant_type", "client_id", "code", "code_verifier", "redirect_uri", "resource", "scope", "refresh_token"]);
+        const p = recognized(submitted, ["grant_type", "client_id", "assertion", "code", "code_verifier", "redirect_uri", "resource", "scope", "refresh_token"]);
         const grantType = required(p, "grant_type");
-        if (!["authorization_code", "refresh_token", "client_credentials"].includes(grantType)) fail("unsupported_grant_type");
-        // client_credentials is a service credential's grant and its only one (#270 D2): a startup or CIMD client
-        // never runs it, and a credential never runs a code or a refresh.
-        if ((grantType === "client_credentials") !== !!client.credential) fail("unauthorized_client");
+        if (!["authorization_code", "refresh_token", "client_credentials", JWT_BEARER].includes(grantType)) fail("unsupported_grant_type");
+        // client_credentials and JWT-bearer (#1691 §6b) are a service credential's grants and its only ones (#270 D2):
+        // a startup or CIMD client never runs them, and a credential never runs a code or a refresh.
+        const serviceGrant = grantType === "client_credentials" || grantType === JWT_BEARER;
+        if (serviceGrant !== !!client.credential) fail("unauthorized_client");
         const allowed = grantType === "authorization_code" ? ["grant_type", "client_id", "code", "code_verifier", "redirect_uri", "resource", "scope"]
-          : grantType === "refresh_token" ? ["grant_type", "client_id", "refresh_token", "resource", "scope"] : ["grant_type", "resource", "scope"];
+          : grantType === "refresh_token" ? ["grant_type", "client_id", "refresh_token", "resource", "scope"]
+          : grantType === JWT_BEARER ? ["grant_type", "client_id", "assertion", "resource", "scope"] : ["grant_type", "resource", "scope"];
         if ([...p].some(([k, v]) => v !== "" && !allowed.includes(k))) fail();
         if ((optional(p, "resource") ?? resource) !== resource) fail("invalid_grant");
-        if (grantType === "client_credentials") {
+        if (serviceGrant) {
           const selected = scopes(optional(p, "scope"), [...OAUTH_SCOPES]);
           if (!selected.every(s => client.scopes.includes(s))) fail("invalid_scope");
+          // An assertion is verified before the hold (#1724 item 4): an unverified request neither learns the hold's
+          // state nor becomes its probe. Verification spends no database write, so a held credential costs nothing more.
+          let method: ServiceMintMethod;
+          if (grantType === JWT_BEARER) {
+            let verified: Awaited<ReturnType<typeof federation.verify>>;
+            try { verified = await federation.verify(required(p, "assertion"), client.credential!.federations); }
+            catch (e) {
+              if (!(e instanceof FederationUnavailable)) throw e;
+              // The issuer's outage, not the caller's fault: 503 with Retry-After, uncharged, as the CIMD and IdP ones.
+              // The log names the cause (OidcDiscoveryError or OidcKeysError): FederationUnavailable is only its wrapper.
+              // The issuer caches a failure for its retry window and rethrows the same error, logged once.
+              if (e.cause !== lastFederationFailure) { lastFederationFailure = e.cause; hostedFailure("oauth.federation", e.cause); }
+              refuseAssertion(client.clientId, { reason: "issuer_unavailable", iss: e.iss });
+              return json({ error: "temporarily_unavailable" }, 503, { "Retry-After": "30" });
+            }
+            if (!("method" in verified)) { refuseAssertion(client.clientId, verified); fail("invalid_grant"); }
+            method = (verified as { method: ServiceMintMethod }).method;
+          } else method = { secretId: client.credential!.secretId! };
           const held = mintBackoff.get(client.clientId);
           // A request during another's probe answers what the probe most likely will: the credential was at its bucket
           // or cap, so slow_down, the RFC 8628 §3.5 rate answer, is true of it now. It is the hold's own answer, same
@@ -647,7 +691,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
             // the service live, and the bucket and cap, in its one insert; its row's expiry is the answer's.
             const { t, minted } = await atSite("oauth", () => repo.write(async tx => {
               const t = now();
-              return { t, minted: await repo.oauth.mintServiceToken(tx, { clientId: client.clientId, secretId: client.credential!.secretId!, tokenHash: hashToken(token), scopes: selected, limits: serviceTokens }, t) };
+              return { t, minted: await repo.oauth.mintServiceToken(tx, { clientId: client.clientId, method, tokenHash: hashToken(token), scopes: selected, limits: serviceTokens }, t) };
             }));
             if (minted.status === "capacity") {
               // The entry as it is now, not `held`: in a wave of concurrent first mints, the first refusal sets it, so
@@ -657,7 +701,15 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
               mintBackoff.set(client.clientId, t + 60_000 / serviceTokens.mintsPerMinute);
               throw new OAuthError("slow_down", 429, false, !streak);
             }
-            if (minted.status !== "ok") fail("invalid_client", 401);
+            // A spent jti (the store's replay), an assertion expired inside the verifier's skew, or a rule (or its
+            // credential) revoked since the read refuses the assertion, each audited (#1724 item 1); a secret's credential gone since its check
+            // refuses the client.
+            if (minted.status !== "ok") {
+              if (!("federation" in method)) fail("invalid_client", 401);
+              const f = method.federation;
+              refuseAssertion(client.clientId, { reason: minted.status === "replay" ? "replay" : f.exp <= t ? "expired" : "revoked", iss: f.iss });
+              fail("invalid_grant");
+            }
             mintBackoff.delete(client.clientId);
             return json({ access_token: token, token_type: "Bearer", expires_in: Math.floor((minted.value.expiresAt - t) / 1000), scope: selected.join(" ") });
           } finally { if (probe) probing.delete(client.clientId); }

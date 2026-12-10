@@ -4,7 +4,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { startFakeOidc, type FakeOidc, type FakeOidcOptions, type OidcUser } from "../../tests/support/fake_oidc.ts";
 import { until } from "../../tests/support/until.ts";
 import { DomainRefused, type IdentityProvider } from "./idp.ts";
-import { OidcDiscoveryError, OidcEndpointError, OidcIdentityError, OidcKeysError, oidcProvider, type OidcProviderOptions } from "./idp_oidc.ts";
+import { oidcProvider, type OidcProviderOptions } from "./idp_oidc.ts";
+import { OidcDiscoveryError, OidcEndpointError, OidcIdentityError, OidcKeysError } from "./oidc_issuer.ts";
 
 // Characters form-encoding changes: a space, `+`, `:`, `%`, `/`, `=` and a non-ASCII one.
 const CLIENT_ID = "fake client+id:1";
@@ -289,7 +290,7 @@ test("discovery is lazy: constructing the provider fetches nothing", async () =>
   provider(f);
   // A request after construction: one the provider had started would have reached the fake first (`other` counts the probe itself).
   await (await fetch(`${f.issuer}/nothing`)).text();
-  expect(f.hits).toEqual({ discovery: 0, jwks: 0, authorize: 0, token: 0, userinfo: 0, other: 1 });
+  expect(f.hits).toEqual({ discovery: 0, jwks: 0, authorize: 0, token: 0, userinfo: 0, workload: 0, other: 1 });
 });
 
 test("discovery is cached an hour: two sign-ins fetch it once", async () => {
@@ -352,14 +353,19 @@ test("with the default cooldown, a key rotated inside it is refused", async () =
   expect(f.hits.jwks).toBe(1);
 });
 
-test("a stalled JWKS body fails that sign-in at the deadline, and the next starts a fresh key set without waiting on it", async () => {
+test("a stalled JWKS body fails that sign-in at the deadline; the failure is kept 30 s, then a fresh key set is fetched", async () => {
   const f = await fake();
-  const p = provider(f, { verifyDeadlineMs: 200 });
+  let t = Date.now();
+  const p = provider(f, { verifyDeadlineMs: 200, now: () => t });
   f.stallJwks(); // never released: stop() ends it
   const started = Date.now();
   await expect(signIn(p, f)).rejects.toBeInstanceOf(OidcKeysError);
   expect(Date.now() - started).toBeLessThan(5000);
   expect(f.hits.jwks).toBe(1);
+  // Inside the retry window the failure is rethrown without a fetch (#1724 item 2): an outage costs one fetch per 30 s.
+  await expect(signIn(p, f)).rejects.toBeInstanceOf(OidcKeysError);
+  expect(f.hits.jwks).toBe(1);
+  t += 30_000;
   expect((await signIn(p, f)).subject).toBe(USER.sub);
   expect(f.hits.jwks).toBe(2);
 });

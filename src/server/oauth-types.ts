@@ -49,7 +49,18 @@ export type ServiceCredential = {
   clientId: string; userId: number; grantId: string; source: CredentialSource; tokenSeconds: number;
   // Live secrets only: one, or two during a rotation.
   secrets: { id: number; hash: string }[];
+  // Live federation rules only (#1691 §6b), at most LIVE_FEDERATIONS.
+  federations: FederationRule[];
 };
+// A federation rule (#1691 §6b): a workload assertion from `issuer` whose sub is `subject` and whose claims include
+// every entry of `claims` (exact string matches) authenticates the credential as a secret does. The issuer must be one
+// the operator trusts (GRAYBOARD_FEDERATION_ISSUERS): a rule only narrows it.
+export type FederationRule = { id: number; issuer: string; subject: string; claims: Record<string, string> };
+// How a run token's mint authenticated (#1691 §6b): a live secret, or a live rule and the verified assertion it
+// matched, whose jti the mint spends (unique per issuer until `exp`, epoch ms) and whose iss, sub and claims it audits.
+export type ServiceMintMethod =
+  | { secretId: number }
+  | { federation: { id: number; iss: string; sub: string; jti: string; exp: number; claims: Record<string, string> } };
 // A credential's expiry when the admin gives none: past any token's lifetime, so the grant never lapses by time.
 export const CREDENTIAL_NO_EXPIRY = 253_402_300_799_000; // 9999-12-31T23:59:59Z
 // How a run token's mint is bounded (#270 D2, principle 13): its lifetime's ceiling, and per credential a bucket of
@@ -146,16 +157,26 @@ export interface OAuthStore {
   // add: the credential, its grant (expiry = the credential's) and its first secret; invalid unless userId is an
   // enabled service. rotate: a second live secret; not_found unless the credential is live, capacity at two.
   // revoke: the grant, ending every session attached to it in the transaction. revokeSecret: the secret and its
-  // tokens, not the grant; invalid when it is the credential's only live secret. find: a live credential.
+  // tokens, not the grant; invalid when it is the credential's last live method (a secret or a federation rule).
+  // find: a live credential.
   addServiceCredential(tx: Tx, input: { userId: number; clientId: string; grantId: string; resource: string; source: CredentialSource; tokenSeconds: number; expiresAt: number; secretHash: string }, now: number): Promise<OAuthResult<{ secretId: number }>>;
   rotateServiceCredential(tx: Tx, input: { clientId: string; secretHash: string }, now: number): Promise<OAuthResult<{ secretId: number; userId: number }>>;
   revokeServiceCredential(tx: Tx, clientId: string, now: number): Promise<OAuthResult<{ userId: number }>>;
   revokeServiceSecret(tx: Tx, secretId: number, now: number): Promise<OAuthResult<{ clientId: string; userId: number }>>;
   findServiceCredential(r: Read, clientId: string, now: number): Promise<ServiceCredential | undefined>;
-  // One run token under a live credential's grant, minted with a live secret, in one INSERT that also checks the
-  // bucket and the cap (capacity when either is spent); its expiry is the credential's lifetime clamped to
-  // limits.maxSeconds and to the grant's expiry. Audited oauth.token_issued (client, secret_id, expiry).
-  mintServiceToken(tx: Tx, input: { clientId: string; secretId: number; tokenHash: string; scopes: string[]; limits: ServiceTokenLimits }, now: number): Promise<OAuthResult<{ expiresAt: number }>>;
+  // One run token under a live credential's grant, minted with a live secret or a live federation rule, in one
+  // INSERT that also checks the bucket and the cap (capacity when either is spent); its expiry is the credential's
+  // lifetime clamped to limits.maxSeconds and to the grant's expiry. A rule's mint first spends the assertion's
+  // (iss, jti) in the same transaction, whatever the mint's outcome: replay when it was already spent. Audited
+  // oauth.token_issued (client, secret_id or federation_id with iss, sub, jti and claims, expiry).
+  mintServiceToken(tx: Tx, input: { clientId: string; method: ServiceMintMethod; tokenHash: string; scopes: string[]; limits: ServiceTokenLimits }, now: number): Promise<OAuthResult<{ expiresAt: number }>>;
+  // Federation rules (#1691 §6b). add: a rule on a live credential whose issuer the caller checked against config;
+  // not_found unless the credential is live, capacity at LIVE_FEDERATIONS live rules. revoke: the rule and its tokens
+  // in one transaction, as revokeServiceSecret (sessions belong to the grant and stay); not_found unless the rule is
+  // live under a live grant, invalid when it is the credential's last live method (secrets and rules counted
+  // together). The caller audits both.
+  addServiceFederation(tx: Tx, input: { clientId: string; issuer: string; subject: string; claims: Record<string, string> }, now: number): Promise<OAuthResult<{ federationId: number; userId: number }>>;
+  revokeServiceFederation(tx: Tx, federationId: number, now: number): Promise<OAuthResult<{ clientId: string; userId: number }>>;
   // Actors (#1691 §2). findActor: the (user, client, label) row by its unique key, revoked or not; Repo's is the auth
   // cache's wrapper (store/auth_cache.ts). createActor: get-or-create in one write. A row that exists (another request's
   // winner included: ON CONFLICT DO NOTHING, then a re-read) is returned with created false and spends nothing; a new

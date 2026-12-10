@@ -18,7 +18,7 @@ import { makePgTransactions } from "./tx.ts";
 const WITH_DATA = new Set<OAuthTable>(["oauth_requests", "oauth_browsers", "oauth_codes", "oauth_grants"]);
 const KEY: Record<OAuthTable, string> = {
   oauth_requests: "hash", oauth_browsers: "hash", oauth_codes: "hash", oauth_grants: "id", oauth_tokens: "hash",
-  service_credentials: "id", service_credential_secrets: "id", server_state: "key", sessions: "id", oauth_actors: "id",
+  service_credentials: "id", service_credential_secrets: "id", service_credential_federations: "id", oauth_assertion_jtis: "jti", server_state: "key", sessions: "id", oauth_actors: "id",
 };
 
 async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {

@@ -9,7 +9,7 @@
 import { countGrantInvalid } from "./metrics.ts";
 import { LOGIN_SCOPE, OAUTH_SCOPES } from "./oauth-config.ts";
 import { CREDENTIAL_SOURCES, OAUTH_TTL, SERVICE_TOKEN_MIN_SECONDS, type CredentialSource, type OAuthAuthorization, type OAuthBinding,
-  type OAuthBrowserSession, type OAuthCode, type GrantSummary, type OAuthGrant, type OAuthRequest, type OAuthTokenPair, type ServiceTokenLimits } from "./oauth-types.ts";
+  type OAuthBrowserSession, type OAuthCode, type GrantSummary, type OAuthGrant, type OAuthRequest, type OAuthTokenPair, type ServiceMintMethod, type ServiceTokenLimits } from "./oauth-types.ts";
 
 // A capability input: a SHA-256 hex digest, never the secret itself.
 export const hash = (s: string) => /^[a-f0-9]{64}$/.test(s);
@@ -22,6 +22,8 @@ export const REQUESTS_PER_BROWSER = 10;
 export const REQUESTS_TOTAL = 1000;
 export const BROWSER_SESSIONS = 10_000;
 export const LIVE_SECRETS = 2;
+// Live federation rules per credential (#1691 §6b): one per CI pipeline or environment the service runs from.
+export const LIVE_FEDERATIONS = 16;
 export const MINT_WINDOW_MS = SERVICE_TOKEN_MIN_SECONDS * 1000;
 
 // Entry guards: what a lookup or a revoke checks of its arguments before it reads anything.
@@ -32,6 +34,7 @@ export const accessLookup = (h: string, requiredScopes: string[], now: number) =
 // A service credential named by client ID, and a secret by its id.
 export const clientLookup = (clientId: string, now: number) => time(now) && typeof clientId === "string";
 export const secretLookup = (secretId: number, now: number) => time(now) && Number.isSafeInteger(secretId);
+export const federationLookup = secretLookup;
 // A user's grants (#930): listed by user id, one revoked by user id and grant id.
 export const userLookup = (userId: number, now: number) => time(now) && Number.isSafeInteger(userId);
 export const userGrantLookup = (userId: number, grantId: string, now: number) => userLookup(userId, now) && typeof grantId === "string" && grantId !== "";
@@ -135,8 +138,32 @@ export const serviceCredentialInput = (input: { clientId: string; grantId: strin
   time(input.expiresAt) && input.expiresAt > now && binding({ clientId: input.clientId, resource: input.resource, scopes: [...OAUTH_SCOPES] });
 export const serviceSecretInput = (input: { clientId: string; secretHash: string }, now: number) =>
   clientLookup(input.clientId, now) && hash(input.secretHash);
-// mintServiceToken: a hashed token, canonical scopes within OAUTH_SCOPES, and positive limits.
-export const mintInput = (input: { secretId: number; tokenHash: string; scopes: string[]; limits: ServiceTokenLimits }, now: number) =>
-  time(now) && hash(input.tokenHash) && Number.isSafeInteger(input.secretId) && scopes(input.scopes) &&
+// A federation rule's parts (#1691 §6b): an issuer URL and a subject, each bounded, and at most 16 claims, each a
+// claim name (the JWT claim names CI platforms use) to an exact string value. `issuer` must also be in the operator's
+// GRAYBOARD_FEDERATION_ISSUERS, which the caller checks: the store has no config. A registered claim is the verifier's,
+// never a rule's, and `__proto__` is refused: on a plain object it is the prototype accessor, not a claim (#1724 item 5).
+export const FEDERATION_CLAIMS = 16;
+export const federationText = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
+export const federationClaims = (c: unknown): c is Record<string, string> => typeof c === "object" && c !== null && !Array.isArray(c) &&
+  Object.getPrototypeOf(c) === Object.prototype && Object.keys(c).length <= FEDERATION_CLAIMS &&
+  Object.entries(c).every(([k, v]) => /^[A-Za-z0-9_.:-]{1,64}$/.test(k) && !["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "__proto__"].includes(k) && federationText(v, 1024));
+export const federationInput = (input: { clientId: string; issuer: string; subject: string; claims: Record<string, string> }, now: number) =>
+  clientLookup(input.clientId, now) && federationText(input.issuer, 2048) && federationText(input.subject, 1024) && federationClaims(input.claims);
+// The clock skew an assertion's exp, iat and nbf are allowed (#1691 §6b). A spent jti is kept that long past its exp,
+// so a node whose clock runs behind the pruning one's still finds it (#1724 item 3).
+export const ASSERTION_SKEW_SECONDS = 60;
+// A rule's claims as stored: keys sorted, so two equal rules store equal text.
+export const claimsText = (c: Record<string, string>) => JSON.stringify(Object.fromEntries(Object.entries(c).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+// A mint's method: a secret's id, or a rule's id and the verified assertion's iss, sub, jti (bounded), claims and a
+// future exp.
+export const mintMethod = (m: ServiceMintMethod, now: number) => "secretId" in m ? Number.isSafeInteger(m.secretId) :
+  Number.isSafeInteger(m.federation.id) && federationText(m.federation.iss, 2048) && federationText(m.federation.sub, 1024) &&
+  federationText(m.federation.jti, 256) && time(m.federation.exp) && m.federation.exp > now && federationClaims(m.federation.claims);
+// oauth.token_issued's method fields (#1691 §6b): the secret, or the rule and the assertion it matched.
+export const mintAuditDetail = (m: ServiceMintMethod) => "secretId" in m ? { secret_id: m.secretId } :
+  { federation_id: m.federation.id, iss: m.federation.iss, sub: m.federation.sub, jti: m.federation.jti, claims: m.federation.claims };
+// mintServiceToken: a hashed token, a valid method, canonical scopes within OAUTH_SCOPES, and positive limits.
+export const mintInput = (input: { method: ServiceMintMethod; tokenHash: string; scopes: string[]; limits: ServiceTokenLimits }, now: number) =>
+  time(now) && hash(input.tokenHash) && mintMethod(input.method, now) && scopes(input.scopes) &&
   input.scopes.every(s => (OAUTH_SCOPES as readonly string[]).includes(s)) &&
   [input.limits.maxSeconds, input.limits.mintsPerMinute, input.limits.unexpired].every(n => Number.isSafeInteger(n) && n > 0);
