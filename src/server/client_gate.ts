@@ -5,7 +5,7 @@ import { writeAudit } from "./audit.ts";
 import type { Repo } from "./db.ts";
 import { RELEASE } from "../shared/release.ts";
 import { RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../shared/http.ts";
-import { VERSION, versionOrder } from "../shared/semver.ts";
+import { behind, VERSION, versionOrder } from "../shared/semver.ts";
 
 // The client release floor (#1735, docs/architecture.md): one answer for a first-party client too old for this server,
 // at the three points a request is authenticated (handleHttp after requireAuth, mcp.fetch and the attachment route
@@ -37,6 +37,16 @@ const FIRST_DECLARING_RELEASE = "4.1.0";
 export function outdatedMessage(declared: string | null, floor: string): string {
   const which = declared === null ? `before ${FIRST_DECLARING_RELEASE}` : declared === "unparsable" ? "(an unreadable release)" : declared;
   return `grayboard ${which} is older than this server supports (≥ ${floor}): update it (CLI, Claude Code plugin and adapters: run \`grayboard update\`)`;
+}
+
+/**
+ * The hosted update notice (#1735 S3) for a request whose declared release is behind this server's, else undefined:
+ * none with no header or an unreadable one, and none from a pre-release server. It rides bind and whoami results only.
+ */
+export function updateNotice(req: Request, server = RELEASE): string | undefined {
+  const declared = declaredRelease(req);
+  if (declared === null || declared === "unparsable" || !behind(declared, server)) return undefined;
+  return `grayboard ${server} is available (this client runs ${declared}): ask your user to update it`;
 }
 
 // A streak key's last segment is the stored release (a release version or "unparsable", never ":"), or "none".

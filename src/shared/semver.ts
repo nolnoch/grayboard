@@ -19,3 +19,9 @@ export const newer = (a: string, b: string): boolean => versionOrder(a, b) > 0;
 
 /** True for a version with a pre-release part ("4.1.0-rc1"). */
 export const prerelease = (v: string): boolean => VERSION.test(v) && v.includes("-");
+
+/**
+ * True when a client on `mine` should be told to update to the server's `server` (#1735 S3): `mine` is older, and
+ * the server's release is no pre-release (`grayboard update` reads releases/latest, which skips pre-releases).
+ */
+export const behind = (mine: string, server: string): boolean => !prerelease(server) && versionOrder(mine, server) < 0;

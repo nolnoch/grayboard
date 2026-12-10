@@ -27,15 +27,15 @@ import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 import { createTeamOps } from "./team_ops.ts";
 import { createClientGate } from "./client_gate.ts";
-import { MIN_CLIENT_RELEASE } from "../shared/release.ts";
+import { MIN_CLIENT_RELEASE, RELEASE } from "../shared/release.ts";
 import { SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import type { HeartbeatBounds } from "./events.ts";
 
 // A Response built here has mutable headers; one passed through from a fetch() or Response.redirect() doesn't, so it is
 // rebuilt around the same body.
-function withServerRelease(res: Response): Response {
-  try { res.headers.set(SERVER_RELEASE_HEADER, pkg.version); return res; } catch {
-    const headers = new Headers(res.headers); headers.set(SERVER_RELEASE_HEADER, pkg.version);
+function withServerRelease(res: Response, release: string): Response {
+  try { res.headers.set(SERVER_RELEASE_HEADER, release); return res; } catch {
+    const headers = new Headers(res.headers); headers.set(SERVER_RELEASE_HEADER, release);
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   }
 }
@@ -54,6 +54,9 @@ export type StartOptions = ApplicationOptions & {
   stopDrainMs?: number;
   // Trusted test injection: an events stream's heartbeat bounds (docs/server-events.md §4), so a test needn't wait 5 s.
   eventsHeartbeat?: HeartbeatBounds;
+  // Trusted test injection: the release this server names and judges clients against (#1735), so a test can run a
+  // server ahead of its floor. Defaults to this build's.
+  release?: string;
 };
 
 // stop()'s default drain deadline: inside a supervisor's usual stop grace (systemd's 90 s, Kubernetes' 30 s).
@@ -126,7 +129,8 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     ...(opts.now ? { now: opts.now } : {}),
   });
   // The client release floor (#1735): judged at the three authenticated sites, handleHttp, mcp.fetch and attachments.
-  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, ...(opts.now ? { now: opts.now } : {}) });
+  const release = opts.release ?? RELEASE;
+  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, ...(opts.now ? { now: opts.now } : {}) });
   const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); clientGate.sweep(); };
 
   // The deferred session-touch queue this server owns; stop() cancels it
@@ -140,7 +144,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, gate: clientGate, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, gate: clientGate, release, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
@@ -290,7 +294,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
         // Every audit row this request writes carries where it came from (security audit F-19).
         const res = await inRequest({ ip: caller.ip, ua: userAgent(req) }, () => route(req, caller));
         // Every answer names this server's release (#1735), so a client learns it's behind without another call.
-        return withServerRelease(res);
+        return withServerRelease(res, release);
       })());
     },
 

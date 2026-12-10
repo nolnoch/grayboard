@@ -89,3 +89,31 @@ test("the attachment route answers a first-party client below the floor in the /
   const refused = await accessAudits(srv, "client.refused");
   expect(refused.map(r => [r.detail.client_id, r.detail.route])).toEqual([[HOSTED_CLIENT, "/mcp/attachments/1"]]);
 });
+
+// S3: a hosted client behind the server's release (above the floor) is told so in bind's and whoami's answers, and
+// nowhere in standing text; one on the server's release, or under a pre-release server, is told nothing.
+test("a hosted client behind the server's release gets the update notice on bind and whoami, never in its connect text", async () => {
+  const AHEAD = "9.9.9";
+  const notice = `grayboard ${AHEAD} is available (this client runs ${RELEASE}): ask your user to update it`;
+  const allText = (r: { content: unknown[] }) => (r.content as { type: string; text?: string }[]).flatMap(b => b.type === "text" && b.text ? [b.text] : []).join("\n");
+  srv = await TestServer.open({ hostedRequestLimit: { burst: 1000, perSec: 1000 } }, { release: AHEAD });
+  const behind = await srv.hosted("alice@example.com", null);
+  expect(behind.instructions()).not.toContain(AHEAD);
+  const bound = await behind.callRaw("bind", { name: "be", create: true });
+  expect(allText(bound)).toContain(notice);
+  await behind.minted(bound.structuredContent);
+  expect(allText(await behind.callRaw("whoami"))).toContain(notice);
+  await behind.close();
+  await srv.stop();
+
+  for (const release of [RELEASE, `${AHEAD}-rc1`]) {
+    srv = await TestServer.open({ hostedRequestLimit: { burst: 1000, perSec: 1000 } }, { release });
+    const current = await srv.hosted("alice@example.com", null, { release: RELEASE });
+    const b = await current.callRaw("bind", { name: "be", create: true });
+    await current.minted(b.structuredContent);
+    expect([release, allText(b) + allText(await current.callRaw("whoami"))]).toEqual([release, expect.not.stringContaining("is available")]);
+    expect((await fetch(`${srv.base}/healthz`)).headers.get(SERVER_RELEASE_HEADER)).toBe(release);
+    await current.close();
+    await srv.stop();
+  }
+});

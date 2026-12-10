@@ -1335,7 +1335,8 @@ export function createHostedSessions(application: Application, options: { now?: 
       }, true, true, false, undefined, "whoami");
     },
     // The root's stored delivery (session_update) words the text. `prior`: the request's exchange's verdict (owning).
-    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, signal?: AbortSignal, prior?: Verdict) {
+    // `update`: the notice for a client behind this server's release (#1735 S3), riding the answer as a consumed notice does.
+    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, signal?: AbortSignal, prior?: Verdict, update?: string) {
       const normalized = normalizeAliasName(args.name);
       if (!normalized.ok) throw new ApplicationError("bad_request", normalized.error);
       const bindIn = async (row: HostedSession, defer: (write: RefusalRow) => void, tx: Tx) => {
@@ -1406,7 +1407,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       // poll session gets no channel lines, as in its `initialize` text.
       const short = shortOf(p.authed.user_email), held = result.ok.held.map(short), name = short(result.ok.alias);
       // A notice the bind consumed (the bridge's death, once) rides the answer, even one for a hold already held.
-      const notices = result.ok.notices ?? [];
+      const notices = [...result.ok.notices ?? [], ...update ? [update] : []];
       // `id` (the root) always, and `actor` under one (#1691 §4): an actor's bind is get-or-create, so the caller learns
       // which root its name went to.
       const root = { id: result.id, ...(p.actor ? { actor: p.actor.id } : {}) };
