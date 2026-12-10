@@ -36,7 +36,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { countActorRefusal, countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
-import { updateNotice, type ClientGate } from "./client_gate.ts";
+import { behindRelease, updateNotice, type ClientGate } from "./client_gate.ts";
 import { RELEASE } from "../shared/release.ts";
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -1757,10 +1757,10 @@ function registerNativeTools(server: McpServer, application: Application, hosted
   server.registerTool("whoami", { description: "whoami(): your session ID, the names you hold (held; you send as primary) and, while unbound, names you can bind.", inputSchema: WHOAMI_INPUT }, async (_, ctx) => {
     let notice: string | undefined;
     try {
-      let update: string | undefined;
-      const result = text(await timeTool("whoami", async () => { const context = await current(ctx); update = updateNotice(context.request, release); return hosted.whoami(context.principal, context.sessionContext, n => { notice = n; }); }));
+      let behind: ReturnType<typeof behindRelease>;
+      const result = text(await timeTool("whoami", async () => { const context = await current(ctx); behind = behindRelease(context.request, release); return hosted.whoami(context.principal, context.sessionContext, n => { notice = n; }); }));
       // A client behind the server's release is told so here and in bind's answer, never in standing text (#1735 S3).
-      return said(update ? withNotices(result, [update]) : result, notice);
+      return said(behind ? withNotices(result, [updateNotice(behind)]) : result, notice);
     } catch (e) { report(e, "whoami"); return said(refusal(e), notice); }
   });
   // The JSON text names the same code as structuredContent (#843): `internal_error` for a fault, `refused` for a core refusal.
@@ -1773,7 +1773,7 @@ function registerNativeTools(server: McpServer, application: Application, hosted
   // The shared bind/unbind definitions (BIND_TOOL, UNBIND_TOOL), with the hosted input both roles take.
   server.registerTool(BIND_TOOL.name, { description: `${BIND_TOOL.description} Until you hold a name, you can read boards, peers and claims, but not send or receive.`, _meta: BIND_TOOL._meta,
     inputSchema: HOSTED_BIND_INPUT }, async (args, ctx) => {
-    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.request.signal, context.verdict, updateNotice(context.request, release)); }); }
+    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.request.signal, context.verdict, behindRelease(context.request, release)); }); }
     catch (e) { return bindRefusal(e, "bind"); }
   });
   server.registerTool(UNBIND_TOOL.name, { description: UNBIND_TOOL.description, inputSchema: HOSTED_UNBIND_INPUT }, async (args, ctx) => {

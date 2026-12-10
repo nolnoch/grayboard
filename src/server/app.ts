@@ -118,7 +118,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     try { running = run(() => stopping); } catch (e) { running = Promise.reject(e); }
     pass(what, running.catch(e => console.error(`[grayboard] ${what} failed:`, e)));
   };
-  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
+  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, updateNotify: (person, behind) => { void slack?.notifyUpdate(person, behind); }, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
   const { revalidate, disconnectUser, accessChanged, stopExpiry, wake } = application;
   // The team operations (#1698), one instance for the HTTP routes and the hosted `team` tool, so a service's
   // creation and invitation buckets are one per server.

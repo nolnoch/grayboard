@@ -39,15 +39,18 @@ export function outdatedMessage(declared: string | null, floor: string): string 
   return `grayboard ${which} is older than this server supports (≥ ${floor}): update it (CLI, Claude Code plugin and adapters: run \`grayboard update\`)`;
 }
 
-/**
- * The hosted update notice (#1735 S3) for a request whose declared release is behind this server's, else undefined:
- * none with no header or an unreadable one, and none from a pre-release server. It rides bind and whoami results only.
- */
-export function updateNotice(req: Request, server = RELEASE): string | undefined {
+// A client behind the server's release (#1735 S3): the release it declared and the server's.
+export type ClientBehind = { mine: string; server: string };
+
+/** The request's declared release when it is behind `server`: none with no header or an unreadable one, and none
+ * from a pre-release server (`grayboard update` reads releases/latest, which skips pre-releases). */
+export function behindRelease(req: Request, server = RELEASE): ClientBehind | undefined {
   const declared = declaredRelease(req);
-  if (declared === null || declared === "unparsable" || !behind(declared, server)) return undefined;
-  return `grayboard ${server} is available (this client runs ${declared}): ask your user to update it`;
+  return declared === null || declared === "unparsable" || !behind(declared, server) ? undefined : { mine: declared, server };
 }
+
+/** The hosted update notice: it rides bind and whoami results only, never standing text. */
+export const updateNotice = (b: ClientBehind): string => `grayboard ${b.server} is available (this client runs ${b.mine}): ask your user to update it`;
 
 // A streak key's last segment is the stored release (a release version or "unparsable", never ":"), or "none".
 function streakRelease(key: string): string | null {
