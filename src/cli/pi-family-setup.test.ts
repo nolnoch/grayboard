@@ -1,5 +1,6 @@
 // `grayboard setup` and `refresh-adapters` install pi's and omp's adapter for
-// the mode (#279, #280): local mode the local adapter and its disabled
+// the mode (#279, #280; refresh keeps an installed hosted extension on its own
+// server whatever the CLI's mode, #1719): local mode the local adapter and its disabled
 // mcp.json entry (#523: omp's adapter serves the tools too), server mode the
 // hosted extension bundle and its config.json, with no entry. Each install
 // removes the other variant. A server URL the hosted extension would refuse
@@ -143,6 +144,20 @@ test("a server URL the hosted extension would refuse changes nothing for pi", ()
   expect(refresh.exitCode).toBe(1);
   expect(refresh.stdout).toContain(CANONICAL_RULE);
   unchanged();
+
+  // An installed hosted extension whose config.json holds such a URL (#1719):
+  // its refresh fails the same way, whatever the CLI's mode, and changes nothing.
+  rmSync(join(f.root, "credentials"));
+  writeFileSync(f.paths.hosted, "// installed");
+  mkdirSync(join(f.paths.config, ".."), { recursive: true });
+  writeFileSync(f.paths.config, JSON.stringify({ url: `${bad}/mcp` }));
+  const hosted = f.exec(["refresh-adapters"]);
+  expect(hosted.exitCode).toBe(1);
+  expect(hosted.stdout).toContain(CANONICAL_RULE);
+  expect(readFileSync(f.paths.hosted, "utf8")).toBe("// installed");
+  expect(readFileSync(f.paths.local, "utf8")).toBe(before.local);
+  expect(readFileSync(f.paths.mcp, "utf8")).toBe(before.mcp);
+  expect(JSON.parse(readFileSync(f.paths.config, "utf8"))).toEqual({ url: `${bad}/mcp` });
 }, 60_000);
 
 // The store a logout leaves: signed out under a new epoch, its refresh token
@@ -182,14 +197,14 @@ test("setup --server <another server> signs pi out of the old one and points con
   expect(existsSync(f.paths.hosted)).toBe(true);
 }, 60_000);
 
-for (const h of HARNESSES) test(`refresh-adapters installs the current mode's ${h} adapter where either is installed, and leaves symlinks and absent installs alone`, async () => {
+for (const h of HARNESSES) test(`refresh-adapters keeps ${h}'s hosted extension on its own server whatever the CLI's mode (#1719), moves a signed-in machine's local adapter to it, and leaves symlinks and absent installs alone`, async () => {
   const f = fixture(h);
   // Nothing installed: nothing written.
   f.signIn();
   f.run("refresh-adapters");
   expect(existsSync(f.paths.local) || existsSync(f.paths.hosted)).toBe(false);
 
-  // An old local install migrates to the hosted extension in server mode.
+  // An old local install on a signed-in machine migrates to the hosted extension.
   mkdirSync(join(f.paths.local, ".."), { recursive: true });
   writeFileSync(f.paths.local, "// stale");
   writeFileSync(f.paths.mcp, JSON.stringify({ mcpServers: { grayboard: localEntry } }));
@@ -198,21 +213,53 @@ for (const h of HARNESSES) test(`refresh-adapters installs the current mode's ${
   expect(migrated).toContain(`Refreshed ${f.paths.hosted}`);
   expect(migrated).toContain(login);
   expectHosted(f);
-  // The step follows the grant, not the config: still signed out, it's asked
-  // for again; signed in, never, even when config.json was rewritten.
+  // The step follows the grant: still signed out, it's asked for again; signed in, never.
   expect(f.run("refresh-adapters")).toContain(login);
   await f.seedGrant();
-  expect(f.run("refresh-adapters")).not.toContain(login);
-  rmSync(f.paths.config);
-  expect(f.run("refresh-adapters")).not.toContain(login);
-  // Another server: signed out of the old one, and the new one needs a login.
-  f.signIn("http://localhost:9");
-  const moved = f.run("refresh-adapters");
-  expect(moved).toContain(`Signed ${h} out of ${SERVER}/mcp`);
-  expect(moved).toContain(login);
+  const kept = async (out: string) => {
+    expect(out).toContain(`Refreshed ${f.paths.hosted}`);
+    expect(out).not.toContain(login);
+    expect(out).not.toContain(`Signed ${h} out`);
+    expectHosted(f);
+    expect(await f.grant().read()).toMatchObject({ epoch: "seeded", refresh: "r" });
+  };
+  await kept(f.run("refresh-adapters"));
 
-  // Back in local mode the entry the local adapter reads is recreated.
+  // The CLI signed out (#1719): the extension is rewritten, still hosted, with its config.json and grant, and no entry.
   rmSync(join(f.root, "credentials"));
+  writeFileSync(f.paths.hosted, "// stale");
+  const signedOut = f.run("refresh-adapters");
+  expect(signedOut).not.toContain("stays on");
+  await kept(signedOut);
+
+  // Signed in to another server: still on its own, and told how to move.
+  f.signIn("http://localhost:9");
+  const other = f.run("refresh-adapters");
+  expect(other).toContain(`${h}: its hosted extension stays on ${SERVER}/mcp, not the team server you're signed in to (http://localhost:9); \`grayboard setup\` moves it.`);
+  await kept(other);
+
+  // A hand-written URL the extension accepts in another spelling: the same
+  // endpoint and grant, so the refresh keeps both and writes the canonical form.
+  writeFileSync(f.paths.config, JSON.stringify({ url: `${SERVER}/x/../mcp` }));
+  await kept(f.run("refresh-adapters"));
+
+  // No config.json: the signed-in CLI's server; signed out, nothing changes and setup is named.
+  rmSync(f.paths.config);
+  f.signIn();
+  await kept(f.run("refresh-adapters"));
+  rmSync(f.paths.config);
+  rmSync(join(f.root, "credentials"));
+  const bundle = readFileSync(f.paths.hosted, "utf8");
+  const none = f.exec(["refresh-adapters"]);
+  expect(none.exitCode).toBe(1);
+  expect(none.stdout).toContain(`${h}'s hosted extension has no server URL in ${f.paths.config}, so it wasn't refreshed; run \`grayboard setup\``);
+  expect(readFileSync(f.paths.hosted, "utf8")).toBe(bundle);
+  expect(existsSync(f.paths.config) || existsSync(f.paths.local)).toBe(false);
+
+  // A local adapter in local mode stays local, its entry recreated.
+  rmSync(f.paths.hosted);
+  writeFileSync(f.paths.local, "// stale");
+  writeFileSync(f.paths.mcp, "{}");
   f.run("refresh-adapters");
   expectLocal(f);
 
