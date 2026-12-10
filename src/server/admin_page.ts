@@ -15,7 +15,7 @@ const ADMIN_HEADERS = {
   "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
 };
 // The nav's views: operations first (overview, users, audit), then the content views.
-const NAV = [["overview", "Overview"], ["users", "Users"], ["audit", "Audit"], ["boards", "Boards"], ["dms", "DMs"], ["claims", "Claims"], ["teams", "Teams"]];
+const NAV = [["overview", "Overview"], ["users", "Users"], ["audit", "Audit"], ["boards", "Boards"], ["dms", "DMs"], ["claims", "Claims"], ["teams", "Teams"], ["releases", "Releases"]];
 
 // The markup for a public URL whose path is `prefix`: the assets' URLs are absolute, since the page answers at
 // /admin, /admin/ and /admin/callback alike.
