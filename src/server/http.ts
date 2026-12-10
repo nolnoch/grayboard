@@ -851,13 +851,10 @@ async function adminRoleRevoke(req: Request, authed: AuthedUser, repo: Repo, con
   await testPauseAsync("http:admin-role-revoke:before-write");
   const bootstrap = bootstrapAdmins(config).includes(spec.holder);
   return repo.write(async tx => {
-    // #1699 S4b: an owner leaving may keep a secret of the service; the revoke ends none (the server can't tell which,
-    // and ending its run tokens unasked is an outage), so the answer and its row name the live credentials to rotate.
-    const rotate = spec.role === "service_owner" ? await repo.services.rotateFor(tx, spec.holder, Date.now(), spec.scope!) : [];
-    const turnover = rotate.length ? { rotate } : {};
-    const out = await revokeRole(repo, tx, spec, { email: authed.user_email, userId: authed.user_id, authority: authorityOf(gate) }, bootstrap, turnover);
+    // #1699 S4b: a service_owner revoke's answer names the live credentials to rotate, read by the store after its DELETE.
+    const out = await revokeRole(repo, tx, spec, { email: authed.user_email, userId: authed.user_id, authority: authorityOf(gate) }, bootstrap);
     if ("refused" in out) return refusedResponse(out);
-    const said: { note?: string; warning?: string; rotate?: RotateEntry[] } = { ...turnover };
+    const said: { note?: string; warning?: string; rotate?: RotateEntry[] } = out.rotate ? { rotate: out.rotate } : {};
     if (spec.role === "org_admin" && bootstrap) said.note = `${spec.holder} is still an admin by the server's GRAYBOARD_ADMINS`;
     // No guard on the last org admin: the env list is the way back, and the answer says when it's needed.
     if (spec.role === "org_admin" && config.admins.length === 0 && (await repo.roles.list(tx, { role: "org_admin" }, 0, 1)).length === 0) {
@@ -1027,24 +1024,25 @@ async function authorityHeld(repo: Repo, tx: Tx, d: Decision): Promise<boolean> 
 }
 
 // The service a write names in its path, decided on the write's transaction and its authority held through it (S1,
-// S2). Its final outcome is recorded: a deny, or an allow its hold confirmed. A hold that fails reads as the deny, so
-// a revoked owner gets one answer whatever the timing; an owner who is also an org admin then gets the rule once more,
-// and its admin allow, held in turn, stands. A missing service and one the caller may not manage read alike (404).
+// S2). Its final outcome is recorded: a deny, or an allow its hold confirmed and its service exists. A hold that fails
+// reads as the deny, so a revoked owner gets one answer whatever the timing; an owner who is also an org admin then
+// gets the rule once more, and its admin allow, held in turn, stands. A missing service and one the caller may not
+// manage read alike (404), and an admin's allow for a missing one is recorded as that deny.
 async function managedService(tx: Tx, name: string, authed: AuthedUser, repo: Repo, config: Config): Promise<{ svc: User; audit: { as_admin?: true } } | Response> {
   const req = { verb: "service.manage", user: signedIn(authed), service: name.toLowerCase() } as const;
   const ctx = { admins: config.admins };
+  const notFound = (d: Decision): Decision => ({ allow: false, code: "not_found", reason: `no service named "${req.service}"`, rule: d.rule, role: d.role, scope: d.scope });
   let d = await authorize(repo, tx, ctx, req);
   if (d.allow && d.binding !== undefined) {
     await testPauseAsync("http:service-manage:before-hold");
     if (!(await authorityHeld(repo, tx, d))) {
       const retry = d.rule === "role.service_owner" ? await authorize(repo, tx, ctx, req) : undefined;
-      d = retry && await authorityHeld(repo, tx, retry)
-        ? retry
-        : { allow: false, code: "not_found", reason: `no service named "${req.service}"`, rule: d.rule, role: d.role, scope: d.scope };
+      d = retry && await authorityHeld(repo, tx, retry) ? retry : notFound(d);
     }
   }
-  recordDecision(repo, tx, { user: authed.user_email }, req, d);
-  return allowedService(tx, repo, req.service, d);
+  const managed = await allowedService(tx, repo, req.service, d);
+  recordDecision(repo, tx, { user: authed.user_email }, req, d.allow && managed instanceof Response ? notFound(d) : d);
+  return managed;
 }
 
 // The service behind an allow, or the 404: an org admin's allow names no service that exists.
@@ -1076,8 +1074,10 @@ async function serviceCredentialList(name: string, url: URL, authed: AuthedUser,
   const after = url.searchParams.get("after"), limit = url.searchParams.get("limit");
   const req = { verb: "service.manage", user: signedIn(authed), service: name.toLowerCase() } as const;
   const d = await authorize(repo, repo.read, { admins: config.admins }, req);
-  if (!d.allow || byAdmin(d)) recordDecision(repo, repo.read, { user: authed.user_email }, req, d);
   const managed = await allowedService(repo.read, repo, req.service, d);
+  // An admin's allow for a missing service is recorded as the 404 it answers (managedService).
+  const final: Decision = d.allow && managed instanceof Response ? { allow: false, code: "not_found", reason: `no service named "${req.service}"`, rule: d.rule, role: d.role, scope: d.scope } : d;
+  if (!final.allow || byAdmin(final)) recordDecision(repo, repo.read, { user: authed.user_email }, req, final);
   if (managed instanceof Response) return managed;
   if (after !== null && !after.startsWith(SERVICE_CLIENT_PREFIX)) return badRequest("after must be a credential's client ID (svc_…)");
   if (limit !== null && !/^\d{1,4}$/.test(limit)) return badRequest("limit must be a number");

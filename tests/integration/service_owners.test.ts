@@ -6,9 +6,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { accessAudits } from "../support/audit.ts";
 import { describePg } from "../support/pg.ts";
+import { hashToken } from "../../src/server/auth.ts";
+import { hostedPause } from "../support/hosted-pause.ts";
 import { blockedOrSettled, holdCall, settle } from "../support/pg_race.ts";
 import { pgServers } from "../support/pg_server.ts";
 import { drained, row } from "../support/repo_sql.ts";
+import { seed } from "../support/seed.ts";
 import { TestServer } from "../support/server.ts";
 
 const A = "alice@example.com", B = "bob@example.com", C = "carol@example.com", ROOT = "root@example.com";
@@ -104,6 +107,40 @@ describe("everyone else reads 404 (acceptance 3)", () => {
     const denies = (await decisions()).filter(d => d.actor === B);
     expect(denies).toHaveLength(cases.length * routes.length + 1);
     for (const d of denies) expect(d.detail).toMatchObject({ allow: false, code: "not_found", rule: "service.manage" });
+  });
+
+  // A service's CLI session, which no auth path issues today (service_principals.test.ts #1695), is still refused here.
+  test("a service principal gets the same 404 on every route, its own service included, with a deny row", async () => {
+    const { alice } = await world();
+    const c = await api(alice, "POST", path(SVC), {});
+    expect(c.status, JSON.stringify(c.body)).toBe(201);
+    const id = (await row<{ id: number }>(srv, "SELECT id FROM users WHERE email = ?", SVC))!.id;
+    const svc = "service-cli-token";
+    await seed(srv.app.repo, tx => srv.app.repo.sessions.create(tx, id, hashToken(svc), null));
+    const before = await live();
+    for (const name of [SVC, OTHER]) {
+      for (const [method, rest, body] of [["GET", "", undefined], ["POST", "", {}], ["POST", "/revoke", { client_id: c.body.client_id }],
+        ["POST", "/federations", { client_id: c.body.client_id, issuer: ISSUER, subject: "s", claims: {} }], ["POST", "/federations/revoke", { federation: 1 }]] as const) {
+        expect(await api(svc, method, path(name, rest), body), `${method} ${name}${rest}`).toEqual({ status: 404, body: { code: "not_found", message: `no service named "${name}"` } });
+      }
+    }
+    expect(await live()).toBe(before);
+    await drained(srv);
+    const denies = (await decisions()).filter(d => d.actor === SVC);
+    expect(denies).toHaveLength(10);
+    for (const d of denies) expect(d.detail).toMatchObject({ allow: false, code: "not_found", rule: "service.manage" });
+  });
+
+  test("an admin naming a missing service gets the 404, recorded as the deny it answers, not an allow", async () => {
+    const { root, carol } = await world();
+    for (const [token, who, rule] of [[carol, C, "role.org_admin"], [root, ROOT, "admin.env"]] as const) {
+      for (const [method, rest, body] of [["GET", "", undefined], ["POST", "", {}], ["POST", "/revoke", { client_id: "svc_x" }]] as const) {
+        expect(await api(token, method, path("nope", rest), body)).toEqual({ status: 404, body: { code: "not_found", message: `no service named "nope"` } });
+      }
+      await drained(srv);
+      const mine = (await decisions()).filter(d => d.actor === who);
+      expect(mine.map(d => [d.detail.allow, d.detail.code, d.detail.rule])).toEqual(Array(3).fill([false, "not_found", rule]));
+    }
   });
 
   test("/api/services lists only the caller's own owner bindings, a page at a time (acceptance 9)", async () => {
@@ -206,14 +243,10 @@ describePg("the owner binding is held through the write (acceptance 5, Postgres)
   test("a revoke committed between authorize and hold: 404, a deny row, nothing written", async () => {
     const { p, a, alice, revoke } = await pods();
     await using _ = p;
-    const held = holdCall(a.app.repo.roles, "hold");
-    try {
-      const write = a.api(alice, "POST", path(SVC), {});
-      await held.reached;
+    const write = await hostedPause("http:service-manage:before-hold", () => a.api(alice, "POST", path(SVC), {}), async () => {
       expect((await revoke(A)).status).toBe(200);
-      held.open();
-      expect(await write).toMatchObject({ status: 404, body: { message: `no service named "${SVC}"` } });
-    } finally { held.undo(); }
+    });
+    expect(write).toMatchObject({ status: 404, body: { message: `no service named "${SVC}"` } });
     expect(await live(a)).toBe(0);
     await drained(a);
     const mine = (await decisions(a)).filter(d => d.actor === A);
@@ -224,35 +257,36 @@ describePg("the owner binding is held through the write (acceptance 5, Postgres)
     const { p, a, alice, revoke } = await pods();
     await using _ = p;
     const held = holdCall(a.app.repo.roles, "hold", { after: true });
-    let done = false;
+    let done = false, clientId = "";
     try {
       const write = a.api(alice, "POST", path(SVC), {});
       await held.reached;
       const r = settle(revoke(A)).finally(() => { done = true; });
       expect(await blockedOrSettled(p, () => done)).not.toBeNull();
       held.open();
-      expect((await write).status).toBe(201);
+      const w = await write;
+      expect(w.status).toBe(201);
+      clientId = w.body.client_id;
       const out = await r;
       expect(out.ok && out.value.status).toBe(200);
+      // The revoke read the service's credentials after its DELETE waited: the one the write committed is named (S4b).
+      expect(out.ok && out.value.body.rotate).toEqual([{ service: SVC, client_ids: [clientId] }]);
     } finally { held.undo(); }
     await drained(a);
     const added = (await row<{ id: number }>(a, "SELECT id FROM access_log WHERE action = 'service.credential_added'"))!.id;
     const revoked = (await row<{ id: number }>(a, "SELECT id FROM access_log WHERE action = 'role.revoked' AND target = ?", A))!.id;
     expect(added).toBeLessThan(revoked);
+    expect((await accessAudits(a, "role.revoked")).filter(r => r.target === A).map(r => r.detail.rotate)).toEqual([[{ service: SVC, client_ids: [clientId] }]]);
   });
 
   test("an owner who is also an org admin, losing the owner binding at the hold, still writes, as_admin", async () => {
     const { p, a, root, alice, revoke } = await pods();
     await using _ = p;
     expect((await a.api(root, "POST", "/api/admin/roles/grant", { role: "org_admin", principal: A })).status).toBe(201);
-    const held = holdCall(a.app.repo.roles, "hold");
-    try {
-      const write = a.api(alice, "POST", path(SVC), {});
-      await held.reached;
+    const write = await hostedPause("http:service-manage:before-hold", () => a.api(alice, "POST", path(SVC), {}), async () => {
       expect((await revoke(A)).status).toBe(200);
-      held.open();
-      expect((await write).status).toBe(201);
-    } finally { held.undo(); }
+    });
+    expect(write.status).toBe(201);
     await drained(a);
     expect((await accessAudits(a, "service.credential_added")).at(-1)).toMatchObject({ actor: A, detail: { as_admin: true } });
     expect((await decisions(a)).filter(d => d.actor === A).map(d => d.detail.rule)).toEqual(["role.org_admin"]);
