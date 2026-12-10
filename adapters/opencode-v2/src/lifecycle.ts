@@ -347,7 +347,7 @@ export function nativeFetcher(controller: OpenCodeController): Fetcher {
     // A session (or its root) that ended, or a root paused, since the lookup or the registration: nothing to say.
     const root = controller.routes.get(sessionID)?.root ?? sessionID;
     if (signal.aborted || controller.routes.isEnded(sessionID) || controller.routes.isEnded(root) || !controller.enrollment(root)) return;
-    const enrollment = e;
+    const enrollment = e, actor = controller.actor(sessionID);
     let current: string | undefined;
     const wire = new NativeWire({ url: e.configuration.url, client: controller.port.client }, {
       token: async () => (current = await controller.binding.token(enrollment)),
@@ -355,14 +355,14 @@ export function nativeFetcher(controller: OpenCodeController): Fetcher {
     }, signal);
     // An unminted root's text comes from a subscriber whoami of its own, the only one that takes `suggested` (row 17).
     const principal = async () => {
-      const subscriber = new Wire({ url: enrollment.configuration.url, client: controller.port.client }, {
+      const subscriber = new Wire({ url: enrollment.configuration.url, client: controller.port.client, actor }, {
         token: async () => (current = await controller.binding.token(enrollment)),
         onUnauthorized: async () => controller.binding.unauthorized(enrollment, current ?? ""),
       }, signal);
       try { await subscriber.connect(); return await principalInstructions(subscriber, controller.port.suggested?.(root)); }
       finally { void subscriber.close().catch(error => controller.fetchCloseFailure(error)); }
     };
-    try { await wire.connect(); return await sessionInstructions(wire, handle, principal); }
+    try { await wire.connect(); return await sessionInstructions(wire, handle, actor, principal); }
     finally { void wire.close().catch(error => controller.fetchCloseFailure(error)); }
   };
 }

@@ -6,8 +6,8 @@ use crate::envelope::{CallToolResult, ClientInfo, DeliveryMode};
 use crate::error::Error;
 use crate::tools::{Args, SessionEndArgs, SessionUpdateArgs, SubscriberWhoamiArgs, to_arguments};
 use crate::transport::{
-    CONNECT_TIMEOUT, Connection, Discovery, Identity, Role, Shared, Subscription, Timeouts,
-    handle_shaped,
+    ACTOR_MIN_SERVER, CONNECT_TIMEOUT, Connection, Discovery, Identity, Role, Shared, Subscription,
+    Timeouts, actor_label, handle_shaped,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -42,8 +42,29 @@ impl Client {
                 credential: Arc::new(credential),
                 info,
                 timeouts: Timeouts::default(),
+                actor: None,
             }),
         })
+    }
+
+    /// Names the agent every request acts for (#1691 §7), sent as `X-Grayboard-Actor` beside any credential's token. One credential can carry many agents: each gets its own root session, found by its label, so a `bind` needs no handle to resume. `label` is 1 to 64 of `[A-Za-z0-9._:-]`, unique among the agents sharing the credential, and stable for one agent across restarts. Set before the first session; a server that predates actors fails the first `bind` with `Error::ServerTooOld`.
+    pub fn with_actor(mut self, label: impl Into<String>) -> Result<Self, Error> {
+        let label = label.into();
+        if !actor_label(&label) {
+            return Err(Error::InvalidArgument(format!(
+                "actor label {label:?} is not 1-64 of [A-Za-z0-9._:-]"
+            )));
+        }
+        let value = reqwest::header::HeaderValue::from_str(&label)
+            .expect("the label grammar is a valid header value");
+        Arc::get_mut(&mut self.shared)
+            .ok_or_else(|| {
+                Error::InvalidArgument(
+                    "with_actor must be called before the client is cloned".into(),
+                )
+            })?
+            .actor = Some(value);
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -342,6 +363,15 @@ pub(crate) async fn call_tool(
         {
             conn.identity.ended(h);
         }
+    } else if tool == "bind"
+        && conn.shared.actor.is_some()
+        && !structured
+            .and_then(|v| v.get("actor"))
+            .is_some_and(Value::is_string)
+    {
+        return Err(Error::ServerTooOld {
+            minimum: ACTOR_MIN_SERVER,
+        });
     } else if tool == "bind"
         && let Some(minted) = structured
             .and_then(|v| v.get("session"))

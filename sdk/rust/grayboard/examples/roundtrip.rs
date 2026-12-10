@@ -9,6 +9,9 @@
 //! ```
 //!
 //! With `GRAYBOARD_RUN_TOKEN` in place of the issuer, client ID and secret, it uses that token as given (`StaticBearer`).
+//!
+//! With `GRAYBOARD_ACTOR` set, every request names that agent (`Client::with_actor`, #1691): one credential can then
+//! carry many workers, each attributed and given its own session by its label.
 
 use futures_util::StreamExt;
 use grayboard::tools::{BindArgs, BoardPostArgs, BoardSubscribeArgs, DmAckArgs, SubscribeMode};
@@ -44,6 +47,10 @@ async fn main() -> Result<(), Error> {
     } else {
         let token = StaticBearer::new(env("GRAYBOARD_RUN_TOKEN"));
         (Client::new(&url, token, info)?, None)
+    };
+    let client = match std::env::var("GRAYBOARD_ACTOR") {
+        Ok(label) => client.with_actor(label)?,
+        Err(_) => client,
     };
     let session = client.session(
         env("GRAYBOARD_SESSION"),

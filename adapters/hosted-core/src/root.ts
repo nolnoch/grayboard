@@ -18,7 +18,7 @@ import { accessExpiry, DeliveryHeldElsewhere, Refusal, type AccessExpired, type 
 import type { HostPort } from "./port.js";
 import { CallAborted, failure, hostTools, snapshotTools, type NativeTool, type ToolProxy } from "./proxy.js";
 import { refusalOf } from "./results.js";
-import { Handles, type FactsSource } from "./handles.js";
+import type { FactsSource } from "./handles.js";
 import { AncestryError } from "./sessions.js";
 import { StoredSessions } from "./stored.js";
 import { deliveryPath, FileStorage, sessionPath, tryDelivery, waitDelivery } from "./storage.js";
@@ -106,7 +106,7 @@ export class RootDelivery {
   private storage(): FileStorage {
     return this.sessionStorage ??= new FileStorage(sessionPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, this.o.sessionID));
   }
-  private handles() { return new Handles(this.storage()); }
+  private handles() { return this.client.handles(this.storage()); }
   // The tools-only proxy's sessions: the handles the delivery holder (this process's Controller, or another
   // process's) keeps in the root's state file.
   private stored(): StoredSessions {

@@ -878,7 +878,7 @@ test("a delivery lock that couldn't be opened is retried by the next tool call: 
 test("a shutdown while an admit waits for `initialized` records no pause", async () => {
   await seedGrant(srv, data, CLIENT_ID, EMAIL);
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, ["grayboard:delivery", "grayboard:tools"], Date.now(), CLIENT_ID);
-  const sessions = memorySessions();
+  const sessions = memorySessions(undefined, CLIENT_ID);
   const proxy = new ToolProxy({
     wire: { url: srv.resource, client: { name: CLIENT_ID, version: "1.0.0" } },
     sessions,
@@ -889,8 +889,8 @@ test("a shutdown while an admit waits for `initialized` records no pause", async
     expect((await proxy.call("bind", { name: "wait-sender", create: true }, "sess-wait-sender")).isError).toBeFalsy();
     expect((await proxy.call("dm_send", { to: "waiter", body: "waits for initialized" }, "sess-wait-sender")).isError).toBeFalsy();
   } finally { await proxy.close(); }
-  // The plugin restores "waiter" from the handle its bind minted, kept where the plugin keeps it (#1690 §9).
-  await new Handles(new FileStorage(sessionPath(data, srv.resource, CLIENT_ID, "sess-wait"))).set("sess-wait", sessions.handles.get("sess-wait")!);
+  // The plugin restores "waiter" from the handle its bind minted, kept where the plugin keeps it (#1690 §9), under the actor the plugin names it with (#1691 §7).
+  await new Handles(new FileStorage(sessionPath(data, srv.resource, CLIENT_ID, "sess-wait")), async () => {}).set("sess-wait", sessions.handles.get("sess-wait")!);
 
   const { promise: reached, resolve: admitting } = Promise.withResolvers<void>();
   const restore = Controller.prototype.restore;

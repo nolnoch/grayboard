@@ -137,7 +137,7 @@ export class HostedSession {
   // A native tool's result untouched: content, structuredContent, isError, _meta.
   callRaw(tool: string, args: Record<string, unknown> = {}): Promise<CallToolResult> {
     const { session, rest } = this.withSession(args);
-    return this.native.callTool(tool, rest, session);
+    return this.native.callTool(tool, rest, session, undefined);
   }
 
   // A subscriber tool's answer, the session's handle passed as `session`.

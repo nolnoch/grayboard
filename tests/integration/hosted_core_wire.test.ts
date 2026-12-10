@@ -35,7 +35,7 @@ function native(token: string, wireOptions = options()) {
 }
 // A native bind that mints a session: its handle.
 async function mint(wire: NativeWire, name: string): Promise<string> {
-  const bound = await wire.callTool("bind", { name, create: true }, undefined);
+  const bound = await wire.callTool("bind", { name, create: true }, undefined, undefined);
   return (bound.structuredContent as { session: string }).session;
 }
 
@@ -72,7 +72,7 @@ test("a token without the tools scope is a scope refusal, never a refresh", asyn
   let refreshes = 0;
   const wire = new NativeWire(options(), { token: async () => issue(["grayboard:delivery"]), onUnauthorized: async () => { refreshes++; } }, new AbortController().signal);
   wires.push(wire);
-  const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined)).then(() => undefined, e => e);
+  const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined, undefined)).then(() => undefined, e => e);
   expect(error).toBeInstanceOf(InsufficientScope);
   expect(refreshes).toBe(0);
 });
@@ -112,7 +112,7 @@ test("FactsSync sends each session's current model and effort, and only a change
   const [wa, wb] = [subscriber(token, options(), a), subscriber(token, options(), b)];
   await Promise.all([wa.connect(), wb.connect()]);
   const row = async (name: string) => {
-    const result = await n.callTool("peer_list", { include_offline: true }, a);
+    const result = await n.callTool("peer_list", { include_offline: true }, a, undefined);
     const { peers } = JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as { peers: Array<{ handle: string; model?: string | null; effort?: string | null }> };
     const peer = peers.find(p => p.handle === `alice@example.com/${name}`); if (!peer) throw new Error(JSON.stringify(peers));
     return { model: peer.model ?? null, effort: peer.effort ?? null };
@@ -163,7 +163,7 @@ test("server-supplied error text is capped at connect and on a call", async () =
     const wire = native(token, proxied);
     await wire.connect();
     failCalls = true;
-    const error = await wire.callTool("whoami", {}, undefined).then(() => undefined, e => e);
+    const error = await wire.callTool("whoami", {}, undefined, undefined).then(() => undefined, e => e);
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toContain("more characters cut");
     expect(error.message.length).toBeLessThan(SERVER_TEXT_LIMIT + 100);

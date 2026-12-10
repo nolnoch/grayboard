@@ -549,6 +549,8 @@ impl Task {
             }
             Error::Unauthorized(_)
             | Error::InsufficientScope
+            | Error::AgentRevoked
+            | Error::ServerTooOld { .. }
             | Error::Incompatible { .. }
             | Error::ConnectRefused { .. }
             | Error::Auth(_)

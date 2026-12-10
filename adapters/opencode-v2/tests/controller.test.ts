@@ -52,8 +52,8 @@ function runtime(options: { name?: string; create?: boolean; static?: StaticMode
   // A session the server already holds bound: its row, and the handle its earlier bind left in the plugin's storage.
   const bind = (id: string, name: string) => {
     hold(id, name);
-    const stored = storage.get(`handle:${id}`) as string | undefined;
-    if (!stored || endedHandles.has(stored)) storage.set(`handle:${id}`, mint(id));
+    const stored = storage.get(`root:${id}`) as string | undefined;
+    if (!stored || endedHandles.has(stored)) storage.set(`root:${id}`, mint(id));
   };
   class FakeWire {
     capability?: string;

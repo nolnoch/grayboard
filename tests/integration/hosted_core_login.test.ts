@@ -167,7 +167,7 @@ test("login round trip: PKCE through the real consent page, a 0600 store, and a 
   expect(grants()).toBe(1);
   const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } }, { token: () => l.token() }, new AbortController().signal);
   await wire.connect();
-  expect((await wire.callTool("whoami", {}, undefined)).isError).toBeFalsy();
+  expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
   await wire.close();
   expect(refreshes).toBe(0);
 });
@@ -609,7 +609,7 @@ test("403 insufficient_scope needs a new login, never a refresh", async () => {
   const e = await credential.capture("raw-root");
   const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
     { token: () => credential.token(e), onUnauthorized: async () => credential.unauthorized(e, "") }, new AbortController().signal);
-  const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined)).then(() => undefined, err => err);
+  const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined, undefined)).then(() => undefined, err => err);
   await wire.close();
   expect(error).toBeInstanceOf(InsufficientScope);
   expect(refreshes).toBe(0);
@@ -622,7 +622,7 @@ test("a 401 runs one forced refresh, then the retried request succeeds", async (
   const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
     { token: async () => (current = await l.token()), onUnauthorized: async () => l.unauthorized(current) }, new AbortController().signal);
   await wire.connect();
-  expect((await wire.callTool("whoami", {}, undefined)).isError).toBeFalsy();
+  expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
   await wire.close();
   expect(refreshes).toBe(1);
   expect(current).toBe((await l.read())!.access!);
@@ -641,7 +641,7 @@ test("a 401's forced refresh fires rotated once, when the retried request is ser
     { token: async () => (current = await port.token(e)), onUnauthorized: async () => port.unauthorized(e, current) }, new AbortController().signal);
   try {
     await wire.connect();
-    expect((await wire.callTool("whoami", {}, undefined)).isError).toBeFalsy();
+    expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
   } finally { await wire.close(); watching.dispose(); }
   expect(refreshes).toBe(1);
   expect(current).toBe((await l.read())!.access!);

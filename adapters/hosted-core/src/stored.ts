@@ -43,6 +43,9 @@ export class StoredSessions implements SessionSource {
     await this.sync(sessionID, child.handle, false);
     return child.handle;
   }
+  // Every session here acts under its root's agent: a loose session is its own root.
+  actor(_sessionID: string): string { return this.client.actor(this.place().root); }
+  private temporary() { return this.client.temporary(this.client.actor(this.place().root)); }
   async minted(sessionID: string, handle: string): Promise<void> {
     const at = this.place();
     if (sessionID !== at.root) return;
@@ -72,14 +75,14 @@ export class StoredSessions implements SessionSource {
     try {
       if (sessionID === at.root) {
         const handle = await handles.get(sessionID);
-        await this.client.endSession(handle, sessionID);
+        await this.client.endSession(handle, sessionID, this.client.actor(at.root));
         if (handle) await handles.drop(sessionID, handle);
         return;
       }
       await this.registering.get(sessionID)?.done.catch(() => {});
       const [child, root] = [await handles.child(sessionID), await handles.get(at.root)];
       if (!child) return;
-      if (child.root === root) await end(this.client.temporary, root, child.id);
+      if (child.root === root) await end(this.temporary(), root, child.id);
       await handles.dropChild(sessionID, child.handle);
     } catch (error) { this.client.options.log(endFailedText(sessionID, error), "warning"); }
   }
@@ -89,7 +92,7 @@ export class StoredSessions implements SessionSource {
     if (this.ended.has(sessionID)) throw new Refusal("paused", "this session has ended");
     let pending = this.registering.get(sessionID);
     if (pending?.root !== root) {
-      const done = register(this.client.temporary, root, { via: at.via, child: sessionID }).then(async registered => {
+      const done = register(this.temporary(), root, { via: at.via, child: sessionID }).then(async registered => {
         const child = { handle: registered.handle, id: registered.id, root };
         await handles.setChild(sessionID, child);
         return child;
@@ -101,7 +104,7 @@ export class StoredSessions implements SessionSource {
   private async sync(sessionID: string, handle: string, root: boolean): Promise<void> {
     if (!this.facts.pending(sessionID, handle, root)) return;
     // An ended handle is the call's to recover: its own dispatch is refused the same way.
-    await this.client.temporary(handle, wire => this.facts.sync(sessionID, wire, root))
+    await this.temporary()(handle, wire => this.facts.sync(sessionID, wire, root))
       .catch(error => { if (!(error instanceof SessionEnded) && !accessExpiry(error)) this.warn(`couldn't send this session's facts to the server: ${message(error)}`); });
   }
   // Said once per distinct text: a failure that repeats on every call says it once.

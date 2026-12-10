@@ -53,7 +53,7 @@ test("attachment tools extend only the configured native namespace and declare s
 
 test("V2 transfers reuse the native connection and published limits, check permission once and retain each caller's source", async () => {
   let connected = 0, permissionChecks = 0, originalExecutions = 0;
-  const calls: { name: string; args: Record<string, unknown>; handle: string; timeout?: number }[] = [];
+  const calls: { name: string; args: Record<string, unknown>; handle: string; actor: string; timeout?: number }[] = [];
   const tools = [{ id: "grayboard_dm_send", name: "dm_send", description: nativeDescriptions.find(t => t.name === "dm_send")!.description,
     options: { namespace: "grayboard" }, input: { type: "object", properties: {} }, output: {},
     execute: async () => { originalExecutions++; return { content: "native execute" }; },
@@ -64,9 +64,9 @@ test("V2 transfers reuse the native connection and published limits, check permi
     open = false;
     async connect() { connected++; await Bun.sleep(1); this.open = true; }
     async close() {}
-    async callTool(name: string, args: Record<string, unknown>, handle: string, _signal: AbortSignal, timeout?: number) {
+    async callTool(name: string, args: Record<string, unknown>, handle: string, actor: string, _signal: AbortSignal, timeout?: number) {
       if (!this.open) throw new Error("Not connected");
-      calls.push({ name, args, handle, timeout });
+      calls.push({ name, args, handle, actor, timeout });
       return { content: [{ type: "text", text: JSON.stringify({ message_id: calls.length }) }] };
     }
   }
@@ -77,7 +77,7 @@ test("V2 transfers reuse the native connection and published limits, check permi
     } },
   } as unknown as Context;
   const controller = { options: { mcpName: "grayboard" }, port: { client: { name: "test", version: "1" } },
-    childRoot: async () => undefined, enrollment: () => enrollment, handle: async (sessionID: string) => `handle-${sessionID}`, binding: { token: async () => "access", executionTimeout: async () => 90_000 }, backgroundFailure: () => {},
+    childRoot: async () => undefined, enrollment: () => enrollment, handle: async (sessionID: string) => `handle-${sessionID}`, actor: (sessionID: string) => `opencode:${sessionID}`, binding: { token: async () => "access", executionTimeout: async () => 90_000 }, backgroundFailure: () => {},
   } as unknown as Controller;
   const registration = await nativeTools(ctx, controller, Connection as unknown as typeof NativeWire);
   try {
@@ -89,9 +89,9 @@ test("V2 transfers reuse the native connection and published limits, check permi
     expect(connected).toBe(1);
     expect(permissionChecks).toBe(2);
     expect(originalExecutions).toBe(0);
-    // Each call carries its own session's handle, never the OpenCode session ID, under the entry's execution timeout,
+    // Each call carries its own session's handle and actor (#1691 §7), never the OpenCode session ID as a handle, under the entry's execution timeout,
     // not the wire's 10 s: a native call that outlived it would end early and stop holding off a reconnect (#661).
-    expect(calls).toEqual(["root-a", "root-b"].map(sessionID => ({ name: "dm_send", args: { to: "fe", body: sessionID }, handle: `handle-${sessionID}`, timeout: 90_000 })));
+    expect(calls).toEqual(["root-a", "root-b"].map(sessionID => ({ name: "dm_send", args: { to: "fe", body: sessionID }, handle: `handle-${sessionID}`, actor: `opencode:${sessionID}`, timeout: 90_000 })));
   } finally { await registration.dispose(); }
 });
 test("typed unknown-name suggestions are bounded validated account names, not arbitrary error data", () => {
@@ -309,12 +309,18 @@ test("a dropped session handle is removed from OpenCode's plugin storage", async
     remove: async (key: string) => { rows.delete(key); },
     scan: async () => ({ entries: [] }),
   } as unknown as Context["storage"];
-  const handles = new Handles(portStorage(storage)), handle = "gbs_" + "a".repeat(43);
+  const retired: [string, string][] = [];
+  const handles = new Handles(portStorage(storage), async (id, h) => { retired.push([id, h]); }), handle = "gbs_" + "a".repeat(43);
   await handles.set("ses_root", handle);
   expect(await handles.get("ses_root")).toBe(handle);
   await handles.drop("ses_root", handle);
-  expect(rows.has("handle:ses_root")).toBe(false);
+  expect(rows.has("root:ses_root")).toBe(false);
   expect(await handles.get("ses_root")).toBeUndefined();
+  // A handle kept before actors (#1691 §10) is ended, then dropped: the root mints a fresh one under its actor.
+  rows.set("handle:ses_old", handle);
+  expect(await handles.get("ses_old")).toBeUndefined();
+  expect(retired).toEqual([["ses_old", handle]]);
+  expect(rows.has("handle:ses_old")).toBe(false);
   await handles.setChild("ses_child", { handle, id: "id:c", root: handle });
   await handles.dropChild("ses_child", handle);
   expect(rows.has("child:ses_child")).toBe(false);

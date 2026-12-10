@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Enrollment, HostPort } from "./port.js";
-import { abortOf, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError, SubscriptionClosed, unreachable, Wire } from "./wire.js";
+import { abortOf, actorLabel, AgentRevoked, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError, SubscriptionClosed, ServerTooOld, unreachable, Wire } from "./wire.js";
 import { AccessExpired, Refusal, RefreshInProgress, accessExpiry, admitPrefix, bindingOf, itemsOf, leaseOf, sameHeld, shortOf, stableID, validHeld, type BindingState, type Lease } from "./model.js";
 import { AncestryError, SessionRoutes, type SessionPath } from "./sessions.js";
 import { end, register, type Temporary } from "./children.js";
@@ -187,7 +187,7 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
     this.configured = options.configured;
     if (options.context === false) this.context = false;
     this.place = port.place();
-    this.handles = new Handles(port.storage);
+    this.handles = new Handles(port.storage, (id, handle) => this.retire(id, handle));
     this.factsSync = new FactsSync(port, error => this.failure("session_update", error));
     const idle = port.approval ? "Approve an active root; approval does not bind a name" : "No active root";
     this.state = { state: "unenrolled", message: idle, roots: [] };
@@ -438,10 +438,22 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
     if (this.port.approval && !await this.port.approval.approved(e, r.approval)) { r.paused = true; throw new Refusal("root", `Root approval changed; ${this.hint}`); }
     check();
   }
-  // A subscriber wire naming `handle` (none: its first bind mints one, which then names it).
-  private async wire(e: E, handle: string | undefined, signal = AbortSignal.timeout(10_000), beforeRetry?: () => Promise<void>) {
+  // The actor every request for `sessionID` names (#1691 §7): its root's label, as a child acts under its root's agent.
+  // A session with no known route is a root.
+  actor(sessionID: string): string {
+    return actorLabel(this.port.client.name, (this.routes.get(sessionID) ?? this.lookups.get(sessionID))?.root ?? sessionID);
+  }
+  // A root handle minted before actors (Handles): its session ends over a wire naming no actor, as it was minted.
+  private async retire(id: string, handle: string): Promise<void> {
+    const e = this.roots.get(id)?.e ?? await this.port.credential.capture(id);
+    const wire = await this.wire(e, handle, AbortSignal.timeout(10_000), undefined, false);
+    try { await wire.call("session_end").catch(error => { if (!(error instanceof SessionEnded)) throw error; }); }
+    finally { await wire.close().catch(error => this.failure("wire_close", error)); }
+  }
+  // A subscriber wire naming `handle` (none: its first bind mints one, which then names it) and the root's actor.
+  private async wire(e: E, handle: string | undefined, signal = AbortSignal.timeout(10_000), beforeRetry?: () => Promise<void>, actor = true) {
     let current: string | undefined;
-    const wire = new this.Transport({ url: e.configuration.url, client: this.port.client }, {
+    const wire = new this.Transport({ url: e.configuration.url, client: this.port.client, ...(actor ? { actor: actorLabel(this.port.client.name, e.sessionID) } : {}) }, {
       token: async () => (current = await this.port.credential.token(e)),
       onUnauthorized: async () => this.port.credential.unauthorized(e, current ?? ""),
     }, signal, handle, beforeRetry);
@@ -844,7 +856,7 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
           await this.wait(ROTATION_POLL_MS, signal);
           continue;
         }
-        if (error instanceof Refusal || error instanceof DeliveryStopped) throw error;
+        if (error instanceof Refusal || error instanceof DeliveryStopped || error instanceof AgentRevoked || error instanceof ServerTooOld) throw error;
         if (error instanceof LeaseUnavailable || error instanceof SessionEnded) {
           // An ended root session (#1690 §9): its handle goes, and the next pass rebinds the holds under a new one.
           if (error instanceof SessionEnded && wire?.handle) await this.handles.drop(e.sessionID, wire.handle);

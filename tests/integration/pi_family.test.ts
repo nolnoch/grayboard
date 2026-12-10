@@ -173,10 +173,10 @@ const logoutElsewhere = () => storeLogin(srv, stateDir, CLIENT).logout();
 // stored handle (#1690 §2: a session is reached only by its handle).
 async function elsewhere(shares?: string): Promise<ToolProxy> {
   const { token } = await issueOAuth(srv.app.repo, srv.resource, EMAIL, SCOPES, Date.now(), CLIENT);
-  const handle = shares ? await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, CLIENT, shares))).get(shares) : undefined;
+  const handle = shares ? await new Handles(new FileStorage(sessionPath(stateDir, srv.resource, CLIENT, shares)), async () => {}).get(shares) : undefined;
   return new ToolProxy({
     wire: { url: srv.resource, client: { name: CLIENT, version: "1.0.0" } },
-    sessions: memorySessions(new Map(handle ? [[shares!, handle]] : [])),
+    sessions: memorySessions(new Map(handle ? [[shares!, handle]] : []), CLIENT),
     harness: "pi", loginAction: "run /grayboard login", auth: { token: async () => token }, report: () => {},
   });
 }

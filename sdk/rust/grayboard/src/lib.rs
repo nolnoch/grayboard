@@ -35,7 +35,7 @@ pub use envelope::{CallToolResult, ClientInfo, ContentBlock, DeliveryMode, PROTO
 pub use error::{AuthError, Error, SERVER_TEXT_LIMIT, server_text};
 pub use session::{Client, Session};
 pub use tools::Reply;
-pub use transport::{Discovery, Notification, Subscription};
+pub use transport::{ACTOR_MIN_SERVER, Discovery, Notification, Subscription};
 
 #[cfg(test)]
 mod credential_tests;

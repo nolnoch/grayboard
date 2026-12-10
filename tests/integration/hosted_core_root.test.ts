@@ -525,22 +525,22 @@ test("ending-only wires admit nothing for no handle, an unknown one or an ended 
   const logs: { message: string; level: Level }[] = [];
   const c = client(logs);
   const start = await audits();
-  await c.endSession(undefined, "never-seen");
-  await expect(end(c.temporary, BOGUS, "id:" + "0".repeat(13))).rejects.toMatchObject({ code: "session_unknown" });
+  await c.endSession(undefined, "never-seen", c.actor("never-seen"));
+  await expect(end(c.temporary(undefined), BOGUS, "id:" + "0".repeat(13))).rejects.toMatchObject({ code: "session_unknown" });
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual([...start, "hosted.handle_refused"]);
 
-  const root = await c.temporary(undefined, wire => wire.call("bind", { name: "reg-root", create: true })) as { session: string };
-  const child = await register(c.temporary, root.session, { via: [], child: "reg-child" });
+  const root = await c.temporary(c.actor("reg-root"))(undefined, wire => wire.call("bind", { name: "reg-root", create: true })) as { session: string };
+  const child = await register(c.temporary(c.actor("reg-root")), root.session, { via: [], child: "reg-child" });
   expect(await hostedRowCount(srv)).toBe(2);
   expect((await audits()).slice(start.length)).toContain("id.registered");
-  await end(c.temporary, root.session, child.id);
+  await end(c.temporary(c.actor("reg-root")), root.session, child.id);
   expect(await hostedRowCount(srv)).toBe(1);
-  await c.endSession(root.session, "reg-root");
+  await c.endSession(root.session, "reg-root", c.actor("reg-root"));
   expect(await hostedRowCount(srv)).toBe(0);
   const ended = await audits();
-  await c.endSession(root.session, "reg-root");
-  await expect(end(c.temporary, root.session, child.id)).rejects.toMatchObject({ code: "session_ended" });
+  await c.endSession(root.session, "reg-root", c.actor("reg-root"));
+  await expect(end(c.temporary(c.actor("reg-root")), root.session, child.id)).rejects.toMatchObject({ code: "session_ended" });
   expect(await hostedRowCount(srv)).toBe(0);
   expect(await audits()).toEqual(ended);
   // The second end of the ended root is said, as every failed end is.
@@ -554,7 +554,7 @@ test("the Controller's release and child end under a session the server already 
   expect((await a.root.call("whoami", {}, undefined, { child: "release-child" })).isError).toBeUndefined();
   expect(await hostedRowCount(srv)).toBe(2);
   const child = (await controller.handles.child("release-child"))!;
-  await a.client.endSession(child.handle, "release-child");
+  await a.client.endSession(child.handle, "release-child", controller.actor("release-child"));
   expect(await hostedRowCount(srv)).toBe(1);
   const before = await audits();
   await controller.ended("release-child");

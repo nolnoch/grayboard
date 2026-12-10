@@ -823,7 +823,7 @@ test.each(modes)("child registration runs on the root's handle before the child'
       { sessionID: "R", name: "session_register", args: { child: "G", via: ["C"] } },
     ]);
     expect(c).not.toBe(g);
-    expect(await r.controller.handle("R", "dm_send")).toBe(await r.storage.get("handle:R") as string);
+    expect(await r.controller.handle("R", "dm_send")).toBe(await r.storage.get("root:R") as string);
     expect(r.named("session_register")).toHaveLength(2);
   } finally { await r.controller.close(); }
 });
@@ -1037,9 +1037,9 @@ test.each(modes)("a child registers again after its root's session ends and rebi
     await r.controller.enroll("R", ["be"], true);
     await until(() => r.root(r.controller)?.state === "active");
     const first = await r.controller.handle("C", "dm_send");
-    const rootBefore = r.storage.get("handle:R");
+    const rootBefore = r.storage.get("root:R");
     r.endSession("R");
-    await until(() => r.root(r.controller)?.state === "active" && !!r.storage.get("handle:R") && r.storage.get("handle:R") !== rootBefore);
+    await until(() => r.root(r.controller)?.state === "active" && !!r.storage.get("root:R") && r.storage.get("root:R") !== rootBefore);
     expect(r.named("bind").at(-1)!.args).toMatchObject({ name: "you@example.com/be", create: false });
     const second = await r.controller.handle("C", "dm_send");
     expect(second).not.toBe(first);
@@ -1061,17 +1061,17 @@ test.each(modes)("a root handle the run loop already dropped is recovered once, 
   try {
     await r.controller.enroll("R", ["be"], true);
     await until(() => r.root(r.controller)?.state === "active");
-    const before = r.storage.get("handle:R") as string;
+    const before = r.storage.get("root:R") as string;
     const binds = r.named("bind").length;
     r.endHandle(before);
-    r.storage.delete("handle:R");
+    r.storage.delete("root:R");
     const next = await r.controller.recover("R", before);
     expect(next).toBeDefined();
     expect(next).not.toBe(before);
-    expect(r.storage.get("handle:R")).toBe(next);
+    expect(r.storage.get("root:R")).toBe(next);
     expect(r.named("bind").slice(binds).map(c => c.args)).toEqual([expect.objectContaining({ name: "you@example.com/be", create: false })]);
     await until(() => r.root(r.controller)?.state === "active");
-    expect(r.storage.get("handle:R")).toBe(next);
+    expect(r.storage.get("root:R")).toBe(next);
   } finally { await r.controller.close(); }
 });
 
@@ -1947,7 +1947,7 @@ test.each(modes)("a release with no live root sends nothing without a handle, an
     r.signOut();
     await c.shutdown("R", "release");
     expect(records.filter(x => x.operation === "session_end")).toEqual([]);
-    r.storage.set("handle:R", fakeHandle("R", 99));
+    r.storage.set("root:R", fakeHandle("R", 99));
     await c.shutdown("R", "release");
     await until(() => records.some(x => x.operation === "session_end"));
     expect(records.filter(x => x.operation === "session_end")).toEqual([expect.objectContaining({ state: "degraded", sessionID: "R", message: expect.stringMatching(/^session_end failed \(/) })]);
