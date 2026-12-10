@@ -108,7 +108,7 @@ test("a service credential's grant lists as credential and its revoke here is a 
   expect(grants).toHaveLength(1);
   expect(grants[0]).toMatchObject({ kind: "credential", client_id: expect.stringMatching(/^svc_/) });
   const r = await api(root, "POST", "/api/admin/grants/revoke", { email: "ingest", id: grants[0]!.id });
-  expect(r).toMatchObject({ status: 409, body: { message: expect.stringContaining("admin service credential revoke") } });
+  expect(r).toMatchObject({ status: 409, body: { message: expect.stringContaining("grayboard service credential revoke ingest") } });
   expect((await api(root, "GET", "/api/admin/grants?email=ingest")).body.grants).toHaveLength(1);
 });
 

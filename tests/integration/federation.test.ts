@@ -275,22 +275,24 @@ describe("rules", () => {
   });
 
   test("the CLI's federate add parses --claim and prints the rule; federate revoke takes its id", async () => {
-    const { root, c } = await setup();
+    const { c } = await setup();
+    // The service's owner drives it (#1699).
+    const owner = await srv.login(A);
     const dir = mkdtempSync(join(tmpdir(), "gb-federate-cli-"));
     try {
-      const creds = join(dir, "root.credentials");
-      writeFileSync(creds, JSON.stringify({ session_token: root, server: srv.base, user_email: ROOT }), { mode: 0o600 });
+      const creds = join(dir, "owner.credentials");
+      writeFileSync(creds, JSON.stringify({ session_token: owner, server: srv.base, user_email: A }), { mode: 0o600 });
       const cli = (...args: string[]) => runCli(args, { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
-      const federate = (...args: string[]) => cli("admin", "service", "credential", "federate", ...args);
+      const federate = (...args: string[]) => cli("service", "credential", "federate", ...args);
       const before = await row(srv, "SELECT count(*) AS n FROM service_credential_federations");
       for (const bad of [["--claim", "workflow"], ["--claim", "workflow=a", "--claim", "workflow=b"], ["--claim", "__proto__=x"]]) {
-        const r = await federate("add", c.client_id, "--issuer", f.issuer, "--subject", `${SUB}-cli`, ...bad);
+        const r = await federate("add", SVC, c.client_id, "--issuer", f.issuer, "--subject", `${SUB}-cli`, ...bad);
         expect(r.code).not.toBe(0);
         expect(r.err).toContain("--claim");
       }
       expect(await row(srv, "SELECT count(*) AS n FROM service_credential_federations")).toEqual(before);
 
-      const added = await federate("add", c.client_id, "--issuer", f.issuer, "--subject", `${SUB}-cli`, "--claim", "workflow=nightly=v2", "--claim", "ref=main");
+      const added = await federate("add", SVC, c.client_id, "--issuer", f.issuer, "--subject", `${SUB}-cli`, "--claim", "workflow=nightly=v2", "--claim", "ref=main");
       expect(added.code, added.err).toBe(0);
       const id = Number(/^federation: (\d+)$/m.exec(added.out)![1]);
       const stored = await row<{ subject: string; claims: string }>(srv, "SELECT subject, claims FROM service_credential_federations WHERE id = ?", id);
@@ -298,8 +300,8 @@ describe("rules", () => {
       const m = await exchange(c.client_id, await assertion({ sub: `${SUB}-cli`, workflow: "nightly=v2", ref: "main" }));
       expect(m.status, JSON.stringify(m.body)).toBe(200);
 
-      expect((await federate("revoke", "x1")).code).not.toBe(0);
-      const revoked = await cli("--json", "admin", "service", "credential", "federate", "revoke", String(id));
+      expect((await federate("revoke", SVC, "x1")).code).not.toBe(0);
+      const revoked = await cli("--json", "service", "credential", "federate", "revoke", SVC, String(id));
       expect(revoked.code, revoked.err).toBe(0);
       expect(JSON.parse(revoked.out)).toEqual({ ok: true, client_id: c.client_id, federation: id });
       expect((await exchange(c.client_id, await assertion({ sub: `${SUB}-cli`, workflow: "nightly=v2", ref: "main" }))).status).toBe(400);

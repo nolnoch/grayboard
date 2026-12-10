@@ -1295,7 +1295,7 @@ roleCmd
 
 // Service principals (#270): a pipeline's agents act as a service, owned by users and managed by org admins.
 type ServiceRow = { id: number; name: string; created_at: number; disabled_at: number | null; owners: string[] };
-const serviceCmd = adminCmd.command("service").description("Create, list, disable and enable service principals, manage their credentials, and delete their unused names");
+const serviceCmd = adminCmd.command("service").description("Create, list, disable and enable service principals, and create and delete their names (credentials: grayboard service credential)");
 
 serviceCmd
   .command("create <name>")
@@ -1351,8 +1351,61 @@ serviceCmd
     catch (e) { handleApiError(e); }
   });
 
+// A service's owners (#1699): its owners and org admins manage its credentials under /api/services/<name>/…; a
+// service that isn't yours answers as a missing one does.
+const ownedCmd = program.command("service").description("Manage the credentials of services you own (org admins: any service)");
+const servicePath = (service: string, rest: string) => `/api/services/${encodeURIComponent(service)}/${rest}`;
+const positiveId = (raw: string, what: string) => {
+  if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`${what} must be a positive whole number`);
+  return Number(raw);
+};
+
+ownedCmd
+  .command("list")
+  .description("List the services you own")
+  .action(async () => {
+    try {
+      const client = makeClient();
+      const rows: { name: string; binding: number }[] = [];
+      for (let after: number | null = null;;) {
+        const page = await client.get(`/api/services${after !== null ? `?after=${after}` : ""}`) as { services: { name: string; binding: number }[]; next: number | null };
+        rows.push(...page.services);
+        if (page.next === null) break;
+        after = page.next;
+      }
+      if (globalJson()) { output({ services: rows }, true); return; }
+      if (!rows.length) { console.log("you own no services"); return; }
+      for (const r of rows) console.log(r.name);
+    } catch (e) { handleApiError(e); }
+  });
+
 // Service credentials (#270 D2): what a launcher holds to mint run tokens (POST /oauth/token, client_credentials).
-const credentialCmd = serviceCmd.command("credential").description("Add, rotate and revoke a service's OAuth client credentials");
+type CredentialRow = { client_id: string; source: string; token_seconds: number; created_at: number; expires_at: number | null;
+  secrets: { id: number; created_at: number }[]; federations: { id: number; issuer: string; subject: string; claims: Record<string, string>; created_at: number }[] };
+const credentialCmd = ownedCmd.command("credential").description("List, add, rotate and revoke a service's OAuth client credentials (its owners and org admins)");
+
+credentialCmd
+  .command("list <service>")
+  .description("List a service's live credentials: their secrets' ids and federation rules (never a secret)")
+  .action(async (service: string) => {
+    try {
+      const client = makeClient();
+      const rows: CredentialRow[] = [];
+      for (let after: string | null = null;;) {
+        const page = await client.get(servicePath(service, `credentials${after !== null ? `?after=${encodeURIComponent(after)}` : ""}`)) as { credentials: CredentialRow[]; next: string | null };
+        rows.push(...page.credentials);
+        if (page.next === null) break;
+        after = page.next;
+      }
+      if (globalJson()) { output({ credentials: rows }, true); return; }
+      if (!rows.length) { console.log("no live credentials"); return; }
+      for (const c of rows) {
+        console.log(`${c.client_id} (${c.source}, tokens ${c.token_seconds}s, ${c.expires_at === null ? "no expiry" : `expires ${new Date(c.expires_at).toISOString()}`})`);
+        for (const s of c.secrets) console.log(`  secret ${s.id}`);
+        for (const f of c.federations) console.log(`  federation ${f.id}: ${f.issuer} sub=${f.subject}${Object.entries(f.claims).map(([k, v]) => ` ${k}=${v}`).join("")}`);
+      }
+    } catch (e) { handleApiError(e); }
+  });
 
 credentialCmd
   .command("add <service>")
@@ -1363,16 +1416,11 @@ credentialCmd
   .option("--rotate <client_id>", "Add a second secret to this live credential instead; its client ID, grant and sessions stay")
   .action(async (service: string, opts: { source?: string; tokenSeconds?: string; expiresDays?: string; rotate?: string }) => {
     try {
-      const n = (raw: string | undefined, what: string) => {
-        if (raw === undefined) return undefined;
-        if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`${what} must be a positive whole number`);
-        return Number(raw);
-      };
-      const days = n(opts.expiresDays, "--expires-days");
-      const body = { service, ...(opts.rotate ? { rotate: opts.rotate } : {}), ...(opts.source ? { source: opts.source } : {}),
-        ...(opts.tokenSeconds ? { token_seconds: n(opts.tokenSeconds, "--token-seconds") } : {}),
+      const days = opts.expiresDays !== undefined ? positiveId(opts.expiresDays, "--expires-days") : undefined;
+      const body = { ...(opts.rotate ? { rotate: opts.rotate } : {}), ...(opts.source ? { source: opts.source } : {}),
+        ...(opts.tokenSeconds !== undefined ? { token_seconds: positiveId(opts.tokenSeconds, "--token-seconds") } : {}),
         ...(days !== undefined ? { expires_at: Date.now() + days * 86_400_000 } : {}) };
-      const out = await makeClient().post("/api/admin/services/credentials", body) as { client_id: string; client_secret: string; secret_id: number };
+      const out = await makeClient().post(servicePath(service, "credentials"), body) as { client_id: string; client_secret: string; secret_id: number };
       if (globalJson()) { output(out, true); return; }
       console.log(`client_id:     ${out.client_id}\nclient_secret: ${out.client_secret}\nsecret_id:     ${out.secret_id}`);
       console.error("The secret is shown once: give it to the launcher only (it mints run tokens with it), never to an agent.");
@@ -1380,15 +1428,14 @@ credentialCmd
   });
 
 credentialCmd
-  .command("revoke [client_id]")
+  .command("revoke <service> [client_id]")
   .description("Revoke a credential, ending its sessions, or with --secret one of its secrets and that secret's tokens")
-  .option("--secret <id>", "Revoke this secret (its id from add) instead of the whole credential")
-  .action(async (clientId: string | undefined, opts: { secret?: string }) => {
+  .option("--secret <id>", "Revoke this secret (its id from add or list) instead of the whole credential")
+  .action(async (service: string, clientId: string | undefined, opts: { secret?: string }) => {
     try {
       if ((clientId === undefined) === (opts.secret === undefined)) throw new Error("give a client ID, or --secret <id>");
-      if (opts.secret !== undefined && !/^[1-9][0-9]*$/.test(opts.secret)) throw new Error("--secret must be a secret's id");
-      const body = opts.secret !== undefined ? { secret: Number(opts.secret) } : { client_id: clientId };
-      output(await makeClient().post("/api/admin/services/credentials/revoke", body), globalJson());
+      const body = opts.secret !== undefined ? { secret: positiveId(opts.secret, "--secret") } : { client_id: clientId };
+      output(await makeClient().post(servicePath(service, "credentials/revoke"), body), globalJson());
     } catch (e) { handleApiError(e); }
   });
 
@@ -1396,12 +1443,12 @@ credentialCmd
 const federateCmd = credentialCmd.command("federate").description("Add and revoke a credential's workload federation rules (CI tokens in place of a secret)");
 
 federateCmd
-  .command("add <client_id>")
+  .command("add <service> <client_id>")
   .description("Accept tokens from a configured issuer whose sub and claims match exactly; revoke the secret after for a federation-only credential")
   .requiredOption("--issuer <url>", "The token issuer: one of the server's GRAYBOARD_FEDERATION_ISSUERS")
   .requiredOption("--subject <sub>", "The token's exact sub (GitHub Actions: repo:<owner>/<repo>:environment:<name>, …)")
   .option("--claim <name=value>", "Another claim the token must carry with exactly this value (repeatable)", (v: string, all: string[]) => [...all, v], [] as string[])
-  .action(async (clientId: string, opts: { issuer: string; subject: string; claim: string[] }) => {
+  .action(async (service: string, clientId: string, opts: { issuer: string; subject: string; claim: string[] }) => {
     try {
       // A null-prototype object, so no name is an accessor (`__proto__` would set the prototype and be dropped); the
       // server refuses that name anyway (#1724 item 5).
@@ -1414,19 +1461,18 @@ federateCmd
         if (Object.hasOwn(claims, name)) throw new Error(`--claim ${name} is given twice`);
         claims[name] = c.slice(eq + 1);
       }
-      const out = await makeClient().post("/api/admin/services/credentials/federations", { client_id: clientId, issuer: opts.issuer, subject: opts.subject, claims }) as { federation: number };
+      const out = await makeClient().post(servicePath(service, "credentials/federations"), { client_id: clientId, issuer: opts.issuer, subject: opts.subject, claims }) as { federation: number };
       if (globalJson()) { output(out, true); return; }
       console.log(`federation: ${out.federation}`);
     } catch (e) { handleApiError(e); }
   });
 
 federateCmd
-  .command("revoke <id>")
+  .command("revoke <service> <id>")
   .description("Revoke a federation rule and the run tokens it minted; the credential and its sessions stay")
-  .action(async (id: string) => {
+  .action(async (service: string, id: string) => {
     try {
-      if (!/^[1-9][0-9]*$/.test(id)) throw new Error("give a federation rule's id (from federate add)");
-      output(await makeClient().post("/api/admin/services/credentials/federations/revoke", { federation: Number(id) }), globalJson());
+      output(await makeClient().post(servicePath(service, "credentials/federations/revoke"), { federation: positiveId(id, "the federation rule's id") }), globalJson());
     } catch (e) { handleApiError(e); }
   });
 

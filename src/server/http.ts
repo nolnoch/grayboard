@@ -1267,7 +1267,7 @@ async function grantRevoke(target: { id: number; email: string }, id: unknown, a
       return json({ ok: true, id });
     }
     const r = await repo.oauth.revokeUserGrant(tx, target.id, id, Date.now());
-    if (r.status === "invalid") return conflict(`${id} is a service credential's grant; revoke it with grayboard admin service credential revoke`);
+    if (r.status === "invalid") return conflict(`${id} is a service credential's grant; revoke it with grayboard service credential revoke ${target.email}`);
     if (r.status !== "ok") return jsonErr("not_found", `no live grant ${id}`, 404);
     writeAudit(repo, tx, "auth.grant_revoked", authed.user_email, target.email, { grant_id: id, client_id: r.value.clientId });
     return json({ ok: true, id });

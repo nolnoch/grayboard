@@ -784,9 +784,11 @@ test("no server statement updates a principal's kind or a credential's row", () 
   expect(hits).toEqual([]);
 });
 
-// #270 criterion 2 and 3 against the compiled server: the CLI adds a credential, the launcher mints with no browser,
-// its agent binds and posts; the CLI's revoke and the admin disable each end the live session and refuse the next call.
-test("against the compiled server: the CLI's credential, client_credentials with no browser, bind and post; revoke and disable end the session", async () => {
+// #270 criterion 2 and 3 against the compiled server, driven by the service's owner (#1699 AC1): the CLI adds a
+// credential, the launcher mints with no browser, its agent binds and posts; the owner lists, rotates and revokes a
+// secret, then the credential; the admin disable ends the next one's session. Every write is the owner's own, under
+// role.service_owner, with no as_admin.
+test("against the compiled server: an owner's CLI credential, client_credentials with no browser, bind and post; list, rotate, revoke and disable", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gb-svc-cred-"));
   let server: ServerProcess | undefined;
   const local: HostedSession[] = [];
@@ -795,12 +797,16 @@ test("against the compiled server: the CLI's credential, client_credentials with
     server = await ServerProcess.start(bin, { dbPath: join(dir, "bus.db") }, { GRAYBOARD_ADMINS: ROOT, GRAYBOARD_HOSTED_REQUEST_SERVICE_BURST: "10000", GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE_BURST: "10000" });
     const base = server.base;
     const root = await server.login(ROOT);
-    await server.login(A);
+    const owner = await server.login(A);
     const call = (method: string, path: string, body: unknown) => fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${root}` }, body: JSON.stringify(body) });
     expect((await call("POST", "/api/admin/services", { name: SVC, owners: [A] })).status).toBe(201);
-    const creds = join(dir, "root.credentials");
-    writeFileSync(creds, JSON.stringify({ session_token: root, server: base, user_email: ROOT }), { mode: 0o600 });
-    const cli = (...args: string[]) => runCli(["admin", "service", "credential", ...args], { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
+    const creds = join(dir, "owner.credentials");
+    writeFileSync(creds, JSON.stringify({ session_token: owner, server: base, user_email: A }), { mode: 0o600 });
+    const run = (...args: string[]) => runCli(args, { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
+    const cli = (...args: string[]) => run("service", "credential", ...args);
+    const owned = await run("--json", "service", "list");
+    expect(owned.code, owned.err).toBe(0);
+    expect(JSON.parse(owned.out)).toEqual({ services: [{ name: SVC, binding: expect.any(Number) }] });
     const added = await cli("add", SVC);
     expect(added.code, added.err).toBe(0);
     expect(added.err).toContain("shown once");
@@ -808,6 +814,7 @@ test("against the compiled server: the CLI's credential, client_credentials with
       client_id: /client_id:\s+(\S+)/.exec(added.out)![1]!,
       client_secret: /client_secret:\s+(\S+)/.exec(added.out)![1]!,
     };
+    const firstSecret = Number(/secret_id:\s+(\d+)/.exec(added.out)![1]);
     const agent = async (identity: string) => {
       const s = new HostedSession(`${base}/mcp`, await token(base, c), identity, { delivery: false });
       local.push(s);
@@ -819,26 +826,66 @@ test("against the compiled server: the CLI's credential, client_credentials with
     await s.call("board_create", { name: "svc-out", purpose: "runs" });
     await s.call("board_post", { board: "svc-out", body: "posted by a service" });
 
-    const revoked = await cli("revoke", c.client_id);
+    // Rotate: a second secret on the same client ID; the list shows both ids and never a secret; the first revoked.
+    const rotated = await run("--json", "service", "credential", "add", SVC, "--rotate", c.client_id);
+    expect(rotated.code, rotated.err).toBe(0);
+    const second = JSON.parse(rotated.out) as Credential & { secret_id: number };
+    expect(second.client_id).toBe(c.client_id);
+    const listed = await run("--json", "service", "credential", "list", SVC);
+    expect(listed.code, listed.err).toBe(0);
+    expect(JSON.parse(listed.out)).toEqual({ credentials: [expect.objectContaining({ client_id: c.client_id,
+      secrets: [{ id: firstSecret, created_at: expect.any(Number) }, { id: second.secret_id, created_at: expect.any(Number) }], federations: [] })] });
+    expect(listed.out).not.toContain(c.client_secret);
+    const text = await cli("list", SVC);
+    expect(text.out).toContain(`secret ${second.secret_id}`);
+    const dropped = await cli("revoke", SVC, "--secret", String(firstSecret));
+    expect(dropped.code, dropped.err).toBe(0);
+    expect((await mint(base, c.client_id, c.client_secret)).status).toBe(401);
+    expect((await mint(base, c.client_id, second.client_secret)).status).toBe(200);
+
+    const revoked = await cli("revoke", SVC, c.client_id);
     expect(revoked.code, revoked.err).toBe(0);
     await expect(s.call("whoami")).rejects.toBeInstanceOf(Error);
-    expect((await mint(base, c.client_id, c.client_secret)).status).toBe(401);
+    expect((await mint(base, c.client_id, second.client_secret)).status).toBe(401);
 
     // --json is a global flag: before the command.
-    const again = await runCli(["--json", "admin", "service", "credential", "add", SVC, "--source", "opencode"], { cwd: dir, env: cleanEnv({ GRAYBOARD_CREDENTIALS: creds }) });
+    const again = await run("--json", "service", "credential", "add", SVC, "--source", "opencode");
     expect(again.code, again.err).toBe(0);
     expect(JSON.parse(again.out)).toMatchObject({ service: SVC, source: "opencode" });
+    const secrets = [c.client_secret, second.client_secret];
     Object.assign(c, JSON.parse(again.out) as Credential);
+    secrets.push(c.client_secret);
     const t = await agent("w-2");
     expect(await t.call("whoami")).toMatchObject({ primary: `${SVC}/w-2` });
     expect((await call("POST", "/api/admin/services/disable", { name: SVC })).status).toBe(200);
     await expect(t.call("whoami")).rejects.toBeInstanceOf(Error);
+    // A disabled service takes no new secret from its owner (AC8).
+    const refused = await cli("add", SVC);
+    expect(refused.code).not.toBe(0);
+    expect(refused.err).toContain("disabled");
 
-    // The secrets reached the CLI's output only: not the server's log, not a row.
     await Promise.allSettled(local.map(x => x.drop()));
     await server.stop();
+    // Every write is the owner's, under its binding, with no as_admin (AC1).
+    const db = new Database(join(dir, "bus.db"), { readonly: true });
+    try {
+      const audit = (action: string) => (db.query("SELECT actor, target, detail FROM access_log WHERE action = ? ORDER BY id").all(action) as { actor: string; target: string; detail: string }[])
+        .map(r => ({ actor: r.actor, target: r.target, detail: JSON.parse(r.detail) as Record<string, unknown> }));
+      const writes = [...audit("service.credential_added"), ...audit("service.credential_revoked")];
+      expect(writes).toHaveLength(5);
+      for (const w of writes) {
+        expect({ actor: w.actor, target: w.target }).toEqual({ actor: A, target: SVC });
+        expect(w.detail).not.toHaveProperty("as_admin");
+      }
+      const binding = (JSON.parse(owned.out) as { services: { binding: number }[] }).services[0]!.binding;
+      const allows = audit("authz.decision").filter(d => d.detail.verb === "service.manage" && d.detail.allow === true);
+      expect(allows).toHaveLength(6); // the five writes and the disabled add
+      for (const d of allows) expect(d.detail).toMatchObject({ rule: "role.service_owner", binding, user: A });
+    } finally { db.close(); }
+
+    // The secrets reached the CLI's output only: not the server's log, not a row.
     const rows = everyRow(join(dir, "bus.db"));
-    for (const secret of [/client_secret:\s+(\S+)/.exec(added.out)![1]!, c.client_secret]) {
+    for (const secret of secrets) {
       expect(server.log()).not.toContain(secret);
       expect(rows).not.toContain(secret);
     }
