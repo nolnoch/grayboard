@@ -17,7 +17,12 @@ import { runCli, type CliResult } from "../support/cli.ts";
 import { cleanEnv } from "../support/env.ts";
 import { sign, signSums, testInstallSh, testKey, testKeys } from "../support/release_keys.ts";
 import { ReleaseServer } from "../support/release_server.ts";
-import { previousRelease, releaseBinaries, signedRelease } from "../support/releases.ts";
+import { previousRelease, releaseBinaries, releaseSource, signedRelease } from "../support/releases.ts";
+import { hostedServer } from "../support/hosted_oauth.ts";
+import { issueOAuth } from "../helpers/oauth.ts";
+import { outdatedMessage } from "../../src/server/client_gate.ts";
+import { MIN_CLIENT_RELEASE } from "../../src/shared/release.ts";
+import { Wire } from "../../adapters/hosted-core/src/wire.ts";
 import { keep } from "../support/run_dir.ts";
 import { TestServer } from "../support/server.ts";
 import { copyFileSync } from "node:fs";
@@ -36,7 +41,7 @@ let label: string;
 let home: string;
 let bin: string;
 let releases: ReleaseServer | undefined;
-let srv: TestServer | undefined;
+let srv: { stop(): void } | undefined;
 
 beforeAll(async () => {
   buildDir = mkdtempSync(join(tmpdir(), "grayboard-built-"));
@@ -388,3 +393,67 @@ test("refresh-adapters disables the grayboard entry of each adapter it rewrites,
 
   expect(await expectOk(grayboard("refresh-adapters"))).not.toContain("Disabled the grayboard entry");
 }, 60_000);
+
+// #1735 acceptance 7: on a 4.0.1 install (the last release that sends no Grayboard-Release), once the floor release's
+// plugin pin has merged, `grayboard update` moves the binary and the Claude Code plugin to that release, and both then
+// pass the server's floor. The 4.0.1 side is 4.0.1's own CLI, compiled from its release source to trust the test keys
+// (a signed release trusts only the real keys, #420), so its own update code downloads, verifies and replaces, then
+// runs the new binary's refresh-adapters. The floor release is this tree, built as 4.1.0. Claude Code is the stub:
+// it lists the marketplace checkout's pin, and its `plugin update` installs that pin, as the real one does.
+test("4.0.1's own update moves the binary and the Claude Code plugin to the floor release, and both then pass the gate", async () => {
+  label = "update-past-floor";
+  const OLD = "v4.0.1", NEXT = "v4.1.0", email = "alice@example.com";
+  const source = await releaseSource(OLD, ["src", "package.json", "adapters/pi-family", "adapters/pi", "adapters/omp", "adapters/opencode", "plugins", "assets"]);
+  const old = await buildCli(join(dir, "grayboard-v4.0.1"), { root: source, keys: testKeys() });
+  const next = await buildCli(join(dir, "grayboard-v4.1.0"), { version: NEXT.slice(1), keys: testKeys() });
+  releases = new ReleaseServer(REPO, NEXT, { [NEXT]: { [ASSET]: next }, [OLD]: { [ASSET]: old } });
+  await expectOk(install({ GRAYBOARD_VERSION: OLD }));
+  expect((await expectOk(grayboard("--version"))).trim()).toBe(OLD.slice(1));
+
+  const hosted = await hostedServer({}, email);
+  srv = hosted;
+  mkdirSync(join(home, ".grayboard"), { recursive: true });
+  writeFileSync(CREDENTIALS(), JSON.stringify({ server: hosted.issuer, session_token: await hosted.login(email), user_email: email }), { mode: 0o600 });
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "grayboard@grayboard": true } }));
+  // The pin merged: the marketplace's default branch names the floor release. The installed plugin is still 4.0.1's.
+  const market = join(dir, "marketplace"), installed = join(dir, "installed");
+  mkdirSync(join(market, ".claude-plugin"), { recursive: true });
+  writeFileSync(join(market, ".claude-plugin", "marketplace.json"), JSON.stringify({ name: "grayboard", plugins: [{ name: "grayboard", source: { source: "git-subdir", ref: NEXT } }] }));
+  writeFileSync(installed, OLD.slice(1));
+  writeFileSync(join(dir, "stubs", "claude"), `#!/bin/sh\necho "claude $*" >> "${join(dir, "argv.log")}"\n` +
+    `[ "$*" = "plugin marketplace list --json" ] && echo '[{"name":"grayboard","source":"github","installLocation":"${market}"}]'\n` +
+    `[ "$*" = "plugin update grayboard@grayboard" ] && printf '%s' "${NEXT.slice(1)}" > "${installed}"\n` +
+    `[ "$*" = "plugin list --json" ] && echo "[{\\"id\\":\\"grayboard@grayboard\\",\\"version\\":\\"$(cat "${installed}")\\",\\"scope\\":\\"user\\"}]"\nexit 0\n`);
+  // The plugin's wire at a release: this tree's hosted core, naming that release, as the pinned plugin's bundle does.
+  const { token } = await issueOAuth(hosted.app.repo, hosted.resource, email, ["grayboard:tools", "grayboard:delivery"], Date.now(), "grayboard-claude-code");
+  const pluginConnects = async (release: string) => {
+    const wire = new Wire({ url: `${hosted.issuer}/mcp`, client: { name: "grayboard-claude-code", version: release } }, { token: async () => token }, AbortSignal.timeout(10_000));
+    try { return await wire.connect().then(() => "connected", (error: unknown) => (error as Error).message); }
+    finally { await wire.close().catch(() => {}); }
+  };
+
+  // Before: 4.0.1's CLI sends no release and is refused with the floor's message.
+  const before = await grayboard("whoami");
+  expect(before.code, before.out).not.toBe(0);
+  expect(before.err).toContain(outdatedMessage(null, MIN_CLIENT_RELEASE));
+  writeFileSync(join(dir, "before.log"), before.err);
+
+  const out = await expectOk(grayboard("update"));
+  writeFileSync(join(dir, "update.log"), out);
+  expect(out).toContain(`Updated grayboard ${OLD.slice(1)} → ${NEXT} from ${releases.url}`);
+  expect(releases.requests).toEqual(expect.arrayContaining([`GET /${REPO}/releases/download/${NEXT}/SHA256SUMS.sig`, `GET /${REPO}/releases/download/${NEXT}/${ASSET}`]));
+  expect((await expectOk(grayboard("--version"))).trim()).toBe(NEXT.slice(1));
+  // The new binary's refresh-adapters moved the plugin to the pin, and found pin, plugin and CLI in step.
+  const argv = readFileSync(join(dir, "argv.log"), "utf8").trim().split("\n");
+  expect(argv).toEqual(expect.arrayContaining(["claude plugin marketplace update grayboard", "claude plugin update grayboard@grayboard"]));
+  expect(readFileSync(installed, "utf8")).toBe(NEXT.slice(1));
+  expect(out).not.toContain("The marketplace pins");
+
+  // After: the CLI and the plugin, both at the floor release, pass the gate.
+  const after = await expectOk(grayboard("whoami"));
+  expect(after).toContain(email);
+  const plugin = await pluginConnects(readFileSync(installed, "utf8"));
+  writeFileSync(join(dir, "after.log"), `${after}plugin ${readFileSync(installed, "utf8")}: ${plugin}\n`);
+  expect(plugin).toBe("connected");
+}, 120_000);
