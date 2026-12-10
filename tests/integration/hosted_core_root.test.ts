@@ -25,6 +25,7 @@ import { until } from "../support/until.ts";
 import { holderOf, hostedRowCount } from "../support/hosted_rows.ts";
 import { end, register } from "../../adapters/hosted-core/src/children.ts";
 import { row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
+import { accessAudits } from "../support/audit.ts";
 import { memorySessions } from "../support/sessions.ts";
 
 const CLIENT = "grayboard-pi";
@@ -601,4 +602,30 @@ test("an upgraded adapter switches its #1690 root over to its actor without alia
   expect(await hostedRowCount(srv)).toBe(1);
   expect(await storage.get(`handle:${id}`)).toBeUndefined();
   expect(r.logs.filter(l => l.message.includes("alias_held"))).toEqual([]);
+}, 30_000);
+
+// #1691 §4: a bind that finds the actor's root already live answers without a handle, so a process can hold a bound
+// root and no handle (a lost first answer, its state gone, another process of the same harness session). Its subagent
+// still registers, under the actor's root, and posts as its own child session, never as the root.
+test("a tools-only root whose handle was lost registers its subagent under its actor's root, which posts as itself", async () => {
+  const id = "lost-handle", name = "losthandle";
+  const r = rig(id, { push: false });
+  await r.root.start();
+  expect((await r.root.call("bind", { name, create: true })).isError).toBeUndefined();
+  const rootId = (await holderOf(srv, `${EMAIL}/${name}`))!;
+  const storage = new FileStorage(sessionPath(stateDir, r.client.login.resource, r.client.login.stateKey, id));
+  await storage.set(`root:${id}`, undefined);
+  // The root's names again: the same root, answered without a handle.
+  const again = await r.root.call("bind", { name, create: true });
+  expect(again.isError, texts(again).join("\n")).toBeUndefined();
+  expect(await storage.get(`root:${id}`)).toBeUndefined();
+
+  expect((await r.root.call("board_create", { name: "lost", purpose: "lost handle" })).isError).toBeUndefined();
+  const posted = await r.root.call("board_post", { board: "lost", body: "from the subagent" }, undefined, { child: "sub-1" });
+  expect(posted.isError, texts(posted).join("\n")).toBeUndefined();
+  const child = await storage.get("child:sub-1") as { id: string; root: string };
+  expect(child.root).toBe("actor");
+  expect(await sqlRow(srv, "SELECT root_session_id FROM hosted_sessions WHERE session_id = ?", child.id)).toEqual({ root_session_id: rootId });
+  const write = (await accessAudits(srv, "hosted.write")).find(a => a.detail.tool === "board_post")!;
+  expect(write.detail).toMatchObject({ session: child.id, root: rootId, actor_label: actorLabel(CLIENT, id) });
 }, 30_000);

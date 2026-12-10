@@ -15,6 +15,11 @@ import { outputOf } from "./results.js";
 import { HANDLE_LINE, PASS_SESSION } from "./session-meta.js";
 
 const HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
+// A child's `root` when it registered with no root handle in hand (#1691 §4): under its actor, a call without `session`
+// is the actor's live root's, so a root whose handle this host never received (a bind that found the root already
+// live answers without one: a lost first answer, another process of the same harness session) still registers its
+// children, each acting by its own handle. A root handle stored later means a new root, which registers them again.
+export const ACTOR_ROOT = "actor";
 export type ChildHandle = { handle: string; id: string; root: string };
 
 export class Handles {
@@ -30,13 +35,15 @@ export class Handles {
     await this.storage.set(`handle:${id}`, undefined);
     return undefined;
   }
+  // What a child registers under: the root's handle, else its actor's root (ACTOR_ROOT).
+  async under(id: string): Promise<string> { return await this.get(id) ?? ACTOR_ROOT; }
   async set(id: string, handle: string): Promise<void> { await this.storage.set(`root:${id}`, handle); }
   async drop(id: string, handle: string): Promise<void> {
     if (await this.get(id) === handle) await this.storage.set(`root:${id}`, undefined);
   }
   async child(id: string): Promise<ChildHandle | undefined> {
     const value = await this.storage.get(`child:${id}`) as Partial<ChildHandle> | undefined;
-    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && HANDLE.test(value.root)
+    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && (HANDLE.test(value.root) || value.root === ACTOR_ROOT)
       ? { handle: value.handle, id: value.id, root: value.root } : undefined;
   }
   async setChild(id: string, child: ChildHandle): Promise<void> { await this.storage.set(`child:${id}`, child); }

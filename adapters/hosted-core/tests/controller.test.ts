@@ -8,6 +8,7 @@ import { AccessExpired, Refusal, RefreshInProgress, same, type AccessReason, typ
 import type { ApprovalPort, CredentialPort, Enrollment, HostPort } from "../src/port.js";
 import { resolveRoot } from "../src/sessions.js";
 import { SdkError, SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
+import { ACTOR_ROOT } from "../src/handles.js";
 import { LeaseUnavailable, OutcomeUnknown, SessionEnded, ServerBusy, ServerUnreachable, SubscriberError, subscriberError, Wire, type WireOptions } from "../src/wire.js";
 
 type Mode = "adapter" | "approval";
@@ -126,8 +127,11 @@ function runtime(mode: Mode, options: { rotates?: boolean } = {}) {
       }
       if (name === "session_register") {
         await registerHold;
+        // With no handle the call is the actor's root's (#1691 §4): its live handle, else `unbound`.
+        const root = this.handle ?? [...handles].find(([h, m]) => m.id === this.sessionID && !m.root && !endedHandles.has(h))?.[0];
+        if (!root || !row?.held.length) throw subscriberError({ code: "unbound" }, false);
         const session = fakeHandle(args.child as string, ++minted);
-        handles.set(session, { id: args.child as string, root: this.handle! });
+        handles.set(session, { id: args.child as string, root });
         return { child: args.child, session, instructions: "registered" };
       }
       if (name === "session_end") {
@@ -811,10 +815,13 @@ test.each(modes)("an ended root releases ownership; an ended child ends only its
 test.each(modes)("child registration runs on the root's handle before the child's call, with via only below a direct child; a root with no handle has no children (%s)", async mode => {
   const r = runtime(mode);
   try {
-    // No root session minted yet (#1690 §4): a child's call goes without a session, and its bind is refused here.
+    // No root session minted yet (#1690 §4): the actor has no live root, so its registration is refused `unbound`
+    // (#1691 §4); a child's call goes without a session, its bind is refused here, and nothing degrades.
     expect(await r.controller.handle("C", "dm_send")).toBeUndefined();
     await expect(r.controller.handle("C", "bind")).rejects.toThrow("bind in the root session");
-    expect(r.named("session_register")).toEqual([]);
+    expect(r.named("session_register")).toHaveLength(2);
+    expect(r.storage.get("child:C")).toBeUndefined();
+    r.calls.length = 0;
     await r.controller.enroll("R", ["be"], true);
     await until(() => r.root(r.controller)?.state === "active");
     const c = await r.controller.handle("C", "dm_send"), g = await r.controller.handle("G", "dm_send");
@@ -826,6 +833,34 @@ test.each(modes)("child registration runs on the root's handle before the child'
     expect(await r.controller.handle("R", "dm_send")).toBe(await r.storage.get("root:R") as string);
     expect(r.named("session_register")).toHaveLength(2);
   } finally { await r.controller.close(); }
+});
+
+// #1691 §4: a bind that finds the actor's root already live answers without a handle (a lost first answer, another
+// process of the same harness session), so a host can hold a bound root and no handle. Its children still register,
+// under the actor's root, and act by their own handles; a handle stored later (a new root) registers them again.
+test.each(modes)("a bound root whose handle this host never received registers its children under its actor's root (#1691) (%s)", async mode => {
+  const r = runtime(mode);
+  const records: { state: string; operation: string }[] = [];
+  const c = r.make({ sink: record => { records.push({ state: record.state, operation: record.operation }); } });
+  try {
+    await c.enroll("R", ["be"], true);
+    await until(() => r.root(c)?.state === "active");
+    const minted = r.storage.get("root:R") as string;
+    r.storage.delete("root:R");
+    const child = await c.handle("C", "dm_send");
+    expect(child).toMatch(/^gbs_/);
+    expect(r.named("session_register")).toEqual([{ sessionID: "R", name: "session_register", args: { child: "C" } }]);
+    expect(r.storage.get("child:C")).toEqual({ handle: child, id: "C", root: ACTOR_ROOT });
+    expect(await c.handle("C", "dm_send")).toBe(child);
+    expect(r.named("session_register")).toHaveLength(1);
+    // The root's handle back in store: the child registers again under it.
+    r.storage.set("root:R", minted);
+    const again = await c.handle("C", "dm_send");
+    expect(again).not.toBe(child);
+    expect(r.storage.get("child:C")).toEqual({ handle: again, id: "C", root: minted });
+    await c.flushDiagnostics();
+    expect(records.filter(x => x.state === "degraded")).toEqual([]);
+  } finally { await c.close(); await r.controller.close(); }
 });
 
 test.each(modes)("childRoot resolves a descendant of an enrolled, unpaused root once, and nothing for a root, an unenrolled or paused root, or a missing session (#535) (%s)", async mode => {

@@ -5,8 +5,8 @@ import type { Enrollment, HostPort } from "./port.js";
 import { abortOf, actorLabel, AgentRevoked, InsufficientScope, LeaseUnavailable, listenCapacity, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError, SubscriptionClosed, ServerTooOld, unreachable, Wire } from "./wire.js";
 import { AccessExpired, Refusal, RefreshInProgress, accessExpiry, admitPrefix, bindingOf, itemsOf, leaseOf, sameHeld, shortOf, stableID, validHeld, type BindingState, type Lease } from "./model.js";
 import { AncestryError, SessionRoutes, type SessionPath } from "./sessions.js";
-import { end, register, type Temporary } from "./children.js";
-import { FactsSync, Handles, type ChildHandle, type SessionSource } from "./handles.js";
+import { end, register, rootless, type Temporary } from "./children.js";
+import { ACTOR_ROOT, FactsSync, Handles, type ChildHandle, type SessionSource } from "./handles.js";
 import { Diagnostics, DeliveryStopped, failureCode, failureMessage, type DiagnosticSink, type Operation, type Status } from "./diagnostics.js";
 export type { Status } from "./diagnostics.js";
 // Every root's pause message after a credential change (a login or logout in any process) starts with this.
@@ -259,16 +259,17 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
   // A descendant's handle under its root (#1690 §4): the stored one while it was registered under the root's
   // current handle, else a registration under that handle, stored. A root whose handle ended (its own end, an idle
   // sweep, a release) ended its children with it, so the comparison alone retires a child's handle. Concurrent
-  // calls share a registration in flight. A root with no handle yet has no children: undefined, and the call goes
-  // without a session. One that ended while registering may have sent its end before this registration landed, so
+  // calls share a registration in flight. A root with no handle registers under its actor's live root (ACTOR_ROOT,
+  // #1691 §4), unless it is paused; with none live it has no children: undefined, and the call goes without a session. One that ended while registering may have sent its end before this registration landed, so
   // it ends the row it made. A refusal is the root's `child_register` failure unless this is an instructions
   // `fetch`, which reports its own, without degrading the root.
   async enlist(path: SessionPath, fetch = false): Promise<ChildHandle | undefined> {
     const r = this.roots.get(path.root);
     const e = r?.e ?? await this.port.credential.capture(path.root);
     const call: Temporary = (handle, c) => this.temporary(e, c, handle);
-    let rootHandle = await this.handles.get(path.root);
-    if (!rootHandle) return undefined;
+    let rootHandle = await this.handles.under(path.root);
+    // A paused root released its session: its actor has no live root to register under.
+    if (rootHandle === ACTOR_ROOT && r?.paused) return undefined;
     const stored = await this.handles.child(path.sessionID);
     if (stored && stored.root === rootHandle) { this.routes.remember(path); return stored; }
     const start = (under: string) => {
@@ -298,8 +299,9 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
       const outcome = await done.then(value => ({ value }), (error: unknown) => ({ error }));
       if ("value" in outcome) { child = outcome.value; break; }
       const error = outcome.error;
-      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.get(path.root) === rootHandle) { joined = false; done = join(rootHandle); continue; }
-      if (error instanceof SessionEnded && !recovered) {
+      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.under(path.root) === rootHandle) { joined = false; done = join(rootHandle); continue; }
+      if (rootless(rootHandle, error)) return undefined;
+      if (error instanceof SessionEnded && !recovered && rootHandle !== ACTOR_ROOT) {
         recovered = true;
         const next = await this.recoverRoot(path.root, rootHandle);
         if (next) { rootHandle = next; joined = false; done = start(next); continue; }
@@ -314,10 +316,11 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
     }
     // The root's handle moved while this registered (a pause or release ended its session, and the child with it):
     // the child's handle is dead. A root that went on under a new handle registers the child again under it.
-    const current = await this.handles.get(path.root);
+    // A root that ended with no handle left ended the child with it.
+    const current = await this.handles.under(path.root);
     if (current !== child.root) {
       await this.handles.dropChild(path.sessionID, child.handle);
-      if (!current) throw new AncestryError("Grayboard root session ended during registration");
+      if (current === ACTOR_ROOT) throw new AncestryError("Grayboard root session ended during registration");
       return this.enlist(path, fetch);
     }
     this.routes.remember(path);
@@ -1253,7 +1256,7 @@ export class Controller<E extends Enrollment = Enrollment> implements SessionSou
       // A child registered under an earlier root handle ended with that root session: only its handle goes.
       const child = await this.handles.child(sessionID);
       if (!child) return;
-      if (child.root === await this.handles.get(path.root)) {
+      if (child.root === await this.handles.under(path.root)) {
         const e = r?.e ?? await this.port.credential.capture(path.root);
         await end((handle, call) => this.temporary(e, call, handle), child.root, child.id).catch(error => this.failure("child_end", error, r));
       }
