@@ -48,10 +48,10 @@ async function issue(pod: PgAuthPod, userId: number): Promise<string> {
   return tokens.accessHash;
 }
 
-// A service with a credential and `secrets` live secrets on `pod`; returns the secret IDs.
+// A service with a credential and `secrets` live secrets on `pod`; returns the service's id and the secret IDs.
 const SVC = `svc_${"a".repeat(32)}`;
 const LIMITS: ServiceTokenLimits = { maxSeconds: 600, mintsPerMinute: 100, unexpired: 100 };
-async function service(pod: PgAuthPod, now: number, secrets: number): Promise<number[]> {
+async function service(pod: PgAuthPod, now: number, secrets: number): Promise<{ svcId: number; ids: number[] }> {
   return pod.tx.write(async tx => {
     const svc = await pod.identity.services.create(tx, "ingest");
     const r = await pod.oauth.addServiceCredential(tx, { userId: svc.id, clientId: SVC, grantId: "svcgrant_0123456789", resource: RESOURCE, source: "generic",
@@ -59,11 +59,11 @@ async function service(pod: PgAuthPod, now: number, secrets: number): Promise<nu
     if (r.status !== "ok") throw new Error(`addServiceCredential answered ${r.status}`);
     const ids = [r.value.secretId];
     for (let i = 2; i <= secrets; i++) {
-      const s = await pod.oauth.rotateServiceCredential(tx, { clientId: SVC, secretHash: sha(`secret-${i}`) }, now);
+      const s = await pod.oauth.rotateServiceCredential(tx, { serviceId: svc.id, clientId: SVC, secretHash: sha(`secret-${i}`) }, now);
       if (s.status !== "ok") throw new Error(`rotateServiceCredential answered ${s.status}`);
       ids.push(s.value.secretId);
     }
-    return ids;
+    return { svcId: svc.id, ids };
   });
 }
 const mint = (pod: PgAuthPod, tx: Tx, secretId: number, tokenHash: string, now: number) =>
@@ -387,7 +387,7 @@ describePg("Postgres auth generation", () => {
   // service_credential_secrets' trigger tells pod A the token it cached is dead.
   withPods("T-C9-11 a run token pod A minted while pod B revoked its secret, cached on A between the commits, is refused from A's cache once B commits", 2, async (_db, a, b) => {
     const now = Date.now();
-    const [s1] = await service(a, now, 2);
+    const { svcId, ids: [s1] } = await service(a, now, 2);
     await a.settle();
     await b.settle();
     const t = sha("run-token");
@@ -396,7 +396,7 @@ describePg("Postgres auth generation", () => {
     let revoked: Promise<string> | undefined;
     try {
       await within(mintIn.p, MOVE_MS, "pod A's mint to insert its token, uncommitted");
-      revoked = b.tx.write(async tx => { const r = await b.oauth.revokeServiceSecret(tx, s1!, now); revokeIn.open(); await revokeGo.p; return r.status; });
+      revoked = b.tx.write(async tx => { const r = await b.oauth.revokeServiceSecret(tx, svcId, s1!, now); revokeIn.open(); await revokeGo.p; return r.status; });
       await within(revokeIn.p, MOVE_MS, "pod B's revoke to update the secret (and match no token), uncommitted");
       mintGo.open();
       expect(await minted).toBe("ok");
@@ -418,7 +418,7 @@ describePg("Postgres auth generation", () => {
 
   withPods("T-C9-12 an outside UPDATE of a service secret's revoked_at refuses the run token a pod cached under it", 1, async (db, a) => {
     const now = Date.now();
-    const [s1] = await service(a, now, 1);
+    const { ids: [s1] } = await service(a, now, 1);
     const t = sha("run-token-outside");
     expect((await a.tx.write(tx => mint(a, tx, s1!, t, now))).status).toBe("ok");
     await a.settle();

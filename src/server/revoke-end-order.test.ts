@@ -135,7 +135,7 @@ const CASES: Case[] = [
     setup: async i => { await seed(database.repo, () => {
       database.db.run(`INSERT INTO service_credentials(client_id, user_id, grant_id, source, token_seconds, created_at) VALUES (?, ?, ?, 'generic', 3600, ?)`, [`svc_${"a".repeat(32)}`, i.userId, i.grantId, now]);
     }); },
-    run: tx => database.repo.oauth.revokeServiceCredential(tx, `svc_${"a".repeat(32)}`, now),
+    run: (tx, i) => database.repo.oauth.revokeServiceCredential(tx, i.userId, `svc_${"a".repeat(32)}`, now),
     revoked: i => grantRevoked(i.grantId),
   },
   {

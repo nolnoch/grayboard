@@ -61,14 +61,14 @@ test("#807: a push on a board its reader lost is acknowledged through the write 
   const alice = await login(A);
   const carol = await login(C);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: C });
+  await api(alice, "POST", "/api/teams/eng/add", { member: C });
   const a = await srv.hosted(A, "be");
   const c = await srv.connected(carol, "sim");
   await a.call("board_post", { board: "eng", body: `@${C}/sim ping` });
   const pushed = await c.next(board());
   const id = postOf(pushed.item).id;
   const deliveredAt = async () => (await row<{ delivered_at: number | null }>(srv, `SELECT delivered_at FROM outbox WHERE handle = ? AND post_id = ?`, `${C}/sim`, id))!.delivered_at;
-  expect((await api(alice, "POST", "/api/teams/eng/remove", { email: C })).status).toBe(200);
+  expect((await api(alice, "POST", "/api/teams/eng/remove", { member: C })).status).toBe(200);
   expect(await deliveredAt()).toBeNull();
   const held = holdWrites(srv);
   await until(() => held.started, 5000, "the write hold started");
@@ -122,7 +122,7 @@ for (const via of ["drain", "pending"] as const) {
     const alice = await login(A);
     const carol = await login(C);
     await api(alice, "POST", "/api/teams", { name: "eng" });
-    await api(alice, "POST", "/api/teams/eng/add", { email: C });
+    await api(alice, "POST", "/api/teams/eng/add", { member: C });
     const a = await srv.hosted(A, "be");
     const s1 = await srv.connected(carol, "sim");
     await s1.bind("dev", { create: true });
@@ -134,7 +134,7 @@ for (const via of ["drain", "pending"] as const) {
     await s1.unbind("sim");
     const s2 = await srv.connected(carol, "sim");
     Object.assign(s1.session, before);
-    expect((await api(alice, "POST", "/api/teams/eng/remove", { email: C })).status).toBe(200);
+    expect((await api(alice, "POST", "/api/teams/eng/remove", { member: C })).status).toBe(200);
     if (via === "drain") await srv.app.application.replay(s1.session);
     else await s1.pending(100);
     await queued();
@@ -201,7 +201,7 @@ test("team boards: digests coalesce until read; team: is not a DM recipient", as
   const alice = await login(A);
   const carol = await login(C);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: C });
+  await api(alice, "POST", "/api/teams/eng/add", { member: C });
   const a = await srv.hosted(A, "be");
   const c = await srv.connected(carol, "sim");
 

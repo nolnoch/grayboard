@@ -41,7 +41,7 @@ const fetch0 = globalThis.fetch;
 const admin = ((await (await fetch0(`${local}/api/auth/dev-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: ADMIN }) })).json()) as { session_token: string }).session_token;
 const api = async (path: string, body: unknown) => { const r = await fetch0(local + path, { method: "POST", headers: { Authorization: `Bearer ${admin}` }, body: JSON.stringify(body) }); const value = await r.json(); assert(r.ok, `${path}: ${r.status} ${JSON.stringify(value)}`); return value as Record<string, any>; };
 await api("/api/admin/services", { name: SERVICE, owners: [ADMIN] });
-const credential = await api("/api/admin/services/credentials", { service: SERVICE, source: "opencode" });
+const credential = await api(`/api/services/${SERVICE}/credentials`, { source: "opencode" });
 const minted = await fetch0(`${local}/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: `Basic ${btoa(`${credential.client_id}:${credential.client_secret}`)}` }, body: new URLSearchParams({ grant_type: "client_credentials" }) });
 const runToken = ((await minted.json()) as { access_token: string }).access_token;
 assert.equal(minted.status, 200); assert(runToken);
@@ -151,7 +151,7 @@ try {
 
   // Revoking the credential ends its sessions; the next request with the run token is a 401, terminal for the run.
   const before = seen.length;
-  await api("/api/admin/services/credentials/revoke", { client_id: credential.client_id });
+  await api(`/api/services/${SERVICE}/credentials/revoke`, { client_id: credential.client_id });
   for (const r of [sender, receiver]) await wait(() => rootOf(r.id), x => x?.state === "paused", "paused after revoke " + r.id);
   for (const r of [sender, receiver]) assert.match((await rootOf(r.id))!.message, new RegExp(NEW_RUN));
   // A native call after the revoke is OpenCode's own 401; it starts nothing in the plugin either.

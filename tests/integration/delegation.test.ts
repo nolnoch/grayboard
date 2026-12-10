@@ -269,7 +269,7 @@ test("server: a team alias doesn't carry delegation to a teammate's launcher", a
     const alice = await srv.login("alice@example.com");
     const bob = await srv.login("bob@b.com");
     expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@b.com" })).status).toBe(200);
+    expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@b.com" })).status).toBe(200);
     const bobLauncher = await launcher(srv, bob, "eng/launcher");
     const aliceSim = await srv.hosted("alice@example.com", "eng/sim");
 
@@ -374,7 +374,7 @@ test("server: a delegate repeat after its launcher's name moved to another user 
     const alice = await srv.login("alice@example.com");
     const bob = await srv.login("bob@b.com");
     expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@b.com" })).status).toBe(200);
+    expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@b.com" })).status).toBe(200);
     const aliceLauncher = await launcher(srv, alice, "eng/builder");
     const aliceSim = await srv.connected(alice, "eng/sim");
     const req = { persona: "a researcher", task: "t", to: "eng/builder" };
@@ -406,7 +406,7 @@ test("server: an auto-pick delegate repeat after its pick moved to another user 
     const alice = await srv.login("alice@example.com");
     const bob = await srv.login("bob@b.com");
     expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@b.com" })).status).toBe(200);
+    expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@b.com" })).status).toBe(200);
     const aliceLauncher = await launcher(srv, alice, "eng/builder");
     const aliceSim = await srv.connected(alice, "eng/sim");
     const req = { persona: "a researcher", task: "t" };

@@ -58,7 +58,7 @@ describePg("identity races (Postgres)", () => {
     await team(p, [a!, b!, c!], 2);
     const revoke = (holder: string) => (tx: Tx) => p.g.roles.revoke(tx, { holder, role: "team_owner", scope: "eng", byUser: null, authority: "none", actor: D });
     const r = await race(p, revoke(A), revoke(B));
-    expect(r.a).toMatchObject({ ok: true, value: { principal: A } });
+    expect(r.a).toMatchObject({ ok: true, value: { binding: { principal: A } } });
     expect(r.b.ok ? r.b.value : r.b.error).toBeInstanceOf(LastOwner);
     expect(await holders(p, "team_owner", "eng")).toEqual([B]);
     expect(r.waited).toBe(true);
@@ -73,7 +73,7 @@ describePg("identity races (Postgres)", () => {
     });
     const revoke = (holder: string) => (tx: Tx) => p.g.roles.revoke(tx, { holder, role: "service_owner", scope: "ingest", byUser: null, authority: "none", actor: D });
     const r = await race(p, revoke(A), revoke(B));
-    expect(r.a).toMatchObject({ ok: true, value: { principal: A } });
+    expect(r.a).toMatchObject({ ok: true, value: { binding: { principal: A } } });
     expect(r.b.ok ? r.b.value : r.b.error).toMatchObject({ kind: "service", scope: "ingest" });
     expect(await holders(p, "service_owner", "ingest")).toEqual([B]);
     expect(r.waited).toBe(true);

@@ -45,7 +45,7 @@ const revoke = async (principal: string) => expect((await api(root, "POST", "/ap
 
 // A run token for the service, minted as a launcher does (client credentials).
 async function runToken(service = SVC): Promise<string> {
-  const c = await api(root, "POST", "/api/admin/services/credentials", { service });
+  const c = await api(root, "POST", `/api/services/${service}/credentials`, {});
   expect(c.status, JSON.stringify(c.body)).toBe(201);
   const r = await fetch(`${srv.base}/oauth/token`, {
     method: "POST",
@@ -74,7 +74,7 @@ async function cast() {
   const w1 = await worker("w-1");
   await w1.call("board_create", { name: "jobs", purpose: "work for the service", kind: "queue" });
   expect((await api(root, "POST", "/api/teams", { name: "qa" })).status).toBe(201);
-  expect((await api(root, "POST", "/api/teams/qa/add", { email: C })).status).toBe(200);
+  expect((await api(root, "POST", "/api/teams/qa/add", { member: C })).status).toBe(200);
   const bob = await grant(B), qa = await grant("qa");
   return { w1, bindings: { bob, qa } };
 }
@@ -181,7 +181,7 @@ describe("Tests item 4: the pilot gate", () => {
     await w1.next(push("carol's job"));
     await post(w1, "jobs", "carol's done", { parent_id: p.post_id });
     expect((await carol.next(push("carol's done"))).actionable).toBe(true);
-    expect((await api(root, "POST", "/api/teams/qa/remove", { email: C })).status).toBe(200);
+    expect((await api(root, "POST", "/api/teams/qa/remove", { member: C })).status).toBe(200);
     const missing = await missingBoardRefusal(carol);
     expect(unnamed(await refusal(post(carol, "jobs", "after removal")), "jobs")).toBe(missing);
     expect((await invokes()).at(-1)).toMatchObject({ actor: C, detail: { address: `${C}/fe`, allow: false, rule: "role.service_invoke", code: "not_found", principal: C } });
@@ -308,7 +308,7 @@ describe("Tests item 4: the pilot gate", () => {
     await post(bob, "jobs", "bob's queued job");
     await post(carol, "jobs", "carol's queued job");
     await revoke(B);
-    expect((await api(root, "POST", "/api/teams/qa/remove", { email: C })).status).toBe(200);
+    expect((await api(root, "POST", "/api/teams/qa/remove", { member: C })).status).toBe(200);
     for (const body of ["bob's queued job", "carol's queued job"]) {
       const item: InboxItem = await w1.next(push(body));
       expect(item.actionable, body).toBe(false);

@@ -132,11 +132,15 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
       return own(r, ...rest);
     }) as never);
   }));
-  // The admin re-check's read (#1695): it must run on the create's Tx.
-  const bindingOf = repo.roles.bindingOf.bind(repo.roles);
+  // The gate's binding read, and the admin re-check's hold (#1695, #1699 S2): the hold must run on the create's Tx.
+  const bindingOf = repo.roles.bindingOf.bind(repo.roles), hold = repo.roles.hold.bind(repo.roles);
   const roleSpy = spyOn(repo.roles, "bindingOf").mockImplementation((r, ...rest) => {
     checks.push({ route, op: "bindingOf", inTxn: txs.open, handle: r === repo.read ? "pool" : "tx" });
     return bindingOf(r, ...rest);
+  });
+  const holdSpy = spyOn(repo.roles, "hold").mockImplementation((tx, id) => {
+    checks.push({ route, op: "hold", inTxn: txs.open, handle: tx === repo.read ? "pool" : "tx" });
+    return hold(tx, id);
   });
   const original = repo.coreOn.bind(repo);
   const spy = spyOn(repo, "coreOn").mockImplementation(((h: Parameters<typeof original>[0]) => {
@@ -151,7 +155,7 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     await call("team create", you, "POST", "/api/teams", { name: "core" }, 201);
     // bob's alias makes the join and leave loops (follow, unsubscribe) run.
     await call("bob identity", bob, "POST", "/api/identities", { name: "helper" }, 201);
-    await call("team add", you, "POST", "/api/teams/core/add", { email: "bob@example.com" });
+    await call("team add", you, "POST", "/api/teams/core/add", { member: "bob@example.com" });
     await call("identity create", you, "POST", "/api/identities", { name: "agent" }, 201);
     await call("claim call", you, "POST", "/api/claims/call", { as: "agent", tool: "claim_take", args: { key: "k" } });
     // A session-ID `as` reaches ownAddress's ID branch, which reads the `ids` row on the claim call's Tx.
@@ -162,8 +166,8 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     await call("identity delete", you, "DELETE", "/api/identities/agent");
     await call("team create-alias", you, "POST", "/api/teams/core/create-alias", { name: "bot" }, 201);
     await call("team delete-alias", you, "POST", "/api/teams/core/delete-alias", { name: "bot" });
-    await call("team remove", you, "POST", "/api/teams/core/remove", { email: "bob@example.com" });
-    await call("team add again", you, "POST", "/api/teams/core/add", { email: "bob@example.com" });
+    await call("team remove", you, "POST", "/api/teams/core/remove", { member: "bob@example.com" });
+    await call("team add again", you, "POST", "/api/teams/core/add", { member: "bob@example.com" });
     await call("team leave", bob, "POST", "/api/teams/core/leave");
     await call("service create", you, "POST", "/api/admin/services", { name: "ingest", owners: ["you@example.com"] }, 201);
     // bob, a role-granted admin, so the route re-checks his org_admin on its Tx (a bootstrap admin skips it).
@@ -197,10 +201,10 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     expect(reads("team delete-alias")).toEqual(["bindingOf:tx", "userOf:tx", "forget:tx"]);
     // #1695: the owner check, then the new name follows the team board on the create's Tx, as a lazy bind's does.
     expect(reads("team create-alias")).toEqual(["bindingOf:tx", "ensure:tx", "isSubscribed:tx", "get:tx", "setSubscription:tx"]);
-    // The gate reads org_admin on the pool; the write re-checks it on its Tx.
-    expect(reads("service create-alias")).toEqual(["bindingOf:pool", "bindingOf:tx"]);
+    // The gate reads org_admin on the pool; the write holds that binding on its Tx (#1699 S2).
+    expect(reads("service create-alias")).toEqual(["bindingOf:pool", "hold:tx"]);
     expect(checks.filter(c => c.inTxn !== (c.handle === "tx"))).toEqual([]);
-  } finally { spy.mockRestore(); roleSpy.mockRestore(); for (const s of bindingSpies) s.mockRestore(); }
+  } finally { spy.mockRestore(); roleSpy.mockRestore(); holdSpy.mockRestore(); for (const s of bindingSpies) s.mockRestore(); }
 });
 
 // #807 P1c-15c-2: the attachment routes and retention reach the store on the handle of their context: a write body's
