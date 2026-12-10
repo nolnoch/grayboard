@@ -76,10 +76,16 @@ test("12: one client_credentials run token naming 200 labels makes 200 agents wi
   await wire.connect();
   try {
     const labels = Array.from({ length: 200 }, (_, i) => `run-${String(i).padStart(3, "0")}`);
-    const bound = await Promise.all(labels.map(async label => {
-      const r = await wire.callTool("bind", { name: label, create: true }, undefined, label);
-      expect(r.isError, JSON.stringify(r.structuredContent)).toBeFalsy();
-      return r.structuredContent as { id: string; actor: string };
+    // 32 binds in flight, under the grant's 64 concurrent POSTs: this test is attribution, not admission, and a
+    // slower store (Postgres) would otherwise hold enough of 200 at once to spend the wire's capacity retries.
+    const bound: { id: string; actor: string }[] = new Array(labels.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: 32 }, async () => {
+      for (let i = next++; i < labels.length; i = next++) {
+        const r = await wire.callTool("bind", { name: labels[i]!, create: true }, undefined, labels[i]!);
+        expect(r.isError, JSON.stringify(r.structuredContent)).toBeFalsy();
+        bound[i] = r.structuredContent as { id: string; actor: string };
+      }
     }));
     const made = await actors(s);
     expect(made.map(a => a.label)).toEqual(labels);

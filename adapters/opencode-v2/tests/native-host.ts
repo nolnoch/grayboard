@@ -152,7 +152,9 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const minted = handle ? undefined : mint(), bound = minted ? byHandle(minted) : s;
     if (args.name === "parallel-first") parallelMinted = minted;
     if (!bound.held.includes(args.name)) bound.held.push(args.name); bound.ownership ??= ++nextOwnership; bound.gen++; bound.capability = undefined;
-    return json(b.id, result({ name: bound.held[0]!, ownership: bound.ownership, instructions: ["Bound fixture"], ...(minted ? { session: minted } : {}) }));
+    // A bind under an actor names it, as a server with per-agent identity answers (#1691 §10).
+    const actor = req.headers.get("X-Grayboard-Actor");
+    return json(b.id, result({ name: bound.held[0]!, ownership: bound.ownership, instructions: ["Bound fixture"], ...(minted ? { session: minted } : {}), ...(actor ? { actor: `act_fixture_${actor}` } : {}) }));
   }
   if (name === "session_register") {
     assert(handle && session, "session_register goes over its root's handle");
