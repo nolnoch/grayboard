@@ -24,7 +24,7 @@ import type { DeliveryEvent } from "../../src/server/application.ts";
 import { GOOGLE_ISSUER } from "../../src/server/idp_google.ts";
 import { HostedSession } from "../support/hosted_session.ts";
 import { CLI } from "../support/paths.ts";
-import { newer } from "../../src/cli/update.ts";
+import { newer } from "../../src/shared/semver.ts";
 import { ReleaseHostedSession } from "../support/release_hosted.ts";
 import { releaseToken } from "../support/release_token.ts";
 import { latestRelease, releaseBinaries, type ReleaseBinaries } from "../support/releases.ts";

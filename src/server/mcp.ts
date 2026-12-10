@@ -36,6 +36,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { countActorRefusal, countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
+import type { ClientGate } from "./client_gate.ts";
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 // A POST body the SDK's isLegacyRequest can only answer false for, decided without its zod parses (#940): a
@@ -103,7 +104,7 @@ type EventsParams = z.infer<typeof EVENTS_PARAMS> & { arguments?: unknown; curso
 type StreamResult = { resultType: "complete"; _meta: Record<string, unknown> };
 const EVENT_REFUSAL_NAMES = new Map<number, (typeof EVENT_REFUSALS)[number]>(Object.entries(EVENT_ERRORS).map(([name, code]) => [code, name as (typeof EVENT_REFUSALS)[number]]));
 
-export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds; teams: TeamOps }) {
+export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds; teams: TeamOps; gate?: ClientGate }) {
   const now = opts.now ?? Date.now;
   const trustedOrigin = new URL(opts.trustedOrigin).origin;
   let closed = false, posts = 0, busListeners = 0;
@@ -1358,6 +1359,9 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         if (authenticated instanceof Response) return authenticated;
         principal = authenticated;
         boundary.principal = principal.authed.user_id;
+        // The client release floor (#1735), before any capacity is held: a refused client holds none.
+        const outdated = opts.gate?.check(original, { kind: "grant", id: principal.grantId, clientId: principal.clientId, email: principal.authed.user_email }, "mcp");
+        if (outdated) return outdated;
         postReservation = post ? reserve("post", principal) : undefined;
       } catch (error) { report(error, "hosted-fetch", boundary); return Response.json({ code: "internal", message: "internal error" }, { status: 500 }); }
       if (post && !postReservation) return capacityRefused("MCP request capacity reached"); // counted in reserve()

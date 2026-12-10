@@ -7,7 +7,8 @@
 import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
-import { newer, REPO, TARGET } from "../../src/cli/update.ts";
+import { REPO, TARGET } from "../../src/cli/update.ts";
+import { newer } from "../../src/shared/semver.ts";
 import { ROOT } from "./paths.ts";
 import { sha256Hex } from "../../src/shared/hash.ts";
 

@@ -1,0 +1,81 @@
+import { FIRST_PARTY_CLIENT_IDS } from "./oauth-config.ts";
+import { countRefusal } from "./metrics.ts";
+import { RateLimiter } from "./rate_limit.ts";
+import { writeAudit } from "./audit.ts";
+import type { Repo } from "./db.ts";
+import { RELEASE, RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../shared/release.ts";
+import { VERSION, versionOrder } from "../shared/semver.ts";
+
+// The client release floor (#1735, docs/architecture.md): one answer for a first-party client too old for this server,
+// at the three points a request is authenticated (handleHttp after requireAuth, mcp.fetch and the attachment route
+// after oauth.authenticate), so OAuth, discovery, sign-in, /healthz and the admin page never meet it and a bad token
+// gets its 401 first. The floor is a UX mechanism, not an authorization control: the header is self-asserted.
+
+// Who a gated request authenticated as: a CLI session token (/api), or an OAuth grant (MCP and attachments).
+export type GateCaller =
+  | { kind: "session"; id: number; email: string; service: boolean }
+  | { kind: "grant"; id: string; clientId: string; email: string };
+export type GateSurface = "api" | "mcp";
+
+// Longer than any release version; a header past it is refused unparsed.
+const MAX_HEADER = 64;
+// A refusal streak ends ten minutes after its last refusal (one token's refill), writing client.refusal_ended.
+const STREAK_IDLE_SECONDS = 600;
+const STREAK_KEYS = 4096;
+
+/** The release a gated request declared: null with no header, "unparsable" for one that isn't a release version. */
+export function declaredRelease(req: Request): string | null {
+  const raw = req.headers.get(RELEASE_HEADER);
+  if (raw === null) return null;
+  return raw.length <= MAX_HEADER && VERSION.test(raw) ? raw.replace(/^v/, "") : "unparsable";
+}
+
+export function outdatedMessage(declared: string | null, floor: string): string {
+  const which = declared === null ? "a release from before the Grayboard-Release header" : declared === "unparsable" ? "an unreadable release" : declared;
+  return `This grayboard client (${which}) is older than this server supports (≥ ${floor}): update it (CLI, Claude Code plugin and adapters: run \`grayboard update\`)`;
+}
+
+export type ClientGate = ReturnType<typeof createClientGate>;
+
+export function createClientGate(repo: Repo, opts: { floor: string; release?: string; now?: () => number; onRelease?: (caller: GateCaller, release: string) => void }) {
+  const server = opts.release ?? RELEASE;
+  // One streak per (credential, declared release): its first refusal writes client.refused, its end client.refusal_ended
+  // with the count. Past STREAK_KEYS live streaks a refusal is still answered and counted, but writes no row.
+  const streaks = new RateLimiter({ burst: 1, perSec: 1 / STREAK_IDLE_SECONDS }, {
+    start: (key, { email, ...detail }) => writeAudit(repo, repo.read, "client.refused", typeof email === "string" ? email : null, key, detail),
+    end: (key, refused) => writeAudit(repo, repo.read, "client.refusal_ended", null, key, { refused }),
+  }, opts.now, STREAK_KEYS);
+
+  function refuse(req: Request, caller: GateCaller, surface: GateSurface, declared: string | null): Response {
+    countRefusal("client_outdated");
+    const key = `client:${caller.kind}:${caller.id}:${declared ?? "none"}`;
+    const ctx = { email: caller.email, release: declared, min_release: opts.floor, client_id: caller.kind === "grant" ? caller.clientId : null, route: new URL(req.url).pathname.slice(0, 120) };
+    streaks.spend(key, ctx);
+    streaks.check(key, ctx);
+    const message = outdatedMessage(declared, opts.floor);
+    const headers = { "Cache-Control": "no-store", [SERVER_RELEASE_HEADER]: server };
+    const data = { code: "client_outdated", min_release: opts.floor, server_release: server };
+    // The MCP form names no request id: the gate runs before the body is read, as the capacity refusals do. Its message
+    // comes before data, inside the first 512 characters a released hosted-core shows of a refused body.
+    if (surface === "mcp") return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message, data } }, { status: 426, headers });
+    return Response.json({ code: "client_outdated", message, min_release: opts.floor, server_release: server }, { status: 426, headers });
+  }
+
+  return {
+    floor: opts.floor,
+    /** The 426 for a request below the floor, else null (and a declared release is recorded through onRelease). */
+    check(req: Request, caller: GateCaller, surface: GateSurface): Response | null {
+      const declared = declaredRelease(req);
+      if (declared === null) {
+        // Only a grayboard release authenticates as a person's CLI session or a first-party OAuth client; one of them
+        // sending no header predates it. Any other client without the header is not judged, so generic MCP clients keep working.
+        const firstParty = caller.kind === "session" ? !caller.service : FIRST_PARTY_CLIENT_IDS.has(caller.clientId);
+        return firstParty ? refuse(req, caller, surface, null) : null;
+      }
+      if (declared === "unparsable" || versionOrder(declared, opts.floor) < 0) return refuse(req, caller, surface, declared);
+      opts.onRelease?.(caller, declared);
+      return null;
+    },
+    sweep() { streaks.sweep(); },
+  };
+}

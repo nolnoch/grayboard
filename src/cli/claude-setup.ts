@@ -17,7 +17,8 @@ import { CLAUDE_PLUGIN, launchCommand } from "../shared/claude_channels.ts";
 import { canonicalEndpoint } from "../shared/endpoint.ts";
 import { claudeSettingsPath, installClaudeHooks, removeClaudeHooks } from "./claude_hooks.ts";
 import { RELEASE_TAG } from "../shared/release_verify.ts";
-import { REPO, VERSION, versionOrder } from "./update.ts";
+import { REPO } from "./update.ts";
+import { VERSION, versionOrder } from "../shared/semver.ts";
 
 const [PLUGIN_NAME, MARKETPLACE] = CLAUDE_PLUGIN.split("@") as [string, string];
 const BUN_HINT = "the grayboard Claude Code plugin runs on Bun; install it (https://bun.sh: curl -fsSL https://bun.sh/install | bash), then run `grayboard setup` again";

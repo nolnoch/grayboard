@@ -11,7 +11,7 @@ import pkg from "../../package.json" with { type: "json" };
 export const REFUSAL_KINDS = [
   "mcp_post", "mcp_listen", "mcp_legacy", "mcp_dormant", "mcp_exchange",
   "hosted_session", "hosted_child", "delivery_lease", "delivery_receipts", "resource_watch", "source_observer",
-  "attachment_requests",
+  "attachment_requests", "client_outdated",
 ] as const;
 export type RefusalKind = typeof REFUSAL_KINDS[number];
 
