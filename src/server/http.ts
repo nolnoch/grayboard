@@ -467,9 +467,6 @@ async function teamList(authed: AuthedUser, repo: Repo): Promise<Response> {
 // demoted while a slow body trickles in must not act on a stale check.
 const callerOf = (authed: AuthedUser): TeamCaller => ({ user: signedIn(authed), actor: null });
 const rendered = (o: OpResult): Response => "refused" in o ? jsonErr(o.refused.code, o.refused.message, o.refused.status) : json(o.body, o.status ?? 200);
-// A member as a body names it: `member` (an email, actor:<id> or an agent's address), or `email`, which CLIs before
-// #1698 send. The `email` fallback goes in 5.0.0 (#1731).
-const memberOf = (body: { member?: unknown; email?: unknown } | null): unknown => body?.member ?? body?.email;
 
 async function teamCreate(req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
   const body = await parseBody<{ name?: unknown }>(req);
@@ -482,13 +479,14 @@ function teamJoin(): Response {
 }
 
 async function teamAdd(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
-  const body = await parseBody<{ member?: unknown; email?: unknown; role?: unknown }>(req);
-  return rendered(await ops.add(callerOf(authed), teamName, memberOf(body), body?.role));
+  // `member`: an email, actor:<id> or an agent's address.
+  const body = await parseBody<{ member?: unknown; role?: unknown }>(req);
+  return rendered(await ops.add(callerOf(authed), teamName, body?.member, body?.role));
 }
 
 async function teamRemove(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {
-  const body = await parseBody<{ member?: unknown; email?: unknown }>(req);
-  return rendered(await ops.remove(callerOf(authed), teamName, memberOf(body)));
+  const body = await parseBody<{ member?: unknown }>(req);
+  return rendered(await ops.remove(callerOf(authed), teamName, body?.member));
 }
 
 async function teamWithdraw(teamName: string, req: Request, authed: AuthedUser, ops: TeamOps): Promise<Response> {

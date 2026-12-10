@@ -25,7 +25,7 @@ beforeEach(async () => {
   bob = await srv.login("bob@example.com");
   carol = await srv.login("carol@example.com");
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" })).status).toBe(200);
 });
 afterEach(async () => {
   await closeSessions();

@@ -27,7 +27,7 @@ beforeEach(async () => {
   bob = await srv.login(B);
   root = await srv.login(ROOT);
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
 });
 afterEach(async () => {
   await closeSessions();
@@ -233,12 +233,12 @@ test("#807 P1c-13: HTTP alias reads and writes inside a write body run on its Tx
     await step("claim.call", () => srv.api(bob, "POST", "/api/claims/call", { as: "one", tool: "claim_take", args: { key: "k" } }), 200);
     await step("identity.delete", () => srv.api(bob, "DELETE", "/api/identities/one"), 200);
     await step("team.delete_alias", () => srv.api(alice, "POST", "/api/teams/eng/delete-alias", { name: "gone" }), 200);
-    await step("team.add", () => srv.api(alice, "POST", "/api/teams/eng/add", { email: ROOT }), 200);
+    await step("team.add", () => srv.api(alice, "POST", "/api/teams/eng/add", { member: ROOT }), 200);
     await step("team.leave", () => srv.api(root, "POST", "/api/teams/eng/leave"), 200);
     await step("identity.list", () => srv.api(bob, "GET", "/api/identities"), 200);
     await step("whoami", () => srv.api(bob, "GET", "/api/whoami"), 200);
     await step("team.create", () => srv.api(alice, "POST", "/api/teams", { name: "ops" }), 201);
-    await step("team.remove", () => srv.api(alice, "POST", "/api/teams/eng/remove", { email: B }), 200);
+    await step("team.remove", () => srv.api(alice, "POST", "/api/teams/eng/remove", { member: B }), 200);
     const ops = (r: string) => checks.filter(c => c.route === r).map(c => `${c.op}:${c.handle}`);
     expect(ops("identity.create")).toEqual(["find:tx", "lockScope:tx", "find:tx", "countForScope:tx", "create:tx"]);
     expect(ops("claim.call")).toContain("find:tx");

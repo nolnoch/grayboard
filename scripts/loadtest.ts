@@ -554,7 +554,7 @@ async function seedService(base: string, o: Options, emails: string[], runS: num
   for (let t = 0; t < o.teams; t++) {
     const team = `loadteam-${t}`;
     await api("POST", "/api/teams", { name: team }, 201);
-    for (let u = t; u < emails.length; u += o.teams) await api("POST", `/api/teams/${team}/add`, { email: emails[u] }, 200);
+    for (let u = t; u < emails.length; u += o.teams) await api("POST", `/api/teams/${team}/add`, { member: emails[u] }, 200);
     await api("POST", "/api/admin/roles/grant", { role: "service_invoke", principal: team, scope: SERVICE }, 201);
   }
   return { token, api };

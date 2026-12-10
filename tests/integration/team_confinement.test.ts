@@ -153,7 +153,7 @@ describe("a confined holder's claim end is announced for its user (#1286)", () =
     const eng = `eng/h-${email === B ? "b" : "f"}`;
     if (email !== B) {
       await srv.login(email);
-      for (const team of ["eng", "qa"]) expect((await srv.api(bob, "POST", `/api/teams/${team}/add`, { email })).status).toBe(200);
+      for (const team of ["eng", "qa"]) expect((await srv.api(bob, "POST", `/api/teams/${team}/add`, { member: email })).status).toBe(200);
     }
     const h = await hosted("fe", email);
     const id = await idHolding(`${email}/fe`);
@@ -186,7 +186,7 @@ describe("a confined holder's claim end is announced for its user (#1286)", () =
     expect(JSON.stringify(await sqlRows(srv, "SELECT body FROM posts"))).not.toContain("eng secret");
     // The control: frank's user lost qa too, so his release is quiet. Both holders answer alike and are told nothing.
     const quiet = await confined("ticket:QA-Q", F, c);
-    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: F })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: F })).status).toBe(200);
     const quietAnswer = await quiet.h.call("claim_release", { key: "ticket:QA-Q", note: "eng secret" });
     expect(await posts("ticket:QA-Q")).toHaveLength(1);
     expect([answer, quietAnswer]).toEqual(["released ticket:QA-R", "released ticket:QA-Q"]);
@@ -199,10 +199,10 @@ describe("a confined holder's claim end is announced for its user (#1286)", () =
     const { ops, id } = await confined("ticket:QA-E");
     // dan watched while in qa, then left it: the end post's mention of him resolves to nothing.
     await srv.login(D);
-    expect((await srv.api(bob, "POST", "/api/teams/qa/add", { email: D })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/add", { member: D })).status).toBe(200);
     const dan = await hosted("w", D);
     expect(await dan.call("claim_watch", { key: "ticket:QA-E" })).toBeDefined();
-    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: D })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: D })).status).toBe(200);
     // A hosted root's own session_end leaves its ID unended (the hosted store's); the server's ID end (a startup
     // leftover's, a revoked tools-only session's, a released child's) is server/session_end.ts's, run here as they run it.
     // Its release has no signed-in caller (no ctx.user).
@@ -219,7 +219,7 @@ describe("a confined holder's claim end is announced for its user (#1286)", () =
     const c = await cast();
     const { ops } = await confined("ticket:QA-L", B, c);
     const quiet = await confined("ticket:QA-LQ", F, c);
-    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: F })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: F })).status).toBe(200);
     await exec(srv, "UPDATE claims SET expires_at = ? WHERE key IN ('ticket:QA-L', 'ticket:QA-LQ')", Date.now() - 1);
     // A take sweeps the lapsed claims first.
     await ops.call("claim_take", { key: "ticket:sweep" });
@@ -244,7 +244,7 @@ describe("a confined holder's queue claim ends in an [unclaimed] reply for its u
     const tag = email === B ? "b" : "f";
     if (email !== B) {
       await srv.login(email);
-      for (const team of ["eng", "qa"]) expect((await srv.api(bob, "POST", `/api/teams/${team}/add`, { email })).status).toBe(200);
+      for (const team of ["eng", "qa"]) expect((await srv.api(bob, "POST", `/api/teams/${team}/add`, { member: email })).status).toBe(200);
     }
     // bob comes first, so his call makes the queue board.
     if (email === B) await ops.call("board_create", { name: "qa-q", purpose: "qa queue", team: "qa", kind: "queue" });
@@ -286,7 +286,7 @@ describe("a confined holder's queue claim ends in an [unclaimed] reply for its u
     // frank's user lost qa too, so the post's author writes his decline's reply, without his note. Both holders answer
     // alike and are told nothing.
     const quiet = await confinedQueue(F, c);
-    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: F })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: F })).status).toBe(200);
     const quietAnswer = await quiet.h.call("claim_release", { key: quiet.key, note: "eng secret" });
     await authored(c, quiet);
     expect(JSON.stringify(await sqlRows(srv, "SELECT body FROM posts"))).not.toContain("eng secret");
@@ -299,7 +299,7 @@ describe("a confined holder's queue claim ends in an [unclaimed] reply for its u
     const c = await cast();
     const { w, id, postId, key } = await confinedQueue(B, c);
     const quiet = await confinedQueue(F, c);
-    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: F })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: F })).status).toBe(200);
     await exec(srv, "UPDATE claims SET expires_at = ? WHERE key IN (?, ?)", Date.now() - 1, key, quiet.key);
     // A take sweeps the lapsed claims first.
     await c.ops.call("claim_take", { key: "ticket:sweep" });
@@ -316,7 +316,7 @@ describe("a confined holder's queue claim ends in an [unclaimed] reply for its u
     const c = await cast();
     const { w, id, postId, key } = await confinedQueue(B, c);
     const quiet = await confinedQueue(F, c);
-    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: F })).status).toBe(200);
+    expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: F })).status).toBe(200);
     // As the #1286 session-end case runs it: the server's ID end, with no signed-in caller.
     for (const ended of [id, quiet.id]) await srv.app.repo.write(tx => endId(srv.app.repo, tx, ended, "test"));
     expect(await row(srv, "SELECT count(*) AS n FROM claims WHERE key IN (?, ?)", key, quiet.key)).toEqual({ n: 0 });

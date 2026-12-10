@@ -756,11 +756,11 @@ test("a model call waits at most INSTRUCTIONS_WAIT_MS for the instructions; a ti
 test("a resume whose team name is refused because its user left the team skips that name and resumes the rest", async () => {
   const bob = await srv.login("bob@example.com");
   expect((await srv.api(bob, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(bob, "POST", "/api/teams/eng/add", { email: EMAIL })).status).toBe(200);
+  expect((await srv.api(bob, "POST", "/api/teams/eng/add", { member: EMAIL })).status).toBe(200);
   const first = await root("team-s", "keeper");
   expect((await first.call("bind", { name: "eng/build", create: true })).isError).toBeUndefined();
   await first.ext.shutdown("quit");
-  expect((await srv.api(bob, "POST", "/api/teams/eng/remove", { email: EMAIL })).status).toBe(200);
+  expect((await srv.api(bob, "POST", "/api/teams/eng/remove", { member: EMAIL })).status).toBe(200);
 
   const again = instance();
   await again.ext.start({ id: "team-s", reason: "resume" });

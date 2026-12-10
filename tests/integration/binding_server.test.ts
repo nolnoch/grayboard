@@ -511,7 +511,7 @@ test("11 (server): a rebind refused by the bind limit binds after the wait", asy
 // hosted twin: #451 (end)
 test("#284 #367: a team alias's unsent upload doesn't pass to the next member who holds it", async () => {
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" })).status).toBe(200);
   const mine = await connect("eng/api");
   const up = await srv.uploadAs(alice, "eng/api", "plan.md", "# plan");
   expect(up.status).toBe(201);
@@ -538,7 +538,7 @@ test("#284 #367: a team alias's unsent upload doesn't pass to the next member wh
 // alias on, and the next member still can't send the upload.
 test("#367: after an unbind, the next member who binds a team alias can't send its unsent upload", async () => {
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" })).status).toBe(200);
   const mine = await connect("eng/api");
   const up = await srv.uploadAs(alice, "eng/api", "plan.md", "# plan");
   expect(up.status).toBe(201);
@@ -654,7 +654,7 @@ test("#284 S4: a reply goes as the held alias its parent reached or was sent as;
 // hosted twin: #451 (multi-alias acting-as)
 test("#284 S14: a board call without as acts as the first address that can see the board", async () => {
   for (const name of ["eng", "ops"]) expect((await srv.api(alice, "POST", "/api/teams", { name })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/ops/add", { email: "bob@example.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/ops/add", { member: "bob@example.com" })).status).toBe(200);
   const s = await connect(null);
   await s.bind("eng/x", { create: true });
   await s.bind("a", { create: true });
@@ -684,7 +684,7 @@ test("#284 S14: a board call without as acts as the first address that can see t
 // the set never reaches across principals.
 test("#284 #360: grayboard claim release as an alias releases its session's ID-held claim; another member's as is refused", async () => {
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" })).status).toBe(200);
   const dir = mkdtempSync(join(srv.dir, "grayboard-claim-"));
   const gb = async (token: string, email: string, identity: string, ...args: string[]) => {
     const creds = join(dir, `creds-${email}`);
@@ -924,7 +924,7 @@ test("#284 S1 (server): with the server's clock frozen, the first alias bound st
 // hosted twin: #451 (multi-alias holds, unbind)
 test("#366: a board call without as acts as a subscribed address first, one with unread first for a read", async () => {
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@example.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@example.com" })).status).toBe(200);
   const prev = await connect("eng/x");
   await prev.call("board_subscribe", { board: "eng", mode: "digest" });
   await endIt(prev);

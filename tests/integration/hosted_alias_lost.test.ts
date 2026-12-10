@@ -26,11 +26,11 @@ beforeEach(async () => {
   alice = await srv.login(A);
   await srv.login(B);
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
 });
 afterEach(() => srv.stop());
 
-const revoke = async () => expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+const revoke = async () => expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
 const texts = (r: CallToolResult) => r.content.map((c) => (c.type === "text" ? c.text : c.type));
 const json = (r: CallToolResult) => JSON.parse(texts(r)[0]!);
 const lostNotice = (tail: string) => `This session lost its bus name "eng/build": ${REASON}. ${tail}`;
@@ -87,7 +87,7 @@ test("a lost hold bound again is no longer lost: neither reader is told it", asy
   const b = await srv.hosted(B, "fe");
   await b.bind("eng/build");
   await revoke();
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
 
   await b.bind("eng/build");
   expect(await pending()).toBe(0);

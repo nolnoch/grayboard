@@ -27,7 +27,7 @@ beforeEach(async () => {
   alice = await srv.login("alice@example.com");
   bob = await srv.login(B);
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
 });
 afterEach(async () => {
   await closeSessions();
@@ -57,7 +57,7 @@ test("a removed member's sessions lose the team's aliases: a holder keeps its ID
   const own = srv.appSession(bob, "be");
   await own.connect();
 
-  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
 
   expect(await holder("eng/build")).toEqual([]);
   expect(await lastEvent("eng/build")).toEqual({ session_id: build.id, event: "released", detail: `access revoked: ${REASON}` });
@@ -85,7 +85,7 @@ test("a removed member's sessions lose the team's aliases: a holder keeps its ID
 test("a revoked hold leaves the live session: the alias's mail isn't pushed to it, and it can't write as it", async () => {
   const build = srv.appSession(bob, "eng/build");
   await build.connect();
-  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
   const sender = srv.appSession(alice, "be");
   await sender.connect();
   await sender.send("eng/build", "after the removal");
@@ -127,7 +127,7 @@ test("leaving a team releases its aliases from the leaver's sessions; revalidate
 
   // Rejoin, rebind (a new session: the old one isn't told, so still thinks it
   // holds the alias), then lose the membership without the HTTP route.
-  await srv.api(alice, "POST", "/api/teams/eng/add", { email: B });
+  await srv.api(alice, "POST", "/api/teams/eng/add", { member: B });
   build = srv.appSession(bob, "eng/build");
   expect((await build.connect()).bind).toMatchObject({ alias: "eng/build" });
   const team = (await srv.app.repo.teams.findByName(srv.app.repo.read, "eng"))!;
@@ -150,7 +150,7 @@ test("leaving a team releases its aliases from the leaver's sessions; revalidate
 test("acting as a team alias over HTTP follows membership", async () => {
   await srv.appSession(bob, "eng/build").connect();
   expect((await actAs(bob, "eng/build")).status).toBe(200);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
   expect(await actAs(bob, "eng/build")).toMatchObject({ status: 403, body: { code: "forbidden", message: `you can't act as "eng/build": no principal owns its scope` } });
 });
 
@@ -231,7 +231,7 @@ test("a team alias in use by one member's session refuses another member's HTTP 
 // hosted twin: #451 (team aliases on a session, multi-alias holds, alias_lost)
 test("losing one of two team aliases keeps the other's hold and its mail", async () => {
   expect((await srv.api(alice, "POST", "/api/teams", { name: "ops" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/ops/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/ops/add", { member: B })).status).toBe(200);
   const s = srv.appSession(bob, "eng/build");
   await s.connect();
   expect(await s.bind("ops/run", { create: true })).toMatchObject({ alias: "ops/run", held: ["eng/build", "ops/run"] });
@@ -243,7 +243,7 @@ test("losing one of two team aliases keeps the other's hold and its mail", async
   };
   expect(await senderOf(s)).toEqual({ sender: "eng/build" });
 
-  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
   expect(await holder("eng/build")).toEqual([]);
   expect(await holder("ops/run")).toEqual([s.id]);
   // Mail to the kept alias still reaches it.

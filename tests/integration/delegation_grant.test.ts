@@ -22,7 +22,7 @@ async function team(srv: TestServer, policy: string) {
   const alice = await srv.login("alice@example.com");
   const bob = await srv.login("bob@b.com");
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: "bob@b.com" })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: "bob@b.com" })).status).toBe(200);
   if (policy !== "open") expect((await srv.api(alice, "POST", "/api/teams/eng/policy", { policy })).status).toBe(200);
   return { alice, bob };
 }
@@ -108,7 +108,7 @@ test("server: removing a member from the delegating team revokes delegation to t
     const aliceSim = await srv.connected(alice, "eng/sim");
     const req = { persona: "p", task: "t", to: "bob@b.com/bob-launcher" };
     expect((await aliceSim.delegate(req)).to).toBe("bob@b.com/bob-launcher");
-    expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: "bob@b.com" })).status).toBe(200);
+    expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: "bob@b.com" })).status).toBe(200);
     expect((await refusal(aliceSim.delegate(req))).message).toMatch(/"bob@b.com\/bob-launcher" belongs to another user/);
     expect((await refusal(aliceSim.delegate({ ...req, task: "fresh" }))).message).toMatch(/"bob@b.com\/bob-launcher" belongs to another user/);
   } finally {
@@ -127,9 +127,9 @@ test("server: a granted launcher name that changed hands is judged by its new ho
     const carol = await srv.login("carol@c.com");
     // eng (open): all three. ops (delegating): alice and bob.
     expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    for (const email of ["bob@b.com", "carol@c.com"]) expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email })).status).toBe(200);
+    for (const email of ["bob@b.com", "carol@c.com"]) expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: email })).status).toBe(200);
     expect((await srv.api(alice, "POST", "/api/teams", { name: "ops" })).status).toBe(201);
-    expect((await srv.api(alice, "POST", "/api/teams/ops/add", { email: "bob@b.com" })).status).toBe(200);
+    expect((await srv.api(alice, "POST", "/api/teams/ops/add", { member: "bob@b.com" })).status).toBe(200);
     expect((await srv.api(alice, "POST", "/api/teams/ops/policy", { policy: "delegating" })).status).toBe(200);
 
     const bobLauncher = await launcher(srv, bob, "eng/builder");
