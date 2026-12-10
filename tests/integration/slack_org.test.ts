@@ -1482,3 +1482,221 @@ test("#807: Slack events reach the relay in arrival order, however slow the stor
   const bodies = await rows<{ body: string }>(srv, "SELECT body FROM messages WHERE body IN ('one', 'two') ORDER BY id");
   expect(bodies.map((r) => r.body)).toEqual(["one", "two"]);
 });
+
+// ── #1736: the slash command and its pickers ──────────────────────────────────
+
+// A command's ack payload, once Slack has it.
+const ackOf = (envelope: string) => until(() => slack.acks.includes(envelope) && { payload: slack.ackPayloads.get(envelope) }, 5000, `the ack of ${envelope}`);
+// What a command's response_url got, once it has something.
+const answerOf = (url: string) => until(() => slack.responses.get(new URL(url).pathname)?.[0]?.text as string | undefined, 5000, `the answer at ${url}`);
+// A picker's view_submission, as Slack sends it from the modal the bridge opened in `channel`.
+function submission(kind: "gb_dm" | "gb_post", to: string | null, text: string, channel = DM): Record<string, any> {
+  return {
+    type: "view_submission",
+    view: {
+      callback_id: kind,
+      private_metadata: JSON.stringify({ kind, channel }),
+      state: { values: { to: { to: { selected_option: to === null ? null : { value: to } } }, text: { text: { value: text } } } },
+    },
+  };
+}
+const suggestion = (kind: "gb_dm" | "gb_post", value: string) => ({ type: "block_suggestion", action_id: "to", block_id: "to", value, view: { callback_id: kind } });
+const messageCount = async () => (await row<{ n: number }>(srv, `SELECT COUNT(*) AS n FROM messages`))!.n;
+const aliasId = async (address: string) => (await row<{ id: number }>(srv, `SELECT id FROM aliases WHERE address = ?`, address))!.id;
+
+test("#1736: /grayboard dm sends, anchors in the app DM, threads the reply, answers ephemerally, once per envelope, audited without text", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const be = await hosted("alice@example.com", "be");
+  const { envelope, responseUrl } = slack.command("dm be rerun the soak");
+  expect((await ackOf(envelope)).payload).toBeUndefined();
+  const got = (await be.next(direct((m) => m.body === "rerun the soak"), 5000)).event.message;
+  expect(got.sender).toBe("alice@example.com/human");
+  expect(await answerOf(responseUrl)).toBe("sent to be; replies thread in your DM with this app.");
+  expect(slack.responses.get(new URL(responseUrl).pathname)![0]!.response_type).toBe("ephemeral");
+  const anchor = await until(() => slack.posts().find((p) => p.text === "→ be: rerun the soak"));
+  expect(anchor.channel).toBe(DM);
+
+  await be.call<SendResult>("dm_send", { to: "human", body: "on it", parent_id: got.id });
+  expect((await until(() => slack.posts().find((p) => p.markdown_text === "**be** on it"))).thread_ts).toBe(tsOf(anchor));
+
+  // Slack redelivers an envelope it thinks went unacked: acked again, sent once.
+  slack.send({ type: "slash_commands", envelope_id: envelope, accepts_response_payload: true, payload: { command: "/grayboard", text: "dm be rerun the soak", user_id: ALICE_SLACK, channel_id: DM, response_url: slack.hook(), trigger_id: "t-again" } });
+  await until(() => slack.acks.filter((a) => a === envelope).length === 2);
+  await drained(srv);
+  expect((await rows<{ body: string }>(srv, `SELECT body FROM messages WHERE body = 'rerun the soak'`)).length).toBe(1);
+
+  const audits = await accessAudits(srv, "slack.command");
+  expect(audits.map((a) => a.detail)).toEqual([{ verb: "dm", target: "be", outcome: "sent", slack_user: ALICE_SLACK, channel_type: "im" }]);
+  expect(audits[0]!.actor).toBe("alice@example.com");
+  expect(JSON.stringify(audits)).not.toContain("soak");
+}, 30_000);
+
+test("#1736: a refused command send posts nothing in the DM and suggests from reach; a mismatch and an unlinked user are answered and audited", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const repo = srv.app.repo;
+  await seed(repo, tx => repo.aliases.create(tx, { scope_kind: "person", scope_ref: "alice@example.com", name: "deploy" }, "alice@example.com").then(() => {}));
+  const before = slack.posts().length;
+  const { responseUrl } = slack.command("dm deplyo hi");
+  expect(await answerOf(responseUrl)).toMatch(/^⚠️ not sent: .* Did you mean `deploy`\?$/);
+  await drained(srv);
+  expect(slack.posts().length).toBe(before);
+  expect((await accessAudits(srv, "slack.command")).at(-1)!.detail).toMatchObject({ verb: "dm", target: "deplyo", outcome: "refused" });
+
+  const other = slack.command("dm be hi", { command: "/other" });
+  expect((await ackOf(other.envelope)).payload).toEqual({ response_type: "ephemeral", text: "this bridge answers /grayboard" });
+  expect((await accessAudits(srv, "slack.command_mismatch")).map((a) => a.detail)).toEqual([{ command: "/other", slack_user: ALICE_SLACK }]);
+
+  const count = await messageCount();
+  const stranger = slack.command("dm be hi", { user: "U0BOB", channel: "D0BOB" });
+  expect((await ackOf(stranger.envelope)).payload).toEqual({ response_type: "ephemeral", text: "link first: run `grayboard slack link`" });
+  const submitted = slack.interact({ ...submission("gb_dm", "be", "hi"), user: { id: "U0BOB" } });
+  expect((await ackOf(submitted)).payload).toEqual({ response_action: "errors", errors: { to: "link first: run `grayboard slack link`" } });
+  // A keystroke answers nothing and leaves no row.
+  const typed = slack.interact({ ...suggestion("gb_dm", "be"), user: { id: "U0BOB" } });
+  expect((await ackOf(typed)).payload).toEqual({ options: [] });
+  expect((await accessAudits(srv, "slack.command_unlinked")).map((a) => a.target)).toEqual(["U0BOB", "U0BOB"]);
+  expect(await messageCount()).toBe(count);
+}, 30_000);
+
+test("#1736: the dm picker opens, suggests only what's reachable, and sends; hidden and unknown alias ids are refused alike", async () => {
+  const alice = await login("alice@example.com");
+  const bob = await login("bob@example.com");
+  await link(alice);
+  expect((await api(bob, "POST", "/api/teams", { name: "ops" })).status).toBe(201);
+  const repo = srv.app.repo;
+  await seed(repo, async tx => {
+    await repo.aliases.create(tx, { scope_kind: "person", scope_ref: "alice@example.com", name: "deploy" }, "alice@example.com");
+    await repo.aliases.create(tx, { scope_kind: "team", scope_ref: "ops", name: "deploy" }, "bob@example.com");
+  });
+  const deploy = await hosted("alice@example.com", "deploy");
+
+  const { envelope, triggerId } = slack.command("dm");
+  await ackOf(envelope);
+  const view = (await until(() => slack.views()[0])) as Record<string, any>;
+  expect(view.trigger_id).toBe(triggerId);
+  expect(view.view.callback_id).toBe("gb_dm");
+  expect(JSON.parse(view.view.private_metadata)).toMatchObject({ channel: DM });
+
+  const typed = slack.interact(suggestion("gb_dm", "de"));
+  const options = ((await ackOf(typed)).payload as { options: { text: { text: string }; value: string }[] }).options;
+  expect(options.map((o) => o.value)).toEqual(["alice@example.com/deploy"]);
+  expect(options[0]!.text.text).toBe("deploy");
+
+  const sent = slack.interact(submission("gb_dm", "alice@example.com/deploy", "ship it"));
+  expect((await ackOf(sent)).payload).toBeUndefined();
+  await deploy.next(direct((m) => m.body === "ship it"), 5000);
+  await until(() => slack.ephemerals().find((e) => e.text?.startsWith("sent to deploy;")));
+
+  // An alias id outside reach reads exactly as one that doesn't exist, and names nothing.
+  const hidden = slack.interact(submission("gb_dm", `alias:${await aliasId("ops/deploy")}`, "hi"));
+  const unknown = slack.interact(submission("gb_dm", "alias:9999999", "hi"));
+  const hiddenAck = (await ackOf(hidden)).payload as Record<string, any>;
+  expect(hiddenAck.response_action).toBe("errors");
+  expect((await ackOf(unknown)).payload).toEqual(hiddenAck);
+  expect(JSON.stringify(hiddenAck)).not.toContain("ops");
+  // The plain address of a hidden handle is refused as a typed one is.
+  const plain = slack.interact(submission("gb_dm", "ops/deploy", "hi"));
+  const plainAck = (await ackOf(plain)).payload as Record<string, any>;
+  expect(plainAck.response_action).toBe("errors");
+  expect(Object.keys(plainAck.errors)).toEqual(["to"]);
+
+  const subs = await accessAudits(srv, "slack.view_submitted");
+  expect(subs[0]!.detail).toEqual({ verb: "dm", target: "alice@example.com/deploy", outcome: "sent", slack_user: ALICE_SLACK, channel_type: "modal", callback_id: "gb_dm" });
+  // A refusal records what was typed, never what an alias id resolved to.
+  expect(subs.slice(1).map((s) => s.detail.target)).toEqual([undefined, undefined, "ops/deploy"]);
+  expect(JSON.stringify(subs)).not.toContain("ship it");
+}, 30_000);
+
+test("#1736: a handle longer than an option value round-trips as alias:<id>", async () => {
+  // A long email makes a long address: names stop at 32 characters, a person's scope doesn't.
+  const email = `${"l".repeat(140)}@example.com`;
+  slack.emails.set(ALICE_SLACK, email);
+  const token = await login(email);
+  const { body } = await api(token, "POST", "/api/slack/link");
+  slack.say(`link ${body.code}`);
+  await until(() => slack.posts().find((p) => p.markdown_text?.startsWith(`Linked to \`${email}\``)));
+  const deploy = await hosted(email, "deploy");
+  const id = await aliasId(`${email}/deploy`);
+  const typed = slack.interact(suggestion("gb_dm", "de"));
+  const options = ((await ackOf(typed)).payload as { options: { text: { text: string }; value: string }[] }).options;
+  expect(options.map((o) => o.value)).toEqual([`alias:${id}`]);
+  expect(options[0]!.text.text).toBe("deploy");
+  const sent = slack.interact(submission("gb_dm", `alias:${id}`, "long way round"));
+  expect((await ackOf(sent)).payload).toBeUndefined();
+  await deploy.next(direct((m) => m.body === "long way round"), 5000);
+}, 30_000);
+
+test("#1736: a link revoked between the modal's open and its submit is refused", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  await hosted("alice@example.com", "be");
+  await ackOf(slack.command("dm").envelope);
+  await until(() => slack.views()[0]);
+  expect((await api(alice, "POST", "/api/slack/unlink")).status).toBe(200);
+  const count = await messageCount();
+  const sent = slack.interact(submission("gb_dm", "alice@example.com/be", "too late"));
+  expect((await ackOf(sent)).payload).toEqual({ response_action: "errors", errors: { to: "link first: run `grayboard slack link`" } });
+  expect(await messageCount()).toBe(count);
+}, 30_000);
+
+test("#1736: a submission past the ack budget closes the modal and reports by chat.postEphemeral", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const be = await hosted("alice@example.com", "be");
+  const hold = holdQueue();
+  await hold.started;
+  const sent = slack.interact(submission("gb_dm", "alice@example.com/be", "slow one"));
+  expect((await until(() => slack.acks.includes(sent) && { p: slack.ackPayloads.get(sent) }, 6000)).p).toBeUndefined();
+  hold.release();
+  await be.next(direct((m) => m.body === "slow one"), 5000);
+  expect((await until(() => slack.ephemerals().find((e) => e.text?.startsWith("sent to be;")))).user).toBe(ALICE_SLACK);
+}, 30_000);
+
+test("#1736: a failed anchor still sends and says so, and the agent's reply opens its own thread; racing commands anchor apart", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const be = await hosted("alice@example.com", "be");
+  const fe = await hosted("alice@example.com", "fe");
+  slack.refusePosts = "channel_not_found";
+  const { responseUrl } = slack.command("dm be unanchored");
+  expect(await answerOf(responseUrl)).toBe("sent to be, but the bridge couldn't open its thread in your DM with this app; replies arrive as new messages.");
+  slack.refusePosts = null;
+  const got = (await be.next(direct((m) => m.body === "unanchored"), 5000)).event.message;
+  await be.call<SendResult>("dm_send", { to: "human", body: "reply to unanchored", parent_id: got.id });
+  expect((await until(() => slack.posts().find((p) => p.markdown_text === "**be** reply to unanchored"))).thread_ts).toBeUndefined();
+
+  const a = slack.command("dm be first");
+  const b = slack.command("dm fe second");
+  await answerOf(a.responseUrl);
+  await answerOf(b.responseUrl);
+  const ga = (await be.next(direct((m) => m.body === "first"), 5000)).event.message;
+  const gb = (await fe.next(direct((m) => m.body === "second"), 5000)).event.message;
+  const anchorA = await until(() => slack.posts().find((p) => p.text === "→ be: first"));
+  const anchorB = await until(() => slack.posts().find((p) => p.text === "→ fe: second"));
+  await be.call<SendResult>("dm_send", { to: "human", body: "re first", parent_id: ga.id });
+  await fe.call<SendResult>("dm_send", { to: "human", body: "re second", parent_id: gb.id });
+  expect((await until(() => slack.posts().find((p) => p.markdown_text === "**be** re first"))).thread_ts).toBe(tsOf(anchorA));
+  expect((await until(() => slack.posts().find((p) => p.markdown_text === "**fe** re second"))).thread_ts).toBe(tsOf(anchorB));
+}, 30_000);
+
+test("#1736: post works by command and through the board picker", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const be = await hosted("alice@example.com", "be");
+  await be.call("board_create", { name: "e2e", purpose: "fixtures" });
+  const { responseUrl } = slack.command("post #e2e by command");
+  expect(await answerOf(responseUrl)).toBe("posted on #e2e; replies thread in your DM with this app.");
+  await postId(be, "by command");
+  await until(() => slack.posts().find((p) => p.text === "→ #e2e: by command"));
+
+  const typed = slack.interact(suggestion("gb_post", "e"));
+  expect(((await ackOf(typed)).payload as { options: { value: string }[] }).options.map((o) => o.value)).toEqual(["e2e"]);
+  const sent = slack.interact(submission("gb_post", "e2e", "by picker"));
+  expect((await ackOf(sent)).payload).toBeUndefined();
+  await postId(be, "by picker");
+  expect((await accessAudits(srv, "slack.view_submitted")).map((a) => a.detail)).toEqual([
+    { verb: "post", target: "e2e", outcome: "sent", slack_user: ALICE_SLACK, channel_type: "modal", callback_id: "gb_post" },
+  ]);
+}, 30_000);
