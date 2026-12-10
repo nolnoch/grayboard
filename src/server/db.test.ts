@@ -19,6 +19,8 @@ import { identityContract } from "./store/identity.contract.ts";
 import { sqliteIdentityBackend } from "./store/identity.contract.sqlite.ts";
 import { aliasesContract } from "./store/aliases.contract.ts";
 import { sqliteAliasesBackend } from "./store/aliases.contract.sqlite.ts";
+import { reachContract } from "./store/reach.contract.ts";
+import { sqliteReachBackend } from "./store/reach.contract.sqlite.ts";
 import { messagesContract } from "./store/messages.contract.ts";
 import { sqliteMessagesBackend } from "./store/messages.contract.sqlite.ts";
 import { cursorsContract } from "./store/cursors.contract.ts";
@@ -391,6 +393,7 @@ describe("identity contract (SQLite)", () => identityContract(sqliteIdentityBack
 describe("admin contract (SQLite)", () => adminContract(sqliteAdminBackend));
 // The aliases and messages groups' rows, shared with the Postgres store (#807 P3 C5).
 describe("aliases contract (SQLite)", () => aliasesContract(sqliteAliasesBackend));
+describe("reach contract (SQLite)", () => reachContract(sqliteReachBackend));
 describe("messages contract (SQLite)", () => messagesContract(sqliteMessagesBackend));
 describe("bindings contract (SQLite)", () => bindingsContract(sqliteBindingsBackend));
 // The cursors, write receipts, audit and Slack groups' rows, shared with the Postgres store (#807 P3 C67a).
