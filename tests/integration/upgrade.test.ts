@@ -38,6 +38,9 @@ const FROM = process.env.GRAYBOARD_UPGRADE_FROM ?? (await latestRelease());
 // A v2.3.0-or-later server serves only hosted MCP: the release's own CLI has
 // no session to write through it (#485).
 const HOSTED_ONLY = !newer("v2.3.0", FROM);
+// A 4.0.0-or-later server mints a session handle at bind (#1690): this tree's HostedSession speaks its protocol, and
+// ReleaseHostedSession the raw-session-ID one before it (#1713).
+const HANDLES = !newer("v4.0.0", FROM);
 
 let rel: ReleaseBinaries;
 let dir: string;
@@ -48,7 +51,7 @@ let slack: FakeSlack | undefined;
 let oldBridge: Subprocess | undefined;
 let bridge: BridgeHandle | undefined;
 // Hosted sessions on the release's server; each closes before it stops.
-const releaseHosted: ReleaseHostedSession[] = [];
+const releaseHosted: (ReleaseHostedSession | HostedSession)[] = [];
 
 beforeAll(async () => {
   rel = await releaseBinaries(FROM);
@@ -198,9 +201,10 @@ function pluginWriter(s: Session, cwd: string): Writer {
   };
 }
 
-// A release server's hosted session (tests/support/release_hosted.ts): the release's own protocol.
-function hostedWriter(s: ReleaseHostedSession): Writer {
-  const tools = async () => surface(await s.listTools());
+// A release server's hosted session in the release's own protocol: ReleaseHostedSession before 4.0.0, this tree's
+// HostedSession from it on.
+function hostedWriter(s: ReleaseHostedSession | HostedSession): Writer {
+  const tools = async () => surface(await (s instanceof HostedSession ? s.native.listTools() : s.listTools()));
   return {
     call: (tool, args) => s.call(tool, args),
     tools,
@@ -394,7 +398,7 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
   if (HOSTED_ONLY) for (const email of Object.keys(signIns)) tokens[email] = await releaseToken(old, dbPath, email);
   const session = async (email: string, identity: string): Promise<Writer> => {
     if (!HOSTED_ONLY) return pluginWriter(await mcpSession({ bin: rel.cli, env: serverEnv(dir, old!.base, signIns[email]!, identity), cwd: dir, args: ["mcp", "--mode", "server"] }), dir);
-    const s = new ReleaseHostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
+    const s = HANDLES ? new HostedSession(`${old!.base}/mcp`, tokens[email]!, identity) : new ReleaseHostedSession(`${old!.base}/mcp`, tokens[email]!, identity);
     releaseHosted.push(s);
     await s.connect();
     return hostedWriter(s);
