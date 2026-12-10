@@ -35431,7 +35431,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         }
       },
       $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -35446,7 +35446,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         name: {
           type: "string",
@@ -35489,7 +35489,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         name: {
           type: "string",
@@ -35512,7 +35512,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         }
       },
       additionalProperties: false
@@ -35526,7 +35526,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         name: {
           type: "string",
@@ -35564,7 +35564,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35589,7 +35589,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35639,7 +35639,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35672,7 +35672,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35707,7 +35707,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         board: {
           type: "string",
@@ -35733,7 +35733,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         text: {
           type: "string",
@@ -35765,7 +35765,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         key: {
           type: "string"
@@ -35805,7 +35805,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         key: {
           type: "string"
@@ -35829,7 +35829,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         key: {
           type: "string"
@@ -35853,7 +35853,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         prefix: {
           type: "string",
@@ -35874,7 +35874,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         to: {
           type: "string",
@@ -35930,7 +35930,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         persona: {
           type: "string",
@@ -35968,7 +35968,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         peer: {
           type: "string",
@@ -35996,7 +35996,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         thread: {
           type: "integer",
@@ -36022,7 +36022,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         days: {
           type: "number",
@@ -36045,7 +36045,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         message_id: {
           anyOf: [
@@ -36084,7 +36084,7 @@ var native_tools_default = [
       properties: {
         session: {
           type: "string",
-          description: "Your session handle: the `session` value bind returned. Pass it on every call."
+          description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         message_id: {
           type: "integer",
@@ -36281,6 +36281,7 @@ function validSourceId(raw) {
 
 // adapters/hosted-core/src/handles.ts
 var HANDLE = /^gbs_[A-Za-z0-9_-]{43}$/;
+var ACTOR_ROOT = "actor";
 
 class Handles {
   storage;
@@ -36306,6 +36307,9 @@ class Handles {
     await this.storage.set(`handle:${id}`, undefined);
     return;
   }
+  async under(id) {
+    return await this.get(id) ?? ACTOR_ROOT;
+  }
   async set(id, handle) {
     await this.storage.set(`root:${id}`, handle);
   }
@@ -36315,7 +36319,7 @@ class Handles {
   }
   async child(id) {
     const value = await this.storage.get(`child:${id}`);
-    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && HANDLE.test(value.root) ? { handle: value.handle, id: value.id, root: value.root } : undefined;
+    return value && typeof value === "object" && typeof value.handle === "string" && HANDLE.test(value.handle) && typeof value.id === "string" && typeof value.root === "string" && (HANDLE.test(value.root) || value.root === ACTOR_ROOT) ? { handle: value.handle, id: value.id, root: value.root } : undefined;
   }
   async setChild(id, child) {
     await this.storage.set(`child:${id}`, child);
@@ -37106,14 +37110,18 @@ class SessionRoutes {
 }
 
 // adapters/hosted-core/src/children.ts
-async function register2(temporary, rootHandle, path) {
-  const result = await temporary(rootHandle, (wire) => wire.call("session_register", { child: path.child, ...path.via.length ? { via: path.via } : {} }));
+async function register2(temporary, root, path) {
+  const result = await temporary(sent(root), (wire) => wire.call("session_register", { child: path.child, ...path.via.length ? { via: path.via } : {} }));
   if (typeof result?.child !== "string" || typeof result.session !== "string")
     throw new Error("Invalid session_register response");
   return { handle: result.session, id: result.child, ...typeof result.instructions === "string" ? { instructions: result.instructions } : {} };
 }
-async function end(temporary, rootHandle, childId) {
-  await temporary(rootHandle, (wire) => wire.call("session_end", { child: childId }));
+async function end(temporary, root, childId) {
+  await temporary(sent(root), (wire) => wire.call("session_end", { child: childId }));
+}
+var sent = (root) => root === ACTOR_ROOT ? undefined : root;
+function rootless(root, error) {
+  return root === ACTOR_ROOT && (error instanceof SessionEnded || error instanceof SubscriberError && error.code === "unbound");
 }
 
 // adapters/hosted-core/src/controller.ts
@@ -37305,8 +37313,8 @@ class Controller {
     const r = this.roots.get(path.root);
     const e = r?.e ?? await this.port.credential.capture(path.root);
     const call = (handle, c) => this.temporary(e, c, handle);
-    let rootHandle = await this.handles.get(path.root);
-    if (!rootHandle)
+    let rootHandle = await this.handles.under(path.root);
+    if (rootHandle === ACTOR_ROOT && r?.paused)
       return;
     const stored = await this.handles.child(path.sessionID);
     if (stored && stored.root === rootHandle) {
@@ -37344,12 +37352,14 @@ class Controller {
         break;
       }
       const error = outcome.error;
-      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.get(path.root) === rootHandle) {
+      if (joined && transient(error) && !this.routes.isEnded(path.sessionID) && !this.routes.isEnded(path.root) && await this.handles.under(path.root) === rootHandle) {
         joined = false;
         done = join(rootHandle);
         continue;
       }
-      if (error instanceof SessionEnded && !recovered) {
+      if (rootless(rootHandle, error))
+        return;
+      if (error instanceof SessionEnded && !recovered && rootHandle !== ACTOR_ROOT) {
         recovered = true;
         const next = await this.recoverRoot(path.root, rootHandle);
         if (next) {
@@ -37368,10 +37378,10 @@ class Controller {
       await this.handles.dropChild(path.sessionID, child.handle);
       throw new AncestryError("Grayboard session ended during registration");
     }
-    const current = await this.handles.get(path.root);
+    const current = await this.handles.under(path.root);
     if (current !== child.root) {
       await this.handles.dropChild(path.sessionID, child.handle);
-      if (!current)
+      if (current === ACTOR_ROOT)
         throw new AncestryError("Grayboard root session ended during registration");
       return this.enlist(path, fetch2);
     }
@@ -38405,7 +38415,7 @@ class Controller {
       const child = await this.handles.child(sessionID);
       if (!child)
         return;
-      if (child.root === await this.handles.get(path.root)) {
+      if (child.root === await this.handles.under(path.root)) {
         const e = r?.e ?? await this.port.credential.capture(path.root);
         await end((handle, call) => this.temporary(e, call, handle), child.root, child.id).catch((error) => this.failure("child_end", error, r));
       }
@@ -38450,18 +38460,19 @@ class StoredSessions {
     this.facts = new FactsSync(source, (error) => this.warn(`couldn't send this session's facts to the server: ${message(error)}`));
   }
   async handle(sessionID, tool) {
-    const at = this.place(), root = await this.handles(at.root).get(at.root);
+    const at = this.place(), handles = this.handles(at.root);
     if (sessionID === at.root) {
+      const root = await handles.get(at.root);
       if (root && this.declares())
         await this.sync(sessionID, root, true);
       return root;
     }
-    if (!root) {
+    const child = await this.child(sessionID, at, await handles.under(at.root));
+    if (!child) {
       if (tool === "bind" || tool === "unbind")
         throw new Refusal("root", "A subagent acts under its root's names; bind in the root session");
       return;
     }
-    const child = await this.child(sessionID, at, root);
     await this.sync(sessionID, child.handle, false);
     return child.handle;
   }
@@ -38486,10 +38497,9 @@ class StoredSessions {
       return handles.get(sessionID);
     }
     await handles.dropChild(sessionID, handle);
-    const root = await handles.get(at.root);
-    if (!root || this.ended.has(sessionID))
+    if (this.ended.has(sessionID))
       return;
-    const child = await this.child(sessionID, at, root).catch(() => {
+    const child = await this.child(sessionID, at, await handles.under(at.root)).catch(() => {
       return;
     });
     return child && child.handle !== handle ? child.handle : undefined;
@@ -38507,7 +38517,7 @@ class StoredSessions {
         return;
       }
       await this.registering.get(sessionID)?.done.catch(() => {});
-      const [child, root] = [await handles.child(sessionID), await handles.get(at.root)];
+      const [child, root] = [await handles.child(sessionID), await handles.under(at.root)];
       if (!child)
         return;
       if (child.root === root)
@@ -38529,6 +38539,10 @@ class StoredSessions {
         const child = { handle: registered.handle, id: registered.id, root };
         await handles.setChild(sessionID, child);
         return child;
+      }, (error) => {
+        if (rootless(root, error))
+          return;
+        throw error;
       }).finally(() => {
         if (this.registering.get(sessionID)?.done === done)
           this.registering.delete(sessionID);

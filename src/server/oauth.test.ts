@@ -1158,9 +1158,10 @@ test("OAuth global rate bounds distinct callers and audits once per refusal stre
   const request = new Request(base + "/oauth/unknown?access_token=private-value");
   expect((await service.fetch(request, { key: "first" }))!.status).toBe(400);
   expect((await service.fetch(request, { key: "second" }))!.status).toBe(400);
-  for (const key of ["third", "fourth"]) {
+  // Each refused caller is told the next refill slot (#1691 §5), so the second waits one slot longer.
+  for (const [key, retry] of [["third", "1"], ["fourth", "2"]] as const) {
     const response = (await service.fetch(request, { key }))!;
-    expect(response.status).toBe(429); expect(response.headers.get("retry-after")).toBe("1");
+    expect(response.status).toBe(429); expect(response.headers.get("retry-after")).toBe(retry);
   }
   const audit = () => storage.db.query<{ action: string; detail: string }, []>("SELECT action, detail FROM access_log WHERE action LIKE 'oauth.rate%'").all();
   expect(audit()).toHaveLength(1); expect(audit()[0]!.detail).toContain('"scope":"global"');
