@@ -14,7 +14,7 @@ export const sqliteIdentityBackend: IdentityBackend = {
     const { db, repo } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
     const run = (sql: string, args: (string | number | null)[]) => repo.write(async tx => { sqliteOf(tx).run(sql, args); });
     return {
-      users: repo.users, sessions: repo.sessions, principals: repo.principals, teams: repo.teams, roles: repo.roles, services: repo.services,
+      users: repo.users, sessions: repo.sessions, principals: repo.principals, teams: repo.teams, roles: repo.roles, services: repo.services, oauth: repo.oauth,
       write: fn => repo.write(fn),
       read: repo.read,
       disable: userId => run("UPDATE users SET disabled_at = ? WHERE id = ?", [repo.now(), userId]),

@@ -33,6 +33,7 @@ import { claimsSeen } from "./boards.ts";
 import { SizeTally, checkFile, contentDisposition, reprDigest, sanitizeFilename } from "../shared/attachments.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
 import type { AliasTarget } from "./store/aliases.ts";
+import type { RotateEntry } from "./store/identity.ts";
 import { ensureTeamBoard, onAliasCreated, onTeamJoined, onTeamLeft } from "./teams.ts";
 import type { SlackLinker } from "./slack.ts";
 import type { IdpRecheck } from "./idp_recheck.ts";
@@ -779,13 +780,16 @@ async function adminDisableUser(
     // Their service_owner bindings stay, and the answer names the services left with no enabled owner, so the admin
     // knows whose accountability lapsed (#270 D1) and grants a replacement: the server has no basis to pick one.
     const orphaned = await repo.services.orphanedBy(tx, target.id);
-    writeAudit(repo, tx, "auth.user_disabled", authed.user_email, body.email, orphaned.length ? { orphaned_services: orphaned } : undefined);
-    return { target, orphaned };
+    // #1699 S4b: and the live credentials of every service they own, which they may still hold a secret of: rotate them.
+    const rotate = await repo.services.rotateFor(tx, target.email, Date.now());
+    const turnover = { ...(orphaned.length ? { orphaned_services: orphaned } : {}), ...(rotate.length ? { rotate } : {}) };
+    writeAudit(repo, tx, "auth.user_disabled", authed.user_email, body.email, Object.keys(turnover).length ? turnover : undefined);
+    return { target, turnover };
   }, out => { if (out && !(out instanceof Response)) disconnectUser(out.target.id); return out; });
   if (out instanceof Response) return out;
   if (!out) return notFound();
   await slack?.userChanged(out.target.id);
-  return json({ ok: true, ...(out.orphaned.length ? { orphaned_services: out.orphaned } : {}) });
+  return json({ ok: true, ...out.turnover });
 }
 
 async function adminEnableUser(req: Request, authed: AuthedUser, repo: Repo, slack?: SlackLinker): Promise<Response> {
@@ -847,9 +851,13 @@ async function adminRoleRevoke(req: Request, authed: AuthedUser, repo: Repo, con
   await testPauseAsync("http:admin-role-revoke:before-write");
   const bootstrap = bootstrapAdmins(config).includes(spec.holder);
   return repo.write(async tx => {
-    const out = await revokeRole(repo, tx, spec, { email: authed.user_email, userId: authed.user_id, authority: authorityOf(gate) }, bootstrap);
+    // #1699 S4b: an owner leaving may keep a secret of the service; the revoke ends none (the server can't tell which,
+    // and ending its run tokens unasked is an outage), so the answer and its row name the live credentials to rotate.
+    const rotate = spec.role === "service_owner" ? await repo.services.rotateFor(tx, spec.holder, Date.now(), spec.scope!) : [];
+    const turnover = rotate.length ? { rotate } : {};
+    const out = await revokeRole(repo, tx, spec, { email: authed.user_email, userId: authed.user_id, authority: authorityOf(gate) }, bootstrap, turnover);
     if ("refused" in out) return refusedResponse(out);
-    const said: { note?: string; warning?: string } = {};
+    const said: { note?: string; warning?: string; rotate?: RotateEntry[] } = { ...turnover };
     if (spec.role === "org_admin" && bootstrap) said.note = `${spec.holder} is still an admin by the server's GRAYBOARD_ADMINS`;
     // No guard on the last org admin: the env list is the way back, and the answer says when it's needed.
     if (spec.role === "org_admin" && config.admins.length === 0 && (await repo.roles.list(tx, { role: "org_admin" }, 0, 1)).length === 0) {

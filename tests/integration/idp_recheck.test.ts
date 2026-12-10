@@ -175,11 +175,13 @@ test("a sign-in that restamps the clock while the status call runs keeps the use
   expect(await accessAudits(srv, "auth.idp_recheck_tripped")).toEqual([]);
 });
 
-test("a disable calls the disconnect and Slack hooks once it commits, and names the services it orphans", async () => {
+test("a disable calls the disconnect and Slack hooks once it commits, and names the services it orphans and the credentials to rotate", async () => {
   await open();
   const root = await srv.login(ROOT);
   await srv.login(A); await srv.login(C);
   expect((await srv.api(root, "POST", "/api/admin/services", { name: "solo", owners: [A] })).status).toBe(201);
+  const cred = await srv.api(root, "POST", "/api/services/solo/credentials", {});
+  expect(cred.status).toBe(201);
   await vouched(A, 25);
   const disconnected: number[] = [], changed: number[] = [];
   const recheck = createIdpRecheck(srv.app.repo, [stub], { recheckHours: 24, maxStaleHours: 72, disableLimit: 5, reauthDays: 30 }, {
@@ -194,7 +196,8 @@ test("a disable calls the disconnect and Slack hooks once it commits, and names 
   expect(await recheck.beforeRefresh(id)).toBe("refuse");
   expect(disconnected).toEqual([id]);
   expect(changed).toEqual([id]);
-  expect((await accessAudits(srv, "auth.idp_disabled")).map(a => a.detail)).toEqual([{ provider: "stub", issuer: ISSUER, reason: "inactive", orphaned_services: ["solo"] }]);
+  expect((await accessAudits(srv, "auth.idp_disabled")).map(a => a.detail)).toEqual([{ provider: "stub", issuer: ISSUER, reason: "inactive", orphaned_services: ["solo"],
+    rotate: [{ service: "solo", client_ids: [cred.body.client_id] }] }]);
 });
 
 test("a covered user with no clock (a row an older release linked) is checked at once", async () => {

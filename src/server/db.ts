@@ -1768,6 +1768,20 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
             ORDER BY s.name`,
         ).all(userId).map((row) => row.name);
       },
+      async rotateFor(r, holder, now, service) {
+        return sqliteOf(r).query<{ service: string; client_ids: string }, [string, number, string | null]>(
+          `SELECT s.name AS service, (SELECT json_group_array(x.client_id) FROM (SELECT c.client_id FROM service_credentials c
+                    JOIN oauth_grants g ON g.id = c.grant_id
+                   WHERE c.user_id = s.user_id AND g.revoked_at IS NULL AND g.expires_at > ?2 ORDER BY c.client_id) x) AS client_ids
+             FROM role_bindings b
+             JOIN principals h ON h.id = b.principal_id AND h.kind = 'user'
+             JOIN principals s ON s.id = b.scope_id AND s.kind = 'service'
+            WHERE b.role = 'service_owner' AND h.name = ?1 AND (?3 IS NULL OR s.name = ?3)
+            ORDER BY s.name`,
+        ).all(holder, now, service ?? null)
+          .map((row) => ({ service: row.service, client_ids: JSON.parse(row.client_ids) as string[] }))
+          .filter((e) => e.client_ids.length > 0);
+      },
     },
 
     messages: {

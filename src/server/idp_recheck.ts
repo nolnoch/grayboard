@@ -89,8 +89,9 @@ export function createIdpRecheck(
       if (!cur || cur.disabled_at !== null || cur.idp_checked_at !== u.idp_checked_at || cur.idp_issuer !== u.idp_issuer || cur.idp_subject !== u.idp_subject) return null;
       await repo.users.setDisabled(tx, cur.id, true);
       const orphaned = await repo.services.orphanedBy(tx, cur.id);
-      writeAudit(repo, tx, "auth.idp_disabled", null, cur.email,
-        { provider: p.id, issuer: p.issuer, reason: "inactive", ...(orphaned.length ? { orphaned_services: orphaned } : {}) });
+      const rotate = await repo.services.rotateFor(tx, cur.email, now());
+      writeAudit(repo, tx, "auth.idp_disabled", null, cur.email, { provider: p.id, issuer: p.issuer, reason: "inactive",
+        ...(orphaned.length ? { orphaned_services: orphaned } : {}), ...(rotate.length ? { rotate } : {}) });
       return cur;
     }, cur => { if (cur) hooks.disconnectUser(cur.id); return cur; }));
     if (!done) return false;

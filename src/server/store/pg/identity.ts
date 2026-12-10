@@ -508,6 +508,18 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
                               WHERE o.scope_id = b.scope_id AND o.role = 'service_owner' AND ou.disabled_at IS NULL)
            ORDER BY s.name`).map((row: Row) => str(row.name));
       },
+      async rotateFor(r, holder, now, service) {
+        const sql = pgOf(r);
+        return (await sql`SELECT s.name AS service, ARRAY(SELECT c.client_id FROM service_credentials c JOIN oauth_grants g ON g.id = c.grant_id
+                  WHERE c.user_id = s.user_id AND g.revoked_at IS NULL AND g.expires_at > ${now} ORDER BY c.client_id) AS client_ids
+            FROM role_bindings b
+            JOIN principals h ON h.id = b.principal_id AND h.kind = 'user'
+            JOIN principals s ON s.id = b.scope_id AND s.kind = 'service'
+           WHERE b.role = 'service_owner' AND h.name = ${holder} ${service === undefined ? sql.fragment`` : sql.fragment`AND s.name = ${service}`}
+           ORDER BY s.name`)
+          .map((row: Row) => ({ service: str(row.service), client_ids: row.client_ids as string[] }))
+          .filter((e: { client_ids: string[] }) => e.client_ids.length > 0);
+      },
     },
   };
 }

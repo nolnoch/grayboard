@@ -203,7 +203,12 @@ export interface ServicesStore {
   // The services this user owns whose every owner is now disabled: what disabling them left without an
   // accountable owner; an admin grants the replacement (no automatic pick).
   orphanedBy(r: Read, userId: number): Promise<string[]>;
+  // #1699 S4b: the services `holder` (a user's email) owns, or only `service`, that have a live credential, each with
+  // its live client IDs in order: what an owner leaving could still hold a secret of, so the answer says what to rotate.
+  rotateFor(r: Read, holder: string, now: number, service?: string): Promise<RotateEntry[]>;
 }
+
+export type RotateEntry = { service: string; client_ids: string[] };
 
 // The groups as the Postgres store implements them: users.setDisabled and sessions.revokeAllForUser came with the OAuth
 // store (C4b); users.isDisabled and users.active port with the auth cache (C9).
