@@ -67,7 +67,7 @@ async function service(pod: PgAuthPod, now: number, secrets: number): Promise<nu
   });
 }
 const mint = (pod: PgAuthPod, tx: Tx, secretId: number, tokenHash: string, now: number) =>
-  pod.oauth.mintServiceToken(tx, { clientId: SVC, secretId, tokenHash, scopes: [...OAUTH_SCOPES], limits: LIMITS }, now);
+  pod.oauth.mintServiceToken(tx, { clientId: SVC, method: { secretId }, tokenHash, scopes: [...OAUTH_SCOPES], limits: LIMITS }, now);
 
 // Holds a write body on `pod` open until release(); `wrote` resolves once the body holds the queue.
 function hold(pod: PgAuthPod) {

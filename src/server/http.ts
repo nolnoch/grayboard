@@ -13,7 +13,7 @@ import { releaseStored, requestAttachment, storeUpload, type Guard } from "./att
 import type { Read, Tx } from "./store/tx.ts";
 import { UploadTimeout, readUploadBody, type UploadGate } from "./uploads.ts";
 import { writeAudit } from "./audit.ts";
-import { actorId } from "./oauth-rules.ts";
+import { actorId, FEDERATION_CLAIMS, federationClaims, federationText, LIVE_FEDERATIONS } from "./oauth-rules.ts";
 import { actorRows, adminReadRoute, adminRows, grantRows, serveAdminRead, type AdminContext } from "./admin_api.ts";
 import { isLoopbackIp } from "./client_addr.ts";
 import { DEFAULT_LAG_GATE, lagSampler, lagVerdict, lagWindows, type LagGate, type LagSampler, type LagWindow } from "./metrics.ts";
@@ -1086,6 +1086,50 @@ async function adminServiceCredentialRevoke(req: Request, authed: AuthedUser, re
   });
 }
 
+// A credential's federation rule (#1691 §6b): a CI platform's token whose iss is one of the operator's configured
+// issuers, whose sub is `subject` and whose claims include every entry of `claims` (exact strings) authenticates the
+// credential in place of a secret. The issuer must be configured (GRAYBOARD_FEDERATION_ISSUERS): a rule only narrows
+// one, and the admin API never adds an issuer. At most LIVE_FEDERATIONS live rules per credential.
+async function adminServiceFederationAdd(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  const body = await parseBody<{ client_id?: unknown; issuer?: unknown; subject?: unknown; claims?: unknown }>(req);
+  const clientId = body?.client_id;
+  if (typeof clientId !== "string" || !clientId.startsWith(SERVICE_CLIENT_PREFIX)) return badRequest("client_id must be a credential's client ID (svc_…)");
+  const issuers = config.federation?.issuers ?? [];
+  if (typeof body?.issuer !== "string" || !issuers.includes(body.issuer)) {
+    return badRequest(issuers.length ? `issuer must be one of GRAYBOARD_FEDERATION_ISSUERS: ${issuers.join(", ")}` : "this server trusts no federation issuer (GRAYBOARD_FEDERATION_ISSUERS is unset)");
+  }
+  if (!federationText(body.subject, 1024)) return badRequest("subject must be the assertion's exact sub, 1 to 1024 characters");
+  const claims = body.claims ?? {};
+  if (!federationClaims(claims)) return badRequest(`claims must be an object of at most ${FEDERATION_CLAIMS} string values (1 to 1024 characters), keyed by claim names other than iss, sub, aud, exp, iat, nbf and jti`);
+  const input = { clientId, issuer: body.issuer, subject: body.subject, claims };
+  return repo.write(async tx => {
+    const r = await repo.oauth.addServiceFederation(tx, input, Date.now());
+    if (r.status === "capacity") return conflict(`credential ${clientId} already holds ${LIVE_FEDERATIONS} live federation rules; revoke one first (credential federate revoke <id>)`);
+    if (r.status !== "ok") return jsonErr("not_found", `no live credential ${clientId}`, 404);
+    const svc = await repo.users.findById(tx, r.value.userId);
+    writeAudit(repo, tx, "service.credential_federation_added", authed.user_email, svc?.email ?? null,
+      { client_id: clientId, federation_id: r.value.federationId, issuer: input.issuer, subject: input.subject, claims });
+    return new Response(JSON.stringify({ client_id: clientId, federation: r.value.federationId, issuer: input.issuer, subject: input.subject, claims }),
+      { status: 201, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  });
+}
+
+// Revoke a federation rule and the run tokens it minted, in one transaction, as a secret's revoke; the credential's
+// grant and sessions stay. Refused while it is the credential's last live method (secrets and rules together).
+async function adminServiceFederationRevoke(req: Request, authed: AuthedUser, repo: Repo): Promise<Response> {
+  const body = await parseBody<{ federation?: unknown }>(req);
+  if (!Number.isSafeInteger(body?.federation)) return badRequest("federation must be a federation rule's id");
+  const id = body!.federation as number;
+  return repo.write(async tx => {
+    const r = await repo.oauth.revokeServiceFederation(tx, id, Date.now());
+    if (r.status === "invalid") return conflict(`federation rule ${id} is its credential's last live secret or rule; revoke the credential instead`);
+    if (r.status !== "ok") return jsonErr("not_found", `no live federation rule ${id}`, 404);
+    const svc = await repo.users.findById(tx, r.value.userId);
+    writeAudit(repo, tx, "service.credential_federation_revoked", authed.user_email, svc?.email ?? null, { client_id: r.value.clientId, federation_id: id });
+    return json({ ok: true, client_id: r.value.clientId, federation: id });
+  });
+}
+
 // The per-grant list and revoke (#930): a user's live OAuth grants (one harness sign-in on one machine; a service's
 // credential grants, read-only) and CLI tokens (`cli:<session id>`), so one lost device is revoked alone. The own
 // routes act on the caller; the admin routes, behind the org_admin gate, on `email`.
@@ -1281,6 +1325,8 @@ export async function handleHttp(
   if (path === "/api/admin/services/create-alias" && method === "POST") return adminServiceCreateAlias(req, authed, repo, config, gate!);
   if (path === "/api/admin/services/credentials" && method === "POST") return adminServiceCredentialAdd(req, authed, repo, config);
   if (path === "/api/admin/services/credentials/revoke" && method === "POST") return adminServiceCredentialRevoke(req, authed, repo);
+  if (path === "/api/admin/services/credentials/federations" && method === "POST") return adminServiceFederationAdd(req, authed, repo, config);
+  if (path === "/api/admin/services/credentials/federations/revoke" && method === "POST") return adminServiceFederationRevoke(req, authed, repo);
 
   return notFound();
 }

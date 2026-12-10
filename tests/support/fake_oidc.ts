@@ -44,6 +44,9 @@ export type FakeOidc = {
   stallJwks(): () => void;
   // Follows an authorize URL the provider built, as a browser would, and returns the callback's parameters.
   authorize(url: string): Promise<URLSearchParams>;
+  // A workload token (#1691 §6b), as a CI platform issues one: iss, aud (the clientId option), sub (the user's), iat,
+  // exp (+300 s) and a fresh jti, shaped by `t` as next() shapes an ID token. It doesn't touch next()'s pending shape.
+  assertion(t?: NextToken): Promise<string>;
   stop(): void;
 };
 
@@ -174,10 +177,14 @@ export async function startFakeOidc(o: FakeOidcOptions): Promise<FakeOidc> {
   });
 
   async function mint(nonce: string | null, shape: NextToken): Promise<string> {
-    const t = Math.floor(Date.now() / 1000);
     const identity: Record<string, unknown> = { sub: o.user.sub, name: o.user.name };
     if (!o.claimsInUserinfoOnly) Object.assign(identity, { email: o.user.email, email_verified: o.user.email_verified });
-    const payload = patched({ iss: issuer, aud: o.clientId, iat: t, exp: t + 300, ...(nonce === null ? {} : { nonce }), ...identity }, shape.claims ?? {});
+    return sign({ ...(nonce === null ? {} : { nonce }), ...identity }, shape);
+  }
+
+  async function sign(claims: Record<string, unknown>, shape: NextToken): Promise<string> {
+    const t = Math.floor(Date.now() / 1000);
+    const payload = patched({ iss: issuer, aud: o.clientId, iat: t, exp: t + 300, ...claims }, shape.claims ?? {});
     for (const k of Object.keys(payload)) if (payload[k] === undefined) delete payload[k];
     const alg = shape.alg ?? "RS256";
     const kid = shape.kid ?? key.kid;
@@ -196,6 +203,7 @@ export async function startFakeOidc(o: FakeOidcOptions): Promise<FakeOidc> {
     discovery(patch) { discoveryPatch = patch; },
     userinfo(patch) { userinfoPatch = patch; },
     answer(endpoint, make) { if (make) answers[endpoint] = make; else delete answers[endpoint]; },
+    assertion: (t = {}) => sign({ sub: o.user.sub, jti: randomBytes(16).toString("hex") }, t),
     async rotateKeys() { key = await newKey(`k${Number(key.kid.slice(1)) + 1}`); },
     stallJwks() {
       let release!: () => void;

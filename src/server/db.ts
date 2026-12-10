@@ -36,7 +36,8 @@ import type { ActorSummary, CredentialSource, GrantCapabilityMigration, OAuthAct
 import { ACTOR_LIST_MAX, ACTOR_TOUCH_MS, GRANT_LIST_MAX } from "./oauth-types.ts";
 import { accessFits, accessLookup, grantWritable, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
   loginInput, lookup, MINT_WINDOW_MS, mintInput, requestData, requestInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL, sameAuthorization, rotationBinding, secretLookup,
-  grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup, actorId, actorInput, actorLookup } from "./oauth-rules.ts";
+  grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup, actorId, actorInput, actorLookup,
+  claimsText, federationInput, federationLookup, LIVE_FEDERATIONS, mintAuditDetail } from "./oauth-rules.ts";
 import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } from "./store/errors.ts";
 import type { Alias, AliasesStore } from "./store/aliases.ts";
 import type { MessageRow, MessagesStore, RetractResult } from "./store/messages.ts";
@@ -647,6 +648,26 @@ function initSchema(db: Database): void {
       revoked_at    INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_service_credential_secrets_credential ON service_credential_secrets(credential_id);
+    -- A credential's federation rules (#1691 §6b): a workload token from issuer (one the operator allows in
+    -- GRAYBOARD_FEDERATION_ISSUERS) whose sub is subject and whose claims include every entry of claims (a JSON
+    -- object of exact string matches) mints a run token as a secret does. A rule only narrows a trusted issuer.
+    CREATE TABLE IF NOT EXISTS service_credential_federations (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      credential_id INTEGER NOT NULL REFERENCES service_credentials(id) ON DELETE CASCADE,
+      issuer        TEXT    NOT NULL,
+      subject       TEXT    NOT NULL,
+      claims        TEXT    NOT NULL,
+      created_at    INTEGER NOT NULL,
+      revoked_at    INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_service_credential_federations_credential ON service_credential_federations(credential_id);
+    -- A spent assertion's jti (§6b): unique per issuer until the assertion's exp, then pruned by cleanup.
+    CREATE TABLE IF NOT EXISTS oauth_assertion_jtis (
+      issuer     TEXT    NOT NULL,
+      jti        TEXT    NOT NULL,
+      expires_at INTEGER NOT NULL,
+      PRIMARY KEY (issuer, jti)
+    );
     CREATE TABLE IF NOT EXISTS oauth_tokens (
       hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
       kind TEXT NOT NULL CHECK(kind IN ('access','refresh')), expires_at INTEGER NOT NULL,
@@ -840,6 +861,8 @@ function initSchema(db: Database): void {
     ["oauth_codes", "session_id", "INTEGER REFERENCES sessions(id) ON DELETE CASCADE"],
     // The secret a client-credentials run token was minted with (#270 D2), so revoking that secret revokes its tokens.
     ["oauth_tokens", "secret_id", "INTEGER REFERENCES service_credential_secrets(id) ON DELETE CASCADE"],
+    // The federation rule a run token was minted under instead of a secret (#1691 §6b): revoking the rule revokes it.
+    ["oauth_tokens", "federation_id", "INTEGER REFERENCES service_credential_federations(id) ON DELETE CASCADE"],
   ];
   // users.idp_subject (security audit F-13) and idp_issuer (#928 D3): unique as a pair among the users with a subject.
   const userColumns = db.query<{ name: string }, []>(`PRAGMA table_info(users)`).all();
@@ -868,6 +891,7 @@ function initSchema(db: Database): void {
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_codes_grant ON oauth_codes(grant_id)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_secret ON oauth_tokens(secret_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_federation ON oauth_tokens(federation_id)");
   // dm_send pending: the sender owes a follow-up in the thread. sender_id:
   // the sending session's ID (#284), beside the address it sent as; null for
   // messages from before it, and for writers with no session. kind: 'bounce'
@@ -1197,6 +1221,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       // notice (each null notice is a full hosted re-check pass, and mints come per run, #270 audit M-1). The
       // generation trigger on oauth_tokens still clears the access cache. Only the revokes notify.
       revokeServiceCredential: change(oauth.revokeServiceCredential), revokeServiceSecret: change(oauth.revokeServiceSecret),
+      revokeServiceFederation: change(oauth.revokeServiceFederation),
       revokeUserGrant: change(oauth.revokeUserGrant), revokeActor: change(oauth.revokeActor) },
     hosted: { ...hostedStore, insert: marks(hosted.insert, (_tx, row) => row.session_id), update: marks(hosted.update, (_tx, id) => id),
       end: marks(hosted.end, (_tx, session) => session), childEnd: marks(hosted.childEnd, (_tx, session) => session),
@@ -2207,6 +2232,8 @@ function makeOAuthStore(hosted: HostedStoreOf): OAuthStore {
     revokeServiceSecret: async (tx, ...a) => on(tx).revokeServiceSecret(...a),
     findServiceCredential: async (r, ...a) => on(r).findServiceCredential(...a),
     mintServiceToken: async (tx, ...a) => on(tx).mintServiceToken(...a),
+    addServiceFederation: async (tx, ...a) => on(tx).addServiceFederation(...a),
+    revokeServiceFederation: async (tx, ...a) => on(tx).revokeServiceFederation(...a),
     findActor: async (r, ...a) => on(r).findActor(...a),
     createActor: async (tx, ...a) => on(tx).createActor(...a),
     touchActor: async (tx, ...a) => on(tx).touchActor(...a),
@@ -2281,6 +2308,10 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       SELECT c.id, c.user_id AS userId, c.grant_id AS grantId, c.source, c.token_seconds AS tokenSeconds FROM service_credentials c
       JOIN oauth_grants g ON g.id = c.grant_id JOIN users u ON u.id = c.user_id
       WHERE c.client_id = ? AND g.revoked_at IS NULL AND g.expires_at > ? AND u.disabled_at IS NULL`).get(clientId, now) ?? undefined;
+  // A credential's live methods (#1691 §6b): its live secrets and live federation rules together.
+  const liveMethods = (credentialId: number) => db.query<{ n: number }, [number]>(`SELECT
+    (SELECT COUNT(*) FROM service_credential_secrets WHERE credential_id = ?1 AND revoked_at IS NULL) +
+    (SELECT COUNT(*) FROM service_credential_federations WHERE credential_id = ?1 AND revoked_at IS NULL) AS n`).get(credentialId)!.n;
   type Token = { hash: string; grant_id: string; kind: string; expires_at: number; spent_at: number | null; revoked_at: number | null; created_at: number };
   const token = (h: string) => db.query<Token, [string]>("SELECT * FROM oauth_tokens WHERE hash = ?").get(h);
   const browser = (h: string, now: number, lock: boolean) => {
@@ -2507,14 +2538,15 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       if (!accessLookup(h, requiredScopes, now)) return undefined;
       // One read snapshot binds token, grant and user liveness.
       // A service credential's source rides the same join (#270 D3), so the cached access carries it. A run token's
-      // secret must be live too (a primary-key join, no extra query): on SQLite the secret's revoke revokes its tokens
-      // in its transaction, but on Postgres a mint racing that revoke can land a token the revoke didn't see (audit L-1).
+      // secret, or its federation rule (#1691 §6b), must be live too (primary-key joins, no extra query): on SQLite a
+      // revoke revokes its tokens in its transaction, but on Postgres a mint racing that revoke can land a token the
+      // revoke didn't see (audit L-1).
       const row = db.query<{ data: string; created_at: number; token_expiry: number; access_scopes: string | null; grant_expiry: number; source: CredentialSource | null }, [string, number, number]>(`
         SELECT g.data, t.created_at, t.expires_at AS token_expiry, t.access_scopes, g.expires_at AS grant_expiry, c.source FROM oauth_tokens t
         JOIN oauth_grants g ON g.id = t.grant_id JOIN users u ON u.id = g.user_id LEFT JOIN service_credentials c ON c.grant_id = g.id
-        LEFT JOIN service_credential_secrets s ON s.id = t.secret_id
+        LEFT JOIN service_credential_secrets s ON s.id = t.secret_id LEFT JOIN service_credential_federations f ON f.id = t.federation_id
         WHERE t.hash = ? AND t.kind = 'access' AND t.revoked_at IS NULL AND t.expires_at > ? AND (t.secret_id IS NULL OR s.revoked_at IS NULL)
-          AND g.revoked_at IS NULL AND g.expires_at > ? AND u.disabled_at IS NULL`).get(h, now, now);
+          AND (t.federation_id IS NULL OR f.revoked_at IS NULL) AND g.revoked_at IS NULL AND g.expires_at > ? AND u.disabled_at IS NULL`).get(h, now, now);
       if (!row) return undefined;
       const g: OAuthGrant = JSON.parse(row.data);
       // Pre-downscope rows were issued with exactly the full grant scope.
@@ -2593,6 +2625,10 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         // A revoked service secret once its last token is gone (#270 D2); an expired credential goes with its grant.
         db.run(`DELETE FROM service_credential_secrets WHERE revoked_at IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.secret_id = service_credential_secrets.id)`);
+        // A revoked federation rule likewise (#1691 §6b), and a spent assertion's jti once the assertion has expired.
+        db.run(`DELETE FROM service_credential_federations WHERE revoked_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.federation_id = service_credential_federations.id)`);
+        db.run("DELETE FROM oauth_assertion_jtis WHERE expires_at <= ?", [now]);
         // Keep refresh tombstones until the absolute family deadline, including revoked families.
         db.run("DELETE FROM oauth_grants WHERE expires_at <= ?", [now]);
       }).immediate();
@@ -2665,9 +2701,8 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
           g.revoked_at AS grant_revoked FROM service_credential_secrets s JOIN service_credentials c ON c.id = s.credential_id
           JOIN oauth_grants g ON g.id = c.grant_id WHERE s.id = ? AND s.revoked_at IS NULL`).get(secretId);
         if (!s || s.grant_revoked !== null) return missing;
-        // The last live secret stays: revoking it would leave a live grant no one can mint under; revoke the credential.
-        const others = db.query<{ n: number }, [number, number]>("SELECT COUNT(*) AS n FROM service_credential_secrets WHERE credential_id = ? AND id <> ? AND revoked_at IS NULL").get(s.credential_id, secretId)!.n;
-        if (others === 0) return invalid;
+        // The last live method stays: revoking it would leave a live grant no one can mint under; revoke the credential.
+        if (liveMethods(s.credential_id) <= 1) return invalid;
         db.run("UPDATE service_credential_secrets SET revoked_at = ? WHERE id = ?", [now, secretId]);
         db.run("UPDATE oauth_tokens SET revoked_at = ? WHERE secret_id = ? AND revoked_at IS NULL", [now, secretId]);
         return ok({ clientId: s.client_id, userId: s.user_id });
@@ -2677,35 +2712,75 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       const c = liveCredential(clientId, now);
       if (!c) return undefined;
       const secrets = db.query<{ id: number; hash: string }, [number]>("SELECT id, hash FROM service_credential_secrets WHERE credential_id = ? AND revoked_at IS NULL ORDER BY id").all(c.id);
-      const found: ServiceCredential = { clientId, userId: c.userId, grantId: c.grantId, source: c.source, tokenSeconds: c.tokenSeconds, secrets };
+      const federations = db.query<{ id: number; issuer: string; subject: string; claims: string }, [number]>(`SELECT id, issuer, subject, claims
+        FROM service_credential_federations WHERE credential_id = ? AND revoked_at IS NULL ORDER BY id`).all(c.id)
+        .map(f => ({ id: f.id, issuer: f.issuer, subject: f.subject, claims: JSON.parse(f.claims) as Record<string, string> }));
+      const found: ServiceCredential = { clientId, userId: c.userId, grantId: c.grantId, source: c.source, tokenSeconds: c.tokenSeconds, secrets, federations };
       return found;
     },
-    mintServiceToken({ clientId, secretId, tokenHash, scopes: selected, limits }, now) {
-      if (!mintInput({ secretId, tokenHash, scopes: selected, limits }, now)) return invalid;
+    mintServiceToken({ clientId, method, tokenHash, scopes: selected, limits }, now) {
+      if (!mintInput({ method, tokenHash, scopes: selected, limits }, now)) return invalid;
+      const fed = "federation" in method ? method.federation : null;
       return db.transaction(() => {
-        // One INSERT … SELECT: the credential, its grant, the secret and the service all live, the bucket (mints in the
-        // last minute, revoked ones included) and the cap (unexpired, unrevoked tokens) unspent. That holds under
-        // SQLite's single writer; at Postgres's READ COMMITTED the counts need the credential's mint advisory lock first,
-        // and a token minted past a secret's revoke is refused by findActiveAccess's secret join (postgres-server.md D3,
-        // the OAuth caps row).
+        // A rule's assertion is spent first, whatever the mint's outcome (#1691 §6b): one presentation, one chance.
+        if (fed && db.run("INSERT INTO oauth_assertion_jtis (issuer, jti, expires_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", [fed.iss, fed.jti, fed.exp]).changes === 0) {
+          return { status: "replay" } as const;
+        }
+        // One INSERT … SELECT: the credential, its grant, the method (a secret, or a rule of the assertion's issuer) and
+        // the service all live, the bucket (mints in the last minute, revoked ones included) and the cap (unexpired,
+        // unrevoked tokens) unspent. That holds under SQLite's single writer; at Postgres's READ COMMITTED the counts
+        // need the credential's mint advisory lock first, and a token minted past a method's revoke is refused by
+        // findActiveAccess's joins (postgres-server.md D3, the OAuth caps row).
         // The expiry is the credential's lifetime, clamped to the ceiling and to the grant's expiry.
-        const row = db.query<{ expires_at: number }, [string, number, number, string, string, number, number, number, number]>(`
-          INSERT INTO oauth_tokens(hash, grant_id, kind, expires_at, created_at, access_scopes, secret_id)
-          SELECT ?1, g.id, 'access', MIN(?2 + MIN(c.token_seconds, ?3) * 1000, g.expires_at), ?2, ?4, s.id
+        const via = fed
+          ? { join: "JOIN service_credential_federations m ON m.credential_id = c.id AND m.issuer = ?10", id: fed.id, column: "federation_id" }
+          : { join: "JOIN service_credential_secrets m ON m.credential_id = c.id", id: (method as { secretId: number }).secretId, column: "secret_id" };
+        const row = db.query<{ expires_at: number }, (string | number)[]>(`
+          INSERT INTO oauth_tokens(hash, grant_id, kind, expires_at, created_at, access_scopes, ${via.column})
+          SELECT ?1, g.id, 'access', MIN(?2 + MIN(c.token_seconds, ?3) * 1000, g.expires_at), ?2, ?4, m.id
           FROM service_credentials c JOIN oauth_grants g ON g.id = c.grant_id JOIN users u ON u.id = c.user_id
-          JOIN service_credential_secrets s ON s.credential_id = c.id
-          WHERE c.client_id = ?5 AND s.id = ?6 AND s.revoked_at IS NULL AND g.revoked_at IS NULL AND g.expires_at > ?2 AND u.disabled_at IS NULL
+          ${via.join}
+          WHERE c.client_id = ?5 AND m.id = ?6 AND m.revoked_at IS NULL AND g.revoked_at IS NULL AND g.expires_at > ?2 AND u.disabled_at IS NULL
             AND (SELECT COUNT(*) FROM oauth_tokens t WHERE t.grant_id = g.id AND t.created_at > ?2 - ?9) < ?7
             AND (SELECT COUNT(*) FROM oauth_tokens t WHERE t.grant_id = g.id AND t.revoked_at IS NULL AND t.expires_at > ?2) < ?8
-          RETURNING expires_at`).get(tokenHash, now, limits.maxSeconds, JSON.stringify(selected), clientId, secretId, limits.mintsPerMinute, limits.unexpired, MINT_WINDOW_MS);
+          RETURNING expires_at`).get(...[tokenHash, now, limits.maxSeconds, JSON.stringify(selected), clientId, via.id, limits.mintsPerMinute, limits.unexpired, MINT_WINDOW_MS, ...(fed ? [fed.iss] : [])]);
         if (!row) {
           const live = liveCredential(clientId, now);
-          const secret = live && db.query("SELECT 1 FROM service_credential_secrets WHERE id = ? AND credential_id = ? AND revoked_at IS NULL").get(secretId, live.id);
-          return secret ? { status: "capacity" } as const : invalid;
+          const usable = live && (fed
+            ? db.query("SELECT 1 FROM service_credential_federations WHERE id = ? AND credential_id = ? AND issuer = ? AND revoked_at IS NULL").get(fed.id, live.id, fed.iss)
+            : db.query("SELECT 1 FROM service_credential_secrets WHERE id = ? AND credential_id = ? AND revoked_at IS NULL").get(via.id, live.id));
+          return usable ? { status: "capacity" } as const : invalid;
         }
         const g = grant(liveCredential(clientId, now)!.grantId)!;
-        audit("oauth.token_issued", g, now, { secret_id: secretId, expires_at: row.expires_at });
+        audit("oauth.token_issued", g, now, { ...mintAuditDetail(method), expires_at: row.expires_at });
         return ok({ expiresAt: row.expires_at });
+      }).immediate();
+    },
+    addServiceFederation(input, now) {
+      if (!federationInput(input, now)) return invalid;
+      return db.transaction(() => {
+        const c = liveCredential(input.clientId, now);
+        if (!c) return missing;
+        // At most LIVE_FEDERATIONS live rules, counted in the insert: on Postgres, after the credential's secrets lock.
+        const f = db.query<{ id: number }, [number, string, string, string, number, number]>(`INSERT INTO service_credential_federations(credential_id, issuer, subject, claims, created_at)
+          SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT COUNT(*) FROM service_credential_federations WHERE credential_id = ?1 AND revoked_at IS NULL) < ?6
+          RETURNING id`).get(c.id, input.issuer, input.subject, claimsText(input.claims), now, LIVE_FEDERATIONS);
+        return f ? ok({ federationId: f.id, userId: c.userId }) : { status: "capacity" } as const;
+      }).immediate();
+    },
+    revokeServiceFederation(federationId, now) {
+      if (!federationLookup(federationId, now)) return invalid;
+      return db.transaction(() => {
+        const f = db.query<{ credential_id: number; client_id: string; user_id: number; grant_revoked: number | null }, [number]>(`SELECT f.credential_id, c.client_id, c.user_id,
+          g.revoked_at AS grant_revoked FROM service_credential_federations f JOIN service_credentials c ON c.id = f.credential_id
+          JOIN oauth_grants g ON g.id = c.grant_id WHERE f.id = ? AND f.revoked_at IS NULL`).get(federationId);
+        if (!f || f.grant_revoked !== null) return missing;
+        // The last live method stays, as revokeServiceSecret's: revoke the credential instead.
+        if (liveMethods(f.credential_id) <= 1) return invalid;
+        // The rule and its tokens; sessions belong to the grant and stay (a revoked token fails its next request).
+        db.run("UPDATE service_credential_federations SET revoked_at = ? WHERE id = ?", [now, federationId]);
+        db.run("UPDATE oauth_tokens SET revoked_at = ? WHERE federation_id = ? AND revoked_at IS NULL", [now, federationId]);
+        return ok({ clientId: f.client_id, userId: f.user_id });
       }).immediate();
     },
     findActor(userId, clientId, label) {

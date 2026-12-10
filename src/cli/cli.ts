@@ -1392,4 +1392,39 @@ credentialCmd
     } catch (e) { handleApiError(e); }
   });
 
+// Federation rules (#1691 §6b): a CI platform's signed token authenticates the credential in place of a secret.
+const federateCmd = credentialCmd.command("federate").description("Add and revoke a credential's workload federation rules (CI tokens in place of a secret)");
+
+federateCmd
+  .command("add <client_id>")
+  .description("Accept tokens from a configured issuer whose sub and claims match exactly; revoke the secret after for a federation-only credential")
+  .requiredOption("--issuer <url>", "The token issuer: one of the server's GRAYBOARD_FEDERATION_ISSUERS")
+  .requiredOption("--subject <sub>", "The token's exact sub (GitHub Actions: repo:<owner>/<repo>:environment:<name>, …)")
+  .option("--claim <name=value>", "Another claim the token must carry with exactly this value (repeatable)", (v: string, all: string[]) => [...all, v], [] as string[])
+  .action(async (clientId: string, opts: { issuer: string; subject: string; claim: string[] }) => {
+    try {
+      const claims: Record<string, string> = {};
+      for (const c of opts.claim) {
+        const eq = c.indexOf("=");
+        if (eq < 1) throw new Error(`--claim must be name=value, not "${c}"`);
+        const name = c.slice(0, eq);
+        if (Object.hasOwn(claims, name)) throw new Error(`--claim ${name} is given twice`);
+        claims[name] = c.slice(eq + 1);
+      }
+      const out = await makeClient().post("/api/admin/services/credentials/federations", { client_id: clientId, issuer: opts.issuer, subject: opts.subject, claims }) as { federation: number };
+      if (globalJson()) { output(out, true); return; }
+      console.log(`federation: ${out.federation}`);
+    } catch (e) { handleApiError(e); }
+  });
+
+federateCmd
+  .command("revoke <id>")
+  .description("Revoke a federation rule and the run tokens it minted; the credential and its sessions stay")
+  .action(async (id: string) => {
+    try {
+      if (!/^[1-9][0-9]*$/.test(id)) throw new Error("give a federation rule's id (from federate add)");
+      output(await makeClient().post("/api/admin/services/credentials/federations/revoke", { federation: Number(id) }), globalJson());
+    } catch (e) { handleApiError(e); }
+  });
+
 program.parseAsync(protectGrantIds(process.argv));

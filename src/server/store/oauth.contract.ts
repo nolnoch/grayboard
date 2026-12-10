@@ -25,7 +25,7 @@ import type { ServicesStore, SessionsStore, UsersStore } from "./identity.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 export type OAuthTable = "oauth_requests" | "oauth_browsers" | "oauth_codes" | "oauth_grants" | "oauth_tokens" |
-  "service_credentials" | "service_credential_secrets" | "server_state" | "sessions" | "oauth_actors";
+  "service_credentials" | "service_credential_secrets" | "service_credential_federations" | "oauth_assertion_jtis" | "server_state" | "sessions" | "oauth_actors";
 export type Row = Record<string, unknown>;
 
 // One store, fresh per row.
@@ -578,7 +578,7 @@ function access(it: It): void {
     expect(await status(h.write(tx => h.oauth.addServiceCredential(tx, credential(svc.id, { clientId: `svc_${"b".repeat(32)}`, grantId: "svcgrant_second_0123",
       secretHash: sha("secret-other") }), start)))).toBe("invalid");
     // A credential added before the disable: no run token, no new secret, and it reads as gone.
-    expect(await status(h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, secretId: added.value.secretId, tokenHash: sha("run-token"),
+    expect(await status(h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, method: { secretId: added.value.secretId }, tokenHash: sha("run-token"),
       scopes: [...OAUTH_SCOPES], limits: LIMITS }, start)))).toBe("invalid");
     expect(await status(h.write(tx => h.oauth.rotateServiceCredential(tx, { clientId: SVC_CLIENT, secretHash: sha("secret-2") }, start)))).toBe("not_found");
     expect(await h.oauth.findServiceCredential(h.read, SVC_CLIENT, start)).toBeUndefined();
@@ -776,7 +776,7 @@ function serviceCredentials(it: It): void {
     return { svc, secretId: r.value.secretId };
   }
   const mint = (h: OAuthHarness, secretId: number, token: string, now = start, over: Partial<{ clientId: string; scopes: string[]; limits: ServiceTokenLimits }> = {}) =>
-    h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, secretId, tokenHash: sha(token), scopes: [...OAUTH_SCOPES], limits: LIMITS, ...over }, now));
+    h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, method: { secretId }, tokenHash: sha(token), scopes: [...OAUTH_SCOPES], limits: LIMITS, ...over }, now));
 
   it("addServiceCredential writes a credential, its grant and first secret only for an enabled service with valid input", async h => {
     const person = (await h.write(tx => h.users.upsertByEmail(tx, EMAIL, null))).id;
@@ -796,7 +796,7 @@ function serviceCredentials(it: It): void {
     if (r.status !== "ok") throw new Error(`addServiceCredential answered ${r.status}`);
     const c = credential(svc.id);
     expect(await h.oauth.findServiceCredential(h.read, SVC_CLIENT, start)).toEqual({ clientId: SVC_CLIENT, userId: svc.id, grantId: c.grantId, source: "opencode", tokenSeconds: 60,
-      secrets: [{ id: r.value.secretId, hash: c.secretHash }] });
+      secrets: [{ id: r.value.secretId, hash: c.secretHash }], federations: [] });
     const [grant] = await h.rows("oauth_grants");
     expect(grant).toMatchObject({ id: c.grantId, user_id: svc.id, expires_at: c.expiresAt, revoked_at: null, data_type: "object",
       data: { id: c.grantId, userId: svc.id, clientId: SVC_CLIENT, resource: binding.resource, scopes: [...OAUTH_SCOPES], createdAt: start, expiresAt: c.expiresAt, revokedAt: null } });
@@ -864,7 +864,7 @@ function serviceCredentials(it: It): void {
       expect(await status(mint(h, secretId, "bad", start, over))).toBe("invalid");
     }
     expect(await status(mint(h, secretId + 1000, "bad"))).toBe("invalid");
-    expect(await status(h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, secretId, tokenHash: "raw", scopes: [...OAUTH_SCOPES], limits: LIMITS }, start)))).toBe("invalid");
+    expect(await status(h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, method: { secretId }, tokenHash: "raw", scopes: [...OAUTH_SCOPES], limits: LIMITS }, start)))).toBe("invalid");
     expect(await h.rows("oauth_tokens")).toEqual([]);
     // tokenSeconds 3600, ceiling 600: the ceiling wins.
     expect(await mint(h, secretId, "t1", start, { scopes: ["grayboard:tools"] })).toEqual({ status: "ok", value: { expiresAt: start + 600_000 } });
@@ -904,6 +904,111 @@ function serviceCredentials(it: It): void {
     await h.write(tx => h.oauth.cleanup(tx, start + 600_000));
     expect(await h.rows("oauth_tokens")).toEqual([]);
     expect((await h.rows("service_credential_secrets")).map(s => s.id)).toEqual([second.value.secretId]);
+  });
+
+  // Federation rules (#1691 §6b).
+  const ISS = "https://ci.example.com";
+  const rule = (over: Partial<{ clientId: string; issuer: string; subject: string; claims: Record<string, string> }> = {}) =>
+    ({ clientId: SVC_CLIENT, issuer: ISS, subject: "repo:acme/app:ref:refs/heads/main", claims: { repository: "acme/app", ref: "refs/heads/main" }, ...over });
+  const federate = (h: OAuthHarness, over: Parameters<typeof rule>[0] = {}, now = start) => h.write(tx => h.oauth.addServiceFederation(tx, rule(over), now));
+  async function federated(h: OAuthHarness, over: Parameters<typeof rule>[0] = {}) {
+    const r = await federate(h, over);
+    if (r.status !== "ok") throw new Error(`addServiceFederation answered ${r.status}`);
+    return r.value.federationId;
+  }
+  const assertion = (id: number, jti: string, over: Partial<{ iss: string; exp: number }> = {}) =>
+    ({ federation: { id, iss: ISS, sub: rule().subject, jti, exp: start + 300_000, claims: rule().claims, ...over } });
+  const mintVia = (h: OAuthHarness, method: ReturnType<typeof assertion>, token: string, now = start) =>
+    h.write(tx => h.oauth.mintServiceToken(tx, { clientId: SVC_CLIENT, method, tokenHash: sha(token), scopes: [...OAUTH_SCOPES], limits: LIMITS }, now));
+
+  it("addServiceFederation adds a rule to a live credential, refuses a bad input, a dead credential and a seventeenth live rule", async h => {
+    const { svc } = await added(h);
+    for (const over of [{ issuer: "" }, { subject: "" }, { claims: { sub: "x" } }, { claims: { aud: "x" } }, { claims: { repository: 5 as unknown as string } },
+      { claims: ["a"] as unknown as Record<string, string> }, { claims: { "bad key": "x" } }, { claims: { repository: "" } },
+      { claims: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`c${i}`, "v"])) }, { issuer: "x".repeat(2049) }, { clientId: 5 as unknown as string }]) {
+      expect(await status(federate(h, over))).toBe("invalid");
+    }
+    expect(await status(federate(h, {}, -1))).toBe("invalid");
+    expect(await status(federate(h, { clientId: `svc_${"b".repeat(32)}` }))).toBe("not_found");
+    expect(await h.rows("service_credential_federations")).toEqual([]);
+    const r = await federate(h, { claims: { ref: "refs/heads/main", repository: "acme/app" } });
+    if (r.status !== "ok") throw new Error(`addServiceFederation answered ${r.status}`);
+    expect(r.value.userId).toBe(svc.id);
+    expect((await h.oauth.findServiceCredential(h.read, SVC_CLIENT, start))!.federations).toEqual([
+      { id: r.value.federationId, issuer: ISS, subject: rule().subject, claims: { ref: "refs/heads/main", repository: "acme/app" } }]);
+    // Stored with sorted keys, so equal rules store equal text.
+    expect((await h.rows("service_credential_federations"))[0]).toMatchObject({ claims: '{"ref":"refs/heads/main","repository":"acme/app"}', revoked_at: null, created_at: start });
+    for (let i = 1; i < 16; i++) expect(await status(federate(h, { subject: `s${i}` }))).toBe("ok");
+    expect(await status(federate(h, { subject: "s16" }))).toBe("capacity");
+    // A revoked rule frees its slot.
+    expect(await status(h.write(tx => h.oauth.revokeServiceFederation(tx, r.value.federationId, start + 1)))).toBe("ok");
+    expect(await status(federate(h, { subject: "s16" }, start + 1))).toBe("ok");
+    expect(await status(h.write(tx => h.oauth.revokeServiceCredential(tx, SVC_CLIENT, start + 2)))).toBe("ok");
+    expect(await status(federate(h, { subject: "s17" }, start + 2))).toBe("not_found");
+  });
+
+  it("mintServiceToken under a rule spends the assertion's jti once, whatever the outcome, and audits the assertion", async h => {
+    const { svc } = await added(h);
+    const id = await federated(h);
+    for (const over of [{ jti: "" }, { exp: start }, { iss: "" }]) {
+      expect(await status(mintVia(h, { federation: { ...assertion(id, "j0").federation, ...over } }, "bad"))).toBe("invalid");
+    }
+    expect(await h.rows("oauth_assertion_jtis")).toEqual([]);
+    expect(await mintVia(h, assertion(id, "j1"), "t1")).toEqual({ status: "ok", value: { expiresAt: start + 600_000 } });
+    expect((await h.rows("oauth_tokens"))[0]).toMatchObject({ hash: sha("t1"), federation_id: id, secret_id: null });
+    expect(await h.audits("oauth.token_issued")).toEqual([{ actor: "ingest", target: credential(svc.id).grantId, detail_type: "object",
+      detail: { client_id: SVC_CLIENT, federation_id: id, iss: ISS, sub: rule().subject, jti: "j1", claims: rule().claims, expires_at: start + 600_000 } }]);
+    expect((await h.oauth.findActiveAccess(h.read, sha("t1"), binding.resource, [], start))?.clientId).toBe(SVC_CLIENT);
+    // The same assertion again is a replay, under a new token hash too.
+    expect(await status(mintVia(h, assertion(id, "j1"), "t2"))).toBe("replay");
+    // An assertion from another issuer matches no rule: refused, and its jti is spent all the same.
+    expect(await status(mintVia(h, assertion(id, "j2", { iss: "https://other.example.com" }), "t2"))).toBe("invalid");
+    expect(await status(mintVia(h, assertion(id, "j2", { iss: "https://other.example.com" }), "t2"))).toBe("replay");
+    // A jti is unique per issuer: the same one from another issuer is a different assertion.
+    expect((await h.rows("oauth_assertion_jtis")).map(j => [j.issuer, j.jti, j.expires_at]).sort()).toEqual([[ISS, "j1", start + 300_000], ["https://other.example.com", "j2", start + 300_000]]);
+    expect(await status(mintVia(h, assertion(id + 1000, "j3"), "t3"))).toBe("invalid");
+    // The rule shares the credential's bucket: two in the minute, then capacity.
+    expect(await status(mintVia(h, assertion(id, "j4"), "t4"))).toBe("ok");
+    expect(await status(mintVia(h, assertion(id, "j5"), "t5"))).toBe("capacity");
+    expect(await h.audits("oauth.token_issued")).toHaveLength(2);
+  });
+
+  it("revokeServiceFederation revokes the rule and its tokens, leaves the grant, and never the credential's last live method", async h => {
+    const { svc, secretId } = await added(h);
+    const id = await federated(h);
+    expect(await status(mintVia(h, assertion(id, "j1"), "t1"))).toBe("ok");
+    expect(await status(mint(h, secretId, "t2"))).toBe("ok");
+    expect(await status(h.write(tx => h.oauth.revokeServiceFederation(tx, 1.5, start + 1)))).toBe("invalid");
+    expect(await status(h.write(tx => h.oauth.revokeServiceFederation(tx, id + 1000, start + 1)))).toBe("not_found");
+    // A secret and a rule count together: the secret goes, leaving a federation-only credential.
+    expect(await status(h.write(tx => h.oauth.revokeServiceSecret(tx, secretId, start + 1)))).toBe("ok");
+    expect(await status(h.write(tx => h.oauth.revokeServiceFederation(tx, id, start + 1)))).toBe("invalid");
+    const second = await federated(h, { subject: "repo:acme/app:environment:prod" });
+    expect(await h.write(tx => h.oauth.revokeServiceFederation(tx, id, start + 2))).toEqual({ status: "ok", value: { clientId: SVC_CLIENT, userId: svc.id } });
+    expect(await h.oauth.findActiveAccess(h.read, sha("t1"), binding.resource, [], start + 2)).toBeUndefined();
+    expect((await h.rows("oauth_tokens")).find(t => t.hash === sha("t1"))).toMatchObject({ revoked_at: start + 2 });
+    expect(await h.oauth.isGrantActive(h.read, credential(svc.id).grantId, start + 2)).toBe(true);
+    expect(await status(mintVia(h, assertion(id, "j2"), "t3", start + 61_000))).toBe("invalid");
+    expect(await status(h.write(tx => h.oauth.revokeServiceFederation(tx, id, start + 3)))).toBe("not_found");
+    expect((await h.oauth.findServiceCredential(h.read, SVC_CLIENT, start + 3))!.federations.map(f => f.id)).toEqual([second]);
+    // Under a revoked credential the rule is not_found.
+    expect(await status(h.write(tx => h.oauth.revokeServiceCredential(tx, SVC_CLIENT, start + 4)))).toBe("ok");
+    expect(await status(h.write(tx => h.oauth.revokeServiceFederation(tx, second, start + 4)))).toBe("not_found");
+  });
+
+  it("cleanup prunes a jti at its assertion's expiry and drops a revoked rule once its last token is gone", async h => {
+    await added(h);
+    const id = await federated(h);
+    const keep = await federated(h, { subject: "s2" });
+    expect(await status(mintVia(h, assertion(id, "j1"), "t1"))).toBe("ok");
+    await h.write(tx => h.oauth.revokeServiceFederation(tx, id, start + 1));
+    await h.write(tx => h.oauth.cleanup(tx, start + 299_999));
+    expect((await h.rows("oauth_assertion_jtis")).map(j => j.jti)).toEqual(["j1"]);
+    expect((await h.rows("service_credential_federations")).map(f => f.id).sort()).toEqual([id, keep].sort());
+    await h.write(tx => h.oauth.cleanup(tx, start + 600_000));
+    expect(await h.rows("oauth_assertion_jtis")).toEqual([]);
+    expect(await h.rows("oauth_tokens")).toEqual([]);
+    expect((await h.rows("service_credential_federations")).map(f => f.id)).toEqual([keep]);
   });
 }
 

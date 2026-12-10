@@ -30,6 +30,7 @@ const KEYS = [
   "GRAYBOARD_HOSTED_SESSIONS_PER_SERVICE", "GRAYBOARD_DELIVERY_LEASES_PER_SERVICE",
   ...["HOSTED_REQUEST_SERVICE", "HOSTED_SUBSCRIBER_SERVICE", "HELLO_SERVICE"].flatMap(p => [`GRAYBOARD_${p}_BURST`, `GRAYBOARD_${p}_PER_SEC`]),
   "GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS", "GRAYBOARD_SERVICE_TOKEN_MINTS_PER_MINUTE", "GRAYBOARD_SERVICE_TOKENS_UNEXPIRED",
+  "GRAYBOARD_FEDERATION_ISSUERS", "GRAYBOARD_FEDERATION_MAX_ASSERTION_SECONDS",
   "GRAYBOARD_BLOB_S3_BUCKET", "GRAYBOARD_BLOB_S3_REGION", "GRAYBOARD_BLOB_S3_PREFIX", "GRAYBOARD_BLOB_S3_ENDPOINT",
   "AWS_REGION", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL_STS",
   "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "S3_SESSION_TOKEN",
@@ -585,6 +586,23 @@ describe("loadConfig", () => {
     for (const v of ["59", "31622401", "0"]) {
       process.env.GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS = v;
       expect(() => loadConfig()).toThrow(/GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS/);
+    }
+  });
+
+  test("federation issuers are exact https URLs, http only on loopback, and the assertion bound defaults to 600 s (#1691 §6b)", () => {
+    process.env.GRAYBOARD_DEV_AUTH = "1";
+    expect(loadConfig().federation).toEqual({ issuers: [], maxAssertionSeconds: 600 });
+    process.env.GRAYBOARD_FEDERATION_ISSUERS = "https://token.actions.githubusercontent.com, http://127.0.0.1:9999/ci";
+    process.env.GRAYBOARD_FEDERATION_MAX_ASSERTION_SECONDS = "3600";
+    expect(loadConfig().federation).toEqual({ issuers: ["https://token.actions.githubusercontent.com", "http://127.0.0.1:9999/ci"], maxAssertionSeconds: 3600 });
+    for (const bad of ["http://ci.example.com", "not a url", "https://ci.example.com?x=1", "https://a.example.com,https://a.example.com"]) {
+      process.env.GRAYBOARD_FEDERATION_ISSUERS = bad;
+      expect(() => loadConfig()).toThrow(/GRAYBOARD_FEDERATION_ISSUERS/);
+    }
+    process.env.GRAYBOARD_FEDERATION_ISSUERS = "";
+    for (const v of ["0", "86401"]) {
+      process.env.GRAYBOARD_FEDERATION_MAX_ASSERTION_SECONDS = v;
+      expect(() => loadConfig()).toThrow(/GRAYBOARD_FEDERATION_MAX_ASSERTION_SECONDS/);
     }
   });
 

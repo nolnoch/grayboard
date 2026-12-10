@@ -4,7 +4,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { startFakeOidc, type FakeOidc, type FakeOidcOptions, type OidcUser } from "../../tests/support/fake_oidc.ts";
 import { until } from "../../tests/support/until.ts";
 import { DomainRefused, type IdentityProvider } from "./idp.ts";
-import { OidcDiscoveryError, OidcEndpointError, OidcIdentityError, OidcKeysError, oidcProvider, type OidcProviderOptions } from "./idp_oidc.ts";
+import { oidcProvider, type OidcProviderOptions } from "./idp_oidc.ts";
+import { OidcDiscoveryError, OidcEndpointError, OidcIdentityError, OidcKeysError } from "./oidc_issuer.ts";
 
 // Characters form-encoding changes: a space, `+`, `:`, `%`, `/`, `=` and a non-ASCII one.
 const CLIENT_ID = "fake client+id:1";
