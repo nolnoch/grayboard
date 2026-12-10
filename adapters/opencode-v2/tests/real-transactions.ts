@@ -14,6 +14,7 @@ import type { RealServer } from "./real-server.ts";
 import { bounded } from "./reload-state.ts";
 import { assertWrote, audits, hostedRow, releases } from "./server-db.ts";
 import type { HandleOwners } from "./handle-owners.ts";
+import { actorLabel } from "../src/core/wire.js";
 import { OPENCODE_CLIENT } from "../../../src/server/oauth-config.ts";
 import type { OAuthPrincipal } from "../../../src/server/oauth.ts";
 import { transactionProcess } from "../../../tests/support/transaction-process.ts";
@@ -56,8 +57,10 @@ async function outOfBand(f: TransactionRace) {
   await client.connect(new StreamableHTTPClientTransport(new URL(f.resource), { requestInit: { headers: { Authorization: "Bearer " + await f.access() } } }));
   const minted = new Map<string, string>();
   const call = async (session: string, name: string, args: Record<string, unknown>) => {
-    const handle = minted.get(session) ?? await f.owners.handle(session);
-    const result = await client.callTool({ name, arguments: { ...args, ...(handle ? { session: handle } : {}) } }) as ToolResult & { structuredContent?: { session?: unknown } };
+    // An OpenCode root's handle is its agent's (#1691 §4): the call names that agent, as the plugin's do. A label this
+    // client bound itself has no agent.
+    const own = await f.owners.handle(session), handle = minted.get(session) ?? own;
+    const result = await client.callTool({ name, arguments: { ...args, ...(handle ? { session: handle } : {}) } }, own ? { headers: { "X-Grayboard-Actor": actorLabel("grayboard-opencode", session) } } : undefined) as ToolResult & { structuredContent?: { session?: unknown } };
     if (name === "bind" && !result.isError && typeof result.structuredContent?.session === "string" && !await f.owners.handle(session)) minted.set(session, result.structuredContent.session);
     return result;
   };
@@ -254,7 +257,9 @@ export async function transactionRace(f: TransactionRace) {
           const now = (await row(root))!;
           assert.equal(now.ownership_id, before.ownership_id, "Attached: the same ownership");
           assert.notEqual(now.grant_id, g1, "Attached to G2");
-          assert.deepEqual(attached.map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: before.session_id, detail: { from: g1, to: now.grant_id, ownership: before.ownership_id, client_id: OPENCODE_CLIENT } }]);
+          // Attached under the root's agent (#1691 §4): its actor and label ride on the row.
+          const agent = attached[0]?.detail.actor; assert.match(String(agent), /^act_/);
+          assert.deepEqual(attached.map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: before.session_id, detail: { from: g1, to: now.grant_id, ownership: before.ownership_id, client_id: OPENCODE_CLIENT, actor: agent, actor_label: actorLabel("grayboard-opencode", root) } }]);
           assert.deepEqual(revoked, [], "Revoking G1 after the attachment releases nothing");
           assert(now.held.includes("final"));
         } else {

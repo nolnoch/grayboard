@@ -6,7 +6,7 @@
 import { expect } from "bun:test";
 import { Login } from "../../adapters/hosted-core/src/login.ts";
 import { writeJsonAtomic } from "../../adapters/hosted-core/src/storage.ts";
-import type { Config } from "../../src/server/config.ts";
+import { DEFAULT_ACTOR_LIMITS, type Config } from "../../src/server/config.ts";
 import type { IdentityProvider } from "../../src/server/idp.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { Browser, consentForm, submitConsent } from "./oauth_browser.ts";
@@ -27,15 +27,18 @@ export type HostedServer = TestServer & { issuer: string; resource: string };
 
 // `email` is who the stubbed upstream sign-in says the browser is; `providers` replaces that stub (#928: a real OIDC
 // provider aimed at startFakeOidc(), or several, for the chooser).
+// Requests aren't throttled, an agent's (#1691 §5) included: a scenario's fake model runs subagents back to back, far
+// faster than a real one, and its per-actor buckets would pace them (a rate test sets its own limits).
 // The free port can be taken between its probe and the server's bind, by another test file's server under the root
 // suite's --parallel (#1050): a bind that loses that race retries on a fresh port.
+const UNTHROTTLED = { burst: 10_000, perSec: 10_000 };
 export async function hostedServer(overrides: Partial<Config> = {}, email = "alice@example.com", providers?: IdentityProvider[]): Promise<HostedServer> {
   for (let attempt = 1; ; attempt++) {
     const port = freePort();
     const issuer = `http://127.0.0.1:${port}`;
     let srv: TestServer;
     try {
-      srv = await TestServer.open({ httpPort: port, publicUrl: issuer, hostedRequestLimit: { burst: 10_000, perSec: 10_000 }, oauthClients: [], ...overrides },
+      srv = await TestServer.open({ httpPort: port, publicUrl: issuer, hostedRequestLimit: UNTHROTTLED, actorLimits: { ...DEFAULT_ACTOR_LIMITS, hostedRequest: UNTHROTTLED, hostedSubscriber: UNTHROTTLED, hostedLease: UNTHROTTLED }, oauthClients: [], ...overrides },
         { hostname: "127.0.0.1", oauth: { providers: providers ?? [stubProvider(async () => ({ email, displayName: email.split("@")[0]!, subject: "google-" + email }))] } });
     } catch (error) {
       if (attempt < 5 && /EADDRINUSE|in use/i.test(`${(error as { code?: string }).code ?? ""} ${error}`)) continue;

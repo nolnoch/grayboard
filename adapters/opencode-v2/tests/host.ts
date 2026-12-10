@@ -684,9 +684,10 @@ try {
   await wrote("dm_send", grandchild.id, a.id);
   await invoke(grandchild.id, "bind", { name: "child-control", create: true }); assert.equal((await row(grandchild.id))?.name, null); assert.equal(app.mcp.activeLeases, 2);
   const attachmentGrant = await ctx.integration.connection.resolve(selected); assert(attachmentGrant?.type === "oauth");
-  // A byte request names its session by handle (#1690 §2); the grandchild's is kept to prove it dead once the child ends.
+  // A byte request names its session by handle (#1690 §2) and its agent by root A's actor (#1691 §3), as the adapter's
+  // does; one with neither has no session. The grandchild's handle is kept to prove it dead once the child ends.
   const grandHandle = await handleOwners(hostDatabase).handle(grandchild.id); assert(grandHandle);
-  const attachment = (method: string, path: string, handle?: string) => fetch(resource + "/attachments" + path, { method, headers: { Authorization: "Bearer " + attachmentGrant.access, ...(handle ? { "X-Grayboard-Session": handle } : {}), ...(method === "POST" ? { "Content-Length": String(new TextEncoder().encode("Native child attachment fixture").length) } : {}) }, ...(method === "POST" ? { body: "Native child attachment fixture" } : {}) });
+  const attachment = (method: string, path: string, handle?: string) => fetch(resource + "/attachments" + path, { method, headers: { Authorization: "Bearer " + attachmentGrant.access, ...(handle ? { "X-Grayboard-Session": handle, "X-Grayboard-Actor": actorLabel("grayboard-opencode", a.id) } : {}), ...(method === "POST" ? { "Content-Length": String(new TextEncoder().encode("Native child attachment fixture").length) } : {}) }, ...(method === "POST" ? { body: "Native child attachment fixture" } : {}) });
   assert.equal((await attachment("POST", "?filename=fixture.txt")).status, 403);
   assert.equal((await attachment("POST", "?filename=fixture.txt&identity=fe", grandHandle)).status, 403);
   const upload = await attachment("POST", "?filename=fixture.txt", grandHandle); assert.equal(upload.status, 201);
@@ -821,7 +822,7 @@ try {
   const stale = await app.repo.write(tx => app.repo.messages.insert(tx, "you@example.com/sim", "user", "you@example.com/r4", "Old issued batch across native rebind", null, false)); app.application.wake(["you@example.com/r4"]);
   await staleEntered; const oldAdmission = admissions.at(-1)!, staleReceipts = receiptAttempts;
   const grant = await ctx.integration.connection.resolve(selected); assert(grant?.type === "oauth");
-  const principal = await app.oauth.authenticate(new Request(resource, { headers: { Authorization: "Bearer " + grant.access } })); assert(!(principal instanceof Response));
+  const principal = await app.oauth.authenticate(new Request(resource, { headers: { Authorization: "Bearer " + grant.access, "X-Grayboard-Actor": actorLabel("grayboard-opencode", a.id) } })); assert(!(principal instanceof Response));
   // The session a's handle names, bound out of band (#1690 §2): the handle is the plugin's, read from its storage.
   const aHandle = await handleOwners(hostDatabase).handle(a.id); assert(aHandle);
   await app.mcp.sessions.bind(principal, await app.mcp.sessions.resolve(principal, aHandle, "bind"), { name: "final", create: true });
@@ -841,7 +842,8 @@ try {
   // #1690 §2: any valid call under a writable grant other than the row's attaches, an ordinary tool included.
   await invoke(a.id, "peer_list", {}); assert.notEqual((await row(a.id))!.grant_id, g1, "A valid G2 call attaches the grant");
   const attached = (await row(a.id))!;
-  assert.deepEqual(audits(app.db, "hosted.grant_attached").map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: attached.session_id, detail: { from: g1, to: attached.grant_id, ownership: attached.ownership_id, client_id: OPENCODE_CLIENT } }], "The first G2 call writes one hosted.grant_attached row");
+  const attachedAgent = audits(app.db, "hosted.grant_attached")[0]?.detail.actor; assert.match(String(attachedAgent), /^act_/);
+  assert.deepEqual(audits(app.db, "hosted.grant_attached").map(({ id: _, ...r }) => r), [{ actor: "you@example.com", target: attached.session_id, detail: { from: g1, to: attached.grant_id, ownership: attached.ownership_id, client_id: OPENCODE_CLIENT, actor: attachedAgent, actor_label: actorLabel("grayboard-opencode", a.id) } }], "The first G2 call writes one hosted.grant_attached row");
   assert.equal(audits(app.db, "hosted.lease_closed").filter(r => r.target === attached.session_id && r.detail.reason === "reattached").length, 1, "The attachment records closing G1's lease");
   await wait(() => app.mcp.activeLeases, n => n === 0, "Attaching closes G1's lease");
   await rpc.enroll({ sessionID: a.id }, { location }); await wait(() => app.mcp.activeLeases, n => n === 1, "G2 attached lease");

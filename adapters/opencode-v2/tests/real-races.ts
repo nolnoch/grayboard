@@ -11,6 +11,7 @@ import { OPENCODE_CLIENT } from "../../../src/server/oauth-config.ts";
 import { audits, hostedRow } from "./server-db.ts";
 import { handleOwners } from "./handle-owners.ts";
 import { until } from "./until.ts";
+import { actorLabel } from "../src/core/wire.js";
 
 type Input = NativeInput;
 export type AdmissionGate = {
@@ -81,7 +82,7 @@ export async function realRace(f: {
         const integrationID = (await ctx.mcp.list()).data.find(c => c.name === "grayboard")!.integrationID!;
         const connection = await ctx.integration.connection.active(integrationID); assert(connection);
         const grant = await ctx.integration.connection.resolve(connection); assert(grant?.type === "oauth");
-        const principal = await app.oauth.authenticate(new Request("https://grayboard.example.com/hosted/mcp", { headers: { Authorization: "Bearer " + grant.access } })); assert(!(principal instanceof Response));
+        const principal = await app.oauth.authenticate(new Request("https://grayboard.example.com/hosted/mcp", { headers: { Authorization: "Bearer " + grant.access, "X-Grayboard-Actor": actorLabel("grayboard-opencode", root) } })); assert(!(principal instanceof Response));
         const handle = await owners.handle(root); assert(handle);
         await app.mcp.sessions.bind(principal, await app.mcp.sessions.resolve(principal, handle, "bind"), { name: "replacement", create: true });
         break;
@@ -137,7 +138,8 @@ export async function realRace(f: {
       // hosted.stale_capability, naming the session and never the capability (#226 §7, #383).
       const rebound = audits(app.db, "hosted.lease_closed").find(r => r.target === session && r.detail.reason === "rebound"); assert(rebound, "The out-of-band rebind closed the old lease");
       await until(() => audits(app.db, "hosted.stale_capability").length > 0, 12_000, "late old-capability call audited");
-      for (const r of audits(app.db, "hosted.stale_capability")) assert.deepEqual(r, { id: r.id, actor: "you@example.com", target: session, detail: { client_id: OPENCODE_CLIENT } });
+      // Under the root's agent (#1691 §4): its actor and label ride on the row.
+      for (const r of audits(app.db, "hosted.stale_capability")) { assert.match(String(r.detail.actor), /^act_/); assert.deepEqual(r, { id: r.id, actor: "you@example.com", target: session, detail: { client_id: OPENCODE_CLIENT, actor: r.detail.actor, actor_label: actorLabel("grayboard-opencode", root) } }); }
       assert(audits(app.db, "hosted.stale_capability")[0]!.id > rebound.id, "Refused only after the rebind closed the lease");
     }
     console.log("REAL_ISSUED_RACE_OK", JSON.stringify({ scenario, boundary: g.boundary, original, accepted: g.accepted.map(a => ({ id: a.id, sessionID: a.sessionID, payload: a.payload })), message: message.id, cursorBefore: beforeCursor, cursorAfter: await app.repo.cursors.directFor(app.repo.read, "you@example.com/race"), staleReceipts: f.receipts() - beforeReceipts, models: g.models }));
