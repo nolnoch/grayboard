@@ -27,6 +27,7 @@ import { rootRetrying, rootStatus, SubscriberAdmission } from "./causal.ts";
 import { assertStable, barrier, bounded, drainSessions, sessionStates, savedInput } from "./reload-state.ts";
 import { assertWrote, audits, hostedRow } from "./server-db.ts";
 import { handleOwners } from "./handle-owners.ts";
+import { actorLabel } from "../src/core/wire.js";
 import { PASS_SESSION } from "../../../src/shared/session_meta.ts";
 import { BIND_SENTENCE } from "../src/core/handles.js";
 import { stubProvider } from "../../../tests/support/stub_provider.ts";
@@ -662,10 +663,17 @@ try {
   assert.deepEqual(sent, [{ sender: "you@example.com/be", recipient: "you@example.com/fe" }, { sender: "you@example.com/fe", recipient: "you@example.com/be" }]);
   await wrote("dm_send", a.id, a.id); await wrote("dm_send", b.id, b.id);
   console.log("REAL_ROOT_ISOLATION_OK", { opens: opens.length, cimd, codes, writes: audits(app.db, "hosted.write").length });
+  // #1691 test 17: each OpenCode root is its own agent, labelled from its session ID; one grant serves both.
+  const actorOf = async (sessionID: string) => app.db.query<{ id: string; label: string }, [string]>("SELECT a.id, a.label FROM hosted_handles h JOIN oauth_actors a ON a.id = h.actor_id WHERE h.session_id = ? AND h.ended_at IS NULL").get((await row(sessionID))!.session_id);
+  const [actorA, actorB] = [await actorOf(a.id), await actorOf(b.id)];
+  assert.deepEqual([actorA?.label, actorB?.label], [actorLabel("grayboard-opencode", a.id), actorLabel("grayboard-opencode", b.id)], "Each root names its own actor");
+  assert.notEqual(actorA!.id, actorB!.id); assert.equal((await row(a.id))!.grant_id, (await row(b.id))!.grant_id);
+  console.log("REAL_ACTOR_PER_ROOT_OK");
   const child = await host.session.create({ location, parentID: a.id, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
   const grandchild = await host.session.create({ location, parentID: child.id, permissions: [{ action: "*", resource: "*", effect: "allow" }] });
   await invoke(grandchild.id, "dm_send", { to: "fe", body: "Nested child inherits A" });
-  assert.equal((await row(grandchild.id))?.root_session_id, (await row(a.id))?.session_id); 
+  assert.equal((await row(grandchild.id))?.root_session_id, (await row(a.id))?.session_id);
+  assert.equal((await actorOf(grandchild.id))?.id, actorA!.id, "A nested child runs under its root's agent");
   // #535: the intermediate registers on its own, for its own instructions, through its own session_register; via never
   // registers it (the server suite's "via ancestry is not registration or attachment mapping authority").
   const aSession = (await row(a.id))?.session_id; await wait(async () => (await row(child.id))?.root_session_id, id => id === aSession, "subagent registered for its instructions");
