@@ -11,8 +11,8 @@
         "source": "git-subdir",
         "url": "https://github.com/nolnoch/grayboard.git",
         "path": "plugins/claude-code",
-        "ref": "v4.0.0",
-        "sha": "842eadfe816dee5a043fc72423e21eca147049c1"
+        "ref": "v4.0.1",
+        "sha": "afd75f125be988c82a563c2d95932e9772219081"
       }
     }
   ]
