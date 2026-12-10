@@ -431,6 +431,18 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
           WHERE b.role = ${role} AND ${teamId === null ? sql.fragment`b.scope_id IS NULL` : sql.fragment`b.scope_id = (SELECT id FROM principals WHERE kind = 'team' AND team_id = ${teamId})`}`,
         row => int8(row.id));
       },
+      // OWNER_BINDING_SQL's twin (#1699 S1).
+      async ownerBinding(r, userId, service) {
+        const sql = pgOf(r);
+        return first(sql`SELECT b.id FROM principals h
+            JOIN principals s ON s.name = ${service} AND s.kind = 'service'
+            JOIN role_bindings b ON b.principal_id = h.id AND b.role = 'service_owner' AND b.scope_id = s.id
+           WHERE h.user_id = ${userId} AND h.kind = 'user'`, row => int8(row.id));
+      },
+      // FOR SHARE (#1699 S2): a revoke's DELETE of this row waits for the caller's commit; one committed first left no row.
+      async hold(tx, bindingId) {
+        return (await pgOf(tx)`SELECT 1 FROM role_bindings WHERE id = ${bindingId} FOR SHARE`).length > 0;
+      },
       // The SQLite store's statement (#270 D6): the holder's own binding, then its teams', each an index probe. The
       // team name sorts COLLATE "C", SQLite's bytewise order: a locale collation orders '-' and '_' differently, and
       // the decision row must name the same binding on both backends.

@@ -182,6 +182,13 @@ export interface RolesStore {
   // holders (principle 13); membership read live (principle 11). A service is never a team member (D1), and a team
   // principal holds only by its own binding.
   invokeBinding(r: Read, holder: Principal, service: string): Promise<InvokeBinding | undefined>;
+  // A user's service_owner binding id on a service (#1699 S1): one probe of the unique (principal_id, role, scope_id)
+  // index from the user's principal, read live (principle 11).
+  ownerBinding(r: Read, userId: number, service: string): Promise<number | undefined>;
+  // Holds a binding through the caller's transaction (#1699 S2): Postgres FOR SHARE on its row, so a revoke's DELETE
+  // waits for the transaction; SQLite a plain read (its single writer already excludes the revoke). False when the
+  // binding is gone (revoked before the hold).
+  hold(tx: Tx, bindingId: number): Promise<boolean>;
   // Bindings with ids above `after`, in id order, at most `limit`, filtered by role, holder name and scope name.
   list(r: Read, filter: RoleFilter, after: number, limit: number): Promise<RoleBinding[]>;
 }

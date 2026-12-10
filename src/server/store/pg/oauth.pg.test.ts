@@ -90,7 +90,7 @@ async function service(p: Pair, secrets = 1) {
     if (r.status !== "ok") throw new Error(`addServiceCredential answered ${r.status}`);
     const ids = [r.value.secretId];
     for (let i = 2; i <= secrets; i++) {
-      const s = await p.o.rotateServiceCredential(tx, { clientId: SVC, secretHash: sha(`secret-${i}`) }, start);
+      const s = await p.o.rotateServiceCredential(tx, { serviceId: svc.id, clientId: SVC, secretHash: sha(`secret-${i}`) }, start);
       if (s.status !== "ok") throw new Error(`rotate answered ${s.status}`);
       ids.push(s.value.secretId);
     }
@@ -480,8 +480,8 @@ describePg("OAuth races (Postgres)", () => {
 
   test("rotate cap: two rotations at one live secret leave two live", async () => {
     await using p = await pair();
-    await service(p);
-    const rotate = (tag: string) => (tx: Tx) => p.o.rotateServiceCredential(tx, { clientId: SVC, secretHash: sha(tag) }, start);
+    const { svcId } = await service(p);
+    const rotate = (tag: string) => (tx: Tx) => p.o.rotateServiceCredential(tx, { serviceId: svcId, clientId: SVC, secretHash: sha(tag) }, start);
     const r = await race(p, rotate("two"), rotate("three"));
     expect([st(r.a), st(r.b)]).toEqual(["ok", "capacity"]);
     expect(await count(p, "service_credential_secrets", p.db.sql`revoked_at IS NULL`)).toBe(2);
@@ -490,8 +490,8 @@ describePg("OAuth races (Postgres)", () => {
 
   test("two revokes of a credential's two secrets leave one live; the second is refused", async () => {
     await using p = await pair();
-    const { secretIds: [s1, s2] } = await service(p, 2);
-    const r = await race(p, tx => p.o.revokeServiceSecret(tx, s1!, start), tx => p.o.revokeServiceSecret(tx, s2!, start));
+    const { svcId, secretIds: [s1, s2] } = await service(p, 2);
+    const r = await race(p, tx => p.o.revokeServiceSecret(tx, svcId, s1!, start), tx => p.o.revokeServiceSecret(tx, svcId, s2!, start));
     expect([st(r.a), st(r.b)]).toEqual(["ok", "invalid"]);
     expect(await count(p, "service_credential_secrets", p.db.sql`revoked_at IS NULL`)).toBe(1);
     expect(r.waited).toBe(true);
@@ -510,8 +510,8 @@ describePg("OAuth races (Postgres)", () => {
 
   test("two revokes of one service credential: one revokes it, the second answers not_found", async () => {
     await using p = await pair();
-    await service(p);
-    const revoke = (tx: Tx) => p.o.revokeServiceCredential(tx, SVC, start);
+    const { svcId } = await service(p);
+    const revoke = (tx: Tx) => p.o.revokeServiceCredential(tx, svcId, SVC, start);
     const r = await race(p, revoke, revoke);
     expect([st(r.a), st(r.b)]).toEqual(["ok", "not_found"]);
     expect(p.rec.ended).toEqual([{ kind: "grant", grantId: credentialOf(0).grantId }]);
@@ -558,8 +558,8 @@ describePg("OAuth races (Postgres)", () => {
 
   test("the secret join: a run token minted while its secret's revoke ran is refused, though the revoke couldn't see it", async () => {
     await using p = await pair();
-    const { secretIds: [s1] } = await service(p, 2);
-    const r = await race(p, tx => p.o.revokeServiceSecret(tx, s1!, start), mint(p, s1!, "late"));
+    const { svcId, secretIds: [s1] } = await service(p, 2);
+    const r = await race(p, tx => p.o.revokeServiceSecret(tx, svcId, s1!, start), mint(p, s1!, "late"));
     // The mint neither waits nor fails: it reads the secret live in its snapshot and commits a token the revoke's
     // UPDATE never saw.
     expect([st(r.a), st(r.b)]).toEqual(["ok", "ok"]);
