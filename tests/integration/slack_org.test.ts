@@ -1465,3 +1465,20 @@ test("a client behind the server's release is told once in its person's Slack DM
   expect(notices()).toHaveLength(1);
   expect(await accessAudits(srv, "client.update_notified")).toHaveLength(1);
 });
+
+test("a client behind the server's release is told nothing in Slack while the bridge is down, and no row is written (#1735 S3)", async () => {
+  await srv.stop();
+  srv = await serve(slack.api, { release: "9.9.9" });
+  await srv.app.slackReady;
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const notify = spyOn(srv.app.slack!, "notifyUpdate");
+  const before = slack.posts().length;
+  srv.app.slack!.stop();
+  const a1 = await hosted("alice@example.com", "a1");
+  await until(() => notify.mock.calls.length === 1);
+  await Promise.all(notify.mock.results.map((r) => r.value));
+  await a1.close();
+  expect(slack.posts().slice(before).filter((p) => String(p.markdown_text ?? "").includes("behind the server's 9.9.9"))).toEqual([]);
+  expect(await accessAudits(srv, "client.update_notified")).toEqual([]);
+});
