@@ -1735,7 +1735,10 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       async bindingOf(r, userId, role, teamId) { return roleBinding(sqliteOf(r), userId, role, teamId); },
       async invokeBinding(r, holder, service) { return invokeBinding(sqliteOf(r), holder, service); },
       async ownerBinding(r, userId, service) { return sqliteOf(r).query<{ id: number }, [number, string]>(OWNER_BINDING_SQL).get(userId, service)?.id; },
-      async hold(tx, bindingId) { return !!sqliteOf(tx).query("SELECT 1 FROM role_bindings WHERE id = ?").get(bindingId); },
+      async hold(tx, bindingId) {
+        return !!sqliteOf(tx).query(`SELECT 1 FROM role_bindings b JOIN principals h ON h.id = b.principal_id JOIN users u ON u.id = h.user_id
+          WHERE b.id = ? AND u.disabled_at IS NULL`).get(bindingId);
+      },
       async list(r, f, after, limit) {
         const where = ["b.id > ?"], args: (string | number)[] = [after];
         if (f.role !== undefined) { where.push("b.role = ?"); args.push(f.role); }

@@ -187,9 +187,10 @@ export interface RolesStore {
   // A user's service_owner binding id on a service (#1699 S1): one probe of the unique (principal_id, role, scope_id)
   // index from the user's principal, read live (principle 11).
   ownerBinding(r: Read, userId: number, service: string): Promise<number | undefined>;
-  // Holds a binding through the caller's transaction (#1699 S2): Postgres FOR SHARE on its row, so a revoke's DELETE
-  // waits for the transaction; SQLite a plain read (its single writer already excludes the revoke). False when the
-  // binding is gone (revoked before the hold).
+  // Holds a user's binding through the caller's transaction (#1699 S2): Postgres FOR SHARE on its row, then on its
+  // holder's users row, so a revoke's DELETE and a disable's UPDATE of the holder wait for the transaction (lock order:
+  // binding, holder, then the caller's credential locks; a disable takes only the users row); SQLite a plain read (its
+  // single writer already excludes both). False when the binding is gone or its holder disabled before the hold.
   hold(tx: Tx, bindingId: number): Promise<boolean>;
   // Bindings with ids above `after`, in id order, at most `limit`, filtered by role, holder name and scope name.
   list(r: Read, filter: RoleFilter, after: number, limit: number): Promise<RoleBinding[]>;

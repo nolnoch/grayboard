@@ -660,8 +660,8 @@ function roles(it: It): void {
     expect(await h.roles.ownerBinding(h.read, bob.id, "ingest")).toBe(await id(B));
   });
 
-  it("roles.hold: true for a live binding inside the caller's transaction, false once it's revoked", async h => {
-    const { alice, asAdmin } = await cast(h);
+  it("roles.hold: true for a live binding of an enabled holder inside the caller's transaction, false once it's revoked or the holder disabled", async h => {
+    const { alice, bob, asAdmin } = await cast(h);
     await h.write(async tx => {
       await h.services.create(tx, "ingest");
       for (const holder of [A, B]) await grantRole(h, tx, spec(holder, "service_owner", "ingest"), asAdmin);
@@ -671,6 +671,10 @@ function roles(it: It): void {
     await h.write(tx => revokeRole(h, tx, spec(A, "service_owner", "ingest"), asAdmin, false));
     expect(await h.write(tx => h.roles.hold(tx, held))).toBe(false);
     expect(await h.write(tx => h.roles.hold(tx, 0))).toBe(false);
+    const bobs = (await h.roles.ownerBinding(h.read, bob.id, "ingest"))!;
+    expect(await h.write(tx => h.roles.hold(tx, bobs))).toBe(true);
+    await h.disable(bob.id);
+    expect(await h.write(tx => h.roles.hold(tx, bobs))).toBe(false);
   });
 
   it("roles.revoke deletes the binding and writes a role.revoked row carrying all of it", async h => {

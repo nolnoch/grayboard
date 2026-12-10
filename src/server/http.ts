@@ -1017,8 +1017,9 @@ async function adminServiceCreateAlias(req: Request, authed: AuthedUser, repo: R
 // The routes under /api/services/: a service's owners (service_owner) and org admins manage its credentials and
 // federation rules, signed in and outside the /api/admin/ gate. Every one decides service.manage itself.
 
-// #1699 S2: the binding an allow rests on, held through the caller's transaction: Postgres FOR SHARE on its row, so a
-// revoke's DELETE waits for this commit, and one that committed first left no row. admin.env rests on no row.
+// #1699 S2: the binding an allow rests on, held through the caller's transaction: Postgres FOR SHARE on its row and its
+// holder's, so a revoke's DELETE or a disable of the holder waits for this commit, and one that committed first left no
+// row or a disabled holder. admin.env rests on no row.
 async function authorityHeld(repo: Repo, tx: Tx, d: Decision): Promise<boolean> {
   return d.allow && (d.binding === undefined || await repo.roles.hold(tx, d.binding));
 }

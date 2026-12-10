@@ -450,9 +450,12 @@ export function makePgIdentity({ now, hosted }: { now: () => number; hosted: PgH
             JOIN role_bindings b ON b.principal_id = h.id AND b.role = 'service_owner' AND b.scope_id = s.id
            WHERE h.user_id = ${userId} AND h.kind = 'user'`, row => int8(row.id));
       },
-      // FOR SHARE (#1699 S2): a revoke's DELETE of this row waits for the caller's commit; one committed first left no row.
+      // FOR SHARE (#1699 S2) on the binding, then its holder's users row: a revoke's DELETE, and a disable's UPDATE of the
+      // holder, wait for the caller's commit, so their rotate reads see its writes; one committed first left no row, or
+      // a disabled holder, and the hold is false.
       async hold(tx, bindingId) {
-        return (await pgOf(tx)`SELECT 1 FROM role_bindings WHERE id = ${bindingId} FOR SHARE`).length > 0;
+        return (await pgOf(tx)`SELECT 1 FROM role_bindings b JOIN principals h ON h.id = b.principal_id JOIN users u ON u.id = h.user_id
+          WHERE b.id = ${bindingId} AND u.disabled_at IS NULL FOR SHARE OF b, u`).length > 0;
       },
       // The SQLite store's statement (#270 D6): the holder's own binding, then its teams', each an index probe. The
       // team name sorts COLLATE "C", SQLite's bytewise order: a locale collation orders '-' and '_' differently, and

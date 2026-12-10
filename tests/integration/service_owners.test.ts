@@ -279,6 +279,43 @@ describePg("the owner binding is held through the write (acceptance 5, Postgres)
     expect((await accessAudits(a, "role.revoked")).filter(r => r.target === A).map(r => r.detail.rotate)).toEqual([[{ service: SVC, client_ids: [clientId] }]]);
   });
 
+  test("a disable of the owner committed between authorize and hold: 404, a deny row, nothing written", async () => {
+    const { p, a, b, alice } = await pods();
+    await using _ = p;
+    const root = await b.login(ROOT);
+    const write = await hostedPause("http:service-manage:before-hold", () => a.api(alice, "POST", path(SVC), {}), async () => {
+      expect((await b.api(root, "POST", "/api/admin/disable-user", { email: A })).status).toBe(200);
+    });
+    expect(write).toMatchObject({ status: 404, body: { message: `no service named "${SVC}"` } });
+    expect(await live(a)).toBe(0);
+    await drained(a);
+    expect((await decisions(a)).filter(d => d.actor === A).map(d => [d.detail.allow, d.detail.code])).toEqual([[false, "not_found"]]);
+  });
+
+  test("a disable of the owner started after the hold waits for the write, and its rotate names the new credential", async () => {
+    const { p, a, b, alice } = await pods();
+    await using _ = p;
+    const root = await b.login(ROOT);
+    const held = holdCall(a.app.repo.roles, "hold", { after: true });
+    let done = false, clientId = "";
+    try {
+      const write = a.api(alice, "POST", path(SVC), {});
+      await held.reached;
+      const r = settle(b.api(root, "POST", "/api/admin/disable-user", { email: A })).finally(() => { done = true; });
+      expect(await blockedOrSettled(p, () => done)).not.toBeNull();
+      expect(done).toBe(false);
+      held.open();
+      const w = await write;
+      expect(w.status).toBe(201);
+      clientId = w.body.client_id;
+      const out = await r;
+      expect(out.ok && out.value.status).toBe(200);
+      expect(out.ok && out.value.body.rotate).toEqual([{ service: SVC, client_ids: [clientId] }]);
+    } finally { held.undo(); }
+    await drained(a);
+    expect((await accessAudits(a, "auth.user_disabled")).filter(r => r.target === A).map(r => r.detail.rotate)).toEqual([[{ service: SVC, client_ids: [clientId] }]]);
+  });
+
   test("an owner who is also an org admin, losing the owner binding at the hold, still writes, as_admin", async () => {
     const { p, a, root, alice, revoke } = await pods();
     await using _ = p;
