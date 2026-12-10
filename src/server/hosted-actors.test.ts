@@ -1,7 +1,7 @@
 // #1691 §4: sessions under an actor. A handle minted under one actor is unknown under another, under none and under
 // another client (spec test 4); bind without a session is get-or-create on the actor's one root (spec test 5); a call
 // without a session is the root's, reads included; an ended root answers session_ended and a missing one unbound
-// (spec test 6). The service runs over a real repo with principals whose actor the header would have resolved.
+// (spec test 5, its tail). The service runs over a real repo with principals whose actor the header would have resolved.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -109,7 +109,7 @@ test("concurrent minting binds of one actor converge on one root holding both na
   expect(await application.hostedHolds(database.repo.read, x.structuredContent.id)).toEqual(["you@example.com/cx", "you@example.com/cy"]);
 });
 
-test("spec test 6: without a root, a call that needs one is unbound; after the root ends it is session_ended, a read stays the principal's, and bind mints anew", async () => {
+test("spec test 5 (tail): without a root, a call that needs one is unbound; after the root ends it is session_ended, a read stays the principal's, and bind mints anew", async () => {
   const a = await as("a");
   expect(await hosted.resolve(a, undefined, "board_post")).toEqual(UNBOUND);
   const root = await mint(hosted, a, "gone");
@@ -152,7 +152,7 @@ test("a delivery lease opened under an actor is the opener's alone: another acto
   } finally { delivery.close(); }
 });
 
-test("spec test 2: revoking an actor ends its root and child with actor_revoked, not another's; its principal can't mint until the restore, which keeps the ID", async () => {
+test("spec test 7: revoking an actor ends its root and child with actor_revoked, not another's; its principal can't mint until the restore, which keeps the ID", async () => {
   const a = await as("a"), b = await as("b");
   const root = await mint(hosted, a, "rv-a");
   const sub = await child(hosted, a, root, "rv-sub");

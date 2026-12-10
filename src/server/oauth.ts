@@ -415,7 +415,9 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     const path = prefix && u.pathname.startsWith(prefix + "/") ? u.pathname.slice(prefix.length) : u.pathname;
     const prm = [metadataPath, "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"];
     const as = "/.well-known/oauth-authorization-server" + prefix;
-    if (req.method === "GET" && (prm.includes(u.pathname) || prm.includes(path))) return json({ resource, authorization_servers: [issuer], scopes_supported: OAUTH_SCOPES, bearer_methods_supported: ["header"] });
+    if (req.method === "GET" && (prm.includes(u.pathname) || prm.includes(path))) return json({ resource, authorization_servers: [issuer], scopes_supported: OAUTH_SCOPES, bearer_methods_supported: ["header"],
+      // RFC 9728 §2 extension (#1691 §3): the header that names an agent under a grant's or run token's principal.
+      grayboard_actor_header: "X-Grayboard-Actor" });
     if (req.method === "GET" && (u.pathname === as || (prefix && path === as))) return json({ issuer,
       authorization_endpoint: endpoint("/oauth/authorize"), token_endpoint: endpoint("/oauth/token"), revocation_endpoint: endpoint("/oauth/revoke"),
       response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"], scopes_supported: OAUTH_SCOPES,

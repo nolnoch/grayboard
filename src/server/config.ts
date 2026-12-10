@@ -152,8 +152,9 @@ export type Config = {
   mcpLimits?: McpLimits;
   hostedCaps?: HostedCaps;
   serviceLimits?: ServiceLimits;
-  // One actor's buckets (#1691 §5): GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_*, GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR_* and
-  // GRAYBOARD_HELLO_PER_ACTOR_* (_BURST, _PER_SEC), each at most its person and service aggregates'.
+  // One actor's buckets (#1691 §5): GRAYBOARD_HOSTED_REQUEST_PER_ACTOR_*, GRAYBOARD_HOSTED_SUBSCRIBER_PER_ACTOR_*,
+  // GRAYBOARD_HOSTED_LEASE_PER_ACTOR_* and GRAYBOARD_HELLO_PER_ACTOR_* (_BURST, _PER_SEC), each at most its person and
+  // service aggregates' (the lease bucket's, the subscriber's).
   actorLimits?: ActorLimits;
   // A service credential's run tokens (#270 D2): GRAYBOARD_SERVICE_TOKEN_MAX_SECONDS (the lifetime ceiling),
   // GRAYBOARD_SERVICE_TOKEN_MINTS_PER_MINUTE and GRAYBOARD_SERVICE_TOKENS_UNEXPIRED (per credential).

@@ -13,6 +13,7 @@ import { writeAudit } from "./audit.ts";
 import { atSite } from "./store/queue.ts";
 import type { AuthedUser } from "./auth.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
+import { countActorRefusal } from "./metrics.ts";
 
 export const ACTOR_HEADER = "x-grayboard-actor";
 // The actor a request names: its public ID and its label.
@@ -52,6 +53,8 @@ export function createActorResolver({ repo, caps = DEFAULT_ACTOR_CAPS, handleRet
   }
   // `r`: a body's Read, whose Tx the audit row goes on; outside one, the row is posted.
   function refuse(p: ActorCaller, reason: ActorRefusal, label: string | null, answer: Response, r?: Read): Response {
+    // Every refusal is audited under a budget; the two capacity ones are also counted, every time (#1691 §5).
+    if (reason === "rate" || reason === "cap") countActorRefusal(`create_${reason}`);
     if (audited(`${callerKey(p.authed.user_email, p.clientId)}\n${reason}`))
       writeAudit(repo, r ?? repo.read, "oauth.actor_refused", p.authed.user_email, null, { reason, client_id: p.clientId, ...(label === null ? {} : { label }) });
     return answer;

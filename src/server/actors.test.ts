@@ -15,6 +15,7 @@ import { DEFAULT_HANDLE_RETENTION_SECONDS } from "./retention.ts";
 import { issueOAuth, rotateOAuth, type IssuedOAuth } from "../../tests/helpers/oauth.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { drained, exec } from "../../tests/support/repo_sql.ts";
+import { actorRefusalCount } from "./metrics.ts";
 
 let store: ReturnType<typeof openDatabase>;
 let oauth: ReturnType<typeof createOAuthServer>;
@@ -165,8 +166,10 @@ test("inside a body a label never creates: an unknown one is 403", async () => {
 test("the active cap refuses a new label 429 rate_limited; known labels still pass, and an inactive actor frees its place", async () => {
   open({ ...DEFAULT_ACTOR_CAPS, perClient: 2 });
   await principal("run-1"); await principal("run-2");
+  const counted = actorRefusalCount("create_cap");
   const r = await refused(auth(["run-3"]));
   expect(r.status).toBe(429);
+  expect(actorRefusalCount("create_cap")).toBe(counted + 1);
   expect(r.body).toMatchObject({ jsonrpc: "2.0", id: null, error: { data: { code: "rate_limited" } } });
   expect((r.body.error as { data: { retry_after_ms: number } }).data.retry_after_ms).toBeGreaterThanOrEqual(60_000);
   expect((await principal("run-1")).actor!.label).toBe("run-1");
@@ -185,9 +188,12 @@ test("the creation bucket spends only on creations: a known label's calls never 
   await principal("run-1");
   for (let i = 0; i < 5; i++) await principal("run-1");
   await principal("run-2");
+  const counted = actorRefusalCount("create_rate");
   const r = await refused(auth(["run-3"]));
   expect(r.status).toBe(429);
   expect((r.body.error as { data: { code: string; retry_after_ms: number } }).data).toMatchObject({ code: "rate_limited" });
+  // Audit 9 of #1710: each refused creation is counted, the audit row aside.
+  expect(actorRefusalCount("create_rate")).toBe(counted + 1);
   expect((await principal("run-2")).actor!.label).toBe("run-2");
   // The bucket is per (user, client): another user's labels are unaffected.
   const bob = await issueOAuth(store.repo, resource, "bob@example.com", ["grayboard:tools"], now, OPENCODE_CLIENT);

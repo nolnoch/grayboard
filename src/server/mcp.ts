@@ -55,7 +55,7 @@ function takeSession(args: unknown): unknown {
 // The `session` argument's schema in a writable grant's tools/list (#1690 §2).
 // Optional on every tool (#1691 §4): the server enforces need, and a call under an actor without it is the actor's root's.
 // A schema that said required would make schema-following clients send it, so the actor path would never run.
-const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call." };
+const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one." };
 // Subscriber calls that end a session: their selection runs even after the request aborts (#1535).
 const ENDING_CALLS = new Set<unknown>(["session_end", "delivery_release"]);
 export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"];

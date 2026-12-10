@@ -7,7 +7,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22,7 +22,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "name": {
           "type": "string",
@@ -65,7 +65,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "name": {
           "type": "string",
@@ -88,7 +88,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         }
       },
       "additionalProperties": false
@@ -102,7 +102,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "name": {
           "type": "string",
@@ -140,7 +140,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "board": {
           "type": "string",
@@ -165,7 +165,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "board": {
           "type": "string",
@@ -215,7 +215,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "board": {
           "type": "string",
@@ -248,7 +248,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "board": {
           "type": "string",
@@ -283,7 +283,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "board": {
           "type": "string",
@@ -309,7 +309,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "text": {
           "type": "string",
@@ -341,7 +341,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "key": {
           "type": "string"
@@ -381,7 +381,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "key": {
           "type": "string"
@@ -405,7 +405,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "key": {
           "type": "string"
@@ -429,7 +429,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "prefix": {
           "type": "string",
@@ -450,7 +450,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "to": {
           "type": "string",
@@ -506,7 +506,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "persona": {
           "type": "string",
@@ -544,7 +544,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "peer": {
           "type": "string",
@@ -572,7 +572,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "thread": {
           "type": "integer",
@@ -598,7 +598,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "days": {
           "type": "number",
@@ -621,7 +621,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "message_id": {
           "anyOf": [
@@ -660,7 +660,7 @@
       "properties": {
         "session": {
           "type": "string",
-          "description": "Your session handle: the `session` value bind returned. Pass it on every call."
+          "description": "Your session handle: the `session` value bind returned. Pass it on every call when bind returned one."
         },
         "message_id": {
           "type": "integer",
