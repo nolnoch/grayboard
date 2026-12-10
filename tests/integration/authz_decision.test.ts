@@ -38,9 +38,9 @@ describe("team management", () => {
   test("owner allows, a member's removal and a stranger's add deny, a stranger's read denies, a member's read writes nothing", async () => {
     const [a, b, c] = await Promise.all([srv.login(A), srv.login(B), srv.login(C)]);
     expect((await srv.api(a, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect((await srv.api(a, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
-    expect((await srv.api(b, "POST", "/api/teams/eng/remove", { email: A })).status).toBe(403);
-    expect((await srv.api(c, "POST", "/api/teams/eng/add", { email: C })).status).toBe(404);
+    expect((await srv.api(a, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
+    expect((await srv.api(b, "POST", "/api/teams/eng/remove", { member: A })).status).toBe(403);
+    expect((await srv.api(c, "POST", "/api/teams/eng/add", { member: C })).status).toBe(404);
     expect((await srv.api(c, "GET", "/api/teams/eng/members")).status).toBe(404);
     expect((await srv.api(b, "GET", "/api/teams/eng/members")).status).toBe(200);
     expect(await rows()).toEqual([
@@ -56,10 +56,10 @@ describe("team management", () => {
   test("a member removed while their roster read waits reads not found, with a deny row", async () => {
     const [a, b] = await Promise.all([srv.login(A), srv.login(B)]);
     expect((await srv.api(a, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect((await srv.api(a, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+    expect((await srv.api(a, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
     const res = await hostedPause("http:team-members:between",
       () => srv.api(b, "GET", "/api/teams/eng/members"),
-      async () => { expect((await srv.api(a, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200); });
+      async () => { expect((await srv.api(a, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200); });
     expect(res.status).toBe(404);
     expect((await rows()).filter((r) => r.actor === B)).toEqual([{ actor: B, target: "team:eng", verb: "team.read", allow: false, rule: "team.member" }]);
   });

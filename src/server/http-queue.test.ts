@@ -151,7 +151,7 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     await call("team create", you, "POST", "/api/teams", { name: "core" }, 201);
     // bob's alias makes the join and leave loops (follow, unsubscribe) run.
     await call("bob identity", bob, "POST", "/api/identities", { name: "helper" }, 201);
-    await call("team add", you, "POST", "/api/teams/core/add", { email: "bob@example.com" });
+    await call("team add", you, "POST", "/api/teams/core/add", { member: "bob@example.com" });
     await call("identity create", you, "POST", "/api/identities", { name: "agent" }, 201);
     await call("claim call", you, "POST", "/api/claims/call", { as: "agent", tool: "claim_take", args: { key: "k" } });
     // A session-ID `as` reaches ownAddress's ID branch, which reads the `ids` row on the claim call's Tx.
@@ -162,8 +162,8 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     await call("identity delete", you, "DELETE", "/api/identities/agent");
     await call("team create-alias", you, "POST", "/api/teams/core/create-alias", { name: "bot" }, 201);
     await call("team delete-alias", you, "POST", "/api/teams/core/delete-alias", { name: "bot" });
-    await call("team remove", you, "POST", "/api/teams/core/remove", { email: "bob@example.com" });
-    await call("team add again", you, "POST", "/api/teams/core/add", { email: "bob@example.com" });
+    await call("team remove", you, "POST", "/api/teams/core/remove", { member: "bob@example.com" });
+    await call("team add again", you, "POST", "/api/teams/core/add", { member: "bob@example.com" });
     await call("team leave", bob, "POST", "/api/teams/core/leave");
     await call("service create", you, "POST", "/api/admin/services", { name: "ingest", owners: ["you@example.com"] }, 201);
     // bob, a role-granted admin, so the route re-checks his org_admin on its Tx (a bootstrap admin skips it).

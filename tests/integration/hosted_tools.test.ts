@@ -59,7 +59,7 @@ test("team board: members see it and get pushes; non-members can't see or be men
   await login(C);
   await api(bob, "POST", "/api/identities", { name: "fe" });
   expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  await api(alice, "POST", "/api/teams/eng/add", { email: C });
+  await api(alice, "POST", "/api/teams/eng/add", { member: C });
 
   const a = await srv.hosted(A, "be");
   const b = await srv.hosted(B, "fe");
@@ -85,7 +85,7 @@ test("who: live sessions are online; a closed one is offline with last_seen; tea
   const alice = await login(A);
   await login(B);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: B });
+  await api(alice, "POST", "/api/teams/eng/add", { member: B });
 
   await srv.hosted(A, "be");
   // A hosted name's last_seen is its session's last request, so it's bounded by the session's life.
@@ -125,7 +125,7 @@ test("peer_list shows a session's facts only inside a scope the caller may act i
   const bob = await login(B);
   await login(C);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: B });
+  await api(alice, "POST", "/api/teams/eng/add", { member: B });
 
   const a = await srv.hosted(A, "be");
   const b = await srv.hosted(B, "fe");
@@ -169,7 +169,7 @@ test("peer_list(board) shows another user's ID subscription without its facts (F
   const alice = await login(A);
   await login(B);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: B });
+  await api(alice, "POST", "/api/teams/eng/add", { member: B });
   const a = await srv.hosted(A, "be");
   // bob's session, its name released: a hosted session can't subscribe
   // unbound, and a row as its ID is what a released alias's subscription
@@ -196,7 +196,7 @@ test("leaving a team drops its board and pending pushes", async () => {
   const alice = await login(A);
   const carol = await login(C);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: C });
+  await api(alice, "POST", "/api/teams/eng/add", { member: C });
   const a = await srv.hosted(A, "be");
   // carol is offline when mentioned, then leaves before connecting.
   await api(carol, "POST", "/api/identities", { name: "sim" });
@@ -212,11 +212,11 @@ test("removing a member drops their board and pending pushes", async () => {
   const alice = await login(A);
   const carol = await login(C);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: C });
+  await api(alice, "POST", "/api/teams/eng/add", { member: C });
   const a = await srv.hosted(A, "be");
   await api(carol, "POST", "/api/identities", { name: "sim" });
   await a.call("board_post", { board: "eng", body: `@${C}/sim are you there` });
-  expect((await api(alice, "POST", "/api/teams/eng/remove", { email: C })).status).toBe(200);
+  expect((await api(alice, "POST", "/api/teams/eng/remove", { member: C })).status).toBe(200);
 
   const c = await srv.hosted(C, "sim");
   await c.none(board());
@@ -687,7 +687,7 @@ test("attachments on a team board post follow the board; a retracted DM takes it
   const bob = await login(B);
   await login(C);
   await api(alice, "POST", "/api/teams", { name: "eng" });
-  await api(alice, "POST", "/api/teams/eng/add", { email: C });
+  await api(alice, "POST", "/api/teams/eng/add", { member: C });
   await api(bob, "POST", "/api/identities", { name: "fe" });
   const a = await srv.hosted(A, "be");
   const c = await srv.hosted(C, "sim");
@@ -1124,12 +1124,12 @@ test("a team name revoked from a live holder keeps its holder's last request as 
   const bob = await srv.login(B);
   await srv.login(A);
   expect((await srv.api(bob, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(bob, "POST", "/api/teams/eng/add", { email: A })).status).toBe(200);
+  expect((await srv.api(bob, "POST", "/api/teams/eng/add", { member: A })).status).toBe(200);
   await srv.hosted(A, "eng/x");
   const twoHoursAgo = Date.now() - 2 * 3_600_000;
   await exec(srv, "UPDATE aliases SET last_seen = ? WHERE address = ?", twoHoursAgo, "eng/x");
   const before = Date.now() - 60_000;
-  expect((await srv.api(bob, "POST", "/api/teams/eng/remove", { email: A })).status).toBe(200);
+  expect((await srv.api(bob, "POST", "/api/teams/eng/remove", { member: A })).status).toBe(200);
   expect(await rows(srv, "SELECT count(*) AS n FROM alias_holds WHERE address = ?", "eng/x")).toEqual([{ n: 0 }]);
   const [{ last_seen }] = await rows<{ last_seen: number }>(srv, "SELECT last_seen FROM aliases WHERE address = ?", "eng/x");
   expect(Number(last_seen)).toBeGreaterThan(before);

@@ -279,7 +279,7 @@ describe("a service is not a user", () => {
     expect(await accessAudits(srv, "auth.user_disabled")).toEqual([]);
     expect(await accessAudits(srv, "auth.session_revoked")).toEqual([]);
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect(await api(alice, "POST", "/api/teams/eng/add", { email: SVC })).toMatchObject({ status: 400, body: { message: expect.stringContaining("is a service; name one of its agents actor:<id>") } });
+    expect(await api(alice, "POST", "/api/teams/eng/add", { member: SVC })).toMatchObject({ status: 400, body: { message: expect.stringContaining("is a service; name one of its agents actor:<id>") } });
     expect(await row(srv, "SELECT count(*) AS n FROM team_members")).toEqual({ n: 1 });
   });
 

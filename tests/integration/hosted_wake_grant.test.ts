@@ -37,7 +37,7 @@ const pushed = (body: string) => board((i) => i.kind === "push" && i.post.body =
 const policy = (token: string, team: string, value: unknown) => srv.api(token, "POST", `/api/teams/${team}/policy`, { policy: value });
 async function team(): Promise<void> {
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
 }
 
 test("the msg.wake rule: same user, a shared collaborative team, else denied; admin is no exemption", async () => {
@@ -129,7 +129,7 @@ test("a grant is decided per pull: set, it wakes; the teammate removed, the next
   const item = await abe.next(dm("collaborative"));
   expect(item.actionable).toBe(true);
   expect(ungranted(item.event)).toBeUndefined();
-  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
   await bfe.call("dm_send", { to: `${A}/be`, body: "after removal" });
   expect((await abe.next(dm("after removal"))).actionable).toBe(false);
 });

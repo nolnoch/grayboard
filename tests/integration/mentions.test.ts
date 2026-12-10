@@ -22,7 +22,7 @@ beforeEach(async () => {
   alice = await srv.login(A);
   bob = await srv.login(B);
   expect((await srv.api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+  expect((await srv.api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
 });
 afterEach(() => srv.stop());
 

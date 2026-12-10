@@ -52,11 +52,11 @@ test("a creator removed from the board's team gets no repeat answer for it: the 
   const bob = await srv.login("bob@example.com");
   await srv.login("alice@example.com");
   expect((await srv.api(bob, "POST", "/api/teams", { name: "qa" })).status).toBe(201);
-  expect((await srv.api(bob, "POST", "/api/teams/qa/add", { email: "alice@example.com" })).status).toBe(200);
+  expect((await srv.api(bob, "POST", "/api/teams/qa/add", { member: "alice@example.com" })).status).toBe(200);
   const fe = await hosted("alice@example.com", "fe");
   const args = { name: "qa-room", purpose: "qa only", team: "qa" };
   await fe.call("board_create", args);
-  expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { email: "alice@example.com" })).status).toBe(200);
+  expect((await srv.api(bob, "POST", "/api/teams/qa/remove", { member: "alice@example.com" })).status).toBe(200);
   // The same create again: answered as a create alice can't make, never with the board's row (createdNote).
   const again = await refusal(fe.call("board_create", args));
   expect(again).not.toContain("qa only");

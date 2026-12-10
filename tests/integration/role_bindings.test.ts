@@ -166,8 +166,8 @@ describe("acceptance 3: audit rows name the binding", () => {
   test("a deny names the role and scope looked for", async () => {
     const [alice, bob] = [await srv.login(A), await srv.login(B)];
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect((await api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
-    expect((await api(bob, "POST", "/api/teams/eng/add", { email: B, role: "owner" })).status).toBe(403);
+    expect((await api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
+    expect((await api(bob, "POST", "/api/teams/eng/add", { member: B, role: "owner" })).status).toBe(403);
     expect((await decisions(B)).at(-1)).toMatchObject({ verb: "team.manage", allow: false, rule: "role.team_owner", role: "team_owner", scope: "eng" });
     expect((await api(bob, "GET", "/api/admin/roles")).status).toBe(403);
     expect((await decisions(B)).at(-1)).toMatchObject({ verb: "admin", allow: false, rule: "role.org_admin", role: "org_admin", scope: null });
@@ -186,8 +186,8 @@ describe("acceptance 3: audit rows name the binding", () => {
     // A member's read writes nothing.
     expect(reads).toEqual([[ROOT, "admin.env"], [B, "role.org_admin"]]);
 
-    expect((await api(root, "POST", "/api/teams/eng/add", { email: C })).status).toBe(200);
-    expect((await api(bob, "POST", "/api/teams/eng/remove", { email: C })).status).toBe(200);
+    expect((await api(root, "POST", "/api/teams/eng/add", { member: C })).status).toBe(200);
+    expect((await api(bob, "POST", "/api/teams/eng/remove", { member: C })).status).toBe(200);
     const changes = (await drained(srv), await sqlRows(srv, "SELECT actor, action, detail FROM access_log WHERE action IN ('team.member_added', 'team.member_removed') AND actor != ? ORDER BY id", A)) as { actor: string; action: string; detail: string }[];
     expect(changes.map(c => [c.actor, c.action, JSON.parse(c.detail).as_admin])).toEqual([[ROOT, "team.member_added", true], [B, "team.member_removed", true]]);
     expect(carol).toBeTruthy();
@@ -200,14 +200,14 @@ describe("acceptance 4: team_owner on that team only", () => {
     // Creating a team gives its creator a binding, and the creator then manages it.
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
     expect(await accessAudits(srv, "role.granted")).toMatchObject([{ actor: A, target: A, detail: { role: "team_owner", scope: "eng", granted_by: (await principalId(A)) } }]);
-    expect((await api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+    expect((await api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
     expect((await decisions(A)).at(-1)).toMatchObject({ allow: true, rule: "role.team_owner" });
     expect((await api(bob, "POST", "/api/teams", { name: "ops" })).status).toBe(201);
-    expect((await api(bob, "POST", "/api/teams/ops/add", { email: A })).status).toBe(200);
+    expect((await api(bob, "POST", "/api/teams/ops/add", { member: A })).status).toBe(200);
     expect((await api(carol, "POST", "/api/teams", { name: "qa" })).status).toBe(201);
 
-    expect((await api(alice, "POST", "/api/teams/ops/add", { email: C })).status).toBe(403);
-    expect((await api(alice, "POST", "/api/teams/qa/add", { email: B })).status).toBe(404);
+    expect((await api(alice, "POST", "/api/teams/ops/add", { member: C })).status).toBe(403);
+    expect((await api(alice, "POST", "/api/teams/qa/add", { member: B })).status).toBe(404);
   });
 
   test("a grant to a non-member is refused; owners appoint owners with themselves as granter", async () => {
@@ -215,7 +215,7 @@ describe("acceptance 4: team_owner on that team only", () => {
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
     const outsider = await grant(root, "team_owner", B, "eng");
     expect(outsider).toMatchObject({ status: 409, body: { message: expect.stringContaining("grayboard team add eng bob@example.com") } });
-    expect((await api(alice, "POST", "/api/teams/eng/add", { email: B, role: "owner" })).status).toBe(200);
+    expect((await api(alice, "POST", "/api/teams/eng/add", { member: B, role: "owner" })).status).toBe(200);
     const bobId = await principalId(B);
     const bob_ = (await bindings()).find(b => b.principal_id === bobId)!;
     expect(bob_).toMatchObject({ role: "team_owner", scope_id: await principalId("eng"), granted_by: (await principalId(A)) });
@@ -227,17 +227,17 @@ describe("acceptance 4: team_owner on that team only", () => {
   test("removing a member and a member leaving revoke their binding with its row; the last owner is guarded against both writers", async () => {
     const [root, alice, bob, carol] = [await srv.login(ROOT), await srv.login(A), await srv.login(B), await srv.login(C)];
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    for (const e of [B, C]) expect((await api(alice, "POST", "/api/teams/eng/add", { email: e, role: "owner" })).status).toBe(200);
+    for (const e of [B, C]) expect((await api(alice, "POST", "/api/teams/eng/add", { member: e, role: "owner" })).status).toBe(200);
 
-    expect((await api(alice, "POST", "/api/teams/eng/remove", { email: B })).status).toBe(200);
+    expect((await api(alice, "POST", "/api/teams/eng/remove", { member: B })).status).toBe(200);
     expect((await api(carol, "POST", "/api/teams/eng/leave")).status).toBe(200);
     expect((await accessAudits(srv, "role.revoked")).map(r => [r.actor, r.target, r.detail.role, r.detail.scope])).toEqual([[A, B, "team_owner", "eng"], [C, C, "team_owner", "eng"]]);
     expect((await bindings()).map(b => b.principal_id)).toEqual([await principalId(A)]);
 
     // Alice is the last owner, with bob back as a member: neither the admin route nor a demotion takes it.
-    expect((await api(alice, "POST", "/api/teams/eng/add", { email: B })).status).toBe(200);
+    expect((await api(alice, "POST", "/api/teams/eng/add", { member: B })).status).toBe(200);
     expect(await revoke(root, "team_owner", A, "eng")).toMatchObject({ status: 409, body: { message: expect.stringContaining("last owner") } });
-    expect((await api(alice, "POST", "/api/teams/eng/add", { email: A, role: "member" })).status).toBe(409);
+    expect((await api(alice, "POST", "/api/teams/eng/add", { member: A, role: "member" })).status).toBe(409);
     expect((await api(alice, "POST", "/api/teams/eng/leave")).status).toBe(409);
     expect((await bindings()).map(b => b.principal_id)).toEqual([await principalId(A)]);
     expect(bob).toBeTruthy();
@@ -304,13 +304,13 @@ describe("stale authority", () => {
   test("a demoted owner's grant re-checks their binding in the write and is refused", async () => {
     const [alice, bob] = [await srv.login(A), await srv.login(B), await srv.login(C)];
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    for (const e of [B, C]) expect((await api(alice, "POST", "/api/teams/eng/add", { email: e })).status).toBe(200);
-    expect((await api(alice, "POST", "/api/teams/eng/add", { email: B, role: "owner" })).status).toBe(200);
+    for (const e of [B, C]) expect((await api(alice, "POST", "/api/teams/eng/add", { member: e })).status).toBe(200);
+    expect((await api(alice, "POST", "/api/teams/eng/add", { member: B, role: "owner" })).status).toBe(200);
     // Bob demotes alice; the grant she was allowed to make before that, run now with her owner_or_admin authority,
     // grants carol nothing.
     const repo = srv.app.repo;
     const aliceId = (await repo.users.findByEmail(repo.read, A))!.id;
-    expect((await api(bob, "POST", "/api/teams/eng/add", { email: A, role: "member" })).status).toBe(200);
+    expect((await api(bob, "POST", "/api/teams/eng/add", { member: A, role: "member" })).status).toBe(200);
     const out = await seed(repo, tx => grantRole(repo, tx, { holder: C, role: "team_owner", scope: "eng" }, { email: A, userId: aliceId, authority: "owner_or_admin" }));
     expect(out).toMatchObject({ refused: { status: 403 } });
     expect((await bindings()).map(b => b.principal_id)).toEqual([await principalId(B)]);
