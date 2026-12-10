@@ -33,7 +33,7 @@ export async function serviceRun(srv: TestServer & { issuer?: string }, o: { ser
     const created = await srv.api(root, "POST", "/api/admin/services", { name: service, owners: [owner] });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
   }
-  const c = await srv.api(root, "POST", "/api/admin/services/credentials", { service, ...(o.source ? { source: o.source } : {}), ...(o.tokenSeconds ? { token_seconds: o.tokenSeconds } : {}) });
+  const c = await srv.api(root, "POST", `/api/services/${service}/credentials`, { ...(o.source ? { source: o.source } : {}), ...(o.tokenSeconds ? { token_seconds: o.tokenSeconds } : {}) });
   expect(c.status, JSON.stringify(c.body)).toBe(201);
   const clientId = c.body.client_id as string, secret = c.body.client_secret as string;
   const mint = async () => {
@@ -48,7 +48,7 @@ export async function serviceRun(srv: TestServer & { issuer?: string }, o: { ser
     token, clientId, secret, mint,
     env: { GRAYBOARD_AUTH: "static", GRAYBOARD_ISSUER: issuer, GRAYBOARD_RUN_TOKEN: token, GRAYBOARD_PRINCIPAL: service },
     revoke: async () => {
-      const r = await srv.api(root, "POST", "/api/admin/services/credentials/revoke", { client_id: clientId });
+      const r = await srv.api(root, "POST", `/api/services/${service}/credentials/revoke`, { client_id: clientId });
       expect(r.status, JSON.stringify(r.body)).toBe(200);
     },
   };

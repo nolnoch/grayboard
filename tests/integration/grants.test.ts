@@ -103,7 +103,7 @@ test("the admin routes list and revoke another user's grants; a non-admin gets 4
 test("a service credential's grant lists as credential and its revoke here is a 409 naming the credential revoke", async () => {
   const root = await login(ROOT);
   expect((await api(root, "POST", "/api/admin/services", { name: "ingest", owners: [ROOT] })).status).toBe(201);
-  expect((await api(root, "POST", "/api/admin/services/credentials", { service: "ingest" })).status).toBe(201);
+  expect((await api(root, "POST", "/api/services/ingest/credentials", {})).status).toBe(201);
   const grants = (await api(root, "GET", "/api/admin/grants?email=ingest")).body.grants as { id: string; kind: string; client_id: string }[];
   expect(grants).toHaveLength(1);
   expect(grants[0]).toMatchObject({ kind: "credential", client_id: expect.stringMatching(/^svc_/) });

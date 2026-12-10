@@ -525,7 +525,7 @@ async function seedService(base: string, o: Options, emails: string[], runS: num
     return JSON.parse(text);
   };
   await api("POST", "/api/admin/services", { name: SERVICE, owners: [emails[0]] }, 201);
-  const c = await api("POST", "/api/admin/services/credentials", { service: SERVICE, token_seconds: Math.max(SERVICE_TOKEN_MIN_SECONDS, Math.min(runS, DEFAULT_SERVICE_TOKEN_LIMITS.maxSeconds)) }, 201);
+  const c = await api("POST", `/api/services/${SERVICE}/credentials`, { token_seconds: Math.max(SERVICE_TOKEN_MIN_SECONDS, Math.min(runS, DEFAULT_SERVICE_TOKEN_LIMITS.maxSeconds)) }, 201);
   const minted = await fetch(`${base}/oauth/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: `Basic ${btoa(`${encodeURIComponent(c.client_id)}:${encodeURIComponent(c.client_secret)}`)}` },

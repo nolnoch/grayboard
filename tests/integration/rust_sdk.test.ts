@@ -62,11 +62,11 @@ async function roundtrip(auth: "credentials" | "static" | "federated") {
   };
   await admin("/api/admin/services", { name: SVC, owners: [EMAIL] });
   // Two credentials: the example's, and the one the TS session of the service mints with, so the example's tokens are told apart.
-  const rust = await admin("/api/admin/services/credentials", { service: SVC });
-  const other = await admin("/api/admin/services/credentials", { service: SVC });
+  const rust = await admin(`/api/services/${SVC}/credentials`, {});
+  const other = await admin(`/api/services/${SVC}/credentials`, {});
   expect(rust.source).toBe("generic");
   await admin("/api/admin/roles/grant", { role: "service_invoke", principal: EMAIL, scope: SVC });
-  if (oidc) await admin("/api/admin/services/credentials/federations", { client_id: rust.client_id, issuer: oidc.issuer, subject: "repo:o/r:ref:refs/heads/main", claims: {} });
+  if (oidc) await admin(`/api/services/${SVC}/credentials/federations`, { client_id: rust.client_id, issuer: oidc.issuer, subject: "repo:o/r:ref:refs/heads/main", claims: {} });
 
   // The service's other session creates its queue board (so the board is the service's) and later sends the DM.
   const mint = async (c: Record<string, any>) => {

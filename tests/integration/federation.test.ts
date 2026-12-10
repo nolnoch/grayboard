@@ -61,10 +61,10 @@ async function setup(rule: { subject?: string; claims?: Record<string, string> }
   const root = await srv.login(ROOT);
   await srv.login(A);
   expect((await api(root, "POST", "/api/admin/services", { name: SVC, owners: [A] })).status).toBe(201);
-  const r = await api(root, "POST", "/api/admin/services/credentials", { service: SVC });
+  const r = await api(root, "POST", `/api/services/${SVC}/credentials`, {});
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   const c = r.body as Credential;
-  const fed = await api(root, "POST", "/api/admin/services/credentials/federations", { client_id: c.client_id, issuer: f.issuer, subject: rule.subject ?? SUB, claims: rule.claims ?? {} });
+  const fed = await api(root, "POST", `/api/services/${SVC}/credentials/federations`, { client_id: c.client_id, issuer: f.issuer, subject: rule.subject ?? SUB, claims: rule.claims ?? {} });
   expect(fed.status, JSON.stringify(fed.body)).toBe(201);
   return { root, c, federation: (fed.body as { federation: number }).federation };
 }
@@ -124,8 +124,8 @@ describe("the JWT-bearer grant", () => {
     await srv.login(A);
     expect((await api(root, "POST", "/api/admin/services", { name: SVC, owners: [A] })).status).toBe(201);
     const fresh = async () => {
-      const c = (await api(root, "POST", "/api/admin/services/credentials", { service: SVC })).body as Credential;
-      expect((await api(root, "POST", "/api/admin/services/credentials/federations", { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} })).status).toBe(201);
+      const c = (await api(root, "POST", `/api/services/${SVC}/credentials`, {})).body as Credential;
+      expect((await api(root, "POST", `/api/services/${SVC}/credentials/federations`, { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} })).status).toBe(201);
       return c;
     };
     const t = Math.floor(Date.now() / 1000);
@@ -230,32 +230,32 @@ describe("rules", () => {
     expect(await fed.call("whoami")).toMatchObject({ primary: `${SVC}/w-1` });
     const held = await holderOf(srv, `${SVC}/w-1`);
     expect(held).not.toBeNull();
-    expect((await api(root, "POST", "/api/admin/services/credentials/federations/revoke", { federation })).status).toBe(200);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/federations/revoke`, { federation })).status).toBe(200);
     // Sessions belong to the grant and stay: the federated one's row and its hold survive its token's revoke (#1724 item 7).
     expect(await row(srv, "SELECT session_id FROM hosted_sessions WHERE session_id = ?", held)).toEqual({ session_id: held });
     expect(await holderOf(srv, `${SVC}/w-1`)).toBe(held);
-    expect((await accessAudits(srv, "service.credential_federation_revoked")).map(r => r.detail)).toEqual([{ client_id: c.client_id, federation_id: federation }]);
+    expect((await accessAudits(srv, "service.credential_federation_revoked")).map(r => r.detail)).toEqual([{ client_id: c.client_id, federation_id: federation, as_admin: true }]);
     await expect(fed.call("whoami")).rejects.toThrow();
     expect(await sec.call("whoami")).toMatchObject({ primary: `${SVC}/w-2` });
     expect(await exchange(c.client_id, await assertion())).toMatchObject({ status: 400, body: { error: "invalid_grant" } });
-    expect((await api(root, "POST", "/api/admin/services/credentials/federations/revoke", { federation })).status).toBe(404);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/federations/revoke`, { federation })).status).toBe(404);
   });
 
   test("a federation-only credential: its secret revoked, assertions still mint and the secret is refused; its last rule can't be revoked alone", async () => {
     const { root, c, federation } = await setup();
-    expect((await api(root, "POST", "/api/admin/services/credentials/revoke", { secret: c.secret_id })).status).toBe(200);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/revoke`, { secret: c.secret_id })).status).toBe(200);
     const m = await exchange(c.client_id, await assertion());
     expect(m.status, JSON.stringify(m.body)).toBe(200);
     expect(await (await session(m.body.access_token)).call("whoami")).toMatchObject({ primary: `${SVC}/w-1` });
     const cc = await fetch(`${srv.base}/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded",
       Authorization: `Basic ${btoa(`${c.client_id}:${c.client_secret}`)}` }, body: new URLSearchParams({ grant_type: "client_credentials" }) });
     expect(cc.status).toBe(401);
-    expect((await api(root, "POST", "/api/admin/services/credentials/federations/revoke", { federation })).status).toBe(409);
+    expect((await api(root, "POST", `/api/services/${SVC}/credentials/federations/revoke`, { federation })).status).toBe(409);
   });
 
-  test("the admin route refuses an unconfigured issuer, a bad subject or claims, and a 17th live rule; an owner is refused", async () => {
+  test("the route refuses an unconfigured issuer, a bad subject or claims, and a 17th live rule; a non-owner reads 404 even with a bad body", async () => {
     const { root, c } = await setup();
-    const add = (body: Record<string, unknown>) => api(root, "POST", "/api/admin/services/credentials/federations", { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {}, ...body });
+    const add = (body: Record<string, unknown>) => api(root, "POST", `/api/services/${SVC}/credentials/federations`, { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {}, ...body });
     expect((await add({ issuer: "https://elsewhere.example.com" })).status).toBe(400);
     expect((await add({ subject: "" })).status).toBe(400);
     expect((await add({ claims: { sub: "x" } })).status).toBe(400);
@@ -263,8 +263,11 @@ describe("rules", () => {
     // `__proto__` from raw JSON is an own key, not the prototype: refused, never stored (#1724 item 5).
     expect((await add({ claims: JSON.parse('{"__proto__": "x"}') })).status).toBe(400);
     expect((await add({ client_id: "svc_nope" })).status).toBe(404);
-    const alice = await srv.login(A);
-    expect((await api(alice, "POST", "/api/admin/services/credentials/federations", { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} })).status).toBe(403);
+    // A non-owner learns nothing from the body's refusals (they name the configured issuers): 404 either way.
+    const bob = await srv.login("bob@example.com");
+    for (const body of [{ client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} }, { client_id: c.client_id, issuer: "https://elsewhere.example.com" }]) {
+      expect(await api(bob, "POST", `/api/services/${SVC}/credentials/federations`, body)).toMatchObject({ status: 404, body: { message: `no service named "${SVC}"` } });
+    }
     for (let i = 1; i < 16; i++) expect((await add({ subject: `${SUB}-${i}` })).status).toBe(201);
     expect((await add({ subject: `${SUB}-16` })).status).toBe(409);
     expect(await row(srv, "SELECT count(*) AS n FROM service_credential_federations WHERE revoked_at IS NULL")).toEqual({ n: 16 });
@@ -308,8 +311,8 @@ describe("rules", () => {
     const root = await srv.login(ROOT);
     await srv.login(A);
     expect((await api(root, "POST", "/api/admin/services", { name: SVC, owners: [A] })).status).toBe(201);
-    const c = (await api(root, "POST", "/api/admin/services/credentials", { service: SVC })).body as Credential;
-    const r = await api(root, "POST", "/api/admin/services/credentials/federations", { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} });
+    const c = (await api(root, "POST", `/api/services/${SVC}/credentials`, {})).body as Credential;
+    const r = await api(root, "POST", `/api/services/${SVC}/credentials/federations`, { client_id: c.client_id, issuer: f.issuer, subject: SUB, claims: {} });
     expect(r.status).toBe(400);
   });
 });
