@@ -16,6 +16,8 @@ import {
   type AttachmentFile, type AttachmentInfo, type AttachmentLimits,
 } from "../shared/attachments.ts";
 import { sha256Hex } from "../shared/hash.ts";
+import { closestNames } from "../core/bindings.ts";
+import { SUGGEST_MAX, SUGGEST_PROBE_LIMIT, suggestCutoff, suggestPrefixes, type ReachRow } from "../core/reach.ts";
 import { DEFAULT_COMMAND, help, hint, parseCommand } from "./commands.ts";
 import { viaLabel } from "../shared/notifications.ts";
 import type { SendResult } from "../shared/protocol.ts";
@@ -44,6 +46,8 @@ export type Bus = {
   attachment(id: number): Promise<AttachmentInfo & { data: Uint8Array }>;
   /** Runs `send` with the dm_send/board_post arguments that carry `files`. */
   withFiles<T>(files: SlackFile[], send: (extra: Record<string, unknown>) => Promise<T>): Promise<T>;
+  /** The handles the human may reach whose address or name starts with `prefix` (lowercased), ranked, at most `limit` (#1736 §4). */
+  reachable(prefix: string, limit: number): Promise<ReachRow[]>;
 };
 
 export type RelayOptions = {
@@ -576,7 +580,7 @@ export class Relay {
       ),
     );
     const where = row?.thread_ts ?? ts;
-    if (!r.ok) return this.say(where, row ? threadBounce(r) ?? `⚠️ not sent: ${r.error}` : `⚠️ not sent: ${r.error}`);
+    if (!r.ok) return this.say(where, row ? threadBounce(r) ?? `⚠️ not sent: ${r.error}` : `⚠️ not sent: ${r.error}${await this.didYouMean(to, r)}`);
     const v = r.value as Pick<SendResult, "message_id" | "delivered_now" | "recipient_last_seen" | "wakes" | "wake_note">;
     if (row) await this.store.advance(row.thread_ts, v.message_id);
     if (v.delivered_now) await this.react(ts);
@@ -602,6 +606,26 @@ export class Relay {
     if (row) await this.store.advance(row.thread_ts, v.post_id);
     await this.react(ts);
     if (v.unresolved?.length) await this.say(where, `posted, but no handle matches ${v.unresolved.map((h) => `@${h}`).join(", ")}`);
+  }
+
+  // The closest handles the human may reach to an unknown `to`, as a sentence to end the refusal with, or "" (§4). Only
+  // for a new conversation's not_found: a mapped thread's bounce is about a session (threadBounce), and an `id:` names one,
+  // where a near name means nothing. Candidates come only from the reach probes, so nothing outside reach is suggested
+  // (#348); they're compared and shown as the relay labels handles, the way the human reads and types them.
+  private async didYouMean(to: string, r: { code?: string }): Promise<string> {
+    if (r.code !== "not_found" || to.startsWith("id:")) return "";
+    const typed = to.toLowerCase();
+    let rows: ReachRow[][];
+    try {
+      rows = await Promise.all(suggestPrefixes(typed).map((p) => this.bus.reachable(p, SUGGEST_PROBE_LIMIT)));
+    } catch (e) {
+      // The refusal still reaches the human; only the suggestions are lost, and the log says why.
+      this.log(`slack: no suggestions for ${JSON.stringify(to)}: ${(e as Error).message}`);
+      return "";
+    }
+    const known = [...new Set(rows.flat().map((row) => this.o.label?.(row.address) ?? row.address))];
+    const near = closestNames(typed, known, SUGGEST_MAX, suggestCutoff(typed));
+    return near.length ? ` Did you mean ${near.map((h) => `\`${h}\``).join(", ")}?` : "";
   }
 
   // A bus call that starts a new thread (row null), held in `unmapped` from

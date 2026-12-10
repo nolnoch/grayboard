@@ -439,6 +439,39 @@ test("#807: a Slack user's refused call keeps its refusal row", async () => {
   expect(decisions[0]).toMatchObject({ actor: "alice@example.com", detail: { verb: "msg.send", allow: false, rule: "human.teammates", address: "alice@example.com/human" } });
 });
 
+// #1736 §4: an unknown handle's refusal suggests the nearest handles the human may reach, and only those: a team alias
+// one edit away in a team alice isn't on is never named.
+test("#1736: an unknown handle gets suggestions from reach only", async () => {
+  const alice = await login("alice@example.com");
+  const bob = await login("bob@example.com");
+  await link(alice);
+  expect((await api(bob, "POST", "/api/teams", { name: "ops" })).status).toBe(201);
+  expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
+  const repo = srv.app.repo;
+  await seed(repo, async tx => {
+    await repo.aliases.create(tx, { scope_kind: "person", scope_ref: "alice@example.com", name: "deploy" }, "alice@example.com");
+    await repo.aliases.create(tx, { scope_kind: "team", scope_ref: "eng", name: "review" }, "alice@example.com");
+    await repo.aliases.create(tx, { scope_kind: "team", scope_ref: "ops", name: "deploy" }, "bob@example.com");
+  });
+  const answer = async (text: string) => {
+    const top = slack.say(text);
+    return (await until(() => slack.posts().find((p) => p.thread_ts === top.ts), 5000, `the answer to ${text}`)).markdown_text as string;
+  };
+  // Her own scope, compared and shown as she types it.
+  expect(await answer("@deplyo hi")).toMatch(/^⚠️ not sent: .* Did you mean `deploy`\?$/);
+  // A team she's on, through the address and name probes.
+  expect(await answer("@eng/reviw hi")).toEndWith(" Did you mean `eng/review`?");
+  // ops/deploy is one edit from ops/deplo, but ops is bob's team: nothing outside reach is suggested, her own deploy is
+  // past the cutoff (max(2, ⌊9/4⌋) = 2 edits), and so the refusal stands alone.
+  const hidden = await answer("@ops/deplo hi");
+  expect(hidden).toStartWith("⚠️ not sent:");
+  expect(hidden).not.toContain("Did you mean");
+  expect(hidden).not.toContain("ops/deploy");
+  // The control: on ops, the same typo is suggested, so the refusal above was the hidden case, read live.
+  await api(bob, "POST", "/api/teams/ops/add", { email: "alice@example.com" });
+  expect(await answer("@ops/deplo hi")).toEndWith(" Did you mean `ops/deploy`?");
+}, 30_000);
+
 // #981: the relay's dm_thread (dmRoot, for a reply that reaches the human) runs inside a write-queue transaction, as
 // dm_send does.
 test("#807: a Slack user's dm_thread runs inside a write-queue transaction", async () => {

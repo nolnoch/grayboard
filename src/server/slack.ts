@@ -486,6 +486,8 @@ export class SlackBridge implements SlackLinker {
           if (!sent) for (const id of ids) await releaseStored(repo, link.email, handle, id, { via: "slack" });
         }
       },
+      // A read, not a tool call: it skips inWrite, so a suggestion or a picker's keystroke never queues behind writes.
+      reachable: (prefix, limit) => application.reachable(link.email, prefix, limit),
     };
 
     relay = new Relay(store, bus, this.web, {

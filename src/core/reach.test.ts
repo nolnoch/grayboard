@@ -2,7 +2,8 @@
 // rankReach. The server's predicate is reach.contract.ts's, its plans reach_plan.test.ts's.
 import { Database } from "bun:sqlite";
 import { beforeEach, expect, test } from "bun:test";
-import { aliasByIdIn, aliasPrefixProbes, postableBoards, rankReach, REACH_SQL, type ReachRow } from "./reach.ts";
+import { closestNames } from "./bindings.ts";
+import { aliasByIdIn, aliasPrefixProbes, postableBoards, rankReach, REACH_SQL, suggestCutoff, suggestPrefixes, type ReachRow } from "./reach.ts";
 import { initCoreSchema } from "./schema.ts";
 
 let db: Database;
@@ -65,4 +66,19 @@ test("rankReach: own scope, then online, then last_seen descending (never seen l
     "a@example.com/q", "b@example.com/on", "b@example.com/x", "b@example.com/y", "b@example.com/w", "b@example.com/z",
   ]);
   expect(rankReach(rows, { own: null, online, limit: 2 }).map(r => r.address)).toEqual(["b@example.com/on", "b@example.com/x"]);
+});
+
+test("did-you-mean: the own scope whole, then the handle's and its name part's first two characters, each once", () => {
+  expect(suggestPrefixes("deplyo")).toEqual(["", "de"]);
+  expect(suggestPrefixes("eng/reviw")).toEqual(["", "en", "re"]);
+  expect(suggestPrefixes("a@x.io/fe")).toEqual(["", "a@", "fe"]);
+  expect(suggestPrefixes("x")).toEqual([""]);
+  expect(suggestPrefixes("eng/r")).toEqual(["", "en"]);
+});
+
+test("did-you-mean: the cutoff is max(2, ⌊len/4⌋), and closestNames without one is unchanged", () => {
+  expect([1, 7, 8, 11, 12].map(n => suggestCutoff("x".repeat(n)))).toEqual([2, 2, 2, 2, 3]);
+  const known = ["deploy", "review", "dep", "deploy-2"];
+  expect(closestNames("deplyo", known, 5, suggestCutoff("deplyo"))).toEqual(["deploy"]);
+  expect(closestNames("deplyo", known)).toEqual(["deploy", "dep", "deploy-2", "review"]);
 });

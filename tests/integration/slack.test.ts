@@ -162,6 +162,9 @@ test("top-level @handle and #board start conversations; mistakes get an answer",
 
   const unknown = slack.say("@nobody hi");
   expect((await until(() => slack.posts().find((p) => p.thread_ts === unknown.ts))).markdown_text).toMatch(/^⚠️ not sent: no agent "nobody" has ever connected/);
+  // #1736 §4: a near miss names the handle, read from the bus the bridge serves.
+  const typo = slack.say("@bee hi");
+  expect((await until(() => slack.posts().find((p) => p.thread_ts === typo.ts))).markdown_text).toMatch(/^⚠️ not sent: no agent "bee" has ever connected.* Did you mean `be`\?$/);
 
   const post = slack.say("#e2e status? @be");
   await until(() => be.pushes.find((p) => p.content === "status? @be" && p.meta.board === "e2e"));

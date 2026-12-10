@@ -101,3 +101,22 @@ export function rankReach(rows: ReachRow[], q: { own: string | null; online: (ad
     || (x.r.address < y.r.address ? -1 : x.r.address > y.r.address ? 1 : 0));
   return keyed.slice(0, q.limit).map(x => x.r);
 }
+
+// Did-you-mean (§4). Each probe a suggestion makes reads at most this many rows. It is the default per-scope alias cap
+// (server/alias_cap.ts), so the own scope's probe reads that scope whole at the default; a server whose cap is raised past
+// it can miss a handle in a fuller own scope, as a busy prefix outside it can (the limit §4 accepts).
+export const SUGGEST_PROBE_LIMIT = 500;
+
+// The suggestions shown for one unknown handle.
+export const SUGGEST_MAX = 5;
+
+// The prefixes did-you-mean probes for a typed handle (lowercased): "" (the own scope whole; local mode, which has no
+// own-scope probe, reads nothing for it), then the first REACH_MIN_PREFIX characters of the handle and of its name part
+// (after the last "/"), each once. A typo in those characters misses outside the own scope: the limit §4 accepts.
+export function suggestPrefixes(typed: string): string[] {
+  const name = typed.slice(typed.lastIndexOf("/") + 1);
+  return [...new Set(["", typed.slice(0, REACH_MIN_PREFIX), name.slice(0, REACH_MIN_PREFIX)])].filter(p => p === "" || p.length >= REACH_MIN_PREFIX);
+}
+
+// How far a suggestion may be from what was typed, in edits: max(2, ⌊len/4⌋).
+export const suggestCutoff = (typed: string): number => Math.max(2, Math.floor(typed.length / 4));

@@ -17,6 +17,8 @@ import { humanHandles } from "../core/boards.ts";
 import { declareLocalHuman } from "../local/binding.ts";
 import { deliverEnded } from "../local/wakeup.ts";
 import { localDbPath, openLocalDb } from "../local/open.ts";
+import { aliasPrefixProbes, rankReach } from "../core/reach.ts";
+import { openReader } from "../core/sqlite.ts";
 import { sockDir } from "../shared/sockdir.ts";
 import { ConfigError, configPath, loadConfig } from "./config.ts";
 import { Relay, type Bus, type ChannelParams } from "./relay.ts";
@@ -69,6 +71,8 @@ export async function startSlackBridge(
 
   const me = await web.call<{ user_id: string; team?: string }>("auth.test");
   const store = new Store(cfg.dbPath);
+  // declareBridgeHuman opened the bus, so its schema exists for a read-only connection.
+  const reader = openReader(localDbPath(env));
   // Files cross the tool boundary as paths, the way an agent's do, through
   // one private directory the bridge owns and declares to its child as an
   // attach root; nothing else under the temp directory is readable to it.
@@ -91,6 +95,7 @@ export async function startSlackBridge(
     await client.close().catch(() => {});
     await relay?.settled();
     store.close();
+    reader.close();
     await rm(scratchRoot, { recursive: true, force: true });
     finish(code);
   };
@@ -101,10 +106,14 @@ export async function startSlackBridge(
     // The scratch path means nothing to the Slack owner the error goes to.
     if (r.isError) {
       const raw = text.replace(/^error:\s*/, "").replaceAll(`${scratchRoot}/`, "");
-      // A local refusal reads `<code>: <detail>` (core/session_end.ts Undeliverable); the relay words a few codes
-      // (#428). The code travels apart and the Slack reader sees the detail alone, as from the org bridge (#779).
-      const code = /^(id_ended|not_found|no_delivery|child_session): /.exec(raw)?.[1];
-      return code ? { ok: false, error: raw.slice(code.length + 2), code } : { ok: false, error: raw };
+      // An undeliverable session's refusal reads `<code>: <detail>` (core/session_end.ts Undeliverable); the relay words
+      // a few codes (#428). The code travels apart and the Slack reader sees the detail alone, as from the org bridge
+      // (#779). Other refusals carry their code in structuredContent (local/mcp.ts refusal): not_found starts
+      // did-you-mean (#1736).
+      const prefixed = /^(id_ended|not_found|no_delivery|child_session): /.exec(raw)?.[1];
+      if (prefixed) return { ok: false, error: raw.slice(prefixed.length + 2), code: prefixed };
+      const code = (r.structuredContent as { code?: unknown } | undefined)?.code;
+      return typeof code === "string" ? { ok: false, error: raw, code } : { ok: false, error: raw };
     }
     try {
       return { ok: true, value: JSON.parse(text) };
@@ -142,6 +151,11 @@ export async function startSlackBridge(
         }
         return send({ attachments: paths });
       }),
+    // Local mode is one user's: every handle is reachable, so the probes run with no predicate and no own scope, on a
+    // read-only connection to the bus the child serves. Ranked without presence: local presence is a probe of each peer's
+    // wakeup socket, which wakes it, too much for a keystroke.
+    reachable: async (prefix, limit) =>
+      rankReach(aliasPrefixProbes(reader, { prefix, limit }), { own: null, online: () => false, limit }),
   };
 
   relay = new Relay(store, bus, web, {
@@ -171,6 +185,7 @@ export async function startSlackBridge(
     await client.connect(transport);
   } catch (e) {
     store.close();
+    reader.close();
     await rm(scratchRoot, { recursive: true, force: true });
     throw new Error(`couldn't start grayboard as "${cfg.handle}" (is another session using that handle?): ${(e as Error).message}`);
   }

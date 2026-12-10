@@ -145,8 +145,9 @@ test("SlackWeb sends the bot token only to the API's host or its subdomains", as
 
 // ── outbox ───────────────────────────────────────────────────────────────────
 
-// A bus for tests that carry no files.
-const noFiles: Pick<Bus, "attachment" | "withFiles"> = {
+// A bus for tests that carry no files and suggest no handles.
+const noFiles: Pick<Bus, "attachment" | "withFiles" | "reachable"> = {
+  reachable: async () => [],
   attachment: async () => {
     throw new Error("no attachments here");
   },
@@ -216,6 +217,7 @@ function withAttachment(slack: { upload?: number; complete?: string | number; ag
     },
     attachment: async (id) => ({ id, filename: "shot.png", type: "image/png", size: 3, sha256: sha256Hex(new Uint8Array([1, 2, 3])), data: new Uint8Array([1, 2, 3]) }),
     withFiles: noFiles.withFiles,
+    reachable: noFiles.reachable,
   };
   const calls: string[] = [];
   const said: string[] = [];
