@@ -4,6 +4,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { createTouchQueue, hashToken, verifySessionToken } from "./auth.ts";
 import { TestServer } from "../../tests/support/server.ts";
 import { handleHttp } from "./http.ts";
+import { createTeamOps } from "./team_ops.ts";
 import { boardAccess } from "./access.ts";
 import type { Config } from "./config.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "./rate_limit.ts";
@@ -82,7 +83,8 @@ for (const [route, action] of [["revoke-session", "auth.session_revoked"], ["dis
       authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES, orgDomain: "example.com",
     };
     const disconnected: number[] = [];
-    const hooks = { disconnectUser: (id: number) => { disconnected.push(id); }, accessChanged: async () => {} };
+    const accessChanged = async () => {};
+    const hooks = { disconnectUser: (id: number) => { disconnected.push(id); }, accessChanged, teams: createTeamOps({ repo, config, accessChanged, now: () => repo.now() }) };
     const call = (path: string, body: unknown, token?: string) => handleHttp(
       new Request(`http://localhost${path}`, { method: "POST", body: JSON.stringify(body), headers: token ? { Authorization: `Bearer ${token}` } : {} }),
       repo, boardAccess(repo, "team"), config, touches, () => {}, undefined, hooks, "127.0.0.1");

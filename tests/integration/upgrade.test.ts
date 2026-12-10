@@ -494,6 +494,13 @@ test(`server: a database ${FROM} wrote opens and reads back`, async () => {
   const fresh = await TestServer.open({ dbPath: join(dir, "fresh.db") });
   await fresh.stop();
   expectUpgraded(before, schema(dbPath), schema(join(dir, "fresh.db")));
+  // #1698: actor team membership's tables and columns, named, so a schema missing from both sides can't pass.
+  const upgraded = schema(dbPath);
+  expect(Object.keys(upgraded)).toEqual(expect.arrayContaining(["team_actor_members", "team_invitations"]));
+  expect(Object.keys(upgraded.teams!)).toEqual(expect.arrayContaining(["archived_at", "archived_by"]));
+  expect(Object.keys(upgraded.role_bindings!)).toContain("actor_id");
+  expect(Object.keys(upgraded.messages!)).toContain("sender_actor");
+  expect(Object.keys(upgraded.posts!)).toContain("author_actor");
 
   // The stamp runs once, with the column: a row unlink-idp cleared isn't re-stamped by a later open.
   await srv.app.repo.write(async tx => srv!.app.repo.users.clearSubject(tx, (await srv!.app.repo.users.findByEmail(tx, "bob@example.com"))!.id));

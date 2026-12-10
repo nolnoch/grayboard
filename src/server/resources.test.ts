@@ -16,6 +16,7 @@ import { createTouchQueue, type AuthedUser } from "./auth.ts";
 import { runRetention } from "./retention.ts";
 import type { Config } from "./config.ts";
 import { handleHttp } from "./http.ts";
+import { createTeamOps } from "./team_ops.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
 import { until } from "../../tests/support/until.ts";
@@ -278,9 +279,10 @@ test("real bearer CLI claim route hints committed posts without attention subscr
     messageRetentionDays: 90, auditRetentionDays: 90, admins: [], helloLimit: DEFAULT_HELLO_LIMIT, authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES, orgDomain: "example.com",
   };
   const touches = createTouchQueue();
+  const teams = createTeamOps({ repo: store.repo, config, accessChanged: application.accessChanged, now: () => store.repo.now() });
   const server = Bun.serve({
     port: 0,
-    fetch: req => handleHttp(req, store.repo, application.access, config, touches, application.wake, undefined, { disconnectUser: application.disconnectUser, accessChanged: application.accessChanged }, "127.0.0.1"),
+    fetch: req => handleHttp(req, store.repo, application.access, config, touches, application.wake, undefined, { disconnectUser: application.disconnectUser, accessChanged: application.accessChanged, teams }, "127.0.0.1"),
   });
   const base = `http://localhost:${server.port}`;
   try {

@@ -23,6 +23,13 @@ export const sqliteBindingsBackend: BindingsBackend = {
       end: (id, at) => run("UPDATE ids SET ended_at = ? WHERE id = ?", [at, id]),
       started: (id, at) => run("UPDATE ids SET started_at = ? WHERE id = ?", [at, id]),
       tombstone: (id, endedAt, prunedAt) => run("INSERT INTO pruned_ids (id, ended_at, pruned_at) VALUES (?, ?, ?)", [id, endedAt, prunedAt]),
+      principal: (name, kind) => run("INSERT OR IGNORE INTO principals (kind, name, created_at) VALUES (?, ?, 0)", [kind, name]),
+      handle: (session, actor, endedAt) => repo.write(async tx => {
+        const db = sqliteOf(tx);
+        db.run("INSERT OR IGNORE INTO users (email, created_at) VALUES ('handle@example.com', 0)");
+        db.run(`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id, ended_at)
+          VALUES (?, ?, (SELECT id FROM users WHERE email = 'handle@example.com'), 'client', 0, ?, ?)`, [`hash-${session}`, session, actor, endedAt]);
+      }),
       holdRows: async () => all("SELECT address, id, bound_at FROM alias_holds ORDER BY address"),
       events: async () => all("SELECT session_id, name, event, at, detail, count, last_at FROM binding_events ORDER BY id"),
       aliasRow: async address => all<{ last_seen: number | null; queue_off: number | null; task: string | null; owner: string | null; source_board: string | null; spec_hash: string | null; description: string | null }>(

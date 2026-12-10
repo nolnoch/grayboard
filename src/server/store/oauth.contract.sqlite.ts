@@ -27,6 +27,17 @@ export const sqliteOAuthBackend: OAuthBackend = {
         SELECT printf('fill-%d', n), ?2, ?3, json_object('sessionHash', printf('fill-%d', n), 'userId', ?2, 'createdAt', 0, 'expiresAt', ?3) FROM i`, [n, userId, expiresAt]),
       handle: r => run(`INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, actor_id, created_at, ended_at, end_reason)
         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`, [r.hash, r.sessionId, r.rootSessionId, r.userId, r.clientId, r.actorId, r.endedAt, r.endedAt === null ? null : "ended"]),
+      pin: (actorId, userId, team, how) => repo.write(async tx => {
+        const db = sqliteOf(tx);
+        const teamId = db.query<{ id: number }, [string, number]>("INSERT INTO teams (name, created_by, created_at) VALUES (?, ?, 0) RETURNING id").get(team, userId)!.id;
+        if (how === "member") {
+          db.run("INSERT INTO team_actor_members (team_id, actor_id, added_by_user, joined_at) VALUES (?, ?, ?, 0)", [teamId, actorId, userId]);
+          return;
+        }
+        const scope = db.query<{ id: number }, [string, number]>("INSERT INTO principals (kind, name, team_id, created_at) VALUES ('team', ?, ?, 0) RETURNING id").get(`team:${team}`, teamId)!.id;
+        const holder = db.query<{ id: number }, [string, number]>("INSERT INTO principals (kind, name, user_id, created_at) VALUES ('user', ?, ?, 0) RETURNING id").get(`pin:${team}`, userId)!.id;
+        db.run("INSERT INTO role_bindings (principal_id, role, scope_id, granted_at, actor_id) VALUES (?, 'team_owner', ?, 0, ?)", [holder, scope, actorId]);
+      }),
       dropGrantBit: grantId => run("UPDATE oauth_grants SET data = json_remove(data, '$.writeCapable') WHERE id = ?", [grantId]),
       async rows(table) {
         const extra = WITH_DATA.has(table) ? ", json_type(data) AS data_type" : "";

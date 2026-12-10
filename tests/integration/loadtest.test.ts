@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { capsEnv, options, parseMetrics, perUserRate, combineQueue, quantile, queueCumulative, queueStats, slope, tooSlow, userSessions, judge, pilotBlock, toolCumulative, toolHist, GATE_EDGE, type JudgeInput, type Verdict, type Window } from "../../scripts/loadtest.ts";
+import { capsEnv, options, parseMetrics, perUserRate, combineQueue, quantile, queueCumulative, queueStats, slope, tooSlow, userSessions, teamOfWorker, judge, pilotBlock, toolCumulative, toolHist, GATE_EDGE, type JudgeInput, type Verdict, type Window } from "../../scripts/loadtest.ts";
 import { BUCKETS, lapses, leaseOp, opMix, type Hist } from "../../scripts/loadtest_driver.ts";
 import { LeaseUnavailable, SubscriberError } from "../../adapters/hosted-core/src/wire.ts";
 import { LATENCY_BUCKETS } from "../../src/server/metrics.ts";
@@ -138,6 +138,17 @@ describe("loadtest sizing", () => {
     expect(tooSlow(1040, 1029)).toBe(false);
     expect(tooSlow(1040, 1028)).toBe(true);
     expect(tooSlow(0, 0)).toBe(false);
+  });
+
+  test("a share of the workers are team members, worker j in its invokers' team j % T (#1698 §11.15)", () => {
+    const o = options([]);
+    expect(o.teamWorkers).toBe(0.5);
+    expect(Array.from({ length: o.serviceWorkers }, (_, j) => teamOfWorker(o, j))).toEqual(["loadteam-0", "loadteam-1", undefined, undefined]);
+    // The smoke's two workers keep one member, and a share of 0 none.
+    const quick = options(["--quick"]);
+    expect([teamOfWorker(quick, 0), teamOfWorker(quick, 1)]).toEqual(["loadteam-0", undefined]);
+    expect(teamOfWorker(options(["--team-workers", "0"]), 0)).toBeUndefined();
+    expect(() => options(["--team-workers", "1.5"])).toThrow(/--team-workers/);
   });
 
   test("service traffic is in every profile; the workers come out of the sessions, the teams never exceed the users", () => {

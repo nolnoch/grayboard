@@ -172,6 +172,7 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
     sessions: { ...identity.sessions, revokeAllForUser: change(identity.sessions.revokeAllForUser, "sessions.revokeAllForUser") },
     principals: identity.principals,
     teams: identity.teams,
+    actorTeams: identity.actorTeams,
     roles: identity.roles,
     services: identity.services,
     aliases,

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Glob } from "bun";
-import { ACCESS_LOG_LAST_SQL, INVOKE_BINDING_SQL, OWNER_BINDING_SQL, openDatabase, QUEUED_TO_SQL, RETRACTABLE_SQL, SENT_PENDING_SQL, UNDELIVERED_FROM_SQL, type Repo } from "./db.ts";
+import { ACCESS_LOG_LAST_SQL, INVOKE_BINDING_SQL, SERVICE_OWNER_BINDING_SQL, openDatabase, QUEUED_TO_SQL, RETRACTABLE_SQL, SENT_PENDING_SQL, UNDELIVERED_FROM_SQL, type Repo } from "./db.ts";
 import type { Tx } from "./store/tx.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { activeAnnouncements, createBoard, openAccess, post, registerId, setAccess, subscribe } from "../core/boards.ts";
@@ -579,7 +579,7 @@ test("the service_invoke grant read probes by holder, never scans a service's ho
 test("the service_owner read probes by the user's principal, never scans a service's holders", () => {
   const { db } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
   db.run("ANALYZE");
-  const plan = (db.prepare("EXPLAIN QUERY PLAN " + OWNER_BINDING_SQL).all(1, "ingest") as { detail: string }[]).map((p) => p.detail);
+  const plan = (db.prepare("EXPLAIN QUERY PLAN " + SERVICE_OWNER_BINDING_SQL).all(1, "ingest") as { detail: string }[]).map((p) => p.detail);
   expect(plan.filter((d) => d.includes(" b "))).toEqual([
     "SEARCH b USING COVERING INDEX idx_role_bindings_scoped (principal_id=? AND role=? AND scope_id=?)",
   ]);
@@ -924,7 +924,7 @@ test("#807 P1c-14b: the messages reads and aliases.seen run on the handle they'r
   const settled = /used after its transaction settled/;
   const streams = [{ type: "direct" as const, ref: id, since: 0 }];
   await expect(m.getById(kept, root.id)).rejects.toThrow(settled);
-  await expect(m.writerUsers(kept, [root.id], [])).rejects.toThrow(settled);
+  await expect(m.writers(kept, [root.id], [])).rejects.toThrow(settled);
   await expect(m.delegationIds(kept, [root.id])).rejects.toThrow(settled);
   await expect(m.bouncesFrom(kept, id)).rejects.toThrow(settled);
   await expect(m.history(kept, [id])).rejects.toThrow(settled);
@@ -940,7 +940,7 @@ test("#807 P1c-14b: the messages reads and aliases.seen run on the handle they'r
   // The pool reads what the body committed.
   const r = repo.read;
   expect((await m.getById(r, root.id))?.body).toBe("root");
-  expect((await m.writerUsers(r, [root.id], [])).messages.size).toBe(0);
+  expect((await m.writers(r, [root.id], [])).messages.size).toBe(0);
   expect((await m.delegationIds(r, [root.id])).size).toBe(0);
   expect((await m.bouncesFrom(r, id))).toEqual([]);
   expect((await m.thread(r, root.id)).map(x => x.id)).toEqual([root.id, reply.id]);

@@ -86,9 +86,9 @@ function identity(it: It): void {
     }
     const flat = (await pages(0, after => h.admin.teams(h.read, after, 2), t => t.id)).flat();
     expect(flat).toEqual([
-      { id: ids[0]!, name: "be", created_by: owner, policy: "open", created_at: T0 },
-      { id: ids[1]!, name: "fe", created_by: owner, policy: "collaborative", created_at: T0 },
-      { id: ids[2]!, name: "sim", created_by: owner, policy: "delegating", created_at: T0 },
+      { id: ids[0]!, name: "be", created_by: owner, policy: "open", created_at: T0, archived_at: null, archived_by: null },
+      { id: ids[1]!, name: "fe", created_by: owner, policy: "collaborative", created_at: T0, archived_at: null, archived_by: null },
+      { id: ids[2]!, name: "sim", created_by: owner, policy: "delegating", created_at: T0, archived_at: null, archived_by: null },
     ]);
   });
 }

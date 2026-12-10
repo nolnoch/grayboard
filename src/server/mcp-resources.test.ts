@@ -1,4 +1,5 @@
 import { DEFAULT_HELLO_LIMIT, DEFAULT_AUTH_FAIL_LIMIT } from "./rate_limit.ts";
+import { createTeamOps } from "./team_ops.ts";
 import { AppSession } from "../../tests/support/app_session.ts";
 import { DEFAULT_TRUSTED_PROXIES } from "./client_addr.ts";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
@@ -34,7 +35,7 @@ beforeEach(async () => {
   setAccess(store.db, openAccess(store.db)); // core seeds on a server database opt in to local mode's open Access
   application = createApplication(store.repo);
   oauth = createOAuthServer(store.repo, { store: { kind: "sqlite" as const, path: scratchDbPath() }, blobDir: dir, httpPort: 0, googleClientId: "dev", googleClientSecret: "", orgDomain: "example.com", publicUrl: "https://grayboard.example.com:443", messageRetentionDays: 90, auditRetentionDays: 90, devAuth: true, admins: [], helloLimit: DEFAULT_HELLO_LIMIT, authFailLimit: DEFAULT_AUTH_FAIL_LIMIT, trustedProxies: DEFAULT_TRUSTED_PROXIES });
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer });
+  hosted = createHostedMcp(application, oauth, { teams: createTeamOps({ repo: store.repo, config: { admins: [] }, accessChanged: application.accessChanged, now: Date.now }), trustedOrigin: oauth.issuer });
   grant = await issueOAuth(store.repo, oauth.resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
@@ -402,7 +403,7 @@ test("the subscriber role's whoami carries the session's id and principal beside
 // #805 F-06: the configured caps reach the hosted sessions and delivery the MCP surface builds.
 test("configured hosted caps reach the session and lease limits the MCP surface enforces", async () => {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, caps: { sessions: { global: 5000, perContext: 300 }, leases: { global: 256, perContext: 1 }, watches: { global: 1024, perSession: 32 } } });
+  hosted = createHostedMcp(application, oauth, { teams: createTeamOps({ repo: store.repo, config: { admins: [] }, accessChanged: application.accessChanged, now: Date.now }), trustedOrigin: oauth.issuer, caps: { sessions: { global: 5000, perContext: 300 }, leases: { global: 256, perContext: 1 }, watches: { global: 1024, perSession: 32 } } });
   expect(hosted.sessions.limits).toMatchObject({ context: 300, global: 5000 });
   const principal = await oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${grant.token}` } }));
   if (principal instanceof Response) throw new Error("fixture authorization failed");
@@ -413,7 +414,7 @@ test("configured hosted caps reach the session and lease limits the MCP surface 
 
 test("a configured per-session watch cap bounds a listen's resource subscriptions (#805 F-06)", async () => {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, caps: { sessions: { global: 4096, perContext: 256 }, leases: { global: 256, perContext: 32 }, watches: { global: 1024, perSession: 1 } } });
+  hosted = createHostedMcp(application, oauth, { teams: createTeamOps({ repo: store.repo, config: { admins: [] }, accessChanged: application.accessChanged, now: Date.now }), trustedOrigin: oauth.issuer, caps: { sessions: { global: 4096, perContext: 256 }, leases: { global: 256, perContext: 32 }, watches: { global: 1024, perSession: 1 } } });
   const headers = new Headers();
   const sub = await connect("2026-07-28", "subscriber", undefined, headers);
   const opened = await sub.callTool({ name: "delivery_open", arguments: {} });
@@ -426,7 +427,7 @@ test("a configured per-session watch cap bounds a listen's resource subscription
 
 test("a configured per-session watch cap bounds an older-protocol session's resource subscriptions (#805 F-06)", async () => {
   await hosted.close();
-  hosted = createHostedMcp(application, oauth, { trustedOrigin: oauth.issuer, caps: { sessions: { global: 4096, perContext: 256 }, leases: { global: 256, perContext: 32 }, watches: { global: 1024, perSession: 1 } } });
+  hosted = createHostedMcp(application, oauth, { teams: createTeamOps({ repo: store.repo, config: { admins: [] }, accessChanged: application.accessChanged, now: Date.now }), trustedOrigin: oauth.issuer, caps: { sessions: { global: 4096, perContext: 256 }, leases: { global: 256, perContext: 32 }, watches: { global: 1024, perSession: 1 } } });
   const client = await connect("2025-11-25", "native");
   for (const name of ["one", "two"]) expect((await client.callTool({ name: "board_create", arguments: { name, purpose: "legacy watch cap" } })).isError).not.toBe(true);
   expect(await client.subscribeResource({ uri: "grayboard://boards/one" })).toEqual({});

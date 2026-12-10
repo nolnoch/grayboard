@@ -32,6 +32,10 @@ export type BindingsHarness = {
   end(id: string, at: number): Promise<void>;
   started(id: string, at: number): Promise<void>;
   tombstone(id: string, endedAt: number, prunedAt: number): Promise<void>;
+  // A principal row of kind `kind` named `name`, if none; a hosted handle for `session` minted under `actor`, ended at
+  // `endedAt` (null: live).
+  principal(name: string, kind: "user" | "service"): Promise<void>;
+  handle(session: string, actor: string, endedAt: number | null): Promise<void>;
   // Raw reads: every hold by address; every binding event in write order; an alias's presence, opt-out and labels; a
   // session's columns the reads above don't return; every tombstone by id; an action's access_log rows.
   holdRows(): Promise<{ address: string; id: string; bound_at: number }[]>;
@@ -137,11 +141,11 @@ function reads(it: It): void {
     expect(await b.idStatuses(r, [s1, s2, "id:000000000000Z"])).toEqual(new Map([[s2, { status: "busy", status_at: 7 }]]));
     const uses = (await b.aliasUses(r, null)).sort((x, y) => x.address < y.address ? -1 : 1);
     expect(uses).toEqual([
-      { id: s1, principal: B, address: be, scope_kind: "person", scope_ref: B, held: true },
-      { id: s1, principal: B, address: fe, scope_kind: "person", scope_ref: B, held: true },
-      { id: s2, principal: B, address: ops, scope_kind: "person", scope_ref: B, held: true },
-      { id: s2, principal: B, address: zz, scope_kind: "person", scope_ref: B, held: true },
-      { id: cw, principal: C, address: qa, scope_kind: "person", scope_ref: C, held: false },
+      { id: s1, principal: B, address: be, scope_kind: "person", scope_ref: B, held: true, actor: null },
+      { id: s1, principal: B, address: fe, scope_kind: "person", scope_ref: B, held: true, actor: null },
+      { id: s2, principal: B, address: ops, scope_kind: "person", scope_ref: B, held: true, actor: null },
+      { id: s2, principal: B, address: zz, scope_kind: "person", scope_ref: B, held: true, actor: null },
+      { id: cw, principal: C, address: qa, scope_kind: "person", scope_ref: C, held: false, actor: null },
     ]);
     expect((await b.aliasUses(r, C)).map(u => u.address)).toEqual([qa]);
     // An alias's and a session's last-seen, a repeat once, a never-seen alias absent (an ids row always has one).
@@ -150,6 +154,33 @@ function reads(it: It): void {
       [s1, { principal: B, harness: null, model: null, effort: null, launcher: 0 }],
       [cw, { principal: C, harness: null, model: null, effort: null, launcher: 0 }],
     ]));
+  });
+
+  // #1698 §3: a use carries its session's holder actor, the actor its live handle was minted under, only when the
+  // session's principal is a service. Mutations: the service-kind join dropped (the user's use gets an actor), the
+  // ended_at filter dropped (the ended handle's use gets one).
+  it("aliasUses carries a service session's live handle's actor, and none for a user's or an ended handle's", async h => {
+    const [live, ended, person] = ["id:0000000000011", "id:0000000000012", "id:0000000000013"];
+    const [a1, a2, a3] = [await h.alias(B, "a1"), await h.alias(B, "a2"), await h.alias(B, "a3")];
+    await h.principal("svc-ingest", "service");
+    await h.principal(B, "user");
+    await register(h, { id: live, principal: "svc-ingest", launcher: false });
+    await register(h, { id: ended, principal: "svc-ingest", launcher: false });
+    await register(h, { id: person, principal: B, launcher: false });
+    await h.handle(live, "act-live", null);
+    await h.handle(ended, "act-ended", 5);
+    await h.handle(person, "act-person", null);
+    await h.hold(a1, live, 1);
+    await h.hold(a2, ended, 1);
+    await h.hold(a3, person, 1);
+    const uses = (await h.bindings.aliasUses(h.read, null)).map(u => [u.address, u.actor]).sort();
+    expect(uses).toEqual([[a1, "act-live"], [a2, null], [a3, null]]);
+    expect((await h.bindings.aliasUses(h.read, "svc-ingest")).map(u => u.actor).sort()).toEqual(["act-live", null]);
+    // With an actor, only that actor's live sessions (#1698 §5): an ended handle's and a person's actor give none.
+    expect((await h.bindings.aliasUses(h.read, null, "act-live")).map(u => [u.address, u.actor])).toEqual([[a1, "act-live"]]);
+    expect(await h.bindings.aliasUses(h.read, "svc-ingest", "act-live")).toHaveLength(1);
+    expect(await h.bindings.aliasUses(h.read, B, "act-live")).toEqual([]);
+    for (const a of ["act-ended", "act-person"]) expect(await h.bindings.aliasUses(h.read, null, a)).toEqual([]);
   });
 }
 

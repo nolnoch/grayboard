@@ -110,6 +110,9 @@ export interface BoardsStore {
   // or archived_by (core setArchived). The conditional write is the check: two archives give one board. An archive
   // waits for a post that passed its gate (lockForPost).
   setArchived(tx: Tx, name: string, by: string | null, now: number): Promise<Board | null>;
+  // Archives every open board of `scope` as `by` at `now` (a team's archive, #1698 §6a), each as setArchived would:
+  // the names archived, in name order.
+  archiveScope(tx: Tx, scope: string, by: string, now: number): Promise<string[]>;
   // A read of a board already judged visible (core readRows), with attachments. thread: every post of the thread the
   // post is in, on this board, by id. before_id: up to `limit` (clamped to 1..200, default 20) posts before it, oldest first.
   // Else the handle's unread (as views counts it) oldest first, up to limit, or when there is none the latest limit

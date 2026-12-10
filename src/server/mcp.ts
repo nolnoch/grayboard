@@ -1,7 +1,7 @@
 import { McpServer, createMcpHandler, fromJsonSchema, isLegacyRequest, PROTOCOL_VERSION_META_KEY, SUBSCRIPTION_ID_META_KEY, WebStandardStreamableHTTPServerTransport, ProtocolError, ProtocolErrorCode, type ServerContext, type McpHttpHandler, type ServerEventBus } from "@modelcontextprotocol/server";
 import { SubscriptionsListenRequestSchema, type CallToolResultSchema } from "@modelcontextprotocol/core";
 import { z } from "zod";
-import { boardTools, DEFAULT_CHANNEL_SOURCE, dmTools, type ToolDef } from "../core/tools.ts";
+import { boardTools, DEFAULT_CHANNEL_SOURCE, dmTools, TEAM_TOOL, type TeamOp, type ToolDef } from "../core/tools.ts";
 import { BIND_TOOL, UNBIND_TOOL } from "../core/bindings.ts";
 import { CoreError } from "../core/errors.ts";
 import { DELEGATE_TOOL } from "../core/delegation.ts";
@@ -13,6 +13,9 @@ import { testPauseAsync } from "../shared/testpause.ts";
 import { ApplicationError, UNBOUND_READS, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
 import { actorDetail } from "./actors.ts";
+import { signedIn } from "./auth.ts";
+import type { OpResult } from "./roles.ts";
+import type { TeamCaller, TeamOps } from "./team_ops.ts";
 import { setRequestClient } from "./request_context.ts";
 import { createResources } from "./resources.ts";
 import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
@@ -100,7 +103,7 @@ type EventsParams = z.infer<typeof EVENTS_PARAMS> & { arguments?: unknown; curso
 type StreamResult = { resultType: "complete"; _meta: Record<string, unknown> };
 const EVENT_REFUSAL_NAMES = new Map<number, (typeof EVENT_REFUSALS)[number]>(Object.entries(EVENT_ERRORS).map(([name, code]) => [code, name as (typeof EVENT_REFUSALS)[number]]));
 
-export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds }) {
+export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds; teams: TeamOps }) {
   const now = opts.now ?? Date.now;
   const trustedOrigin = new URL(opts.trustedOrigin).origin;
   let closed = false, posts = 0, busListeners = 0;
@@ -204,7 +207,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   type Exchange = { request: Request; address: string; live?: Live; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; handle?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
   const exchanges = new AsyncLocalStorage<Exchange>();
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
-  const refusalLogs = rowBudget(now), writeRefusals = rowBudget(now), eventRefusals = rowBudget(now);
+  const refusalLogs = rowBudget(now), writeRefusals = rowBudget(now), toolRefusals = rowBudget(now), eventRefusals = rowBudget(now);
   // A request its client abandoned (#1535: it aborted while the request waited, in the write queue or in `select`) is
   // the client's timeout, i.e. server latency, not a server failure: its own line and category, at warn. A request the
   // server cut (#1541) is neither: the endpoint closing, or the app stopping, which cuts every connection before it
@@ -1015,9 +1018,16 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       server.server.setRequestHandler("resources/subscribe", (req, ctx) => serialized(req.params.uri, ctx, true));
       server.server.setRequestHandler("resources/unsubscribe", (req, ctx) => serialized(req.params.uri, ctx, false));
     }
-    if (role !== "subscriber") registerNativeTools(server, application, hosted, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
-    if (!context.principal.writable) server.gateTools(READ_ONLY_TOOLS[role], tool => writeRefused(context, tool));
-    else server.listSession();
+    if (role !== "subscriber") registerNativeTools(server, application, hosted, opts.teams, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
+    // The team gate first (#1698 §5): a session it excludes gets its refusal, never the read-only one.
+    const gates: ToolGate[] = [];
+    // A service's connection lists it with or without an actor: hosted-core's shared connection lists tools naming
+    // none, and each call names its agent. A call runs only under one.
+    const service = context.principal.authed.kind === "service", notTeam = (name: string) => name !== TEAM_TOOL.name;
+    if (!service || context.principal.actor === null) gates.push({ listed: service ? () => true : notTeam, callable: notTeam, refuse: tool => teamRefused(context, tool) });
+    if (!context.principal.writable) gates.push({ listed: name => READ_ONLY_TOOLS[role].has(name), refuse: tool => writeRefused(context, tool) });
+    if (gates.length) server.gateTools(gates);
+    if (context.principal.writable) server.listSession();
     return server;
   }
   const modernFactory = async () => {
@@ -1081,7 +1091,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     }
     return { ...text(`error: ${tool} needs a write-capable grant, and this client's grant is read-only; it can call ${[...READ_ONLY_TOOLS[context.role]].join(", ")}`), structuredContent: { code: "read_only" }, isError: true };
   }
-  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.events_refused" | "hosted.write_refused", detail: Record<string, unknown>) {
+  // The team tool from a call not under a service's actor (#1698 §5): refused `not_service_actor`, counted, and
+  // audited at most once per grant per window, as writeRefused is.
+  function teamRefused(context: Context, tool: string): CallToolResult {
+    countHostedRefusal("not_service_actor");
+    if (toolRefusals(context.principal.grantId)) {
+      try { auditContext(context, "hosted.tool_refused", { tool, reason: "not_service_actor" }); }
+      catch (e) { hostedFailure("mcp.tool_refused", e); }
+    }
+    const why = context.principal.authed.kind === "service" ? `${tool} acts as one of your service's agents, and this call names none (X-Grayboard-Actor)` : `${tool} is for a service's agents; people use \`grayboard team\``;
+    return { ...text(`error: ${why}`), structuredContent: { code: "not_service_actor" }, isError: true };
+  }
+  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.events_refused" | "hosted.write_refused" | "hosted.tool_refused", detail: Record<string, unknown>) {
     if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
     else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId, ...actorDetail(context.principal) });
   }
@@ -1582,6 +1603,23 @@ const sharedTool = (tool: ToolDef) => ({
 });
 const NATIVE_BOARD_TOOLS = boardTools({ teams: true, attachments: "ids" }).map(tool => ({ name: tool.name, config: sharedTool(tool) }));
 const NATIVE_DM_TOOLS = Object.fromEntries(dmTools({ attachments: "ids" }).map(t => [t.name, sharedTool(t)])) as Record<"dm_send" | "dm_history" | "dm_thread", ReturnType<typeof sharedTool>>;
+const NATIVE_TEAM_TOOL = sharedTool(TEAM_TOOL);
+type TeamArgs = { op: TeamOp; team: string; member?: string; role?: string; policy?: string; name?: string };
+function teamOp(teams: TeamOps, caller: TeamCaller, a: TeamArgs): Promise<OpResult> {
+  switch (a.op) {
+    case "create": return teams.create(caller, a.team);
+    case "add": return teams.add(caller, a.team, a.member, a.role);
+    case "invite": return teams.invite(caller, a.team, a.member, a.role);
+    case "remove": return teams.remove(caller, a.team, a.member);
+    case "leave": return teams.leave(caller, a.team);
+    case "policy": return teams.policy(caller, a.team, a.policy);
+    case "members": return teams.members(caller, a.team);
+    case "withdraw": return teams.withdraw(caller, a.team, a.member);
+    case "archive": return teams.archive(caller, a.team);
+    case "create_alias": return teams.createAlias(caller, a.team, a.name);
+    case "delete_alias": return teams.deleteAlias(caller, a.team, a.name);
+  }
+}
 const NATIVE_DELEGATE_INPUT = fromJsonSchema<{ persona: string; task: string; context?: string; to?: string }>({ ...DELEGATE_TOOL.inputSchema, additionalProperties: false } as Parameters<typeof fromJsonSchema>[0]);
 const DM_INBOX_INPUT = z.strictObject({ days: z.number().positive().max(MAX_INBOX_DAYS).optional() });
 const DM_ACK_INPUT = z.strictObject({ message_id: z.union([id, ids.min(1)]) });
@@ -1603,12 +1641,16 @@ export const READ_ONLY_TOOLS: Record<HostedRole, ReadonlySet<string>> = {
   subscriber: new Set(["whoami"]),
 };
 type ToolsHandler = (request: { params?: { name?: unknown } }, ctx: ServerContext) => Promise<Record<string, unknown>>;
+// One tool gate: the tools it lists, and its refusal of a registered one it doesn't. A session's gates compose: it
+// lists what every gate lists, and a call is refused by the first gate that excludes the tool.
+// `callable`, when a gate lists more than it serves: the tools a call may name (default `listed`).
+type ToolGate = { listed: (name: string) => boolean; callable?: (name: string) => boolean; refuse: (name: string) => CallToolResult };
 export class HostedMcpServer extends McpServer {
-  // Filters tools/list to `listed` and refuses a tools/call of a registered tool outside it with `refuse`, before the
+  // Filters tools/list to what every gate lists and refuses a tools/call of a registered tool a gate excludes with that gate's `refuse`, before the
   // SDK validates its arguments. It wraps the SDK's stored handlers (setToolRequestHandlers puts both in
   // `server._requestHandlers`, a Map, when the server is built with the tools capability), so call it once the
   // server is built; it throws if the SDK no longer stores them there, rather than serve an ungated list.
-  gateTools(listed: ReadonlySet<string>, refuse: (name: string) => CallToolResult) {
+  gateTools(gates: readonly ToolGate[]) {
     const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
     const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
     const call = handlers instanceof Map ? handlers.get("tools/call") as ToolsHandler | undefined : undefined;
@@ -1616,11 +1658,12 @@ export class HostedMcpServer extends McpServer {
     const registered = (this as unknown as { _registeredTools: RegisteredTools })._registeredTools;
     handlers.set("tools/list", async (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
       const result = await list(request, ctx);
-      return { ...result, tools: (result.tools as { name: string }[]).filter(tool => listed.has(tool.name)) };
+      return { ...result, tools: (result.tools as { name: string }[]).filter(tool => gates.every(g => g.listed(tool.name))) };
     });
     handlers.set("tools/call", (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
       const name = request.params?.name;
-      if (typeof name === "string" && !listed.has(name) && Object.hasOwn(registered, name)) return Promise.resolve(refuse(name));
+      const gate = typeof name === "string" && Object.hasOwn(registered, name) ? gates.find(g => !(g.callable ?? g.listed)(name)) : undefined;
+      if (gate) return Promise.resolve(gate.refuse(name as string));
       return call(request, ctx);
     });
   }
@@ -1684,7 +1727,7 @@ type ToolInternals = {
   };
 }
 
-function registerNativeTools(server: McpServer, application: Application, hosted: HostedSessions, current: (ctx: ServerContext) => Promise<Context>, report: (error: unknown, tool: string) => void, refuse: (code: string) => void) {
+function registerNativeTools(server: McpServer, application: Application, hosted: HostedSessions, teams: TeamOps, current: (ctx: ServerContext) => Promise<Context>, report: (error: unknown, tool: string) => void, refuse: (code: string) => void) {
   // A pending alias_lost notice (#453) rides after the result, success or refusal, as the plugin's do; `_meta`
   // marks it, so a host caching this session's instructions fetches them again.
   const said = (result: CallToolResult, notice: string | undefined): CallToolResult => notice
@@ -1743,6 +1786,21 @@ function registerNativeTools(server: McpServer, application: Application, hosted
     description: DELEGATE_TOOL.description,
     inputSchema: NATIVE_DELEGATE_INPUT,
   }, (a, ctx) => run(ctx, "delegate", (session, tx) => application.delegate(tx, session, a)));
+  // The team ops (#1698 §5) act for the principal and its actor, not a bound name: each runs its own write, and its
+  // refusal comes back as a tool error naming its code.
+  server.registerTool(TEAM_TOOL.name, NATIVE_TEAM_TOOL, async (a, ctx) => {
+    try {
+      const result = await timeTool("team", async () => {
+        const { principal } = await current(ctx);
+        return teamOp(teams, { user: signedIn(principal.authed), actor: principal.actor }, a as TeamArgs);
+      });
+      if ("refused" in result) {
+        refuse(result.refused.code);
+        return { ...text(`error: ${result.refused.message}`), structuredContent: { code: result.refused.code }, isError: true };
+      }
+      return text(result.body);
+    } catch (e) { report(e, "team"); return refusal(e); }
+  });
   server.registerTool("dm_history", dm.dm_history,
     (a, ctx) => run(ctx, "dm_history", (session, tx) => application.history(tx, session, a as Parameters<typeof application.history>[2])));
   server.registerTool("dm_thread", dm.dm_thread, (a, ctx) => run(ctx, "dm_thread", (session, tx) => application.thread(tx, session, a.thread as number)));

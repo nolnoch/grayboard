@@ -304,7 +304,7 @@ describe("a service is not a user", () => {
     expect(await accessAudits(srv, "auth.user_disabled")).toEqual([]);
     expect(await accessAudits(srv, "auth.session_revoked")).toEqual([]);
     expect((await api(alice, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    expect(await api(alice, "POST", "/api/teams/eng/add", { email: SVC })).toMatchObject({ status: 400, body: { message: expect.stringContaining("services don't join teams") } });
+    expect(await api(alice, "POST", "/api/teams/eng/add", { email: SVC })).toMatchObject({ status: 400, body: { message: expect.stringContaining("is a service; name one of its agents actor:<id>") } });
     expect(await row(srv, "SELECT count(*) AS n FROM team_members")).toEqual({ n: 1 });
   });
 
@@ -438,12 +438,12 @@ describe("audit fixes (#270 step 2)", () => {
     const b = await srv.hosted(B, "be", { delivery: false });
     const sent = await s.call<{ message_id: number; wakes?: false; wake_note?: string }>("dm_send", { to: `${B}/be`, body: "a question" });
     expect(sent.wakes).toBe(false);
-    expect(sent.wake_note).toBe(`Delivered as mail: ${B}'s agent won't act on it until its user does; a service's direct messages don't wake a user's agents, and no team policy changes that (a service is never a team member).`);
+    expect(sent.wake_note).toBe(`Delivered as mail: ${B}'s agent won't act on it until its user does; a service's agent wakes a user's agents only in a collaborative or delegating team they share (the team tool).`);
     const reply = await b.call<{ wakes?: false; wake_note?: string }>("dm_send", { to: `${SVC}/w-1`, body: "an answer", parent_id: sent.message_id });
-    expect(reply.wake_note).toBe(`Delivered as mail: service ${SVC}'s agent isn't woken by a user's direct messages, and no team policy changes that (a service is never a team member).`);
+    expect(reply.wake_note).toBe(`Delivered as mail: service ${SVC}'s agent isn't woken by a user's direct messages unless the two share a collaborative or delegating team, which its service adds it to.`);
     for (const note of [sent.wake_note, reply.wake_note]) expect(note).not.toContain("grayboard team policy");
     const d = await refusedText(s.call("delegate", { persona: "p", task: "t", to: `${B}/be` }));
-    expect(d).toBe(`"${B}/be" belongs to another principal, and a service and a user can't delegate to each other: no team policy reaches a service, which is never a team member`);
+    expect(d).toBe(`"${B}/be" belongs to another principal, and a service and a user can't delegate to each other: no team policy grants delegation to or from a service's agent`);
     expect(await create(root, "human", [A])).toMatchObject({ status: 400, body: { message: expect.stringContaining("reserved") } });
     expect(await serviceRows()).toEqual([{ name: SVC, kind: "service", email: SVC }]);
   });

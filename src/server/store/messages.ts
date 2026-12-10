@@ -13,6 +13,9 @@ export type MessageRow = { id: number; sender: string; recipient_type: "user" | 
 export type MessageFiles = { ids: number[]; uploader: Uploader };
 // A post on a service's board (#270 D6): its author address, board and the board's scope.
 export type ServicePost = { author: string; board: string; scope: string };
+// A message's or post's writer as of the write: its signed-in user (F-10) and its session's actor (#1698 §2), null for
+// an actor-less writer and rows from before it.
+export type Writer = { user: string; actor: string | null };
 // What a retract did (#807 P3 C5 decision 4): "retracted"; "read", delivered or past the recipient's cursor; "replied",
 // a reply exists; "gone", no direct message of that id from that sender. The store's checks decide, not the caller's
 // pre-check, so a race the pre-check missed still gets the right refusal.
@@ -42,10 +45,10 @@ export interface MessagesStore {
     tx: Tx, sender: string, recipientType: "user" | "team", recipient: string, body: string, parentId: number | null, pending?: boolean,
     files?: MessageFiles, senderId?: string | null, via?: string | null, senderUser?: string | null, human?: boolean,
   ): Promise<MessageRow>;
-  // The writer's signed-in user of each message and post that has one
-  // recorded (rows from before F-10, bounces and system posts have none);
+  // The writer of each message and post that has a signed-in user
+  // recorded (rows from before F-10, bounces and system posts have none), with its actor (sender_actor/author_actor);
   // and of each post on a service's board (#270 D6), its author address and board, which wake.service_invoke judges.
-  writerUsers(r: Read, messageIds: number[], postIds: number[]): Promise<{ messages: Map<number, string>; posts: Map<number, string>; servicePosts: Map<number, ServicePost> }>;
+  writers(r: Read, messageIds: number[], postIds: number[]): Promise<{ messages: Map<number, Writer>; posts: Map<number, Writer>; servicePosts: Map<number, ServicePost> }>;
   // Which of these messages `delegate` wrote: each has a delegation.requested row targeting its recipient (#256).
   delegationIds(r: Read, messageIds: number[]): Promise<Set<number>>;
   // The row alone, without its attachments: an access or ack check.

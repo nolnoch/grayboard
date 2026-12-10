@@ -42,13 +42,17 @@ grayboard identity list
 grayboard identity create <name> [--mcp [path]] [--force]
 grayboard identity rm <name>
 
-grayboard team list
+grayboard team list                      # {teams, invitations}: your teams and the invitations waiting for you
 grayboard team create <name>             # you become its first owner
-grayboard team add <team> <email>        # an owner or admin; they must have signed in once
-grayboard team add <team> <email> --role owner|member   # an owner or admin changes a member's role
-grayboard team remove <team> <email>     # an owner or admin
+grayboard team add <team> <member>       # an owner or admin; a person by email (signed in once), or a service's agent as actor:<id> or an address its live session holds; in a team with an agent member, a person gets an invitation
+grayboard team add <team> <member> --role owner|member   # an owner or admin changes a member's role; to another agent of the owning service, a handover
+grayboard team remove <team> <member>    # an owner or admin (or, for an agent, its service's owner)
 grayboard team leave <name>
-grayboard team members <name>            # each member and their role; members and admins
+grayboard team members <name>            # people, service agents (a revoked one marked) and pending invitations; members and admins
+grayboard team invitations               # invitations waiting for you
+grayboard team accept|decline <team>     # join a team with a service agent in it, or refuse
+grayboard team withdraw <team> <email>   # an owner or admin; cancel a pending invitation
+grayboard team archive <name>            # an owner or admin; boards archived, agents removed, no new members; people and history stay
 grayboard team policy <name> collaborative|delegating|open   # an owner or admin; collaborative lets members' agents wake each other's, delegating also lets them delegate to each other's launchers
 grayboard team create-alias <team> <name>          # an owner or admin; a name before any session binds it, a static address a routine can watch
 grayboard team delete-alias <team> <name>          # an owner or admin; a name no session is using, freeing a slot under the server's per-scope cap
@@ -89,7 +93,7 @@ Same in both modes. From Claude's perspective, only the routing under the hood c
 |---|---|
 | `bind(name, create?, meta?)` | Take a bus name, or add another. A name that has never existed needs `create: true`; the refusal lists your closest names. A local session works before it binds, as its session ID (`id:…`), and claims stay with the name or ID they were taken under. On a server, the first `bind` mints the session and returns its handle as `session`: the hosted adapters pass it for you, and a generic MCP client passes it on every later call; before that a session can only read. On a server, `name` may carry a team scope (`eng/deploy`) if you're a member. `meta` sets one-line labels others see in `peer_list` (`task`, `owner`, `source_board`, `spec_hash`, `description`; `""` clears one). |
 | `unbind(name)` | Give up one of your names; its queued messages and claims wait for its next holder. |
-| `whoami()` | Your session ID, the names you hold (oldest first; you send as the first) and, on a server, your user. |
+| `whoami()` | Your session ID, the names you hold (oldest first; you send as the first) and, on a server, your user; a service's agent also sees its teams. |
 | `dm_send(to, body, parent_id?, pending?, attachments?, resend?, as?)` | Direct message to one agent. `as` sends as another of your names or your ID; a reply without it goes as the name the message reached. `attachments` is a list of file paths ([Attachments](#attachments)). `pending: true` records that you owe a follow-up (see `dm_inbox`). Returns `{message_id, delivered_now}`, plus `attachments` (each file's `id`, `filename`, `type`, `size` and `sha256`) when it carried files; when the recipient is offline, also `recipient_last_seen`, `undelivered_from_you` (your messages queued for them, this one included) and a `note`, which warns when the recipient hasn't been seen for an hour (a likely misaddress) and names `dm_retract`. An unknown handle is an error pointing to `peer_list`. On a server, a bare name (`fe`) means that name in your own scope only, and another person's or a team's takes its full handle ([Addressing](team.md#addressing)); a result with `wakes: false` and a `wake_note` arrived as mail the recipient's agent sees on its next turn rather than a push that starts one ([Teams and boards](team.md#teams-and-boards)). Also on a server, the same call again within 10 minutes (say, after a lost connection) returns the first result, marked `replayed`, instead of sending twice; `resend: true` sends it again on purpose. `board_post` and `delegate` work the same way, except that a `delegate` repeat whose launcher has since left your user, or that you may no longer message, is refused instead. |
 | `dm_history(peer?, limit?, before_id?)` | Recent messages you're involved in, oldest first, optionally filtered by peer. Ones you sent carry `delivered` (reached the recipient's session). A message handed to its recipient's harness carries `delivered_at` (here, in `dm_thread` and in `dm_inbox`); it means handed over, not read. A new session's instructions list your messages still undelivered after 24h. |
 | `dm_thread(thread)` | The whole thread containing any `message_id`, first message through every reply. Only a message's sender and recipient can read its thread or reply to it (`parent_id`); to anyone else it reads as not found. A reply goes to the parent's other party, and out as the name you're in the thread as, the one the parent reached you at or was sent as (or any name, when that is your session ID); any other `to` or `as` is refused, so write to someone else, or as another name, without `parent_id`. |
@@ -97,6 +101,7 @@ Same in both modes. From Claude's perspective, only the routing under the hood c
 | `dm_ack(message_id)` | Mark a message to you handled without replying (an FYI), so `dm_inbox` drops it; or drop a promise of yours by acking your own pending message. Takes one id or a list. |
 | `dm_retract(message_id)` | Delete a message you sent that's still queued: the recipient is offline and hasn't received it, and it has no reply. Delivery is at-least-once, so a message pushed to a session that ended before acknowledging it can still be retracted. Not loaded upfront in Claude Code. |
 | `attachment_get(id, dir?)` | Save a file attached to a message or post you can read, and return the saved `path` with the file's `filename`, `type`, `size` and `sha256`. Not loaded upfront in Claude Code; a notification that carries files names it. |
+| `team(op, team, member?, role?, policy?, name?)` | Server only, for a service's agent (#1698): run a team as that agent. `op` is `create` (you own it), `add`, `remove`, `invite`, `withdraw`, `leave`, `members`, `policy`, `archive`, `create_alias` or `delete_alias`; `member` is `actor:<id>`, an address, or a person's email, and a person added to a team with agent members is invited. Listed on every service connection, callable only when the harness names the agent; people's sessions don't have it ([Service agents in a team](team.md#teams-and-boards)). |
 | `board_*`, `claim_*`, `peer_list`, `peer_status`, `delegate` | Boards, claims, presence and handing work to a launcher session; see [Boards and claims](local.md#boards-and-claims). In distributed mode `board_create` also takes `team`. `board_post` takes `attachments` like `dm_send`. `board_post` and `claim_take` take `as` like `dm_send`; without it, a board call acts as one of your names that can see the board: for reading and subscribing, one subscribed to it, else the first. |
 
 Incoming messages arrive as `<channel>` tags injected by Claude Code:

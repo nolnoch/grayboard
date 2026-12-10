@@ -479,6 +479,13 @@ export function makePgBoards({ clock }: { clock: () => number }): BoardsStore {
         WHERE b.name = ${name} AND ${state} RETURNING ${boardCols(sql)}`;
       return row ? toBoard(row) : null;
     },
+    // setArchived's lock first, per board in name order, so an archive waits for the posts that passed their gates.
+    async archiveScope(tx, scope, by, now) {
+      const sql = pgOf(tx);
+      await sql`SELECT 1 FROM boards WHERE scope = ${scope} AND archived_at IS NULL ORDER BY name FOR UPDATE`;
+      return (await sql`UPDATE boards SET archived_at = ${now}::int8, archived_by = ${by}::text
+        WHERE scope = ${scope} AND archived_at IS NULL RETURNING name`).map((r: Record<string, unknown>) => String(r.name)).sort();
+    },
     // Core readRows; the cursor's GREATEST re-evaluates after the row lock (header).
     async read(tx, board, handle, opts, receiver) {
       const sql = pgOf(tx);
@@ -547,10 +554,12 @@ export function makePgBoards({ clock }: { clock: () => number }): BoardsStore {
         throw new MissingPost(p.parentId, p.board);
       }
       try {
-        const [row] = await sql`INSERT INTO posts AS p (board, author, body, parent_id, created_at, expires_at, author_id, via, author_user, human, author_root)
+        // author_actor: the writing session's handle's actor as of the write (#1698 §2), as db.ts's WRITER_ACTOR_SQL.
+        const [row] = await sql`INSERT INTO posts AS p (board, author, body, parent_id, created_at, expires_at, author_id, via, author_user, human, author_root, author_actor)
           VALUES (${p.board}, ${p.author}, ${p.body}, ${p.parentId}::int8, ${p.now}, ${p.expiresAt}::int8, ${p.authorId}::text, ${p.via}::text,
             ${p.authorUser}::text, ${p.human === true},
-            COALESCE((SELECT ri.root_id FROM ids ri WHERE ri.id = ${p.authorId}::text), ${p.authorId}::text)) RETURNING ${postCols(sql)}`;
+            COALESCE((SELECT ri.root_id FROM ids ri WHERE ri.id = ${p.authorId}::text), ${p.authorId}::text),
+            (SELECT h.actor_id FROM hosted_handles h WHERE h.session_id = ${p.authorId}::text)) RETURNING ${postCols(sql)}`;
         appendedOn(tx, { kind: "post", board: p.board });
         return toPost(row);
       } catch (e) {

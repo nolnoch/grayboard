@@ -57,8 +57,10 @@ export function makePgMessages({ clock, attachmentLimits }: { clock: () => numbe
       const locked = files ? await lockUnsent(sql, files.ids, files.uploader, attachmentLimits) : [];
       let row: MessageRow;
       try {
-        [row] = await rows(sql`INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, via, sender_user, human)
-          VALUES (${sender}, ${senderId}, ${recipientType}, ${recipient}, ${body}, ${parentId}, ${clock()}, ${pending}, ${via}, ${senderUser}, ${human})
+        // sender_actor: the sending session's handle's actor as of the write (#1698 §2), as db.ts's WRITER_ACTOR_SQL.
+        [row] = await rows(sql`INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, via, sender_user, human, sender_actor)
+          VALUES (${sender}, ${senderId}, ${recipientType}, ${recipient}, ${body}, ${parentId}, ${clock()}, ${pending}, ${via}, ${senderUser}, ${human},
+            (SELECT h.actor_id FROM hosted_handles h WHERE h.session_id = ${senderId}::text))
           RETURNING ${cols(sql)}`) as [MessageRow];
       } catch (e) {
         throw (parentId !== null && missingParent(e, parentId)) || e;
@@ -71,11 +73,13 @@ export function makePgMessages({ clock, attachmentLimits }: { clock: () => numbe
       const sql = pgOf(r);
       return (await rows(sql`SELECT ${cols(sql)} FROM messages WHERE id = ${id}`))[0];
     },
-    async writerUsers(r, messageIds, postIds) {
+    async writers(r, messageIds, postIds) {
       const sql = pgOf(r);
-      const pairs = async (q: Promise<Row[]>) => new Map((await q).map(x => [int8(x.id), x.user as string] as const));
-      const messages = await pairs(messageIds.length ? sql`SELECT id, sender_user AS user FROM messages WHERE id = ANY(${messageIds}::int8[]) AND sender_user IS NOT NULL` : Promise.resolve([]));
-      const posts = await pairs(postIds.length ? sql`SELECT id, author_user AS user FROM posts WHERE id = ANY(${postIds}::int8[]) AND author_user IS NOT NULL` : Promise.resolve([]));
+      const pairs = async (q: Promise<Row[]>) => new Map((await q).map(x => [int8(x.id), { user: x.user as string, actor: (x.actor as string | null) ?? null }] as const));
+      const messages = await pairs(messageIds.length
+        ? sql`SELECT id, sender_user AS user, sender_actor AS actor FROM messages WHERE id = ANY(${messageIds}::int8[]) AND sender_user IS NOT NULL` : Promise.resolve([]));
+      const posts = await pairs(postIds.length
+        ? sql`SELECT id, author_user AS user, author_actor AS actor FROM posts WHERE id = ANY(${postIds}::int8[]) AND author_user IS NOT NULL` : Promise.resolve([]));
       const service: Row[] = postIds.length ? await sql`SELECT p.id, p.author, p.board, b.scope FROM posts p JOIN boards b ON b.name = p.board
           WHERE p.id = ANY(${postIds}::int8[]) AND b.scope LIKE 'service:%'` : [];
       const servicePosts = new Map(service.map(x => [int8(x.id), { author: x.author, board: x.board, scope: x.scope } as ServicePost] as const));

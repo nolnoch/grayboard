@@ -17,6 +17,8 @@ import type { Principal } from "../core/resolver.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, isValidIdentityName } from "../shared/addressing.ts";
 import { writeAudit } from "./audit.ts";
 import type { InvokeBinding, PrincipalRow, Repo, Team, User } from "./db.ts";
+import type { WakeSide } from "./store/actor_teams.ts";
+import type { TeamPolicy } from "./store/identity.ts";
 import { RateLimiter, type RateLimit } from "./rate_limit.ts";
 
 // Who besides you can reach your human (your phone, through the Slack
@@ -63,9 +65,12 @@ export type AuthzRequest =
   | { verb: "session.act"; user: string; session: string; row: SessionFacts | undefined }
   | { verb: "hosted.session"; session: string; user: number; client: string; actor: string | null; row: { user: number; client: string; actor: string | null } }
   | { verb: "attachment.read"; identity: string; attachment: string; reach: AttachmentReach | undefined }
-  | { verb: "team.read" | "team.manage" | "team.leave"; user: SignedIn; team: Team | undefined }
+  | { verb: "team.read" | "team.manage" | "team.leave"; user: SignedIn; team: Team | undefined; actor?: string | null }
+  // An owner-gated write that adds or removes a service's actor (#1698 §3): `target` is the actor and its service.
+  // handover: an owner add of an actor whose service already owns the team through another of its actors (§6).
+  | { verb: "team.add_actor" | "team.remove_actor"; user: SignedIn; team: Team | undefined; actor?: string | null; target: { actor: string; service: string; handover?: true } }
   | { verb: "admin"; user: SignedIn }
-  | { verb: "msg.wake"; from_user: string; to_user: string; post?: WakePost }
+  | { verb: "msg.wake"; from_user: string; to_user: string; from_actor?: string | null; to_actor?: string | null; post?: WakePost }
   | { verb: "delegate.to"; from_user: string; to_user: string }
   | { verb: "alias.see"; principal: Principal; scope: ActScope }
   | { verb: "service.invoke"; principal: Principal | null; service: string; board: string }
@@ -90,20 +95,26 @@ export type SessionFacts = { principal: string | null; viewer: boolean; ended_at
 // the role and scope (a team's name, null for the org) it looked for; an allow also carries the binding that allowed
 // it. The id rides beside the rule, never in it: callers compare rule strings, and rows group by them.
 // `team`: the team whose binding carried a member's right (#270 D6), so the row ties the act to the membership.
-export type RoleFacts = { binding?: number; role?: Role; scope?: string | null; team?: string };
+// `actor_member`: a team principal with a service holder (#1698 §3) asked, so the team's binding didn't count.
+// `from_actor`/`to_actor`: msg.wake's sides that were service actors (#1698 §3).
+// `actor`: the service actor a team.* decision judged (#1698 §3): its membership, and the actor its team_owner binding names.
+export type RoleFacts = { binding?: number; role?: Role; scope?: string | null; team?: string; actor_member?: true; from_actor?: string; to_actor?: string; actor?: string };
 export type Decision =
   | ({ allow: true; rule: string } & RoleFacts)
   | ({ allow: false; code: "forbidden" | "not_found"; reason: string; rule: string } & Omit<RoleFacts, "binding">);
 
 // The roles (#927): each fixes its scope's kind (null: the org) and the principal kinds that may hold it.
 // A row whose role isn't here grants nothing: every lookup names its role. service_owner (#270 D1) is a service's
-// accountability record and manages its credentials and federations (service.manage, #1699 S1). service_invoke (#270 D6) is the right to post on
-// a service's board and be woken by its replies; a team's binding counts for its members, so a whole team is
-// grantable (a service is never a team member, so it holds only directly).
+// accountability record: it manages the service's credentials and federations (service.manage, #1699 S1) and its
+// agents' team memberships (#1698 §3: removing one, and handing over a team the service owns, which only reduces or
+// moves access). service_invoke (#270 D6) is the right to post on a service's board and be woken by its replies; a
+// team's binding counts for its person members, so a whole team is grantable, and never for its actor members (#1698
+// §3, R8), so a service holds it only directly.
 export type Role = "org_admin" | "team_owner" | "service_owner" | "service_invoke";
 export const ROLES: Readonly<Record<Role, { scope: "team" | "service" | null; holders: readonly Principal["kind"][] }>> = {
   org_admin: { scope: null, holders: ["user"] },
-  team_owner: { scope: "team", holders: ["user"] },
+  // A service holds team_owner only through one of its actors, which the binding names (#1698 §2).
+  team_owner: { scope: "team", holders: ["user", "service"] },
   service_owner: { scope: "service", holders: ["user"] },
   service_invoke: { scope: "service", holders: ["user", "service", "team"] },
 };
@@ -131,10 +142,15 @@ export interface PolicyReads {
   roleBinding(userId: number, role: Role, teamId: number | null): Promise<number | undefined>;
   // A principal's service_invoke binding on a service, its own or a team's it's a member of (#270 D6).
   invokeBinding(holder: Principal, service: string): Promise<InvokeBinding | undefined>;
-  // A user's service_owner binding id on a service, if held (#1699 S1).
-  ownerBinding(userId: number, service: string): Promise<number | undefined>;
   shareAny(userA: number, userB: number): Promise<boolean>;
-  shareCollaborative(userA: number, userB: number): Promise<boolean>;
+  // Whether the actor is a member of the unarchived team (scope.actor_member's primary-key probe, #1698 §3).
+  isActorMember(teamId: number, actor: string): Promise<boolean>;
+  // The actor's service's binding id for a role on a team, when that binding names the actor (#1698 §3).
+  actorRoleBinding(actor: string, role: Role, teamId: number): Promise<number | undefined>;
+  // A user's service_owner binding id on a service, if held (#1698 §3, #1699 S1).
+  serviceOwner(userId: number, service: string): Promise<number | undefined>;
+  // Whether two sides, a person or a service's actor, share an unarchived team of one of `policies` (#1698 §3).
+  shareTeam(a: WakeSide, b: WakeSide, policies: readonly TeamPolicy[]): Promise<boolean>;
   shareDelegating(userA: number, userB: number): Promise<boolean>;
   userByEmail(email: string): Promise<User | undefined>;
 }
@@ -158,7 +174,8 @@ async function driveAsync<T>(g: Rule<T>, reads: PolicyReads): Promise<T> {
 }
 
 // The store groups the decision reads: a Repo's, or another backend's without one (#807 P3 C3a).
-export type PolicyStores = Pick<Repo, "principals" | "teams" | "roles"> & { users: Pick<Repo["users"], "findByEmail"> };
+export type PolicyStores = Pick<Repo, "principals" | "teams" | "roles"> & { users: Pick<Repo["users"], "findByEmail"> }
+  & { actorTeams: Pick<Repo["actorTeams"], "isMember" | "shareTeam"> };
 
 // Policy's reads on one handle: `r` is the caller's body's `Tx` inside a transaction, so the rule sees its writes,
 // else `repo.read`, committed state (#807 P3 A7e3).
@@ -170,9 +187,11 @@ export function policyReads(repo: PolicyStores, r: Read): PolicyReads {
     isMember: (teamId, userId) => repo.teams.isMember(r, teamId, userId),
     roleBinding: (userId, role, teamId) => repo.roles.bindingOf(r, userId, role, teamId),
     invokeBinding: (holder, service) => repo.roles.invokeBinding(r, holder, service),
-    ownerBinding: (userId, service) => repo.roles.ownerBinding(r, userId, service),
     shareAny: (userA, userB) => repo.teams.shareAny(r, userA, userB),
-    shareCollaborative: (userA, userB) => repo.teams.shareCollaborative(r, userA, userB),
+    isActorMember: (teamId, actor) => repo.actorTeams.isMember(r, teamId, actor),
+    actorRoleBinding: (actor, role, teamId) => repo.roles.actorRoleBinding(r, actor, role, teamId),
+    serviceOwner: (userId, service) => repo.roles.serviceOwnerBinding(r, userId, service),
+    shareTeam: (a, b, policies) => repo.actorTeams.shareTeam(r, a, b, policies),
     shareDelegating: (userA, userB) => repo.teams.shareDelegating(r, userA, userB),
     userByEmail: (email) => repo.users.findByEmail(r, email),
   };
@@ -225,28 +244,66 @@ export function* decide(ctx: PolicyContext, req: AuthzRequest): Rule<Decision> {
       const rule = { post: "attachment.board_visible", message: "attachment.dm_party", unbound: "attachment.uploader" }[req.reach.carrier];
       return req.reach.readable ? allow(rule) : deny(rule, missing, "not_found");
     }
-    case "team.leave":
-      return req.team && (yield* ask("isMember", req.team.id, req.user.id)) ? allow("team.member") : deny("team.member", "not found", "not_found");
+    case "team.leave": {
+      // A service's member is its actor (#1698 §3), never the service's users row.
+      const { team, user, actor } = req;
+      if (team && user.kind === "service") {
+        return actor && (yield* ask("isActorMember", team.id, actor)) ? allow("team.member", { actor }) : deny("team.member", "not found", "not_found");
+      }
+      return team && (yield* ask("isMember", team.id, user.id)) ? allow("team.member") : deny("team.member", "not found", "not_found");
+    }
     case "team.read": {
-      const { team, user } = req;
+      // A service reads a roster through its member actor (#1698 §3), as team.leave judges it; a service is never an admin.
+      const { team, user, actor } = req;
+      if (team && user.kind === "service") {
+        return actor && (yield* ask("isActorMember", team.id, actor)) ? allow("team.member", { actor }) : deny("team.member", "not found", "not_found");
+      }
       if (team && (yield* ask("isMember", team.id, user.id))) return allow("team.member");
       const admin = team ? yield* orgAdmin(ctx, user) : null;
       return admin ?? deny("team.member", "not found", "not_found");
     }
-    case "team.manage": {
-      // An owner is a member (#927): a non-member's binding, if one were left, manages nothing.
-      const { team, user } = req;
-      if (!team) return deny("team.member", "not found", "not_found");
-      const member = yield* ask("isMember", team.id, user.id);
-      const owner = member ? yield* ask("roleBinding", user.id, "team_owner", team.id) : undefined;
-      if (owner !== undefined) return allow("role.team_owner", { binding: owner, role: "team_owner", scope: team.name });
-      const admin = yield* orgAdmin(ctx, user);
-      if (admin) return admin;
-      if (!member) return deny("team.member", "not found", "not_found");
-      return deny("role.team_owner", `only an owner of team "${team.name}" (or an admin) can add or remove members; \`grayboard team members ${team.name}\` lists its owners`, "forbidden", { role: "team_owner", scope: team.name });
+    case "team.manage":
+      return yield* manageRule(ctx, req.team, req.user, req.actor ?? null);
+    case "team.add_actor": {
+      // Adding a service's agent (#1698 §3): an owner actor of that same service, an admin, or a person owner who also
+      // owns the service. Putting the agent in reach of the team's wakes is the service's decision (principle 9).
+      const { team, user, target } = req;
+      const actor = req.actor ?? null;
+      const m = yield* manageRule(ctx, team, user, actor);
+      if (byAdmin(m)) return m;
+      if (user.kind === "service") {
+        if (!m.allow) return m;
+        return user.email === target.service ? m
+          : deny("team.actor_service", `an agent of ${user.email} adds only its own service's agents to a team`, "forbidden", actor ? { actor } : {});
+      }
+      if (!team) return m;
+      const svcOwner = yield* ask("serviceOwner", user.id, target.service);
+      if (m.allow) {
+        // An owner of T who is also an admin adds as the admin: GRAYBOARD_TEAM_CREATE=admins' path (§4).
+        return svcOwner !== undefined ? m : (yield* orgAdmin(ctx, user))
+          ?? deny("team.actor_service", `adding an agent of service ${target.service} to team "${team.name}" is the service's decision: an owner of ${target.service}, or an admin, adds it`, "forbidden", { role: "service_owner", scope: target.service });
+      }
+      // A handover by an owner of the service who doesn't own T (§6's stranded-team recovery): the service already
+      // owns T through another of its agents, so moving that ownership puts no new agent of it in reach of the team.
+      if (svcOwner !== undefined && target.handover) return allow("role.service_owner", { binding: svcOwner, role: "service_owner", scope: target.service });
+      return m;
+    }
+    case "team.remove_actor": {
+      // Removing one is open to more callers than adding one (#1698 §3): the actor itself, T's owners, an admin, and
+      // an owner of the actor's service, whose one power here only ever reduces access.
+      // The actor itself and its service's owner see only teams the actor is in: past them, a team it isn't in reads
+      // as manageRule's refusal would, so neither can probe whether a private team exists.
+      const { team, user, target } = req;
+      const actor = req.actor ?? null;
+      const inTeam = function* () { return !!team && (yield* ask("isActorMember", team.id, target.actor)); };
+      if (team && user.kind === "service" && actor === target.actor && user.email === target.service && (yield* inTeam())) return allow("team.self", { actor });
+      const m = yield* manageRule(ctx, team, user, actor);
+      if (m.allow || !team || user.kind !== "user") return m;
+      const binding = yield* ask("serviceOwner", user.id, target.service);
+      return binding !== undefined && (yield* inTeam()) ? allow("role.service_owner", { binding, role: "service_owner", scope: target.service }) : m;
     }
     case "msg.wake":
-      return yield* wakeRule(req.from_user, req.to_user, req.post);
+      return yield* wakeRule(req.from_user, req.to_user, req.post, req.from_actor ?? null, req.to_actor ?? null);
     case "service.invoke":
       return yield* invokeRule(req.principal, req.service);
     case "service.manage": {
@@ -255,7 +312,7 @@ export function* decide(ctx: PolicyContext, req: AuthzRequest): Rule<Decision> {
       if (!isValidIdentityName(req.service)) return missing;
       // A service never manages itself or another (server-services.md §1: it holds no role).
       if (req.user.kind === "service") return missing;
-      const owner = yield* ask("ownerBinding", req.user.id, req.service);
+      const owner = yield* ask("serviceOwner", req.user.id, req.service);
       if (owner !== undefined) return allow("role.service_owner", { binding: owner, role: "service_owner", scope: req.service });
       return (yield* orgAdmin(ctx, req.user)) ?? missing;
     }
@@ -272,7 +329,7 @@ export function* decide(ctx: PolicyContext, req: AuthzRequest): Rule<Decision> {
       // A service's names are the service's and its invokers' (#270 D4), as a team's are its members'.
       if (req.scope.scope_kind === "service" && !(req.principal.kind === "service" && req.principal.name === req.scope.scope_ref)) {
         const g = yield* invokeGrant(req.principal, req.scope.scope_ref);
-        return g ? allow("alias.see_service", g) : deny("alias.see_service", `no service ${req.scope.scope_ref} that ${req.principal.name} may see`, "not_found", { role: "service_invoke", scope: req.scope.scope_ref });
+        return g ? allow("alias.see_service", g) : deny("alias.see_service", `no service ${req.scope.scope_ref} that ${req.principal.name} may see`, "not_found", { role: "service_invoke", scope: req.scope.scope_ref, ...actorMember(req.principal) });
       }
       return yield* actIn(req.principal, req.scope);
     case "admin":
@@ -303,6 +360,11 @@ function subject(req: AuthzRequest): { target: string | null; detail: Record<str
     case "team.manage":
     case "team.leave":
       return { target: req.team ? `team:${req.team.name}` : null, detail: { team: req.team?.name ?? null } };
+    case "team.add_actor":
+    case "team.remove_actor":
+      return { target: req.team ? `team:${req.team.name}` : null, detail: {
+        team: req.team?.name ?? null, member: `actor:${req.target.actor}`, service: req.target.service, ...("handover" in req.target && req.target.handover ? { handover: true } : {}),
+      } };
     case "admin":
       return { target: null, detail: {} };
     case "msg.wake":
@@ -374,6 +436,10 @@ export function recordDecision(repo: Repo, h: Read, actor: Actor, req: AuthzRequ
     ...(d.allow && d.binding !== undefined ? { binding: d.binding } : {}),
     ...(d.role !== undefined ? { role: d.role, scope: d.scope ?? null } : {}),
     ...(d.allow && d.team !== undefined ? { team: d.team } : {}),
+    ...(d.actor_member ? { actor_member: true } : {}),
+    ...(d.from_actor !== undefined ? { from_actor: d.from_actor } : {}),
+    ...(d.to_actor !== undefined ? { to_actor: d.to_actor } : {}),
+    ...(d.actor !== undefined ? { actor: d.actor } : {}),
     ...Object.fromEntries(Object.entries({ ...detail, ...extra }).map(([k, v]) => [k, clip(v)])),
     user: actor.user,
     address: actor.address ?? null,
@@ -383,6 +449,26 @@ export function recordDecision(repo: Repo, h: Read, actor: Actor, req: AuthzRequ
 
 function isAdmin(ctx: PolicyContext, email: string): boolean {
   return (ctx.admins ?? []).includes(email.toLowerCase());
+}
+
+// team.manage (#927): an owner is a member, so a non-member's binding, if one were left, manages nothing.
+function* manageRule(ctx: PolicyContext, team: Team | undefined, user: SignedIn, actor: string | null): Rule<Decision> {
+  if (!team) return deny("team.member", "not found", "not_found");
+  // A service caller is judged as its actor (#1698 §3): a member, and owner when the service's team_owner binding
+  // on T names it. A service is never an admin.
+  if (user.kind === "service") {
+    if (!actor || !(yield* ask("isActorMember", team.id, actor))) return deny("team.member", "not found", "not_found");
+    const binding = yield* ask("actorRoleBinding", actor, "team_owner", team.id);
+    if (binding !== undefined) return allow("role.team_owner", { binding, role: "team_owner", scope: team.name, actor });
+    return deny("role.team_owner", `only an owner of team "${team.name}" (or an admin) can add or remove members; \`grayboard team members ${team.name}\` lists its owners`, "forbidden", { role: "team_owner", scope: team.name, actor });
+  }
+  const member = yield* ask("isMember", team.id, user.id);
+  const owner = member ? yield* ask("roleBinding", user.id, "team_owner", team.id) : undefined;
+  if (owner !== undefined) return allow("role.team_owner", { binding: owner, role: "team_owner", scope: team.name });
+  const admin = yield* orgAdmin(ctx, user);
+  if (admin) return admin;
+  if (!member) return deny("team.member", "not found", "not_found");
+  return deny("role.team_owner", `only an owner of team "${team.name}" (or an admin) can add or remove members; \`grayboard team members ${team.name}\` lists its owners`, "forbidden", { role: "team_owner", scope: team.name });
 }
 
 // The org admin's allow, or null (#927): a GRAYBOARD_ADMINS email first, reading nothing, so a bootstrap admin
@@ -405,7 +491,14 @@ function* orgAdmin(ctx: PolicyContext, user: SignedIn): Rule<Decision | null> {
 function* actIn(p: Principal, scope: ActScope): Rule<Decision> {
   const ref = scope.scope_ref;
   if (p.kind === "service") {
-    return scope.scope_kind === "service" && ref === p.name ? allow("scope.own_service") : deny("scope.own_service", `${p.name} is a service; it acts only in its own scope`);
+    if (scope.scope_kind === "service" && ref === p.name) return allow("scope.own_service");
+    // A service's actor acts in the scope of each unarchived team it's a member of (#1698 §3); without a holder, or as
+    // a non-member, the deny names no team.
+    if (scope.scope_kind === "team" && p.holder) {
+      const team = yield* ask("teamByName", ref);
+      if (team && (yield* ask("isActorMember", team.id, p.holder.actor))) return allow("scope.actor_member");
+    }
+    return deny("scope.own_service", `${p.name} is a service; it acts only in its own scope`);
   }
   // Read as a missing scope by callers, as a team's is to a non-member: a refusal doesn't say a service exists.
   if (scope.scope_kind === "service") return deny("scope.service", `no user acts in service ${ref}'s scope`);
@@ -430,6 +523,8 @@ function sessionRule(user: string, session: string, row: SessionFacts | undefine
   return allow("session.own");
 }
 
+const WAKE_POLICIES: readonly TeamPolicy[] = ["collaborative", "delegating"];
+
 // Whether what one user's session wrote may wake another user's session
 // (security audit F-03, #103; vision.md principle 9). Sending stays open
 // (msg.send); without this grant the item is delivered as mail that doesn't
@@ -440,7 +535,9 @@ function sessionRule(user: string, session: string, row: SessionFacts | undefine
 // and the other side's acting principal holds service_invoke on it, in both directions: an invoker's request wakes a
 // lane, the lane's reply wakes the invoker. Re-decided at each pull or read, so a revoked binding or a removed
 // membership turns what's queued to ungranted data. Board posts only: a DM between them stays mail (open question 7).
-function* wakeRule(fromUser: string, toUser: string, post?: WakePost): Rule<Decision> {
+// A side that is a service with an actor (#1698 §3: the stored sender_actor/author_actor, or the reading holder's) is
+// judged by that actor's memberships; a person by their own. A team counts only unarchived.
+function* wakeRule(fromUser: string, toUser: string, post?: WakePost, fromActor: string | null = null, toActor: string | null = null): Rule<Decision> {
   if (fromUser === toUser) return allow("wake.same_user");
   const service = post ? serviceOfScope(post.scope) : null;
   if (post && service !== null) {
@@ -450,17 +547,29 @@ function* wakeRule(fromUser: string, toUser: string, post?: WakePost): Rule<Deci
     if (g) return allow("wake.service_invoke", g);
   }
   const a = yield* ask("userByEmail", fromUser), b = yield* ask("userByEmail", toUser);
-  if (a && b && (yield* ask("shareCollaborative", a.id, b.id))) return allow("wake.team_policy");
+  if (a && b) {
+    const fa = a.kind === "service" ? fromActor : null, ta = b.kind === "service" ? toActor : null;
+    const side = (u: User, actor: string | null): WakeSide => (actor !== null ? { actor } : { user: u.id });
+    if (yield* ask("shareTeam", side(a, fa), side(b, ta), WAKE_POLICIES)) {
+      return allow("wake.team_policy", { ...(fa !== null ? { from_actor: fa } : {}), ...(ta !== null ? { to_actor: ta } : {}) });
+    }
+  }
   return deny("wake.cross_user", `${fromUser} shares no collaborative team with ${toUser}; delivered as mail that doesn't wake their agent`);
 }
 
 // The service_invoke binding that carries principal p's right on a service (#270 D6), as a decision's role facts: its
 // own binding, else for a user a team's it's a member of (the team named). One statement, read live, never cached
 // (principles 11, 13).
+// A team principal with a service holder (an actor's T/w, #1698 §3) gets none: an actor member never carries T's right
+// to invoke a service (requirement 5).
 function* invokeGrant(p: Principal, service: string): Rule<RoleFacts | undefined> {
+  if (p.kind === "team" && p.holder) return undefined;
   const b = yield* ask("invokeBinding", p, service);
   return b ? { binding: b.id, role: "service_invoke", scope: service, ...(b.team !== null ? { team: b.team } : {}) } : undefined;
 }
+
+// The deny fact of a team principal held by a service's actor, whose team binding didn't count (#1698 §3).
+const actorMember = (p: Principal | null): { actor_member?: true } => (p?.kind === "team" && p.holder ? { actor_member: true } : {});
 
 // Whether principal p may post on service `service`'s board (#270 D6): the service itself (`service.own`), or a holder
 // of service_invoke on it. A deny reads as a missing board (not_found), the hidden board's refusal, so it never says
@@ -468,7 +577,7 @@ function* invokeGrant(p: Principal, service: string): Rule<RoleFacts | undefined
 function* invokeRule(p: Principal | null, service: string): Rule<Decision> {
   if (p?.kind === "service" && p.name === service) return allow("service.own");
   const g = p ? yield* invokeGrant(p, service) : undefined;
-  return g ? allow("role.service_invoke", g) : deny("role.service_invoke", "no such board", "not_found", { role: "service_invoke", scope: service });
+  return g ? allow("role.service_invoke", g) : deny("role.service_invoke", "no such board", "not_found", { role: "service_invoke", scope: service, ...actorMember(p) });
 }
 
 // Whether a user's session may hand a task to another user's launcher by

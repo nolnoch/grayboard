@@ -26,6 +26,10 @@ const pgIdentityBackend: IdentityBackend = {
       async disable(userId) { await sql`UPDATE users SET disabled_at = ${Date.now()} WHERE id = ${userId}`; },
       async setIdp(userId, issuer, subject) { await sql`UPDATE users SET idp_issuer = ${issuer}, idp_subject = ${subject} WHERE id = ${userId}`; },
       async setPolicyRaw(teamId, policy) { await sql`UPDATE teams SET policy = ${policy} WHERE id = ${teamId}`; },
+      async actor(id, userId, label, lastUsedAt, revokedAt) {
+        await sql`INSERT INTO oauth_actors (id, user_id, client_id, label, created_at, last_used_at, revoked_at, revoked_by)
+          VALUES (${id}, ${userId}, 'test-client', ${label}, ${lastUsedAt}, ${lastUsedAt}, ${revokedAt ?? null}, ${revokedAt === undefined ? null : "test"})`;
+      },
       async registerId(id, principal) { await sql`INSERT INTO ids (id, principal, started_at, last_seen) VALUES (${id}, ${principal}, 0, 0)`; },
       async principalRows() {
         return (await sql`SELECT kind, name, user_id, team_id FROM principals ORDER BY id`)

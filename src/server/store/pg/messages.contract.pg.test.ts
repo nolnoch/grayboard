@@ -32,11 +32,17 @@ const pgMessagesBackend: MessagesBackend = {
       async cursor(address, lastSeenId) {
         await sql`INSERT INTO mailbox_cursors (address, stream_type, stream_ref, last_seen_id) VALUES (${address}, 'direct', ${address}, ${lastSeenId})`;
       },
-      post: (board, scope, author, authorUser) => sql.begin(async t => {
+      post: (board, scope, author, authorUser, authorActor = null) => sql.begin(async t => {
         await t`INSERT INTO boards (name, purpose, scope, created_by, created_at) VALUES (${board}, '', ${scope}, ${author}, 0) ON CONFLICT DO NOTHING`;
-        const [r] = await t`INSERT INTO posts (board, author, body, created_at, author_user) VALUES (${board}, ${author}, 'p', 0, ${authorUser}) RETURNING id`;
+        const [r] = await t`INSERT INTO posts (board, author, body, created_at, author_user, author_actor)
+          VALUES (${board}, ${author}, 'p', 0, ${authorUser}, ${authorActor}::text) RETURNING id`;
         return int8(r.id);
       }),
+      handle: (session, actor) => sql.begin(async t => {
+        await t`INSERT INTO users (email, created_at) VALUES ('handle@example.com', 0) ON CONFLICT DO NOTHING`;
+        await t`INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, actor_id)
+          VALUES (${`hash-${session}`}, ${session}, (SELECT id FROM users WHERE email = 'handle@example.com'), 'client', 0, ${actor})`;
+      }).then(() => undefined),
       // The detail is the object, as delegate's audit row stores it (jsonb).
       async delegation(target, at, messageId) {
         await sql`INSERT INTO access_log (at, actor, action, target, detail) VALUES (${at}, NULL, 'delegation.requested', ${target}, ${{ message_id: messageId }})`;
