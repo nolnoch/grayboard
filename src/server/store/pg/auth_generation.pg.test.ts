@@ -133,7 +133,7 @@ describePg("Postgres auth generation", () => {
     ];
     expect(rows.map((r: { def: string }) => r.def)).toEqual([...actors,
       ...["oauth_grants", "oauth_tokens", "principals", "service_credential_federations", "service_credential_secrets", "service_credentials", "users"].flatMap(want)]);
-    expect(rows.map((r: { enabled: string }) => r.enabled)).toEqual(Array(27).fill("A"));
+    expect(rows.map((r: { enabled: string }) => r.enabled)).toEqual(Array(rows.length).fill("A"));
   });
 
   // settle() and seen() (tests/support/pg_auth.ts) end only on their own marker: an earlier notification, delivered
