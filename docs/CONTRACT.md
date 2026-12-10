@@ -61,7 +61,8 @@ flowchart TD
 | Whether a hosted grant may write: the consent-time bit, write trust, the CIMD write list, the read-only tool gate | `docs/server-grant-write.md` |
 | The server's HTTP MCP endpoint: session binding, streams, legacy sessions, hosted core's server contract, plugin children, attachment transfer | `docs/server-hosted-mcp.md` |
 | The hosted MCP Events view: sources, event type, cursor, `events/*`, hint path, authority, limits and audit | `docs/server-events.md` |
-| The as-built Rust client SDK: transport, wire fixture, delivery stream and its rules, typed tools, the Stage 3 example, the conformance driver, its credentials | `docs/sdk-rust.md` |
+| The as-built Rust client SDK: transport, wire fixture, delivery stream and its rules, typed tools, the Stage 3 example, the conformance driver | `docs/sdk-rust.md` |
+| The Rust SDK's credentials: `StaticBearer`, `ClientCredentials`, `Federated` | `docs/sdk-rust-credentials.md` |
 | Hosted admission, ownership history, grant attachment, the BindGate | `docs/server-hosted-ownership.md` |
 | Actors, per-agent identity under one credential: the `X-Grayboard-Actor` header, the actor row and label, one root per actor, actor revoke and restore, the trust limit | `docs/server-actors.md` |
 | The server's application sessions: request context, bind, the server's binding-event sources, address set, revalidation | `docs/server-sessions.md` |
@@ -69,7 +70,7 @@ flowchart TD
 | The server's access policy: authorization seam, role bindings and admin, attachment uploads and reads, retained HTTP routes | `docs/server-access.md` |
 | Teams: people and service-agent members, owners and handover, invitations, archive, the hosted `team` tool, actor membership's lifecycle | `docs/server-teams.md` |
 | Ending access: logout, per-grant list and revoke, what revoke and disable end, the IdP re-auth clock | `docs/server-offboarding.md` |
-| The server's service principals: the principal's rows and admin routes, credentials' admin side, service boards' access and `service.invoke` | `docs/server-services.md` |
+| The server's service principals: the principal's rows and admin routes, credentials' admin side, workload federation rules, service boards' access and `service.invoke` | `docs/server-services.md` |
 | The read-only admin dashboard: the `/admin` page, its `grayboard-admin` sign-in, its read routes, their audit and cost | `docs/server-admin-dashboard.md` |
 | The server's rate limits: binds, the per-actor tier, authentication failures, the refused-token memo | `docs/server-rate-limits.md` |
 | Build, verified install, deploy files, metrics, backups, plugin distribution | `docs/server-deploy.md` |

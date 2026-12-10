@@ -98,7 +98,7 @@ async function service(p: Pair, secrets = 1) {
   });
 }
 const mint = (p: Pair, secretId: number, token: string, limits = LIMITS) => (tx: Tx) =>
-  p.o.mintServiceToken(tx, { clientId: SVC, secretId, tokenHash: sha(token), scopes: [...OAUTH_SCOPES], limits }, start);
+  p.o.mintServiceToken(tx, { clientId: SVC, method: { secretId }, tokenHash: sha(token), scopes: [...OAUTH_SCOPES], limits }, start);
 
 describePg("OAuth races (Postgres)", () => {
   test("T-C4-1 code race: a second redemption of one code is a replay that revokes the first's grant and leaves no grant of its own", async () => {

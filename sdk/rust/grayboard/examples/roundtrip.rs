@@ -8,6 +8,8 @@
 //!   cargo run --example roundtrip -- w-1 work
 //! ```
 //!
+//! In a GitHub Actions job with `permissions: id-token: write`, leave out the secret: with `GRAYBOARD_CLIENT_ID` and the job's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, it mints with the job's OIDC token instead (`Federated`, #1691), requesting a fresh one per mint with the bus's issuer as its audience. The credential needs a federation rule for the job (`grayboard admin service credential federate add`), and the server must list `https://token.actions.githubusercontent.com` in `GRAYBOARD_FEDERATION_ISSUERS`. Nothing is revoked at the end: the run token lapses at its expiry.
+//!
 //! With `GRAYBOARD_RUN_TOKEN` in place of the issuer, client ID and secret, it uses that token as given (`StaticBearer`).
 //!
 //! With `GRAYBOARD_ACTOR` set, every request names that agent (`Client::with_actor`, #1691): one credential can then
@@ -15,13 +17,59 @@
 
 use futures_util::StreamExt;
 use grayboard::tools::{BindArgs, BoardPostArgs, BoardSubscribeArgs, DmAckArgs, SubscribeMode};
-use grayboard::{Client, ClientCredentials, ClientInfo, DeliveryMode, Error, StaticBearer};
+use grayboard::{
+    Client, ClientCredentials, ClientInfo, DeliveryMode, Error, Federated, StaticBearer,
+};
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
         eprintln!("roundtrip: set {name}");
         std::process::exit(2)
     })
+}
+
+/// A fresh OIDC token for this GitHub Actions job, its audience the bus's issuer: the runner's token-request URL already carries a query, so the audience is appended with `&`.
+async fn job_token(
+    http: reqwest::Client,
+    url: String,
+    bearer: String,
+    audience: String,
+) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        value: String,
+    }
+    let at = format!("{url}&audience={}", query_encode(&audience));
+    let response = http
+        .get(at)
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .map_err(|e| format!("OIDC token request: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OIDC token request answered HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let answer: Answer = response
+        .json()
+        .await
+        .map_err(|e| format!("OIDC token response: {}", e.without_url()))?;
+    Ok(answer.value)
+}
+
+/// Percent-encodes a query value (RFC 3986 unreserved kept).
+fn query_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -32,8 +80,28 @@ async fn main() -> Result<(), Error> {
 
     let url = env("GRAYBOARD_URL");
     let info = ClientInfo::new("grayboard-rust-roundtrip", env!("CARGO_PKG_VERSION"));
-    // The service credential when one is configured; it's kept to revoke the run's token at the end.
-    let (client, credential) = if std::env::var_os("GRAYBOARD_CLIENT_ID").is_some() {
+    // The service credential when one is configured; with a secret it's kept to revoke the run's token at the end.
+    let federated = std::env::var_os("GRAYBOARD_CLIENT_ID").is_some()
+        && std::env::var_os("GRAYBOARD_CLIENT_SECRET").is_none()
+        && std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some();
+    let (client, credential) = if federated {
+        let issuer = env("GRAYBOARD_ISSUER");
+        let (http, token_url, bearer) = (
+            reqwest::Client::new(),
+            env("ACTIONS_ID_TOKEN_REQUEST_URL"),
+            env("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+        );
+        let audience = issuer.clone();
+        let credential = Federated::new(&url, &issuer, env("GRAYBOARD_CLIENT_ID"), move || {
+            job_token(
+                http.clone(),
+                token_url.clone(),
+                bearer.clone(),
+                audience.clone(),
+            )
+        })?;
+        (Client::new(&url, credential, info)?, None)
+    } else if std::env::var_os("GRAYBOARD_CLIENT_ID").is_some() {
         let credential = ClientCredentials::new(
             &url,
             &env("GRAYBOARD_ISSUER"),

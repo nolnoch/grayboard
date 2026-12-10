@@ -1,6 +1,6 @@
 // The Rust SDK's example (sdk/rust/grayboard/examples/roundtrip.rs) against a
 // real server over HTTP, as a service's queue worker (#929 stage 3 and
-// criterion 4; docs/sdk-rust.md §2, §5): an admin creates the service and adds a
+// criterion 4; docs/sdk-rust.md §2, docs/sdk-rust-credentials.md): an admin creates the service and adds a
 // credential through the admin routes; the example mints its own run token with
 // that credential (client_credentials, no browser), binds as the service,
 // subscribes to the service's queue board in push mode and opens its delivery
@@ -9,7 +9,11 @@
 // them, replies in the item's thread, dm_acks the DM, ends and revokes its token.
 // The same run with only GRAYBOARD_RUN_TOKEN, as a launcher hands a static
 // service run token to a process (#1313): no credential, so no mint and no
-// revoke, and the token still works afterwards.
+// revoke, and the token still works afterwards. And the same run as a CI job
+// with no secret (#1691 §6b, test 18's Federated): the credential holds a
+// federation rule for the fake issuer, and the example mints with the job's
+// OIDC token, requested GitHub Actions' way, a fresh one per mint; nothing to
+// revoke.
 // Asserted on server state, not the example's output. Cargo isn't on dev boxes or
 // in the pre-push hook, so this runs only when GRAYBOARD_RUST_EXAMPLE names the
 // built example; `scripts/e2e.sh rust-sdk` builds it and sets it.
@@ -17,6 +21,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { HostedSession } from "../support/hosted_session.ts";
 import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
+import { startFakeOidc, type FakeOidc } from "../support/fake_oidc.ts";
 import { holderOf } from "../support/hosted_rows.ts";
 import { rows as repoRows } from "../support/repo_sql.ts";
 import { until } from "../support/until.ts";
@@ -31,15 +36,20 @@ const ACTOR = "ci:rust-roundtrip.worker-1";
 if (!example) console.log("rust_sdk: skipped (set GRAYBOARD_RUST_EXAMPLE to the built roundtrip example, or run scripts/e2e.sh rust-sdk)");
 
 let srv: HostedServer | undefined;
+let oidc: FakeOidc | undefined;
 const sessions: HostedSession[] = [];
 afterEach(async () => {
   await Promise.allSettled(sessions.splice(0).map(s => s.close()));
   await srv?.stop();
+  oidc?.stop();
+  oidc = undefined;
 });
 
-async function roundtrip(auth: "credentials" | "static") {
+async function roundtrip(auth: "credentials" | "static" | "federated") {
   expect(existsSync(example!)).toBe(true);
-  srv = await hostedServer({ admins: [ROOT] }, EMAIL);
+  // The CI platform's issuer, which the server trusts by configuration.
+  if (auth === "federated") oidc = await startFakeOidc({ clientId: "unused", clientSecret: "s", user: { sub: "repo:o/r:ref:refs/heads/main" } });
+  srv = await hostedServer({ admins: [ROOT], ...(oidc ? { federation: { issuers: [oidc.issuer], maxAssertionSeconds: 600 } } : {}) }, EMAIL);
   const s = srv;
   // Through repo_sql, so the run asserts the same rows on a SQLite or a Postgres server (GRAYBOARD_TEST_BACKEND).
   const rows = <T>(sql: string, ...args: (string | number)[]) => repoRows<T>(s, sql, ...args);
@@ -56,6 +66,7 @@ async function roundtrip(auth: "credentials" | "static") {
   const other = await admin("/api/admin/services/credentials", { service: SVC });
   expect(rust.source).toBe("generic");
   await admin("/api/admin/roles/grant", { role: "service_invoke", principal: EMAIL, scope: SVC });
+  if (oidc) await admin("/api/admin/services/credentials/federations", { client_id: rust.client_id, issuer: oidc.issuer, subject: "repo:o/r:ref:refs/heads/main", claims: {} });
 
   // The service's other session creates its queue board (so the board is the service's) and later sends the DM.
   const mint = async (c: Record<string, any>) => {
@@ -74,11 +85,12 @@ async function roundtrip(auth: "credentials" | "static") {
   const invoker = await s.hosted(EMAIL, "ts-peer");
 
   const env: Record<string, string | undefined> = { ...process.env, GRAYBOARD_URL: s.resource, GRAYBOARD_SESSION: SESSION };
-  for (const name of ["GRAYBOARD_ISSUER", "GRAYBOARD_CLIENT_ID", "GRAYBOARD_CLIENT_SECRET", "GRAYBOARD_RUN_TOKEN", "GRAYBOARD_TOKEN"]) delete env[name];
+  for (const name of ["GRAYBOARD_ISSUER", "GRAYBOARD_CLIENT_ID", "GRAYBOARD_CLIENT_SECRET", "GRAYBOARD_RUN_TOKEN", "GRAYBOARD_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]) delete env[name];
   // #1691 test 18: the run names its agent under either credential.
   env.GRAYBOARD_ACTOR = ACTOR;
   // The launcher's static run token, minted with the example's credential, which the example itself never sees.
   if (auth === "static") env.GRAYBOARD_RUN_TOKEN = await mint(rust);
+  else if (oidc) Object.assign(env, { GRAYBOARD_ISSUER: s.issuer, GRAYBOARD_CLIENT_ID: rust.client_id, ACTIONS_ID_TOKEN_REQUEST_URL: oidc.workload.url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: oidc.workload.token });
   else Object.assign(env, { GRAYBOARD_ISSUER: s.issuer, GRAYBOARD_CLIENT_ID: rust.client_id, GRAYBOARD_CLIENT_SECRET: rust.client_secret });
   const run = Bun.spawn([example!, "w-1", "work"], { env, stdout: "pipe", stderr: "pipe" });
   const killer = setTimeout(() => run.kill(), 60_000);
@@ -119,9 +131,17 @@ async function roundtrip(auth: "credentials" | "static") {
   // nothing (the launcher holds the token). The other credential's token is untouched either way.
   const tokens = (clientId: string) => rows<{ revoked: number }>(`SELECT t.revoked_at IS NOT NULL AS revoked FROM oauth_tokens t JOIN service_credentials c ON c.grant_id = t.grant_id WHERE c.client_id = ?`, clientId);
   expect(await tokens(rust.client_id)).toEqual([{ revoked: auth === "credentials" ? 1 : 0 }]);
+  // Federated: its one run token was minted under the rule, from one job token, and no secret was involved.
+  if (oidc) {
+    expect(await rows(`SELECT t.federation_id IS NOT NULL AS federated, t.secret_id IS NULL AS secretless FROM oauth_tokens t JOIN service_credentials c ON c.grant_id = t.grant_id WHERE c.client_id = ?`, rust.client_id))
+      .toEqual([{ federated: 1, secretless: 1 }]);
+    expect(oidc.hits.workload).toBe(1);
+  }
   expect(await tokens(other.client_id)).toEqual([{ revoked: 0 }]);
 }
 
 test.skipIf(!example)("the Rust roundtrip example mints its own token as a service and works a queue item and a DM from its delivery stream", () => roundtrip("credentials"), 90_000);
 
 test.skipIf(!example)("the Rust roundtrip example works the same with only a launcher's static run token (GRAYBOARD_RUN_TOKEN)", () => roundtrip("static"), 90_000);
+
+test.skipIf(!example)("the Rust roundtrip example mints with a CI job's OIDC token and no secret (Federated)", () => roundtrip("federated"), 90_000);

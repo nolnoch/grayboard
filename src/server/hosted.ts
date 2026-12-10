@@ -1326,6 +1326,9 @@ export function createHostedSessions(application: Application, options: { now?: 
         // `principal_kind` (#270 D3): OpenCode V2's static mode enrolls a root without a human only for a service.
         return { id: row?.session_id ?? null, principal: p.authed.user_email, principal_kind: p.authed.kind, ...(p.actor ? { actor: p.actor.id, actor_label: p.actor.label } : {}), ...(teams ? { teams } : {}), held, primary: held[0] ?? null, ownership: root?.ownership_id ?? null, ...(lost.length ? { alias_lost: lost } : {}),
           ...(instructions !== undefined ? { instructions } : {}),
+          // The subscriber's (#1691 §6c): when the presented access token expires, so a static run re-reads its token
+          // file before then. Not on the native whoami, whose answer the model reads.
+          ...(!told ? { token_expires_at: p.accessExpiry } : {}),
           ...(row?.root_session_id ? { root: root?.session_id, child: true } : {}),
           // A child binds nothing, so it isn't offered names to bind (#523).
           ...(!(root && held.length > 0) ? { unbound: true, ...(offered ? { candidates: offered } : {}) } : {}) };

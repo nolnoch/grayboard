@@ -4,6 +4,10 @@
 // the environment. No browser, no grant store, no refresh: the issuer is
 // pinned before the token is sent anywhere, whoami must name a service (the
 // launcher's, when GRAYBOARD_PRINCIPAL names one), and a 401 ends the run.
+// With GRAYBOARD_RUN_TOKEN_FILE in place of GRAYBOARD_RUN_TOKEN (#1691 §6c),
+// the launcher rewrites that file with a fresh token before the old one
+// expires: the run re-reads it before the expiry the subscriber whoami last
+// reported and on a 401, and only a 401 after a re-read ends the run.
 //
 // Inputs come from the launcher's environment only. A repository can reach a
 // harness's environment too, so the mode is refused when one tries: a
@@ -18,17 +22,19 @@
 // mode (adapters/opencode-v2/src/lifecycle.ts staticMode) has its own names.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { resourceMetadata, SCOPES, type SignIn } from "./login.js";
 import { AccessExpired, Refusal } from "./model.js";
 import type { Configuration, CredentialPort, Enrollment } from "./port.js";
 import { signOutCause } from "./proxy.js";
 import { sha256 } from "./storage.js";
-import { NativeWire, ServerUnreachable, subscriberError } from "./wire.js";
+import { ServerUnreachable, SubscriberError, Wire } from "./wire.js";
 import { canonicalEndpoint, issuerEndpoint } from "../../../src/shared/endpoint.ts";
 
-export const STATIC_AUTH = "GRAYBOARD_AUTH", STATIC_ISSUER = "GRAYBOARD_ISSUER", RUN_TOKEN = "GRAYBOARD_RUN_TOKEN", STATIC_PRINCIPAL = "GRAYBOARD_PRINCIPAL";
-const NAMES = [STATIC_AUTH, STATIC_ISSUER, RUN_TOKEN, STATIC_PRINCIPAL];
+export const STATIC_AUTH = "GRAYBOARD_AUTH", STATIC_ISSUER = "GRAYBOARD_ISSUER", RUN_TOKEN = "GRAYBOARD_RUN_TOKEN", RUN_TOKEN_FILE = "GRAYBOARD_RUN_TOKEN_FILE", STATIC_PRINCIPAL = "GRAYBOARD_PRINCIPAL";
+const NAMES = [STATIC_AUTH, STATIC_ISSUER, RUN_TOKEN, RUN_TOKEN_FILE, STATIC_PRINCIPAL];
+// How long before the reported expiry a token file is re-read: the launcher rewrites it before then.
+export const REREAD_BEFORE_MS = 60_000;
 // OpenCode V2's text (binding.ts NEW_RUN): what a run whose token stopped working needs.
 export const NEW_RUN = "the launcher must start a new run with a fresh run token";
 // The enrollment's client: no built-in client and no svc_ ID (whoami doesn't say it).
@@ -36,7 +42,17 @@ export const SERVICE_CLIENT = "service-credential";
 const TOKEN = /^[\x21-\x7e]{16,512}$/;
 const PRINCIPAL = /^[^\s/]{1,128}$/;
 
-export type StaticMode = { issuer: string; token: string; principal?: string } | { refused: string };
+// `tokenFile`: the token came from that file, which is re-read for the next one.
+export type StaticMode = { issuer: string; token: string; principal?: string; tokenFile?: string } | { refused: string };
+
+// A token file's run token: the file's text less surrounding whitespace (a launcher's trailing newline).
+export function readTokenFile(path: string): { token: string } | { refused: string } {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch (error) { return { refused: `${RUN_TOKEN_FILE} ${path} is unreadable (${(error as NodeJS.ErrnoException).code ?? "error"})` }; }
+  const token = text.trim();
+  if (!TOKEN.test(token)) return { refused: `${RUN_TOKEN_FILE} ${path} doesn't hold a run token` };
+  return { token };
+}
 
 // The process's environment as exec gave it (Linux's /proc/self/environ,
 // which nothing in the process rewrites; omp's readLaunchEnv reads it the
@@ -103,22 +119,34 @@ function repositorySets(env: Record<string, string | undefined>, cwd: string, se
 // this process's own (tests pass one).
 export function staticMode(env: Record<string, string | undefined>, cwd: string, settingsDirs: string[] = [], launch: Record<string, string> | undefined = env === process.env ? launchEnv() : undefined): StaticMode | undefined {
   const auth = env[STATIC_AUTH];
-  if ((auth === undefined || auth === "") && !env[RUN_TOKEN]) return undefined;
+  if ((auth === undefined || auth === "") && !env[RUN_TOKEN] && !env[RUN_TOKEN_FILE]) return undefined;
   // The repository first, so a file that set the token alone is named.
   const repository = repositorySets(env, cwd, settingsDirs, launch);
   if (repository) return { refused: `Static mode refused: ${repository}` };
-  if (auth === undefined || auth === "") return { refused: `${RUN_TOKEN} is set without ${STATIC_AUTH}=static` };
+  if (auth === undefined || auth === "") return { refused: `${env[RUN_TOKEN] ? RUN_TOKEN : RUN_TOKEN_FILE} is set without ${STATIC_AUTH}=static` };
   if (auth !== "static") return { refused: `${STATIC_AUTH} must be "static" or unset` };
   const issuer = env[STATIC_ISSUER];
   if (!issuer) return { refused: `Static mode needs a pinned issuer (${STATIC_ISSUER})` };
   if (!issuerEndpoint(issuer)) return { refused: `${STATIC_ISSUER} must be an HTTPS URL (or HTTP loopback) without credentials, query or fragment, written as the server lists its issuer` };
-  const token = env[RUN_TOKEN];
-  if (!token) return { refused: `Static mode needs the launcher's run token (${RUN_TOKEN})` };
-  if (!TOKEN.test(token)) return { refused: `${RUN_TOKEN} isn't a run token` };
+  const file = env[RUN_TOKEN_FILE];
+  if (env[RUN_TOKEN] && file) return { refused: `${RUN_TOKEN} and ${RUN_TOKEN_FILE} are both set; the launcher sets one` };
+  let source: { token: string; tokenFile?: string };
+  if (file) {
+    // Absolute, so the harness's working directory (the repository's) never picks the file.
+    if (!isAbsolute(file)) return { refused: `${RUN_TOKEN_FILE} must be an absolute path` };
+    const read = readTokenFile(file);
+    if ("refused" in read) return { refused: `Static mode refused: ${read.refused}` };
+    source = { token: read.token, tokenFile: file };
+  } else {
+    const token = env[RUN_TOKEN];
+    if (!token) return { refused: `Static mode needs the launcher's run token (${RUN_TOKEN} or ${RUN_TOKEN_FILE})` };
+    if (!TOKEN.test(token)) return { refused: `${RUN_TOKEN} isn't a run token` };
+    source = { token };
+  }
   const principal = env[STATIC_PRINCIPAL];
-  if (principal === undefined || principal === "") return { issuer, token };
+  if (principal === undefined || principal === "") return { issuer, ...source };
   if (!PRINCIPAL.test(principal)) return { refused: `${STATIC_PRINCIPAL} must be a service name` };
-  return { issuer, token, principal };
+  return { issuer, ...source, principal };
 }
 
 export type StaticConfig = {
@@ -132,6 +160,9 @@ export type StaticConfig = {
 // Run tokens a 401 ended in this process, by SHA-256: a later runtime (pi's
 // /new, omp's next session) reads the same environment and fails at once.
 const ended = new Set<string>();
+const fingerprint = (token: string) => createHash("sha256").update(token).digest("hex");
+// A whoami's 401 met a token file holding a newer token: verify again with it.
+class Rotated extends Error {}
 
 // The SignIn of a static run. Holds the token in memory only: never in an
 // error, a record, a status line or a file.
@@ -141,8 +172,13 @@ export class StaticLogin implements SignIn {
   readonly static: { issuer?: string; principal?: string; refused?: string };
   // The config without its mode, so nothing that prints this object prints the token.
   readonly #config: Omit<StaticConfig, "mode">;
-  readonly #token: string | undefined;
-  readonly #fingerprint: string | undefined;
+  readonly #tokenFile: string | undefined;
+  #token: string | undefined;
+  #fingerprint: string | undefined;
+  // The current token's expiry as the subscriber whoami reported it (#1691 §6c); unknown from an older server.
+  #expiresAt: number | undefined;
+  // The service the first verified token named: a rotated token must name it too, so the run keeps its roots.
+  #service: string | undefined;
   #verified: Promise<void> | undefined;
   #refusal: Refusal | undefined;
 
@@ -157,20 +193,38 @@ export class StaticLogin implements SignIn {
       this.#refusal = new Refusal("identity", mode.refused);
     } else {
       this.static = { issuer: mode.issuer, ...(mode.principal ? { principal: mode.principal } : {}) };
-      this.#token = mode.token;
-      this.#fingerprint = createHash("sha256").update(mode.token).digest("hex");
+      this.#tokenFile = mode.tokenFile;
+      this.adopt(mode.token);
     }
   }
 
   private expired() { return new AccessExpired(this.#config.harness, NEW_RUN, "login_required"); }
   get ended(): boolean { return this.#fingerprint !== undefined && ended.has(this.#fingerprint); }
+  private adopt(token: string) {
+    this.#token = token;
+    this.#fingerprint = fingerprint(token);
+    this.#expiresAt = undefined;
+    this.#verified = undefined;
+  }
+  // Token-file mode: adopts the file's token when it differs from `stale` and no 401 ended it. An unreadable or
+  // malformed file adopts nothing (a launcher mid-rewrite): the current token stays until the server refuses it.
+  private reread(stale: string): boolean {
+    if (this.#tokenFile === undefined) return false;
+    const read = readTokenFile(this.#tokenFile);
+    if ("refused" in read || read.token === stale || ended.has(fingerprint(read.token))) return false;
+    this.adopt(read.token);
+    return true;
+  }
 
   // The run token once its issuer and principal checked out. Throws the
   // refusal, AccessExpired once a 401 ended it, or ServerUnreachable during an
-  // outage at the check (not remembered: the next call checks again).
+  // outage at the check (not remembered: the next call checks again). A token
+  // file is re-read when its token nears the expiry whoami reported, or was
+  // ended (by another runtime in this process).
   async token(): Promise<string> {
     if (this.#refusal) throw this.#refusal;
-    if (this.ended) throw this.expired();
+    if (this.ended && !this.reread(this.#token!)) throw this.expired();
+    if (this.#expiresAt !== undefined && Date.now() >= this.#expiresAt - REREAD_BEFORE_MS) this.reread(this.#token!);
     this.#verified ??= this.verify().catch(error => {
       if (error instanceof Refusal && !(error instanceof AccessExpired)) this.#refusal = error;
       this.#verified = undefined;
@@ -180,16 +234,24 @@ export class StaticLogin implements SignIn {
     if (this.ended) throw this.expired();
     return this.#token!;
   }
-  // A 401: the token is spent for the run. Never a plain return, which makes the SDK retry.
-  async unauthorized(_token: string): Promise<void> {
+  // A 401: the token is spent. A token file holding another token is the run's next one, and the plain return makes
+  // the SDK retry with it; otherwise the run ends, never a plain return.
+  async unauthorized(token: string): Promise<void> {
+    if (this.#tokenFile !== undefined && !this.#refusal) {
+      ended.add(fingerprint(token));
+      // Another request's 401 already moved the run on: retry on the current token.
+      if (token !== this.#token && !this.ended) return;
+      if (this.reread(token)) return;
+    }
     if (this.#fingerprint) ended.add(this.#fingerprint);
     throw this.#refusal ?? this.expired();
   }
 
   // Before the token goes anywhere: the pin is on the resource's origin and
   // the resource's own metadata names it (fetched without the token); then
-  // whoami, asked with no session key so it starts no hosted session, names a
-  // service, and the launcher's when GRAYBOARD_PRINCIPAL is set.
+  // the subscriber whoami, asked with no session key so it starts no hosted
+  // session, names a service, the launcher's when GRAYBOARD_PRINCIPAL is set,
+  // and the run's first one after a rotation; it reports the token's expiry.
   private async verify(): Promise<void> {
     const { issuer, principal } = this.static;
     const pin = issuerEndpoint(issuer!)!;
@@ -201,31 +263,39 @@ export class StaticLogin implements SignIn {
       throw new Refusal("identity", `Static mode refused: ${this.resource}'s protected-resource metadata couldn't be checked against the pinned issuer (${(error as Error).message?.slice(0, 200) ?? "invalid"})`);
     }
     if (!servers.includes(issuer!)) throw new Refusal("identity", `Static mode refused: ${this.resource} doesn't name the pinned issuer ${issuer}`);
-    const who = await this.whoami();
+    let who: Awaited<ReturnType<StaticLogin["whoami"]>>;
+    for (;;) {
+      try { who = await this.whoami(this.#token!); break; }
+      catch (error) { if (!(error instanceof Rotated)) throw error; }
+    }
     if (who.kind !== "service") throw new Refusal("identity", "Static mode refused: the run token isn't a service's; static mode runs only as a service");
     if (principal !== undefined && who.principal !== principal) throw new Refusal("identity", `Static mode refused: the run token is service ${who.principal ?? "unknown"}'s, not ${principal}'s (${STATIC_PRINCIPAL})`);
+    if (this.#service !== undefined && who.principal !== this.#service) throw new Refusal("identity", `Static mode refused: ${RUN_TOKEN_FILE}'s new token is service ${who.principal ?? "unknown"}'s, not ${this.#service}'s, whose run this is`);
+    this.#service = who.principal;
+    this.#expiresAt = who.expiresAt;
   }
-  private async whoami(): Promise<{ kind?: string; principal?: string }> {
-    const token = this.#token!;
-    const wire = new NativeWire({ url: this.resource, client: { name: this.#config.clientId, version: this.#config.version } }, {
+  private async whoami(token: string): Promise<{ kind?: string; principal?: string; expiresAt?: number }> {
+    const wire = new Wire({ url: this.resource, client: { name: this.#config.clientId, version: this.#config.version } }, {
       token: async () => token,
-      onUnauthorized: async () => this.unauthorized(token),
+      onUnauthorized: async () => {
+        // A token file's newer token is verified in its place; otherwise the 401 ends the run.
+        if (this.#tokenFile !== undefined) { ended.add(fingerprint(token)); if (this.reread(token)) throw new Rotated(); }
+        await this.unauthorized(token);
+      },
     }, AbortSignal.timeout(10_000));
     try {
       await wire.connect();
-      const result = await wire.client.callTool({ name: "whoami", arguments: {} }, wire.options());
-      const content = result.content as { type?: string; text?: string }[] | undefined;
-      const value = result.structuredContent ?? (!result.isError && content?.length === 1 && content[0]?.type === "text" ? JSON.parse(content[0].text ?? "null") : undefined);
-      // The server's outage, not its answer (#1250): retried like one.
-      if (result.isError) {
-        const refused = subscriberError(value, false);
-        if (refused.code === "rate_limited" || refused.code === "internal_error") throw new ServerUnreachable(refused);
-        throw new Refusal("identity", `Static mode refused: the server's whoami answered ${refused.code}`);
-      }
-      const fields = value as { principal_kind?: unknown; principal?: unknown } | undefined;
+      const value = await wire.call("whoami") as { principal_kind?: unknown; principal?: unknown; token_expires_at?: unknown } | undefined;
       const text = (v: unknown) => typeof v === "string" ? v : undefined;
-      return { kind: text(fields?.principal_kind), principal: text(fields?.principal) };
+      const expiresAt = Number.isSafeInteger(value?.token_expires_at) ? value!.token_expires_at as number : undefined;
+      return { kind: text(value?.principal_kind), principal: text(value?.principal), ...(expiresAt !== undefined ? { expiresAt } : {}) };
     } catch (error) {
+      for (let e = error, depth = 0; e && depth < 8; e = e instanceof Error ? e.cause : undefined, depth++) if (e instanceof Rotated) throw e;
+      // The server's outage, not its answer (#1250): retried like one.
+      if (error instanceof SubscriberError) {
+        if (error.code === "rate_limited" || error.code === "internal_error") throw new ServerUnreachable(error);
+        throw new Refusal("identity", `Static mode refused: the server's whoami answered ${error.code}`);
+      }
       // A 401 or a scope refusal at whoami ends the run like any other.
       if (signOutCause(error)) { if (this.#fingerprint) ended.add(this.#fingerprint); throw this.expired(); }
       throw error;

@@ -1,4 +1,4 @@
-//! Where a request's bearer token comes from (#929; `docs/sdk-rust.md` §5): a fixed token, or a service credential that mints its own run tokens.
+//! Where a request's bearer token comes from (#929; `docs/sdk-rust-credentials.md`): a fixed token, or a service credential that mints its own run tokens.
 
 use crate::error::{AuthError, Error, server_text};
 use futures_util::future::BoxFuture;
@@ -95,7 +95,7 @@ struct Inner {
     issuer: String,
     resource: String,
     client_id: String,
-    secret: Secret,
+    grant: Grant,
     backoff_unit: Duration,
     /// The metadata's endpoints, read once; concurrent first calls share one read.
     endpoints: tokio::sync::OnceCell<Endpoints>,
@@ -109,6 +109,19 @@ struct Inner {
 
 /// The secret: never printed.
 struct Secret(String);
+
+/// Produces a fresh workload assertion for each mint: the server refuses a `jti` it has seen, so an assertion is never reused.
+type AssertionSource =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync + 'static>;
+
+/// How a mint proves the credential: its secret (`client_credentials`) or a workload assertion (RFC 7523 JWT bearer, #1691 §6b).
+enum Grant {
+    Secret(Secret),
+    Assertion(AssertionSource),
+}
+
+/// RFC 7523 §2.1's grant type.
+const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 #[derive(Default)]
 struct State {
@@ -290,45 +303,17 @@ impl ClientCredentials {
         client_id: impl Into<String>,
         secret: impl Into<String>,
     ) -> Result<Self, Error> {
-        let resource = secure_url("endpoint", endpoint)?;
-        let at = secure_url("issuer", issuer)?;
-        if at.origin() != resource.origin() {
-            return Err(Error::InvalidArgument(format!(
-                "issuer {issuer:?} is not on the endpoint's origin"
-            )));
+        let secret = secret.into();
+        if secret.is_empty() {
+            return Err(Error::InvalidArgument("a secret is required".into()));
         }
-        let (client_id, secret) = (client_id.into(), secret.into());
-        if client_id.is_empty() || secret.is_empty() {
-            return Err(Error::InvalidArgument(
-                "a client ID and a secret are required".into(),
-            ));
-        }
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(crate::transport::CONNECT_TIMEOUT)
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| Error::InvalidResponse(format!("HTTP client: {e}")))?;
-        Ok(Self::wrap(Inner {
-            http,
-            issuer: issuer.to_owned(),
-            resource: endpoint.to_owned(),
-            client_id,
-            secret: Secret(secret),
-            backoff_unit: BACKOFF_UNIT,
-            endpoints: tokio::sync::OnceCell::new(),
-            state: std::sync::Mutex::default(),
-            minted: tokio::sync::Notify::new(),
-            generation: tokio::sync::watch::Sender::new(0),
-        }))
-    }
-
-    fn wrap(inner: Inner) -> Self {
-        let inner = Arc::new(inner);
-        Self {
-            _owner: Arc::new(Owner(Arc::downgrade(&inner))),
-            inner,
-        }
+        let (inner, _owner) = Inner::shared(
+            endpoint,
+            issuer,
+            client_id.into(),
+            Grant::Secret(Secret(secret)),
+        )?;
+        Ok(Self { inner, _owner })
     }
 
     #[cfg(test)]
@@ -337,7 +322,8 @@ impl ClientCredentials {
         drop(_owner);
         let mut inner = Arc::try_unwrap(inner).ok().expect("set before any clone");
         inner.backoff_unit = unit;
-        Self::wrap(inner)
+        let (inner, _owner) = inner.into_shared();
+        Self { inner, _owner }
     }
 
     /// Revokes the current token (RFC 7009, at the server's revocation endpoint with the same Basic auth), so a run's token ends when the run does: its sessions are refused on their next call. Call it after `Session::end`. The token is out of service from the start, so a later `token` mints a new one; if the revocation fails (`Unreachable`, or `Auth` for a refusal), calling `revoke` again retries the same token. Each pending token is sent on its own, so one that keeps failing doesn't hold back the rest. A mint in flight is waited for, so its token is revoked too. With no token to revoke nothing is sent; when the server advertises no revocation endpoint nothing is kept to retry.
@@ -470,14 +456,60 @@ impl Drop for MintGuard<'_> {
 }
 
 impl Inner {
-    /// A form POST with the client ID and secret in the Basic header (marked sensitive by reqwest).
+    /// Checks the URLs and the client ID, and builds the state every clone of one credential shares.
+    fn shared(
+        endpoint: &str,
+        issuer: &str,
+        client_id: String,
+        grant: Grant,
+    ) -> Result<(Arc<Self>, Arc<Owner>), Error> {
+        let resource = secure_url("endpoint", endpoint)?;
+        let at = secure_url("issuer", issuer)?;
+        if at.origin() != resource.origin() {
+            return Err(Error::InvalidArgument(format!(
+                "issuer {issuer:?} is not on the endpoint's origin"
+            )));
+        }
+        if client_id.is_empty() {
+            return Err(Error::InvalidArgument("a client ID is required".into()));
+        }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(crate::transport::CONNECT_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| Error::InvalidResponse(format!("HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            issuer: issuer.to_owned(),
+            resource: endpoint.to_owned(),
+            client_id,
+            grant,
+            backoff_unit: BACKOFF_UNIT,
+            endpoints: tokio::sync::OnceCell::new(),
+            state: std::sync::Mutex::default(),
+            minted: tokio::sync::Notify::new(),
+            generation: tokio::sync::watch::Sender::new(0),
+        }
+        .into_shared())
+    }
+
+    fn into_shared(self) -> (Arc<Self>, Arc<Owner>) {
+        let inner = Arc::new(self);
+        let owner = Arc::new(Owner(Arc::downgrade(&inner)));
+        (inner, owner)
+    }
+
+    /// A form POST: with a secret, the client ID and secret in the Basic header (marked sensitive by reqwest); with an assertion, no client authentication (the form names the client).
     fn post(&self, url: reqwest::Url, body: String) -> reqwest::RequestBuilder {
-        self.http
-            .post(url)
-            .basic_auth(
-                form_encode(&self.client_id),
-                Some(form_encode(&self.secret.0)),
-            )
+        let request = self.http.post(url);
+        let request = match &self.grant {
+            Grant::Secret(secret) => {
+                request.basic_auth(form_encode(&self.client_id), Some(form_encode(&secret.0)))
+            }
+            Grant::Assertion(_) => request,
+        };
+        request
             .header("content-type", "application/x-www-form-urlencoded")
             .header("accept", "application/json")
             .body(body)
@@ -541,14 +573,19 @@ impl Inner {
                 self.issuer
             )));
         }
+        let (grant, name) = match self.grant {
+            Grant::Secret(_) => ("client_credentials", "client-credentials"),
+            Grant::Assertion(_) => (JWT_BEARER, "JWT-bearer"),
+        };
         if let Some(grants) = &meta.grant_types_supported
-            && !grants.iter().any(|g| g == "client_credentials")
+            && !grants.iter().any(|g| g == grant)
         {
-            return Err(MintError::Terminal(
-                "the server doesn't offer the client-credentials grant".into(),
-            ));
+            return Err(MintError::Terminal(format!(
+                "the server doesn't offer the {name} grant"
+            )));
         }
-        if let Some(methods) = &meta.token_endpoint_auth_methods_supported
+        if matches!(self.grant, Grant::Secret(_))
+            && let Some(methods) = &meta.token_endpoint_auth_methods_supported
             && !methods.iter().any(|m| m == "client_secret_basic")
         {
             return Err(MintError::Terminal(
@@ -578,10 +615,33 @@ impl Inner {
     async fn mint(&self) -> Result<Minted, MintError> {
         let url = self.endpoints().await?.token.clone();
         let started = Instant::now();
-        let body = format!(
-            "grant_type=client_credentials&resource={}",
-            form_encode(&self.resource)
-        );
+        let body = match &self.grant {
+            Grant::Secret(_) => format!(
+                "grant_type=client_credentials&resource={}",
+                form_encode(&self.resource)
+            ),
+            Grant::Assertion(source) => {
+                // A fresh one per mint: the server refuses a replayed `jti`. Failing to get one is the workload platform's outage, worth retrying.
+                let assertion = source().await.map_err(|e| MintError::Transient {
+                    message: format!("workload assertion: {}", server_text(&e)),
+                    retry_after: None,
+                })?;
+                if assertion.is_empty() {
+                    return Err(MintError::Transient {
+                        message: "workload assertion: the source returned an empty assertion"
+                            .into(),
+                        retry_after: None,
+                    });
+                }
+                format!(
+                    "grant_type={}&client_id={}&assertion={}&resource={}",
+                    form_encode(JWT_BEARER),
+                    form_encode(&self.client_id),
+                    form_encode(&assertion),
+                    form_encode(&self.resource)
+                )
+            }
+        };
         let response = self
             .post(url, body)
             .send()
@@ -795,6 +855,68 @@ impl Inner {
 }
 
 impl Credential for ClientCredentials {
+    fn token(&self) -> BoxFuture<'_, Result<String, AuthError>> {
+        Box::pin(self.inner.token())
+    }
+    fn unauthorized<'a>(&'a self, rejected: &'a str) -> BoxFuture<'a, Result<(), AuthError>> {
+        Box::pin(self.inner.unauthorized(rejected))
+    }
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.inner.generation.subscribe())
+    }
+}
+
+/// A service credential with no secret (#1691 §6b): each run token is minted with the RFC 7523 JWT-bearer grant from a workload identity token (a CI platform's OIDC token, say) that one of the credential's federation rules matches.
+///
+/// `assertion` is called for every mint and must return a fresh token each time: the server refuses a `jti` it has already seen. Its `aud` must be the bus's OAuth issuer. An `Err` from it is treated as the platform's outage and backed off like an unreachable server; the server's 503 (its issuer's keys unreachable) honours `Retry-After`; `invalid_grant` (no rule matches, an expired or replayed assertion) and any other refusal are terminal.
+///
+/// Everything else is `ClientCredentials`': the issuer pin, the cache and 80% renewal, the one re-mint on a rejection, sharing between clones, one Tokio runtime. There is no `revoke`: revocation authenticates the client with a secret, which this credential doesn't have, so a run's token ends at its expiry (or when an admin revokes the rule).
+#[derive(Clone)]
+pub struct Federated {
+    inner: Arc<Inner>,
+    _owner: Arc<Owner>,
+}
+
+impl Federated {
+    /// `endpoint` and `issuer` as `ClientCredentials::new` takes them; `client_id` is the service credential's `svc_` ID. Nothing is sent, and `assertion` isn't called, until the first `token`.
+    pub fn new<F, Fut>(
+        endpoint: &str,
+        issuer: &str,
+        client_id: impl Into<String>,
+        assertion: F,
+    ) -> Result<Self, Error>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let source: AssertionSource = Arc::new(move || Box::pin(assertion()));
+        let (inner, _owner) =
+            Inner::shared(endpoint, issuer, client_id.into(), Grant::Assertion(source))?;
+        Ok(Self { inner, _owner })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backoff_unit(self, unit: Duration) -> Self {
+        let Self { inner, _owner } = self;
+        drop(_owner);
+        let mut inner = Arc::try_unwrap(inner).ok().expect("set before any clone");
+        inner.backoff_unit = unit;
+        let (inner, _owner) = inner.into_shared();
+        Self { inner, _owner }
+    }
+}
+
+impl std::fmt::Debug for Federated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Federated")
+            .field("issuer", &self.inner.issuer)
+            .field("resource", &self.inner.resource)
+            .field("client_id", &self.inner.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Credential for Federated {
     fn token(&self) -> BoxFuture<'_, Result<String, AuthError>> {
         Box::pin(self.inner.token())
     }
