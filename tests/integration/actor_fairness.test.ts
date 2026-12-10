@@ -32,7 +32,9 @@ test("200 actors and a looper under one grant: the looper is refused at its tier
     // The clock never moves: the looper gets its burst, then every call is refused at its own tier.
     const burst = DEFAULT_ACTOR_LIMITS.hostedRequest.burst;
     expect(loop.slice(0, burst).every(r => r === "ok")).toBe(true);
-    expect(new Set(loop.slice(burst))).toEqual(new Set(["too many requests for this agent; retry in 1s"]));
+    // Its hints stagger one token apart and stop at its own bucket's whole refill (#1691 §5).
+    const fullS = Math.ceil(burst / DEFAULT_ACTOR_LIMITS.hostedRequest.perSec);
+    expect(new Set(loop.slice(burst))).toEqual(new Set(Array.from({ length: fullS }, (_, i) => `too many requests for this agent; retry in ${i + 1}s`)));
     expect(actorRefusalCount("native") - before).toBe(1000 - burst);
     // 200 siblings, one call each: 200 plus the looper's 120 fit the aggregate's 480 only if its 880 refusals spent none.
     const siblings = Array.from({ length: 200 }, (_, i) => actor(i + 1));

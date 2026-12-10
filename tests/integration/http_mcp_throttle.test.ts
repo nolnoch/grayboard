@@ -148,17 +148,19 @@ for (const version of MCP_PROTOCOL_VERSIONS) test(`${version}: native hosted pre
     const before = [finds, lists];
     expect(finds).toBe(0);
     expect(lists).toBeGreaterThan(1);
-    for (const [name, id] of [["be", 3], ["bee", 4]] as const) {
+    // The second refusal is told the slot after the first's (#1691 §5).
+    for (const [name, id, wait] of [["be", 3, 1], ["bee", 4, 2]] as const) {
       const blocked = await call(name, id);
       expect(blocked.response.status).toBe(429);
-      expect(blocked.response.headers.get("Retry-After")).toBe("1");
-      expect(JSON.parse(blocked.text)).toMatchObject({ jsonrpc: "2.0", id, error: { code: -32000, data: { code: "rate_limited", retry_after_ms: 1000 } } });
+      expect(blocked.response.headers.get("Retry-After")).toBe(String(wait));
+      expect(JSON.parse(blocked.text)).toMatchObject({ jsonrpc: "2.0", id, error: { code: -32000, data: { code: "rate_limited", retry_after_ms: wait * 1000 } } });
       expect([finds, lists]).toEqual(before);
     }
     for (const method of ["GET", "DELETE", "OPTIONS", "HEAD"]) {
       const blocked = await fetch(`${srv.base}/mcp`, { method, headers: { Authorization: `Bearer ${token}`, "MCP-Protocol-Version": version, ...(legacySession ? { "Mcp-Session-Id": legacySession as string } : {}) } });
       expect(blocked.status).toBe(429);
-      expect(blocked.headers.get("Retry-After")).toBe("1");
+      // Past the second slot, the hint stays at the bucket's whole refill (2 s).
+      expect(blocked.headers.get("Retry-After")).toBe("2");
       await blocked.text();
       expect([finds, lists]).toEqual(before);
     }

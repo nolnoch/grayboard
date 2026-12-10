@@ -17,10 +17,24 @@ test("a user gets the burst, then waits for the refill", () => {
   expect(l.take("a@x")).toEqual({ ok: true });
   expect(l.take("a@x")).toEqual({ ok: true });
   expect(l.take("a@x")).toEqual({ ok: false, retryAfterMs: 1000 });
+  // The second refused caller is told the slot after the first's (#1691 §5).
   clock.t = 400;
-  expect(l.take("a@x")).toEqual({ ok: false, retryAfterMs: 600 });
+  expect(l.take("a@x")).toEqual({ ok: false, retryAfterMs: 1600 });
   clock.t = 1000;
   expect(l.take("a@x")).toEqual({ ok: true });
+});
+
+test("a refused herd is told staggered slots, one token's refill apart, capped at a whole bucket's refill", () => {
+  const { l, clock } = limiter(4, 2);
+  for (let i = 0; i < 4; i++) expect(l.take("a@x").ok).toBe(true);
+  // At 2/s a token is 500 ms; the bucket refills whole in 2 s, which caps every hint.
+  expect([0, 1, 2, 3, 4, 5].map(() => l.take("a@x"))).toEqual([500, 1000, 1500, 2000, 2000, 2000].map(retryAfterMs => ({ ok: false, retryAfterMs })));
+  // Each comes back at its slot and one token is there for each: the first four of the herd get through in turn.
+  for (const t of [500, 1000, 1500, 2000]) { clock.t = t; expect(l.take("a@x")).toEqual({ ok: true }); }
+  // Past the last slot handed out, a refusal is told the time to one token again.
+  clock.t = 5000;
+  for (let i = 0; i < 4; i++) l.take("a@x");
+  expect(l.take("a@x")).toEqual({ ok: false, retryAfterMs: 500 });
 });
 
 test("buckets are per user", () => {
@@ -174,7 +188,8 @@ test("takeTiers: an actor its own tier refuses spends no aggregate token, and it
   ];
   expect(takeTiers(tiers("loop"))).toEqual({ ok: true });
   expect(takeTiers(tiers("loop"))).toEqual({ ok: true });
-  for (let i = 0; i < 10; i++) expect(takeTiers(tiers("loop"))).toEqual({ ok: false, scope: "actor", retryAfterMs: 1000 });
+  // The looper's hints stagger to its own bucket's whole refill (2 s) and no further.
+  for (let i = 0; i < 10; i++) expect(takeTiers(tiers("loop"))).toEqual({ ok: false, scope: "actor", retryAfterMs: i === 0 ? 1000 : 2000 });
   // The looper's refusals left the aggregate's last token for a sibling; the aggregate's streak never started.
   expect(takeTiers(tiers("sib"))).toEqual({ ok: true });
   expect(agg.events).toEqual([]);
