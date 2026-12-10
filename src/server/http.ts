@@ -32,6 +32,7 @@ import type { BoardAccess } from "./access.ts";
 import { claimsSeen } from "./boards.ts";
 import { SizeTally, checkFile, contentDisposition, reprDigest, sanitizeFilename } from "../shared/attachments.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
+import type { AliasTarget } from "./store/aliases.ts";
 import { ensureTeamBoard, onAliasCreated, onTeamJoined, onTeamLeft } from "./teams.ts";
 import type { SlackLinker } from "./slack.ts";
 import type { IdpRecheck } from "./idp_recheck.ts";
@@ -293,7 +294,13 @@ async function identityList(authed: AuthedUser, repo: Repo): Promise<Response> {
   return json((await repo.aliases.listForScope(repo.read, "person", authed.user_email)).map(i => ({ name: i.name, created_at: i.created_at })));
 }
 
+// The person routes write person scope under the caller's email, so a service never reaches them (#1695): its names are
+// an admin's to create and delete. Nothing lets a service hold a CLI token today; this keeps a later auth change from
+// writing a person-scope row under a service's name.
+const SERVICE_NAMES = "a service's names are created and deleted by an admin: grayboard admin service create-alias|delete-alias";
+
 async function identityCreate(req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  if (authed.kind === "service") return badRequest(SERVICE_NAMES);
   const body = await parseBody<{ name: string }>(req);
   if (!body?.name) return badRequest("name required");
   const name = body.name.toLowerCase();
@@ -315,6 +322,7 @@ async function identityCreate(req: Request, authed: AuthedUser, repo: Repo, conf
 }
 
 function identityDelete(name: string, authed: AuthedUser, repo: Repo): Response | Promise<Response> {
+  if (authed.kind === "service") return badRequest(SERVICE_NAMES);
   name = name.toLowerCase();
   if (name === HUMAN_NAME) return badRequest(`"${HUMAN_NAME}" goes away with your Slack link: grayboard slack unlink`);
   return repo.write(async tx => {
@@ -330,6 +338,33 @@ function identityDelete(name: string, authed: AuthedUser, repo: Repo): Response 
     writeAudit(repo, tx, "alias.deleted", authed.user_email, existing.address);
     return json({ ok: true });
   });
+}
+
+// A team's or service's name from a manager's request body, or the refusal: the delete twins' checks, in their order.
+function scopedName(body: { name?: unknown } | null, kind: "team" | "service"): string | Response {
+  if (typeof body?.name !== "string" || !body.name) return badRequest("name required");
+  const name = body.name.toLowerCase();
+  if (name === HUMAN_NAME) return badRequest(`"${HUMAN_NAME}" is reserved in every scope; no ${kind} has one`);
+  if (!isValidIdentityName(name)) return badRequest("invalid name");
+  return name;
+}
+
+// A team's or service's name, created before any session binds it (#1695): a routine's static address, which mail
+// reaches under the existing alias.see rule. The caller has decided its authority on `tx`. The cap is counted under the
+// scope's lock and the follows run as a lazy bind's do (createLazily), so the first bind takes it as an existing name.
+// An existing name is 409, as identityCreate's: it may be another routine's, and a provisioning script reads 409 as
+// "already there".
+async function createScopedAlias(repo: Repo, tx: Tx, config: Config, authed: AuthedUser, target: AliasTarget, audit: Record<string, unknown>): Promise<Response> {
+  const exists = () => conflict(`${target.scope_kind} "${target.scope_ref}" already has the name "${target.name}"`);
+  if (await repo.aliases.find(tx, `${target.scope_ref}/${target.name}`)) return exists();
+  const capped = await aliasCapRefusal(repo.aliases, tx, target, config.aliasScopeCap ?? ALIAS_SCOPE_CAP);
+  if (capped) return badRequest(capped);
+  // Null: a concurrent create of the name committed first (#807 P3 C5 decision 3).
+  const alias = await repo.aliases.create(tx, target, authed.user_email);
+  if (!alias) return exists();
+  writeAudit(repo, tx, "alias.created", authed.user_email, alias.address, audit);
+  await onAliasCreated(repo, tx, authed.user_id, alias.address);
+  return json({ created: alias.address, created_at: alias.created_at }, 201);
 }
 
 // ── attachments ──────────────────────────────────────────────────────────────
@@ -666,10 +701,8 @@ async function teamDeleteAlias(teamName: string, req: Request, authed: AuthedUse
   return repo.write(async tx => {
     const managed = await ownedTeam(tx, teamName, authed, repo, config);
     if (managed instanceof Response) return managed;
-    if (typeof body?.name !== "string" || !body.name) return badRequest("name required");
-    const name = body.name.toLowerCase();
-    if (name === HUMAN_NAME) return badRequest(`"${HUMAN_NAME}" is reserved in every scope; no team has one`);
-    if (!isValidIdentityName(name)) return badRequest("invalid name");
+    const name = scopedName(body, "team");
+    if (name instanceof Response) return name;
     const existing = await repo.aliases.lock(tx, `${managed.team.name}/${name}`, "delete");
     if (!existing) return jsonErr("not_found", `team "${managed.team.name}" has no name "${name}"`, 404);
     const user = await repo.bindings.userOf(tx, existing.address);
@@ -678,6 +711,19 @@ async function teamDeleteAlias(teamName: string, req: Request, authed: AuthedUse
     await repo.boards.forget(tx, existing.address);
     writeAudit(repo, tx, "alias.deleted", authed.user_email, existing.address, { team: managed.team.name, ...managed.audit });
     return json({ ok: true, deleted: existing.address });
+  });
+}
+
+// A team's name created by a team owner or an admin before any session binds it (#1695): teamDeleteAlias's twin.
+// ownedTeam decides on the write's own tx, so an owner removed before the write creates nothing.
+async function teamCreateAlias(teamName: string, req: Request, authed: AuthedUser, repo: Repo, config: Config): Promise<Response> {
+  const body = await parseBody<{ name?: unknown }>(req); // before the ownership check, as in teamDeleteAlias
+  return repo.write(async tx => {
+    const managed = await ownedTeam(tx, teamName, authed, repo, config);
+    if (managed instanceof Response) return managed;
+    const name = scopedName(body, "team");
+    if (name instanceof Response) return name;
+    return createScopedAlias(repo, tx, config, authed, { scope_kind: "team", scope_ref: managed.team.name, name }, { team: managed.team.name, ...managed.audit });
   });
 }
 
@@ -928,10 +974,8 @@ async function adminServiceDeleteAlias(req: Request, authed: AuthedUser, repo: R
   return repo.write(async tx => {
     const svc = await serviceNamed(tx, repo, body?.service);
     if (svc instanceof Response) return svc;
-    if (typeof body?.name !== "string" || !body.name) return badRequest("name required");
-    const name = body.name.toLowerCase();
-    if (name === HUMAN_NAME) return badRequest(`"${HUMAN_NAME}" is reserved in every scope; no service has one`);
-    if (!isValidIdentityName(name)) return badRequest("invalid name");
+    const name = scopedName(body, "service");
+    if (name instanceof Response) return name;
     const existing = await repo.aliases.lock(tx, `${svc.email}/${name}`, "delete");
     if (!existing) return jsonErr("not_found", `service "${svc.email}" has no name "${name}"`, 404);
     const holder = await repo.bindings.userOf(tx, existing.address);
@@ -940,6 +984,26 @@ async function adminServiceDeleteAlias(req: Request, authed: AuthedUser, repo: R
     await repo.boards.forget(tx, existing.address);
     writeAudit(repo, tx, "alias.deleted", authed.user_email, existing.address, { service: svc.email });
     return json({ ok: true, deleted: existing.address });
+  });
+}
+
+// A service's name created by an admin before any session binds it (#1695): adminServiceDeleteAlias's twin. Unlike a
+// delete, a create adds a mailbox, so the gate's authority is re-checked on the write's tx (principle 11), as a grant's
+// is (authorityHolds): an admin revoked between the gate and the write creates nothing. A disabled service gets none:
+// its invokers' mail would queue where no session of it can read (principle 8).
+async function adminServiceCreateAlias(req: Request, authed: AuthedUser, repo: Repo, config: Config, gate: Decision): Promise<Response> {
+  const body = await parseBody<{ service?: unknown; name?: unknown }>(req);
+  await testPauseAsync("http:admin-service-create-alias:before-write");
+  return repo.write(async tx => {
+    if (authorityOf(gate) === "org_admin" && (await repo.roles.bindingOf(tx, authed.user_id, "org_admin", null)) === undefined) {
+      return forbidden(`${authed.user_email} no longer holds org_admin`);
+    }
+    const svc = await serviceNamed(tx, repo, body?.service);
+    if (svc instanceof Response) return svc;
+    if (svc.disabled_at != null) return conflict(`service "${svc.email}" is disabled; enable it first`);
+    const name = scopedName(body, "service");
+    if (name instanceof Response) return name;
+    return createScopedAlias(repo, tx, config, authed, { scope_kind: "service", scope_ref: svc.email, name }, { service: svc.email });
   });
 }
 
@@ -1169,6 +1233,7 @@ export async function handleHttp(
     if (action === "members" && method === "GET")  return teamMembers(teamName, authed, repo, config);
     if (action === "policy"  && method === "POST") return teamPolicy(teamName, req, authed, repo, config);
     if (action === "delete-alias" && method === "POST") return teamDeleteAlias(teamName, req, authed, repo, config);
+    if (action === "create-alias" && method === "POST") return teamCreateAlias(teamName, req, authed, repo, config);
   }
 
   let gate: Decision | undefined;
@@ -1213,6 +1278,7 @@ export async function handleHttp(
   if (path === "/api/admin/services/disable" && method === "POST") return adminServiceSetDisabled(req, authed, repo, true, sessions.disconnectUser);
   if (path === "/api/admin/services/enable"  && method === "POST") return adminServiceSetDisabled(req, authed, repo, false, sessions.disconnectUser);
   if (path === "/api/admin/services/delete-alias" && method === "POST") return adminServiceDeleteAlias(req, authed, repo);
+  if (path === "/api/admin/services/create-alias" && method === "POST") return adminServiceCreateAlias(req, authed, repo, config, gate!);
   if (path === "/api/admin/services/credentials" && method === "POST") return adminServiceCredentialAdd(req, authed, repo, config);
   if (path === "/api/admin/services/credentials/revoke" && method === "POST") return adminServiceCredentialRevoke(req, authed, repo);
 

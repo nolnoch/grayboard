@@ -75,7 +75,7 @@ Rows 1–8: `parity-delivery.md`. Rows 9–16: `parity-access.md`. Rows 17–24:
 
 Harnesses without an adapter (any MCP client run with `BUS_PUSH=off`, tools only) and the Slack bridges themselves (slack-bridge.md) have no columns.
 
-The admin dashboard (`/admin`, #1651; `server-admin-dashboard.md`) is a browser page on a team server, not something a harness or mode does: no row. Local mode's equivalent is the inspector.
+The admin dashboard (`/admin`, #1651; `server-admin-dashboard.md`) is a browser page on a team server, not something a harness or mode does: no row. Local mode's equivalent is the inspector. Nor do the team and service `create-alias` and `delete-alias` routes get one (#347, #1695): they're CLI and HTTP management of a team's or service's names, which mean something only on a server.
 
 The hosted MCP Events view (`events/list`, `events/poll`, `events/stream`, and `subscriptions/listen` and `resources/read` for every source; #1683, `server-events.md`) is a server protocol surface any MCP client may call, not something a harness adapter does: no row. Local cells would be n/a (server-only); no hosted adapter calls it yet. A native caller carries no session (#1690 §5): it reads as its principal, so `grayboard://inbox` (a session's own addresses) is refused to it and stays the lease holder's (the subscriber's) source, and it watches `grayboard://inbox/<address>` per address instead, visible when the address's scope is its own principal or a team it belongs to at read time, held or not. Proof: `tests/integration/events.test.ts` (tests 14 and 27), `src/server/events.test.ts`, `tests/integration/mcp_resources.test.ts`.
 

@@ -1106,6 +1106,14 @@ teamCmd
   });
 
 teamCmd
+  .command("create-alias <team> <name>")
+  .description("Create a team's name before any session binds it: a static address a routine can watch (#1695). Team owners and admins")
+  .action(async (team: string, name: string) => {
+    try { output(await makeClient().post(`/api/teams/${team}/create-alias`, { name }), globalJson()); }
+    catch (e) { handleApiError(e); }
+  });
+
+teamCmd
   .command("delete-alias <team> <name>")
   .description("Delete a team's name no session is using, freeing a slot under the server's per-scope cap. Team owners and admins")
   .action(async (team: string, name: string) => {
@@ -1298,6 +1306,14 @@ for (const verb of ["disable", "enable"] as const) {
       catch (e) { handleApiError(e); }
     });
 }
+
+serviceCmd
+  .command("create-alias <service> <name>")
+  .description("Create a service's name before any session binds it: a static address a routine can watch (#1695)")
+  .action(async (service: string, name: string) => {
+    try { output(await makeClient().post("/api/admin/services/create-alias", { service, name }), globalJson()); }
+    catch (e) { handleApiError(e); }
+  });
 
 serviceCmd
   .command("delete-alias <service> <name>")
