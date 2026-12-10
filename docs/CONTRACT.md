@@ -63,13 +63,14 @@ flowchart TD
 | The hosted MCP Events view: sources, event type, cursor, `events/*`, hint path, authority, limits and audit | `docs/server-events.md` |
 | The as-built Rust client SDK: transport, wire fixture, delivery stream and its rules, typed tools, the Stage 3 example, the conformance driver, its credentials | `docs/sdk-rust.md` |
 | Hosted admission, ownership history, grant attachment, the BindGate | `docs/server-hosted-ownership.md` |
+| Actors, per-agent identity under one credential: the `X-Grayboard-Actor` header, the actor row and label, one root per actor, actor revoke and restore, the trust limit | `docs/server-actors.md` |
 | The server's application sessions: request context, bind, the server's binding-event sources, address set, revalidation | `docs/server-sessions.md` |
 | The server's operations: delegation, DM send, write dedup, `call` | `docs/server-operations.md` |
 | The server's access policy: authorization seam, role bindings and admin, teams, attachment uploads and reads, retained HTTP routes | `docs/server-access.md` |
 | Ending access: logout, per-grant list and revoke, what revoke and disable end, the IdP re-auth clock | `docs/server-offboarding.md` |
 | The server's service principals: the principal's rows and admin routes, credentials' admin side, service boards' access and `service.invoke` | `docs/server-services.md` |
 | The read-only admin dashboard: the `/admin` page, its `grayboard-admin` sign-in, its read routes, their audit and cost | `docs/server-admin-dashboard.md` |
-| The server's rate limits: binds, authentication failures, the refused-token memo | `docs/server-rate-limits.md` |
+| The server's rate limits: binds, the per-actor tier, authentication failures, the refused-token memo | `docs/server-rate-limits.md` |
 | Build, verified install, deploy files, metrics, backups, plugin distribution | `docs/server-deploy.md` |
 | The shared core's board side: boards, posts, subscriptions, attention and delivery policy, mentions, queue boards; local-mode wakeup; tool-surface rules; refused features | `docs/boards.md` |
 | Handles: names, binding, acting addresses, identity suggestion, presence | `docs/handles.md` |
@@ -82,6 +83,7 @@ flowchart TD
 | Local-mode harness adapters and push ownership | `docs/adapters.md` |
 | Server-mode harness adapters (hosted core and its harnesses) | `docs/adapters-hosted.md` |
 | A hosted adapter's sign-in, grant store, refresh and the lock rule | `docs/adapters-hosted-login.md` |
+| A hosted adapter's sessions: handle forwarding and persistence, the actor label it sends, recovery, the pre-actor switch-over | `docs/adapters-hosted-sessions.md` |
 | The local Slack bridge, the routing and threading both bridges share, human handles | `docs/slack-bridge.md` |
 | The org Slack bridge inside the server: `<email>/human`, linking, reach, death notices | `docs/slack-org-bridge.md` |
 | Capability parity across harnesses and modes: the parity matrix, its gap cells, the maintaining-parity rule | `docs/parity.md` |
