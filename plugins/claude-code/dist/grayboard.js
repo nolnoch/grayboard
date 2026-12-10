@@ -39031,16 +39031,30 @@ ${record.message}`;
 // adapters/hosted-core/src/static.ts
 import { createHash as createHash8 } from "crypto";
 import { readdirSync as readdirSync2, readFileSync as readFileSync4 } from "fs";
-import { join as join5 } from "path";
+import { isAbsolute as isAbsolute2, join as join5 } from "path";
 var STATIC_AUTH = "GRAYBOARD_AUTH";
 var STATIC_ISSUER = "GRAYBOARD_ISSUER";
 var RUN_TOKEN = "GRAYBOARD_RUN_TOKEN";
+var RUN_TOKEN_FILE = "GRAYBOARD_RUN_TOKEN_FILE";
 var STATIC_PRINCIPAL = "GRAYBOARD_PRINCIPAL";
-var NAMES = [STATIC_AUTH, STATIC_ISSUER, RUN_TOKEN, STATIC_PRINCIPAL];
+var NAMES = [STATIC_AUTH, STATIC_ISSUER, RUN_TOKEN, RUN_TOKEN_FILE, STATIC_PRINCIPAL];
+var REREAD_BEFORE_MS = 60000;
 var NEW_RUN = "the launcher must start a new run with a fresh run token";
 var SERVICE_CLIENT = "service-credential";
 var TOKEN = /^[\x21-\x7e]{16,512}$/;
 var PRINCIPAL = /^[^\s/]{1,128}$/;
+function readTokenFile(path) {
+  let text;
+  try {
+    text = readFileSync4(path, "utf8");
+  } catch (error) {
+    return { refused: `${RUN_TOKEN_FILE} ${path} is unreadable (${error.code ?? "error"})` };
+  }
+  const token = text.trim();
+  if (!TOKEN.test(token))
+    return { refused: `${RUN_TOKEN_FILE} ${path} doesn't hold a run token` };
+  return { token };
+}
 function launchEnv() {
   let raw;
   try {
@@ -39114,13 +39128,13 @@ function repositorySets(env, cwd, settingsDirs, launch) {
 }
 function staticMode(env, cwd, settingsDirs = [], launch = env === process.env ? launchEnv() : undefined) {
   const auth = env[STATIC_AUTH];
-  if ((auth === undefined || auth === "") && !env[RUN_TOKEN])
+  if ((auth === undefined || auth === "") && !env[RUN_TOKEN] && !env[RUN_TOKEN_FILE])
     return;
   const repository = repositorySets(env, cwd, settingsDirs, launch);
   if (repository)
     return { refused: `Static mode refused: ${repository}` };
   if (auth === undefined || auth === "")
-    return { refused: `${RUN_TOKEN} is set without ${STATIC_AUTH}=static` };
+    return { refused: `${env[RUN_TOKEN] ? RUN_TOKEN : RUN_TOKEN_FILE} is set without ${STATIC_AUTH}=static` };
   if (auth !== "static")
     return { refused: `${STATIC_AUTH} must be "static" or unset` };
   const issuer = env[STATIC_ISSUER];
@@ -39128,27 +39142,48 @@ function staticMode(env, cwd, settingsDirs = [], launch = env === process.env ? 
     return { refused: `Static mode needs a pinned issuer (${STATIC_ISSUER})` };
   if (!issuerEndpoint(issuer))
     return { refused: `${STATIC_ISSUER} must be an HTTPS URL (or HTTP loopback) without credentials, query or fragment, written as the server lists its issuer` };
-  const token = env[RUN_TOKEN];
-  if (!token)
-    return { refused: `Static mode needs the launcher's run token (${RUN_TOKEN})` };
-  if (!TOKEN.test(token))
-    return { refused: `${RUN_TOKEN} isn't a run token` };
+  const file = env[RUN_TOKEN_FILE];
+  if (env[RUN_TOKEN] && file)
+    return { refused: `${RUN_TOKEN} and ${RUN_TOKEN_FILE} are both set; the launcher sets one` };
+  let source;
+  if (file) {
+    if (!isAbsolute2(file))
+      return { refused: `${RUN_TOKEN_FILE} must be an absolute path` };
+    const read = readTokenFile(file);
+    if ("refused" in read)
+      return { refused: `Static mode refused: ${read.refused}` };
+    source = { token: read.token, tokenFile: file };
+  } else {
+    const token = env[RUN_TOKEN];
+    if (!token)
+      return { refused: `Static mode needs the launcher's run token (${RUN_TOKEN} or ${RUN_TOKEN_FILE})` };
+    if (!TOKEN.test(token))
+      return { refused: `${RUN_TOKEN} isn't a run token` };
+    source = { token };
+  }
   const principal = env[STATIC_PRINCIPAL];
   if (principal === undefined || principal === "")
-    return { issuer, token };
+    return { issuer, ...source };
   if (!PRINCIPAL.test(principal))
     return { refused: `${STATIC_PRINCIPAL} must be a service name` };
-  return { issuer, token, principal };
+  return { issuer, ...source, principal };
 }
 var ended = new Set;
+var fingerprint2 = (token) => createHash8("sha256").update(token).digest("hex");
+
+class Rotated extends Error {
+}
 
 class StaticLogin {
   resource;
   stateKey;
   static;
   #config;
+  #tokenFile;
   #token;
   #fingerprint;
+  #expiresAt;
+  #service;
   #verified;
   #refusal;
   constructor({ mode, ...config }) {
@@ -39163,8 +39198,8 @@ class StaticLogin {
       this.#refusal = new Refusal("identity", mode.refused);
     } else {
       this.static = { issuer: mode.issuer, ...mode.principal ? { principal: mode.principal } : {} };
-      this.#token = mode.token;
-      this.#fingerprint = createHash8("sha256").update(mode.token).digest("hex");
+      this.#tokenFile = mode.tokenFile;
+      this.adopt(mode.token);
     }
   }
   expired() {
@@ -39173,11 +39208,28 @@ class StaticLogin {
   get ended() {
     return this.#fingerprint !== undefined && ended.has(this.#fingerprint);
   }
+  adopt(token) {
+    this.#token = token;
+    this.#fingerprint = fingerprint2(token);
+    this.#expiresAt = undefined;
+    this.#verified = undefined;
+  }
+  reread(stale) {
+    if (this.#tokenFile === undefined)
+      return false;
+    const read = readTokenFile(this.#tokenFile);
+    if ("refused" in read || read.token === stale || ended.has(fingerprint2(read.token)))
+      return false;
+    this.adopt(read.token);
+    return true;
+  }
   async token() {
     if (this.#refusal)
       throw this.#refusal;
-    if (this.ended)
+    if (this.ended && !this.reread(this.#token))
       throw this.expired();
+    if (this.#expiresAt !== undefined && Date.now() >= this.#expiresAt - REREAD_BEFORE_MS)
+      this.reread(this.#token);
     this.#verified ??= this.verify().catch((error) => {
       if (error instanceof Refusal && !(error instanceof AccessExpired))
         this.#refusal = error;
@@ -39189,7 +39241,14 @@ class StaticLogin {
       throw this.expired();
     return this.#token;
   }
-  async unauthorized(_token) {
+  async unauthorized(token) {
+    if (this.#tokenFile !== undefined && !this.#refusal) {
+      ended.add(fingerprint2(token));
+      if (token !== this.#token && !this.ended)
+        return;
+      if (this.reread(token))
+        return;
+    }
     if (this.#fingerprint)
       ended.add(this.#fingerprint);
     throw this.#refusal ?? this.expired();
@@ -39209,33 +39268,52 @@ class StaticLogin {
     }
     if (!servers.includes(issuer))
       throw new Refusal("identity", `Static mode refused: ${this.resource} doesn't name the pinned issuer ${issuer}`);
-    const who = await this.whoami();
+    let who;
+    for (;; ) {
+      try {
+        who = await this.whoami(this.#token);
+        break;
+      } catch (error) {
+        if (!(error instanceof Rotated))
+          throw error;
+      }
+    }
     if (who.kind !== "service")
       throw new Refusal("identity", "Static mode refused: the run token isn't a service's; static mode runs only as a service");
     if (principal !== undefined && who.principal !== principal)
       throw new Refusal("identity", `Static mode refused: the run token is service ${who.principal ?? "unknown"}'s, not ${principal}'s (${STATIC_PRINCIPAL})`);
+    if (this.#service !== undefined && who.principal !== this.#service)
+      throw new Refusal("identity", `Static mode refused: ${RUN_TOKEN_FILE}'s new token is service ${who.principal ?? "unknown"}'s, not ${this.#service}'s, whose run this is`);
+    this.#service = who.principal;
+    this.#expiresAt = who.expiresAt;
   }
-  async whoami() {
-    const token = this.#token;
-    const wire = new NativeWire({ url: this.resource, client: { name: this.#config.clientId, version: this.#config.version } }, {
+  async whoami(token) {
+    const wire = new Wire({ url: this.resource, client: { name: this.#config.clientId, version: this.#config.version } }, {
       token: async () => token,
-      onUnauthorized: async () => this.unauthorized(token)
+      onUnauthorized: async () => {
+        if (this.#tokenFile !== undefined) {
+          ended.add(fingerprint2(token));
+          if (this.reread(token))
+            throw new Rotated;
+        }
+        await this.unauthorized(token);
+      }
     }, AbortSignal.timeout(1e4));
     try {
       await wire.connect();
-      const result = await wire.client.callTool({ name: "whoami", arguments: {} }, wire.options());
-      const content = result.content;
-      const value = result.structuredContent ?? (!result.isError && content?.length === 1 && content[0]?.type === "text" ? JSON.parse(content[0].text ?? "null") : undefined);
-      if (result.isError) {
-        const refused = subscriberError(value, false);
-        if (refused.code === "rate_limited" || refused.code === "internal_error")
-          throw new ServerUnreachable(refused);
-        throw new Refusal("identity", `Static mode refused: the server's whoami answered ${refused.code}`);
-      }
-      const fields = value;
+      const value = await wire.call("whoami");
       const text = (v) => typeof v === "string" ? v : undefined;
-      return { kind: text(fields?.principal_kind), principal: text(fields?.principal) };
+      const expiresAt = Number.isSafeInteger(value?.token_expires_at) ? value.token_expires_at : undefined;
+      return { kind: text(value?.principal_kind), principal: text(value?.principal), ...expiresAt !== undefined ? { expiresAt } : {} };
     } catch (error) {
+      for (let e = error, depth = 0;e && depth < 8; e = e instanceof Error ? e.cause : undefined, depth++)
+        if (e instanceof Rotated)
+          throw e;
+      if (error instanceof SubscriberError) {
+        if (error.code === "rate_limited" || error.code === "internal_error")
+          throw new ServerUnreachable(error);
+        throw new Refusal("identity", `Static mode refused: the server's whoami answered ${error.code}`);
+      }
       if (signOutCause(error)) {
         if (this.#fingerprint)
           ended.add(this.#fingerprint);

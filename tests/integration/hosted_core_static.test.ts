@@ -22,7 +22,7 @@ import { holderOf, hostedRowCount } from "../support/hosted_rows.ts";
 import { row as sqlRow } from "../support/repo_sql.ts";
 import { hostedServer, seedGrant, storeLogin, tokenRequests, type HostedServer } from "../support/hosted_oauth.ts";
 import { seed } from "../support/seed.ts";
-import { serviceRun } from "../support/service_token.ts";
+import { serviceRun, type ServiceRun } from "../support/service_token.ts";
 import { until } from "../support/until.ts";
 
 const CLIENT = "grayboard-pi", ROOT = "root@example.com", EMAIL = "alice@example.com", SVC = "ingest";
@@ -126,7 +126,7 @@ console.log(JSON.stringify([before, staticMode(process.env, process.cwd())]));\n
     const { GRAYBOARD_RUN_TOKEN: __, ...launcher } = on;
     const r = Bun.spawnSync([process.execPath, script], { cwd: dir, env: { PATH: process.env.PATH!, ...launcher }, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
     expect(r.stderr.toString()).toBe("");
-    expect(JSON.parse(r.stdout.toString())).toEqual([{ refused: "Static mode needs the launcher's run token (GRAYBOARD_RUN_TOKEN)" }, { refused: changed("GRAYBOARD_RUN_TOKEN") }]);
+    expect(JSON.parse(r.stdout.toString())).toEqual([{ refused: "Static mode needs the launcher's run token (GRAYBOARD_RUN_TOKEN or GRAYBOARD_RUN_TOKEN_FILE)" }, { refused: changed("GRAYBOARD_RUN_TOKEN") }]);
   });
 
   test("Claude Code settings are read as JSON: an escaped key refuses, an unparseable file refuses, and every given project dir is checked (audit H2)", () => {
@@ -433,6 +433,96 @@ describe("a run on a run token", () => {
     expect(record(second, "svc-stop-1")?.state).not.toBe("paused");
     expect(login.ended).toBe(false);
   }, 60_000);
+});
+
+// A run token file (#1691 §6c, test 14): the launcher rewrites it; the run re-reads it before the reported expiry
+// and on a 401, keeping its root across the rotation, and a 401 the file has no newer token for ends the run.
+describe("a run token file", () => {
+  const TOKEN = "a".repeat(40);
+  const fileMode = (run: ServiceRun, token = run.token) => {
+    const path = join(dir, "run-token");
+    writeFileSync(path, `${token}\n`);
+    const { GRAYBOARD_RUN_TOKEN: _, ...env } = run.env;
+    return { path, env: { ...env, GRAYBOARD_RUN_TOKEN_FILE: path } as Record<string, string> };
+  };
+  // Revokes one run token as its credential may (RFC 7009), leaving the credential's others live.
+  const revokeToken = async (run: ServiceRun, token: string) => {
+    const r = await fetch(`${srv.base}/oauth/revoke`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded",
+      Authorization: `Basic ${btoa(`${encodeURIComponent(run.clientId)}:${encodeURIComponent(run.secret)}`)}` }, body: new URLSearchParams({ token }) });
+    expect(r.status).toBe(200);
+  };
+
+  test("staticMode reads the file; both variables, a relative path, an unreadable or malformed file, or the file without the mode refuse", () => {
+    const path = join(dir, "t");
+    writeFileSync(path, `  ${TOKEN}\n`);
+    const base = { GRAYBOARD_AUTH: "static", GRAYBOARD_ISSUER: "https://gb.example.com" };
+    expect(staticMode({ ...base, GRAYBOARD_RUN_TOKEN_FILE: path }, dir)).toEqual({ issuer: "https://gb.example.com", token: TOKEN, tokenFile: path });
+    const refused = (env: Record<string, string>) => (staticMode(env, dir) as { refused: string }).refused;
+    expect(refused({ ...base, GRAYBOARD_RUN_TOKEN_FILE: path, GRAYBOARD_RUN_TOKEN: TOKEN })).toBe("GRAYBOARD_RUN_TOKEN and GRAYBOARD_RUN_TOKEN_FILE are both set; the launcher sets one");
+    expect(refused({ ...base, GRAYBOARD_RUN_TOKEN_FILE: "t" })).toBe("GRAYBOARD_RUN_TOKEN_FILE must be an absolute path");
+    expect(refused({ ...base, GRAYBOARD_RUN_TOKEN_FILE: join(dir, "missing") })).toBe(`Static mode refused: GRAYBOARD_RUN_TOKEN_FILE ${join(dir, "missing")} is unreadable (ENOENT)`);
+    writeFileSync(path, "short\n");
+    expect(refused({ ...base, GRAYBOARD_RUN_TOKEN_FILE: path })).toBe(`Static mode refused: GRAYBOARD_RUN_TOKEN_FILE ${path} doesn't hold a run token`);
+    expect(refused({ GRAYBOARD_RUN_TOKEN_FILE: path })).toBe("GRAYBOARD_RUN_TOKEN_FILE is set without GRAYBOARD_AUTH=static");
+    writeFileSync(join(dir, ".env"), `GRAYBOARD_RUN_TOKEN_FILE=${path}\n`);
+    expect(refused({ ...base, GRAYBOARD_RUN_TOKEN_FILE: path })).toBe("Static mode refused: .env in the working directory sets its variables; the launcher sets them");
+  });
+
+  test("a 401 re-reads the file: the run moves to the launcher's new token on the same session; a 401 with nothing newer ends it", async () => {
+    const run = await serviceRun(srv);
+    const { path, env } = fileMode(run);
+    const r = rig(signIn(mode(env)), "svc-file-1", "w-1");
+    await r.root.start();
+    await until(() => record(r, "svc-file-1")?.state === "active" && record(r, "svc-file-1")?.held?.[0] === `${SVC}/w-1`, 15_000, "active as ingest/w-1");
+    const session = await holderOf(srv, `${SVC}/w-1`);
+    // The launcher rotates: a new token in the file, then the old one revoked.
+    const next = await run.mint();
+    writeFileSync(path, `${next}\n`);
+    await revokeToken(run, run.token);
+    const called = await r.root.call("whoami", {});
+    expect(called.isError, texts(called).join("\n")).toBeUndefined();
+    await until(() => record(r, "svc-file-1")?.state === "active", 15_000, "still active");
+    expect(await holderOf(srv, `${SVC}/w-1`)).toBe(session);
+    // The next revoke, with the file unchanged: the re-read finds nothing newer, and the run ends.
+    await revokeToken(run, next);
+    await until(() => record(r, "svc-file-1")?.state === "paused", 15_000, "paused by the 401");
+    expect(record(r, "svc-file-1")?.message).toBe(ENDED);
+    const ended = await r.root.call("whoami", {});
+    expect(texts(ended).join("\n")).toContain(ENDED);
+  }, 60_000);
+
+  test("the subscriber whoami reports the token's expiry; within a minute of it the file's new token is taken without a 401", async () => {
+    // A 60 s token is inside the re-read window from its start.
+    const run = await serviceRun(srv, { tokenSeconds: 60 });
+    const { path, env } = fileMode(run);
+    const login = signIn(mode(env));
+    expect(await login.token()).toBe(run.token);
+    const next = await run.mint();
+    writeFileSync(path, next);
+    expect(await login.token()).toBe(next);
+    // The old token is still live: no 401 moved the run.
+    expect(await sqlRow(srv, "SELECT revoked_at FROM oauth_tokens WHERE hash = ?", hashToken(run.token))).toMatchObject({ revoked_at: null });
+    // A long-lived token isn't re-read: the file's change waits for its expiry or a 401.
+    const long = await serviceRun(srv, { service: "billing" });
+    const f = fileMode(long);
+    const steady = signIn(mode({ ...f.env, GRAYBOARD_PRINCIPAL: "billing" }));
+    expect(await steady.token()).toBe(long.token);
+    writeFileSync(f.path, await long.mint());
+    expect(await steady.token()).toBe(long.token);
+  }, 30_000);
+
+  test("a rotated token must name the run's service; a malformed file mid-rewrite keeps the current token", async () => {
+    const run = await serviceRun(srv, { tokenSeconds: 60 });
+    const { path, env } = fileMode(run);
+    const { GRAYBOARD_PRINCIPAL: _, ...anyService } = env;
+    const login = signIn(mode(anyService));
+    expect(await login.token()).toBe(run.token);
+    writeFileSync(path, "half");
+    expect(await login.token()).toBe(run.token);
+    const other = await serviceRun(srv, { service: "billing" });
+    writeFileSync(path, other.token);
+    await expect(login.token()).rejects.toThrow("GRAYBOARD_RUN_TOKEN_FILE's new token is service billing's, not ingest's");
+  }, 30_000);
 });
 
 describe("nothing else is touched", () => {
