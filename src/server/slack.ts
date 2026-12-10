@@ -76,6 +76,8 @@ export class SlackBridge implements SlackLinker {
   private readonly web: SlackWeb;
   private readonly app: SlackWeb;
   private socket: SocketMode | null = null;
+  // The app's bot user (auth.test), set before any link attaches: a relay strips a mention of it (#1736 §6).
+  private bot: string | null = null;
   private readonly linked = new Map<number, Linked>();
   private readonly codes = new Map<string, { userId: number; expires: number }>();
   private readonly tries = new Map<string, { n: number; until: number }>();
@@ -91,6 +93,7 @@ export class SlackBridge implements SlackLinker {
   /** Connect to Slack and bring every linked user's human online. */
   async start(): Promise<void> {
     const me = await this.web.call<{ user_id: string; team?: string }>("auth.test");
+    this.bot = me.user_id;
     for (const link of await this.o.repo.slack.links(this.o.repo.read)) await this.attach(link);
     this.socket = new SocketMode({
       open: async () => (await this.app.call<{ url: string }>("apps.connections.open")).url,
@@ -503,6 +506,7 @@ export class SlackBridge implements SlackLinker {
       },
       retryMs: this.o.retryMs,
       command: this.o.command,
+      ...(this.bot ? { bot: this.bot } : {}),
       label: (h) => (h.startsWith(prefix) ? h.slice(prefix.length) : h),
       attachmentLimits: repo.attachmentLimits,
       onFileSent: (f) => void atSite("slack", () => repo.post(tx =>

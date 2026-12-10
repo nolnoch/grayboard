@@ -472,6 +472,31 @@ test("#1736: an unknown handle gets suggestions from reach only", async () => {
   expect(await answer("@ops/deplo hi")).toEndWith(" Did you mean `ops/deploy`?");
 }, 30_000);
 
+// #1736 §6: a mention at a message's head. The bot's own is stripped; a mangled handle and any other mention are refused
+// with nothing sent, and a linked user's mention reads exactly as an unlinked one's.
+test("#1736: head mentions: the bot's is stripped, others refused alike with nothing sent", async () => {
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const be = await hosted("alice@example.com", "be");
+  const answer = async (text: string) => {
+    const top = slack.say(text);
+    return (await until(() => slack.posts().find((p) => p.thread_ts === top.ts), 5000, `the answer to ${text}`)).markdown_text as string;
+  };
+  const sent = async () => (await row<{ n: number }>(srv, `SELECT COUNT(*) AS n FROM messages`))!.n;
+  const before = await sent();
+  expect(await answer("<@U0EXAMPLE>.surname@example.com/be hello")).toStartWith("⚠️ not sent: Slack turned the start of that handle into a mention");
+  // U0ALICE is linked (alice herself), U0BOB is no one's: the answers can't tell them apart.
+  const linked = await answer("<@U0ALICE> hello");
+  expect(linked).toStartWith("⚠️ not sent: a Slack mention doesn't name a grayboard handle; use /grayboard dm");
+  expect(await answer("<@U0BOB|bob> hello")).toBe(linked);
+  await drained(srv);
+  expect(await sent()).toBe(before);
+
+  const top = slack.say("<@UBOT> dm be rerun the soak");
+  expect((await be.next(direct((m) => m.body === "rerun the soak"), 5000)).event.message.sender).toBe("alice@example.com/human");
+  await until(() => slack.reactions().find((r) => r.timestamp === top.ts));
+}, 30_000);
+
 // #981: the relay's dm_thread (dmRoot, for a reply that reaches the human) runs inside a write-queue transaction, as
 // dm_send does.
 test("#807: a Slack user's dm_thread runs inside a write-queue transaction", async () => {

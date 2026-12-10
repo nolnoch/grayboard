@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { COMMAND_NAME, help, hint, parseCommand, type Parsed } from "./commands.ts";
+import { COMMAND_NAME, headMention, help, hint, parseCommand, type Parsed } from "./commands.ts";
 
 const cmd = (t: string) => parseCommand(t, "command", "/gb");
 const msg = (t: string) => parseCommand(t, "message", "/gb");
@@ -87,5 +87,39 @@ describe("parseCommand (#1736)", () => {
   test("the configured name's rule", () => {
     for (const ok of ["/grayboard", "/gb", "/a_b-c9"]) expect(COMMAND_NAME.test(ok)).toBe(true);
     for (const bad of ["grayboard", "/", "/GB", "/has space", `/${"x".repeat(32)}`]) expect(COMMAND_NAME.test(bad)).toBe(false);
+  });
+});
+
+// #1736 §6: a mention at a message's head, in the raw <@U…> shape Slack's docs give (M3 confirms it live).
+describe("headMention", () => {
+  const head = (raw: string) => headMention(raw, "UBOT", "/gb");
+  const MANGLED = '⚠️ not sent: Slack turned the start of that handle into a mention of a Slack user. Use /gb dm <handle> <text>, or type the handle without its leading @ after "dm ".';
+  const MENTION = "⚠️ not sent: a Slack mention doesn't name a grayboard handle; use /gb dm <handle> <text>";
+
+  test("no mention at the head leaves the text alone, a mention later in it included", () => {
+    expect(head("dm be hi <@U0ALICE>")).toEqual({ ok: true, text: "dm be hi <@U0ALICE>", bot: false });
+    expect(head("@be hi")).toEqual({ ok: true, text: "@be hi", bot: false });
+  });
+
+  test("the bridge's own bot is stripped, with a colon or comma and the space after it", () => {
+    for (const raw of ["<@UBOT> dm be hi", "<@UBOT>: dm be hi", "<@UBOT>, dm be hi", "  <@UBOT|grayboard>   dm be hi"]) {
+      expect(head(raw)).toEqual({ ok: true, text: "dm be hi", bot: true });
+    }
+    expect(head("<@UBOT>")).toEqual({ ok: true, text: "", bot: true });
+    // Without a known bot, its mention is like anyone's.
+    expect(headMention("<@UBOT> dm be hi", null, "/gb")).toEqual({ ok: false, error: MENTION });
+  });
+
+  test("a mention running straight into a handle is a mangled handle, nothing guessed; the bot's too", () => {
+    expect(head("<@U0EXAMPLE>.surname@example.com/lane hello")).toEqual({ ok: false, error: MANGLED });
+    expect(head("<@W0GRID|name>-2 hi")).toEqual({ ok: false, error: MANGLED });
+    expect(head("<@UBOT>-agent hi")).toEqual({ ok: false, error: MANGLED });
+    expect(head("<@UBOT> <@U0EXAMPLE>.surname@example.com hi")).toEqual({ ok: false, error: MANGLED });
+  });
+
+  test("any other mention at the head gets one answer, whoever it names", () => {
+    for (const raw of ["<@U0ALICE> hi", "<@U0BOB>: hi", "<@W0GRID>, hi", "<@U0ALICE>", "<@UBOT> <@U0ALICE> hi", "<@UBOT> <@UBOT> hi"]) {
+      expect(head(raw)).toEqual({ ok: false, error: MENTION });
+    }
   });
 });

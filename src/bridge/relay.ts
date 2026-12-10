@@ -18,7 +18,7 @@ import {
 import { sha256Hex } from "../shared/hash.ts";
 import { closestNames } from "../core/bindings.ts";
 import { SUGGEST_MAX, SUGGEST_PROBE_LIMIT, suggestCutoff, suggestPrefixes, type ReachRow } from "../core/reach.ts";
-import { DEFAULT_COMMAND, help, hint, parseCommand } from "./commands.ts";
+import { DEFAULT_COMMAND, headMention, help, hint, parseCommand } from "./commands.ts";
 import { viaLabel } from "../shared/notifications.ts";
 import type { SendResult } from "../shared/protocol.ts";
 import type { Store, ThreadRow } from "./store.ts";
@@ -72,6 +72,8 @@ export type RelayOptions = {
   shareWaitMs?: number;
   /** The configured slash command, named in the hint and the help (#1736). */
   command?: string;
+  /** The bridge's own bot user (auth.test's user_id): a mention of it at a message's head is stripped (#1736 §6). */
+  bot?: string;
 };
 
 // via: the child session (a harness subagent, #523) that wrote it under `from`, from the channel meta.
@@ -453,11 +455,18 @@ export class Relay {
       if (e.channel === this.o.channel) this.debug(`ignored message ${e.ts}: subtype=${e.subtype ?? "-"} bot_id=${e.bot_id ?? "-"} user=${e.user ?? "-"}`);
       return;
     }
-    const text = fromSlack(String(e.text ?? "")).trim();
-    const files: Record<string, any>[] = Array.isArray(e.files) ? e.files : [];
-    if (!text && !files.length) return;
     const ts = String(e.ts);
     const threadTs = e.thread_ts && e.thread_ts !== e.ts ? String(e.thread_ts) : null;
+    // A new conversation's head is checked raw, before fromSlack turns a mention into "@U…" (#1736 §6).
+    const head = threadTs ? { ok: true as const, text: String(e.text ?? ""), bot: false } : headMention(String(e.text ?? ""), this.o.bot ?? null, this.command);
+    if (!head.ok) return this.say(ts, head.error);
+    const text = fromSlack(head.text).trim();
+    const files: Record<string, any>[] = Array.isArray(e.files) ? e.files : [];
+    if (!text && !files.length) {
+      // The bot alone: it was addressed, so it answers.
+      if (head.bot) await this.say(ts, hint(this.command));
+      return;
+    }
     try {
       if (threadTs) await this.reply(threadTs, ts, text, files);
       else await this.start(ts, text, files);

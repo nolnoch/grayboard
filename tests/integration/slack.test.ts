@@ -166,6 +166,12 @@ test("top-level @handle and #board start conversations; mistakes get an answer",
   const typo = slack.say("@bee hi");
   expect((await until(() => slack.posts().find((p) => p.thread_ts === typo.ts))).markdown_text).toMatch(/^⚠️ not sent: no agent "bee" has ever connected.* Did you mean `be`\?$/);
 
+  // #1736 §6: a handle Slack turned into a mention is refused, nothing guessed; the bot's own mention is stripped.
+  const mangled = slack.say("<@U0EXAMPLE>e hi");
+  expect((await until(() => slack.posts().find((p) => p.thread_ts === mangled.ts))).markdown_text).toStartWith("⚠️ not sent: Slack turned the start of that handle into a mention");
+  slack.say("<@UBOT>: dm be via the bot");
+  await until(() => be.pushes.find((p) => p.content === "via the bot"));
+
   const post = slack.say("#e2e status? @be");
   await until(() => be.pushes.find((p) => p.content === "status? @be" && p.meta.board === "e2e"));
   await until(() => slack.reactions().find((r) => r.timestamp === post.ts));

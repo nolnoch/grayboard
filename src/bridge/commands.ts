@@ -109,6 +109,32 @@ function post(rest: string, source: Source, command: string, shortcut: boolean):
   return ok({ verb: "post", board: b[1]!.toLowerCase(), text: (h[2] ?? "").trim() });
 }
 
+// A Slack user mention as a message's raw text carries it: <@U…>, or <@U…|label>; Enterprise Grid users are W….
+const HEAD_MENTION = /^<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/;
+// What may follow a mention that Slack cut from the front of a handle: a character a handle goes on with.
+const HANDLE_CHAR = /^[A-Za-z0-9._%+-]/;
+
+/**
+ * A top-level message's raw text (before fromSlack) with a mention at its head dealt with (#1736 §6). The bridge's own
+ * bot (`bot`, auth.test's user_id) is stripped, with a ":" or "," and whitespace after it, so "@grayboard dm be hi"
+ * parses. Any other mention at the head refuses the message: one followed directly by a handle character is a handle
+ * Slack turned into a mention, and what was typed can't be recovered, so nothing is guessed; one followed by anything
+ * else (the sender's own included) gets one answer, the same for every Slack user, so it says nothing about who is linked.
+ */
+export function headMention(raw: string, bot: string | null, command = DEFAULT_COMMAND): { ok: true; text: string; bot: boolean } | { ok: false; error: string } {
+  let text = raw.trimStart();
+  let stripped = false;
+  for (;;) {
+    const m = HEAD_MENTION.exec(text);
+    if (!m) return { ok: true, text, bot: stripped };
+    const after = text.slice(m[0].length);
+    if (HANDLE_CHAR.test(after)) return refuse(`⚠️ not sent: Slack turned the start of that handle into a mention of a Slack user. Use ${command} dm <handle> <text>, or type the handle without its leading @ after "dm ".`);
+    if (stripped || bot === null || m[1] !== bot) return refuse(`⚠️ not sent: a Slack mention doesn't name a grayboard handle; use ${command} dm <handle> <text>`);
+    text = after.replace(/^[:,]?\s*/, "");
+    stripped = true;
+  }
+}
+
 /** The answer to a top-level message that starts no conversation, and to a reply in an unmapped thread. */
 export function hint(command = DEFAULT_COMMAND): string {
   return `To start a conversation, begin a message with "@handle" (a direct message to that agent) or "#board" (a post on that board), or use ${command} (${command} help lists its forms). To answer an agent, reply in its thread. To make a board: "new #board what it's for"; to archive or reopen one: "archive #board", "reopen #board".`;
@@ -132,3 +158,4 @@ function usage(command: string, form: string): string {
 
 const ok = (command: Command): Parsed => ({ ok: true, command });
 const fail = (error: string): Parsed => ({ ok: false, error });
+const refuse = (error: string) => ({ ok: false as const, error });

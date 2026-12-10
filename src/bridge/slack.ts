@@ -161,6 +161,7 @@ export async function startSlackBridge(
   relay = new Relay(store, bus, web, {
     channel: cfg.channel,
     command: cfg.command,
+    bot: me.user_id,
     owner: cfg.owner,
     log,
     debug,
