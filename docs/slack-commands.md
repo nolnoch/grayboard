@@ -2,7 +2,7 @@
 
 ```doc-meta
 owns: the Slack bridges' slash command and pickers: grammar, the dm and board pickers, reach typeahead, head mentions, Socket Mode acks for commands, their audit
-invariants: one configured command per bridge, matched against the manifest at every envelope; a picker suggests a strict subset of what send accepts from that human, never more; an `alias:<id>` value resolves only through the reach predicate, unknown and hidden ids answer alike; a submission's channel is recomputed, never trusted from private_metadata; a command's send joins the relay's inbound queue, while views.open, suggestions and reads bypass it; send first, then the anchor; a response_url is honoured only on Slack's own hosts, without auth or redirects; audit rows carry no message text
+invariants: one configured command per bridge, matched against the bridge's config at every envelope; a picker suggests a strict subset of what send accepts from that human, never more; an `alias:<id>` value resolves only through the reach predicate, unknown and hidden ids answer alike; a submission's channel is recomputed, never trusted from private_metadata; a command's send joins the relay's inbound queue, while views.open, suggestions and reads bypass it; send first, then the anchor; a response_url is honoured only on Slack's own hosts, without auth or redirects; audit rows carry no message text
 code-pointers: src/bridge/commands.ts, src/bridge/views.ts, src/bridge/relay.ts (slash commands and pickers), src/bridge/socket.ts (onEnvelope), src/bridge/web.ts (respond), src/core/reach.ts, src/server/slack.ts (onEnvelope), src/server/slack_audit.ts, src/server/application.ts (reachable, reachableById, postable), deploy/slack-manifest.yaml, deploy/slack-org-manifest.yaml
 companions: slack-bridge.md (routing and threading the command's conversations join), slack-org-bridge.md (linking, reach), server-access.md (audit trail)
 ```
@@ -15,15 +15,15 @@ companions: slack-bridge.md (routing and threading the command's conversations j
 
 ## 2. Pickers
 
-- Two modals (`src/bridge/views.ts`): `gb_dm` and `gb_post`, an `external_select` on `block_id: to` and the text on `block_id: text`. `private_metadata` carries the answer channel for display only; `submit` compares it with the bridge's own channel (local: config; org: the link read now) and refuses a mismatch.
+- Two modals (`src/bridge/views.ts`): `gb_dm` and `gb_post`, an `external_select` on `block_id: to` and the text on `block_id: text`. `private_metadata` carries the answer channel for display only; `submit` compares it with the bridge's own channel (local: config; org: the link's `dm_channel`, fixed when the relay attached) and refuses a mismatch.
 - A dm option's value is the address, or `alias:<id>` past Slack's 150-character value cap. `alias:<id>` resolves only through `reachableById`, the reach predicate; an unknown and a hidden id return the same field error with no address in it, so walking ids reveals nothing (#348). A plain address is treated as typed: the send re-authorizes either way.
-- A submission has no `response_url`: its send runs inside the ack budget (`submitBudgetMs`, below `ACK_BUDGET_MS`). A refusal acks `response_action: errors` on its block; past the budget the modal closes and the outcome goes by `chat.postEphemeral`.
+- A submission has no `response_url`. A refusal acks `response_action: errors` on its block, keeping the modal open; a sent submission's note goes by `chat.postEphemeral`. The relay keeps no budget timer of its own: an answer that misses the ack (§6) reaches `lateAnswer` (`src/bridge/relay.ts`), which posts a submission's field errors by `chat.postEphemeral`, so a refusal is never lost with the modal.
 - `views.open` runs before the ack, outside `inbound`: a `trigger_id` lives 3 s and opens one view.
 
 ## 3. Reach typeahead
 
 - Suggestions are a strict subset of what `prepareSend` accepts from that human (#1736 §4): three ordered prefix probes per keystroke (own scope, address, name), each bounded by an index plan (`src/core/reach.ts`, SQL in `src/server/db.ts` and `src/server/store/pg/reach.ts`). A prefix outside the own scope needs 2 characters. Ranking (`rankReach`): own scope first, then online (presence exactly where `peer_list` shows it), then most recently seen. Local mode ranks without presence: probing a peer's wakeup socket would wake it.
-- Boards: `postable`, unarchived boards the human may post to, in name order; 1 character suffices because the board set is bounded.
+- Boards: `postable`, unarchived boards the human may post to, in name order; 1 character suffices: the probe is one range on the boards primary key, read in name order and stopped at its limit, so a short prefix costs at most that many rows plus the hidden boards inside the range.
 - Reads go to `repo.read`, never the write queue, so typeahead doesn't wait on writes; a just-committed alias can lag one read. No caching across envelopes.
 - Did-you-mean on a dm's `not_found` uses the same probes (`SUGGEST_PROBE_LIMIT`) with `closestNames`' opt-in cutoff; an `id:` bounce gets none.
 
@@ -38,7 +38,7 @@ companions: slack-bridge.md (routing and threading the command's conversations j
 
 ## 6. Socket Mode
 
-- `slash_commands` and `interactive` envelopes go to `onEnvelope`, whose result rides on the ack (`src/bridge/socket.ts`); past `ACK_BUDGET_MS` the envelope is acked empty and logged. They carry no `event_id`: dedupe is by `envelope:<id>` before the handler runs, so a redelivery never opens a second view or sends twice. The ack goes on the connection that delivered the envelope; if it closed, the ack is dropped and Slack redelivers.
+- `slash_commands` and `interactive` envelopes go to `onEnvelope`, whose result rides on the ack (`src/bridge/socket.ts`); an answer that misses that ack (the handler outlived `ACK_BUDGET_MS`, so the envelope was acked empty, or the delivering connection closed first) goes to the bridge's `onUnacked`, which hands it to `lateAnswer`: a command's through its `response_url`, a submission's field errors by `chat.postEphemeral` to the user's channel (logged only when there is none, an unlinked user). A picker's late options have nowhere to go and are logged. They carry no `event_id`: dedupe is by `envelope:<id>` before the handler runs, so a redelivery never opens a second view or sends twice. The ack goes on the connection that delivered the envelope; if it closed, the ack is dropped and Slack redelivers, and the redelivery is acked empty, being a duplicate.
 - The local bridge answers only its `owner` (others get an empty ack). The org bridge re-reads the link by Slack user per envelope: unlinked → "link first" and `slack.command_unlinked` (commands and submissions; keystrokes write nothing); a link revoked between a modal's open and submit is refused the same way.
 
 ## 7. Audit (org)
