@@ -13,6 +13,7 @@ import { drained, rows } from "../support/repo_sql.ts";
 import { serviceRun, type ServiceRun } from "../support/service_token.ts";
 import { until } from "../support/until.ts";
 import type { Config } from "../../src/server/config.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com", B = "bob@example.com", ROOT = "root@example.com";
 let srv: HostedServer | undefined;
@@ -251,7 +252,7 @@ test("an agent team's lifecycle: last-owner removal refused, handover to a perso
 test("a read-only grant under a service lists neither team nor a write tool", async () => {
   const { s } = await fixture();
   const ro = await issueOAuth(s.app.repo, s.app.oauth.resource, "ingest", HOSTED_SCOPES, Date.now(), "test-native", undefined, false);
-  const wire = new NativeWire({ url: `${s.base}/mcp`, client: { name: "actor-teams-test", version: "1" } }, { token: async () => ro.token }, new AbortController().signal);
+  const wire = new NativeWire({ url: `${s.base}/mcp`, client: { name: "actor-teams-test", version: RELEASE } }, { token: async () => ro.token }, new AbortController().signal);
   await wire.connect();
   const listed = (await wire.listTools()).map(t => t.name).sort();
   await wire.close();

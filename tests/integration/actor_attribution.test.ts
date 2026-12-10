@@ -10,6 +10,7 @@ import { exec, rows } from "../support/repo_sql.ts";
 import { serviceRun } from "../support/service_token.ts";
 import { TestServer } from "../support/server.ts";
 import { RELEASE } from "../../src/shared/release.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com";
 let srv: TestServer | HostedServer | undefined;
@@ -25,7 +26,7 @@ const roots = (on: TestServer) => rows<{ session_id: string; actor_id: string | 
 const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "actor-test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {} };
 // A raw tools/call under `token`, naming `actor` or none: its HTTP status.
 async function status(on: TestServer, token: string, actor?: string): Promise<number> {
-  const r = await fetch(`${on.base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "whoami", ...(actor ? { "X-Grayboard-Actor": actor } : {}) },
+  const r = await fetch(`${on.base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "whoami", ...(actor ? { "X-Grayboard-Actor": actor } : {}) },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: META } }) });
   await r.body?.cancel();
   return r.status;

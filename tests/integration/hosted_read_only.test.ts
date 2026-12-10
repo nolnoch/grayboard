@@ -11,6 +11,8 @@ import { accessAudits } from "../support/audit.ts";
 import { row } from "../support/repo_sql.ts";
 import { HOSTED_CLIENT, HOSTED_SCOPES } from "../support/hosted_session.ts";
 import { TestServer } from "../support/server.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com";
 const CIMD = "https://harness.example/client.json";
@@ -31,6 +33,7 @@ async function connect(server: TestServer, token: string, role: "native" | "subs
     fetch: async (input, init) => {
       const request = new Request(input, init);
       request.headers.set("Authorization", `Bearer ${token}`);
+      request.headers.set(RELEASE_HEADER, RELEASE);
       if (role === "subscriber") request.headers.set("X-Grayboard-Client", "subscriber");
       return fetch(request);
     },

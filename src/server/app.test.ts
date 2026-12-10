@@ -15,6 +15,8 @@ import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { child, mint } from "../../tests/support/hosted_mint.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
+import { RELEASE_HEADER } from "../shared/http.ts";
+import { RELEASE } from "../shared/release.ts";
 
 const hostname = "127.0.0.1";
 
@@ -369,7 +371,7 @@ test("a server started without dev auth revokes dev sign-in tokens for good", as
   const dir = mkdtempSync(join(tmpdir(), "gb-dev-revoke-"));
   const config = restartConfig(dir);
   let app: ReturnType<typeof startServer> | undefined;
-  const whoami = (token: string) => fetch(`http://${hostname}:${app!.server.port}/api/whoami`, { headers: { Authorization: `Bearer ${token}` } }).then(res => res.status);
+  const whoami = (token: string) => fetch(`http://${hostname}:${app!.server.port}/api/whoami`, { headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE } }).then(res => res.status);
   try {
     app = startServer(config, { hostname, background: false }); await app.ready;
     const login = await fetch(`http://${hostname}:${app.server.port}/api/auth/dev-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: "you@example.com" }) });

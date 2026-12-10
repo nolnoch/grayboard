@@ -10,6 +10,8 @@ import { TestServer } from "../support/server.ts";
 import { drained, exec, row, rows } from "../support/repo_sql.ts";
 import { seed } from "../support/seed.ts";
 import { GOOGLE_ISSUER } from "../../src/server/idp_google.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const SERVER = join(ROOT, "src/server/main.ts");
 
@@ -140,7 +142,7 @@ test("an owner demoted while their add's body streams in is refused", async () =
   const stream = new ReadableStream<Uint8Array>({ start: (c) => { push = c; } });
   const pending = fetch(`${srv.base}/api/teams/eng/add`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${bob}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${bob}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json" },
     body: stream,
   });
   push.enqueue(new TextEncoder().encode(body.slice(0, 5)));

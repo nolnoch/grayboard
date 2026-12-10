@@ -15,6 +15,8 @@ import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { EVENT_ERRORS, EVENT_TYPE, EVENTS_EXTENSION } from "../../src/server/events.ts";
 import { NO_MEMBER_AUTHORITY } from "../../src/server/store/identity.ts";
 import { inboxAddressUri } from "../../src/shared/source_uri.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const SUBSCRIPTION = "io.modelcontextprotocol/subscriptionId";
 const LISTENS = 3;
@@ -55,7 +57,7 @@ function request(who: Who, method: string, params: Record<string, unknown>, opts
   const name = opts.name === undefined ? (typeof params.name === "string" ? params.name : undefined) : opts.name ?? undefined;
   return fetch(base + "/mcp", {
     method: "POST", signal: opts.signal,
-    headers: { Authorization: `Bearer ${who.token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, ...(name !== undefined ? { "Mcp-Name": name } : {}), ...who.headers },
+    headers: { Authorization: `Bearer ${who.token}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, ...(name !== undefined ? { "Mcp-Name": name } : {}), ...who.headers },
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { ...params, _meta: meta } }),
   });
 }

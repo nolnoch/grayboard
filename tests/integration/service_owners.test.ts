@@ -13,6 +13,8 @@ import { pgServers } from "../support/pg_server.ts";
 import { drained, row } from "../support/repo_sql.ts";
 import { seed } from "../support/seed.ts";
 import { TestServer } from "../support/server.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com", B = "bob@example.com", C = "carol@example.com", ROOT = "root@example.com";
 const SVC = "ingest", OTHER = "deploy", ISSUER = "https://issuer.example.com";
@@ -100,7 +102,7 @@ describe("everyone else reads 404 (acceptance 3)", () => {
       }
     }
     // A body that isn't JSON reads the same.
-    const raw = await fetch(`${srv.base}${path(SVC)}`, { method: "POST", headers: { Authorization: `Bearer ${bob}` }, body: "{" });
+    const raw = await fetch(`${srv.base}${path(SVC)}`, { method: "POST", headers: { Authorization: `Bearer ${bob}`, [RELEASE_HEADER]: RELEASE }, body: "{" });
     expect(raw.status).toBe(404);
     expect(await live()).toBe(before);
     await drained(srv);
@@ -185,7 +187,7 @@ test("an owner of one service naming another's client, secret or rule ID gets 40
 test("the list carries secrets' ids, never a secret or hash, with Cache-Control: no-store (acceptance 6)", async () => {
   const { alice } = await world();
   const c = await api(alice, "POST", path(SVC), {});
-  const r = await fetch(`${srv.base}${path(SVC)}`, { headers: { Authorization: `Bearer ${alice}` } });
+  const r = await fetch(`${srv.base}${path(SVC)}`, { headers: { Authorization: `Bearer ${alice}`, [RELEASE_HEADER]: RELEASE } });
   expect(r.headers.get("cache-control")).toBe("no-store");
   const text = await r.text();
   const hash = (await row<{ hash: string }>(srv, "SELECT hash FROM service_credential_secrets"))!.hash;

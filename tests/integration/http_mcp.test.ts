@@ -16,6 +16,8 @@ import { stubAuthRead } from "../support/auth_stub.ts";
 import { until } from "../support/until.ts";
 import { queueSkippedCount, render as renderMetrics } from "../../src/server/metrics.ts";
 import { queueFor, type WriteQueue } from "../../src/server/store/queue.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 let srv: TestServer;
 let app: TestServer["app"];
@@ -243,7 +245,7 @@ test("attachment IDs bind only the caller's uploads and downloads stay access ch
 test("the old /api/attachments routes answer 404", async () => {
   const token = await legacyLogin();
   for (const [method, path] of [["POST", "/api/attachments?as=be&filename=note.txt"], ["GET", "/api/attachments/1?as=be"], ["DELETE", "/api/attachments/1?as=be"]] as const) {
-    const response = await fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${token}` }, ...(method === "POST" ? { body: "x" } : {}) });
+    const response = await fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE }, ...(method === "POST" ? { body: "x" } : {}) });
     expect([method, response.status]).toEqual([method, 404]);
     await response.body?.cancel();
   }
@@ -303,7 +305,7 @@ test("live access, family, disable and admin revocation never reuse a cached pri
 
 test("old session remains accepted on retained API but not new MCP", async () => {
   const token = await legacyLogin();
-  const headers = { Authorization: `Bearer ${token}` };
+  const headers = { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE };
   expect((await fetch(`${base}/api/whoami`, { headers })).status).toBe(200);
   expect((await fetch(`${base}/api/identities`, { headers })).status).toBe(200);
   expect((await fetch(`${base}/mcp`, { headers: headers })).status).toBe(401);

@@ -9,6 +9,8 @@ import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
 import { seed } from "../support/seed.ts";
 import { accessAudits } from "../support/audit.ts";
 import { drained, rows } from "../support/repo_sql.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 // Every board row, in a stable order, once the writes queued before the call have committed.
 const boards = async (srv: TestServer) => { await drained(srv); return rows(srv, "SELECT * FROM boards ORDER BY name"); };
@@ -193,7 +195,7 @@ test("the hosted attachment byte routes charge a refused bearer to the address g
     // Another token: a repeated refused one is answered from memory, uncharged (#923).
     const blocked = await bytes("B".repeat(43));
     expect(blocked.status).toBe(429);
-    expect((await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(429);
+    expect((await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE } })).status).toBe(429);
     expect(await accessAudits(srv, "auth.rate_limited")).toEqual([
       expect.objectContaining({ detail: expect.objectContaining({ path: "/mcp/attachments/1" }) }),
     ]);
@@ -215,12 +217,12 @@ test("native HTTP charges only presented invalid tokens in the shared address ga
       expect(response.status).toBe(401);
       expect(await response.text()).not.toContain("not-a-token");
     }
-    const blocked = await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer ${token}` } });
+    const blocked = await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE } });
     expect(blocked.status).toBe(429);
     expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect(await accessAudits(srv, "auth.rate_limited")).toHaveLength(1);
     now += 2000;
-    expect((await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(200);
+    expect((await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE } })).status).toBe(200);
   } finally {
     await srv.stop();
   }

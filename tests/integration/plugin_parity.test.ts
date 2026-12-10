@@ -19,6 +19,8 @@ import { HostedToolError } from "../support/hosted_session.ts";
 import { TestServer } from "../support/server.ts";
 import { accessAudits } from "../support/audit.ts";
 import { drained, row, rows } from "../support/repo_sql.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com";
 const B = "bob@example.com";
@@ -85,7 +87,7 @@ test("grayboard claims reads /api/claims and leaves out boards", async () => {
   await srv.hosted(B, "fe");
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   await be.call("claim_take", { key: "dev:env", board: "e2e", note: "migrating" });
-  const r = await fetch(`${srv.base}/api/claims?prefix=dev:`, { headers: { Authorization: `Bearer ${bob}` } });
+  const r = await fetch(`${srv.base}/api/claims?prefix=dev:`, { headers: { Authorization: `Bearer ${bob}`, [RELEASE_HEADER]: RELEASE } });
   expect(await r.json()).toEqual([expect.not.objectContaining({ board: expect.anything() })]);
 
   const gb = cli(mkdtempSync(join(srv.dir, "grayboard-claims-")));

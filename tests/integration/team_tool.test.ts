@@ -9,6 +9,7 @@ import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession, HostedToolError } from "..
 import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
 import { drained, rows } from "../support/repo_sql.ts";
 import { serviceRun } from "../support/service_token.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com";
 let srv: HostedServer | undefined;
@@ -33,7 +34,7 @@ const refusal = async (p: Promise<unknown>) => {
   return { code: ((e as HostedToolError).result.structuredContent as { code?: string } | undefined)?.code, message: (e as Error).message };
 };
 const listed = async (on: HostedServer, token: string) => {
-  const wire = new NativeWire({ url: `${on.base}/mcp`, client: { name: "team-tool-test", version: "1" } }, { token: async () => token }, new AbortController().signal);
+  const wire = new NativeWire({ url: `${on.base}/mcp`, client: { name: "team-tool-test", version: RELEASE } }, { token: async () => token }, new AbortController().signal);
   wires.push(wire);
   await wire.connect();
   return (await wire.listTools()).map(t => t.name);
