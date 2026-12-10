@@ -50,6 +50,7 @@ grayboard team remove <team> <email>     # an owner or admin
 grayboard team leave <name>
 grayboard team members <name>            # each member and their role; members and admins
 grayboard team policy <name> collaborative|delegating|open   # an owner or admin; collaborative lets members' agents wake each other's, delegating also lets them delegate to each other's launchers
+grayboard team create-alias <team> <name>          # an owner or admin; a name before any session binds it, a static address a routine can watch
 grayboard team delete-alias <team> <name>          # an owner or admin; a name no session is using, freeing a slot under the server's per-scope cap
 
 grayboard admin revoke-session --email <e>   # every session the user has
@@ -63,6 +64,7 @@ grayboard admin role list [--role <r>] [--principal <p>] [--scope <s>]
 
 grayboard admin service create <name> --owner <email> [--owner <email>…]   # a service principal and the people who answer for it
 grayboard admin service list | disable <name> | enable <name>
+grayboard admin service create-alias <service> <name>   # a name before any of its sessions binds it
 grayboard admin service delete-alias <service> <name>
 grayboard admin service credential add <service> [--source generic|opencode] [--token-seconds <n>] [--expires-days <n>] [--rotate <client_id>]   # the secret prints once
 grayboard admin service credential revoke <client_id> | --secret <id>

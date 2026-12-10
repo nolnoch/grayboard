@@ -115,7 +115,7 @@ for (const [route, action] of [["revoke-session", "auth.session_revoked"], ["dis
 // P3 B5b1: the identity, team and Slack-free alias routes write boards through `repo.boards` and never reach core.
 // B5b3c: nor does the claim call, which runs the server's claim port (callClaimTool) on its body's Tx.
 test("#807 P1c-15c-1: claim, identity and team routes reach the store on their body's Tx", async () => {
-  const srv = await TestServer.open();
+  const srv = await TestServer.open({ admins: ["you@example.com"] });
   cleanups.push(() => srv.stop());
   const { repo } = srv.app;
   const txs = txSpy(srv);
@@ -130,6 +130,12 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
       return own(r, ...rest);
     }) as never);
   }));
+  // The admin re-check's read (#1695): it must run on the create's Tx.
+  const bindingOf = repo.roles.bindingOf.bind(repo.roles);
+  const roleSpy = spyOn(repo.roles, "bindingOf").mockImplementation((r, ...rest) => {
+    checks.push({ route, op: "bindingOf", inTxn: txs.open, handle: r === repo.read ? "pool" : "tx" });
+    return bindingOf(r, ...rest);
+  });
   const original = repo.coreOn.bind(repo);
   const spy = spyOn(repo, "coreOn").mockImplementation(((h: Parameters<typeof original>[0]) => {
     checks.push({ route, op: "coreOn", inTxn: txs.open, handle: h === repo.read ? "pool" : "tx" });
@@ -152,12 +158,16 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     await call("claim call as id", you, "POST", "/api/claims/call", { as: "id:0000000000001", tool: "claim_take", args: { key: "j" } });
     await call("claim list", you, "GET", "/api/claims");
     await call("identity delete", you, "DELETE", "/api/identities/agent");
-    await seed(repo, tx => repo.aliases.create(tx, { scope_kind: "team", scope_ref: "core", name: "bot" }, "you@example.com"));
+    await call("team create-alias", you, "POST", "/api/teams/core/create-alias", { name: "bot" }, 201);
     await call("team delete-alias", you, "POST", "/api/teams/core/delete-alias", { name: "bot" });
     await call("team remove", you, "POST", "/api/teams/core/remove", { email: "bob@example.com" });
     await call("team add again", you, "POST", "/api/teams/core/add", { email: "bob@example.com" });
     await call("team leave", bob, "POST", "/api/teams/core/leave");
-    const inBody = ["team create", "team add", "identity create", "claim call", "claim call as id", "identity delete", "team delete-alias", "team remove", "team leave"];
+    await call("service create", you, "POST", "/api/admin/services", { name: "ingest", owners: ["you@example.com"] }, 201);
+    // bob, a role-granted admin, so the route re-checks his org_admin on its Tx (a bootstrap admin skips it).
+    await call("org admin grant", you, "POST", "/api/admin/roles/grant", { role: "org_admin", principal: "bob@example.com" }, 201);
+    await call("service create-alias", bob, "POST", "/api/admin/services/create-alias", { service: "ingest", name: "w-1" }, 201);
+    const inBody = ["team create", "team add", "identity create", "claim call", "claim call as id", "identity delete", "team create-alias", "team delete-alias", "team remove", "team leave", "service create-alias"];
     // Each in-body route reached the store at least once, so the last check isn't vacuous for it.
     expect(inBody.filter(r => !checks.some(c => c.route === r && c.handle === "tx"))).toEqual([]);
     // B5b1/B5b3c: no route reaches core.
@@ -182,9 +192,13 @@ test("#807 P1c-15c-1: claim, identity and team routes reach the store on their b
     expect(reads("claim call as id")).toEqual(["idRow:tx", "addressSet:tx", "lockLive:tx", ...take]);
     expect(reads("claim call")).toEqual(["userOf:tx", "addressSet:tx", ...take]);
     expect(reads("identity delete")).toEqual(["userOf:tx", "forget:tx"]);
-    expect(reads("team delete-alias")).toEqual(["userOf:tx", "forget:tx"]);
+    expect(reads("team delete-alias")).toEqual(["bindingOf:tx", "userOf:tx", "forget:tx"]);
+    // #1695: the owner check, then the new name follows the team board on the create's Tx, as a lazy bind's does.
+    expect(reads("team create-alias")).toEqual(["bindingOf:tx", "ensure:tx", "isSubscribed:tx", "get:tx", "setSubscription:tx"]);
+    // The gate reads org_admin on the pool; the write re-checks it on its Tx.
+    expect(reads("service create-alias")).toEqual(["bindingOf:pool", "bindingOf:tx"]);
     expect(checks.filter(c => c.inTxn !== (c.handle === "tx"))).toEqual([]);
-  } finally { spy.mockRestore(); for (const s of bindingSpies) s.mockRestore(); }
+  } finally { spy.mockRestore(); roleSpy.mockRestore(); for (const s of bindingSpies) s.mockRestore(); }
 });
 
 // #807 P1c-15c-2: the attachment routes and retention reach the store on the handle of their context: a write body's
