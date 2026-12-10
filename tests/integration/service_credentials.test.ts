@@ -113,14 +113,6 @@ describe("add: the secret reaches the launcher only", () => {
     expect(await row(srv, "SELECT (SELECT count(*) FROM service_credentials) AS c, (SELECT count(*) FROM oauth_grants) AS g")).toEqual({ c: 0, g: 0 });
   });
 
-  test("the old admin routes are gone: 404, and nothing is written", async () => {
-    const root = await service();
-    for (const path of ["", "/revoke", "/federations", "/federations/revoke"]) {
-      expect((await api(root, "POST", `/api/admin/services/credentials${path}`, { service: SVC })).status).toBe(404);
-    }
-    expect(await row(srv, "SELECT count(*) AS n FROM service_credentials")).toEqual({ n: 0 });
-  });
-
   test("add refuses a user, a disabled service, a bad source or lifetime; rotate refuses another service's credential and a third secret", async () => {
     const root = await service();
     const add = (body: Record<string, unknown>) => api(root, "POST", `/api/services/${SVC}/credentials`, body);

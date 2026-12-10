@@ -2272,6 +2272,7 @@ function makeOAuthStore(hosted: HostedStoreOf): OAuthStore {
     revokeUserGrant: (tx, ...a) => settledOn(() => on(tx).revokeUserGrant(tx, ...a)),
     revokeServiceSecret: async (tx, ...a) => on(tx).revokeServiceSecret(...a),
     findServiceCredential: async (r, ...a) => on(r).findServiceCredential(...a),
+    credentialService: async (r, ...a) => on(r).credentialService(...a),
     listServiceCredentials: async (r, ...a) => on(r).listServiceCredentials(...a),
     mintServiceToken: async (tx, ...a) => on(tx).mintServiceToken(...a),
     addServiceFederation: async (tx, ...a) => on(tx).addServiceFederation(...a),
@@ -2761,6 +2762,14 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         .map(f => ({ id: f.id, issuer: f.issuer, subject: f.subject, claims: JSON.parse(f.claims) as Record<string, string> }));
       const found: ServiceCredential = { clientId, userId: c.userId, grantId: c.grantId, source: c.source, tokenSeconds: c.tokenSeconds, secrets, federations };
       return found;
+    },
+    credentialService(ref) {
+      const row = "clientId" in ref
+        ? (typeof ref.clientId !== "string" ? null : db.query<{ email: string }, [string]>(`SELECT u.email FROM service_credentials c JOIN users u ON u.id = c.user_id
+            WHERE c.client_id = ?`).get(ref.clientId))
+        : (!Number.isSafeInteger(ref.secretId) ? null : db.query<{ email: string }, [number]>(`SELECT u.email FROM service_credential_secrets s
+            JOIN service_credentials c ON c.id = s.credential_id JOIN users u ON u.id = c.user_id WHERE s.id = ?`).get(ref.secretId));
+      return row?.email;
     },
     listServiceCredentials(serviceId, after, limit, now) {
       if (!credentialPage(serviceId, after, limit, now)) return [];

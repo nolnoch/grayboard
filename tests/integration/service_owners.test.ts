@@ -194,11 +194,33 @@ test("the list carries secrets' ids, never a secret or hash, with Cache-Control:
   expect(JSON.parse(text)).toEqual({ service: SVC, next: null, credentials: [expect.objectContaining({ client_id: c.body.client_id, secrets: [{ id: c.body.secret_id, created_at: expect.any(Number) }], federations: [] })] });
 });
 
-test("the admin credential routes are gone (acceptance 7)", async () => {
-  const { root } = await world();
-  for (const rest of ["", "/revoke", "/federations", "/federations/revoke"]) {
-    expect((await api(root, "POST", `/api/admin/services/credentials${rest}`, { service: SVC })).status).toBe(404);
-  }
+// The 4.0.x CLI's admin credential routes stay until 5.0.0 (#1734), running the /api/services handlers; the
+// federation admin routes never shipped and are gone (acceptance 7).
+test("the 4.0.x admin credential routes write as_admin under service.manage; the federation ones are gone (acceptance 7)", async () => {
+  const { root, alice } = await world();
+  const old = (rest: string, body: unknown) => api(root, "POST", `/api/admin/services/credentials${rest}`, body);
+  const c = await old("", { service: SVC, source: "opencode" });
+  expect(c.status, JSON.stringify(c.body)).toBe(201);
+  expect([c.body.service, c.body.source, c.body.client_id.startsWith("svc_"), typeof c.body.client_secret]).toEqual([SVC, "opencode", true, "string"]);
+  const rotated = await old("", { service: SVC, rotate: c.body.client_id });
+  expect(rotated.status, JSON.stringify(rotated.body)).toBe(201);
+  expect(await old("/revoke", { secret: c.body.secret_id })).toMatchObject({ status: 200, body: { ok: true, client_id: c.body.client_id, secret_id: c.body.secret_id } });
+  expect(await old("/revoke", { client_id: c.body.client_id })).toMatchObject({ status: 200, body: { ok: true, client_id: c.body.client_id } });
+  // A revoke body names no service: one naming no credential or secret answers 4.0.x's 404.
+  expect(await old("/revoke", { client_id: "svc_" + "0".repeat(32) })).toMatchObject({ status: 404, body: { message: `no live credential svc_${"0".repeat(32)}` } });
+  expect(await old("/revoke", { secret: 999_999 })).toMatchObject({ status: 404, body: { message: "no live secret 999999" } });
+  expect((await old("/revoke", { client_id: c.body.client_id, secret: 1 })).status).toBe(400);
+  expect((await old("", {})).status).toBe(400);
+  expect((await old("", { service: "nobody" })).status).toBe(404);
+  await drained(srv);
+  const rows = [...await accessAudits(srv, "service.credential_added"), ...await accessAudits(srv, "service.credential_revoked")].filter(r => r.actor === ROOT);
+  expect(rows).toHaveLength(4);
+  for (const r of rows) expect(r).toMatchObject({ target: SVC, detail: { as_admin: true } });
+  // Four writes allowed under the bootstrap admin's rule; the missing service's allow is recorded as the deny.
+  expect((await decisions()).filter(d => d.actor === ROOT).map(d => [d.detail.allow, d.detail.rule])).toEqual([...Array(4).fill([true, "admin.env"]), [false, "admin.env"]]);
+  // Still behind the /api/admin/ gate: an owner who isn't an admin is refused there.
+  expect((await api(alice, "POST", "/api/admin/services/credentials", { service: SVC })).status).toBe(403);
+  for (const rest of ["/federations", "/federations/revoke"]) expect((await old(rest, { service: SVC })).status).toBe(404);
 });
 
 test("a disabled service takes no new credential or secret from its owner; revokes still work (acceptance 8)", async () => {

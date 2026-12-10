@@ -546,6 +546,18 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       const found: ServiceCredential = { clientId, userId: c.userId, grantId: c.grantId, source: c.source, tokenSeconds: c.tokenSeconds, secrets, federations };
       return found;
     },
+    async credentialService(r, ref) {
+      const sql = pgOf(r);
+      if ("clientId" in ref) {
+        if (typeof ref.clientId !== "string") return undefined;
+        const [row] = await sql`SELECT u.email FROM service_credentials c JOIN users u ON u.id = c.user_id WHERE c.client_id = ${ref.clientId}`;
+        return row?.email as string | undefined;
+      }
+      if (!Number.isSafeInteger(ref.secretId)) return undefined;
+      const [row] = await sql`SELECT u.email FROM service_credential_secrets s JOIN service_credentials c ON c.id = s.credential_id
+        JOIN users u ON u.id = c.user_id WHERE s.id = ${ref.secretId}`;
+      return row?.email as string | undefined;
+    },
     async listServiceCredentials(r, serviceId, after, limit, now) {
       if (!credentialPage(serviceId, after, limit, now)) return [];
       const sql = pgOf(r);
