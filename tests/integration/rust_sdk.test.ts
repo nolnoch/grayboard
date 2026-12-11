@@ -13,7 +13,10 @@
 // with no secret (#1691 §6b, test 18's Federated): the credential holds a
 // federation rule for the fake issuer, and the example mints with the job's
 // OIDC token, requested GitHub Actions' way, a fresh one per mint; nothing to
-// revoke.
+// revoke. Under its actor each run also manages a team through the typed `team`
+// methods (#1727): it creates one, reads its members and its whoami teams, is
+// refused leaving as the last owner (`conflict`), and a session of the same
+// credential with no actor is refused `team` (`not_service_actor`).
 // Asserted on server state, not the example's output. Cargo isn't on dev boxes or
 // in the pre-push hook, so this runs only when GRAYBOARD_RUST_EXAMPLE names the
 // built example; `scripts/e2e.sh rust-sdk` builds it and sets it.
@@ -23,7 +26,8 @@ import { HostedSession } from "../support/hosted_session.ts";
 import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
 import { startFakeOidc, type FakeOidc } from "../support/fake_oidc.ts";
 import { holderOf } from "../support/hosted_rows.ts";
-import { rows as repoRows } from "../support/repo_sql.ts";
+import { accessAudits } from "../support/audit.ts";
+import { drained, rows as repoRows } from "../support/repo_sql.ts";
 import { until } from "../support/until.ts";
 
 const example = process.env.GRAYBOARD_RUST_EXAMPLE;
@@ -32,6 +36,7 @@ const EMAIL = "alice@example.com", ROOT = "root@example.com", SVC = "ingest";
 const SESSION = "rust-roundtrip-1";
 const RUST = `${SVC}/w-1`;
 const ACTOR = "ci:rust-roundtrip.worker-1";
+const TEAM = "w-1-team";
 
 if (!example) console.log("rust_sdk: skipped (set GRAYBOARD_RUST_EXAMPLE to the built roundtrip example, or run scripts/e2e.sh rust-sdk)");
 
@@ -119,6 +124,18 @@ async function roundtrip(auth: "credentials" | "static" | "federated") {
   if (auth === "credentials") expect(out).toContain("revoked the run token");
   else expect(out).not.toContain("revoked");
   expect(out).not.toContain(rust.client_secret);
+
+  // The typed team methods: the team exists with the example's agent as its one member, still there after the refused
+  // leave; the example read the same through team_members and whoami; the actor-less call was refused and audited.
+  expect(await rows(`SELECT a.label FROM teams t JOIN team_actor_members m ON m.team_id = t.id JOIN oauth_actors a ON a.id = m.actor_id WHERE t.name = ?`, TEAM))
+    .toEqual([{ label: ACTOR }]);
+  expect(out).toContain(`created team ${TEAM} with 1 agent(s), 1 owner`);
+  expect(out).toContain(`whoami teams ["${TEAM}"]`);
+  expect(out).toContain("team_leave refused: conflict");
+  expect(out).toContain("actorless team_create refused: not_service_actor");
+  expect(await rows(`SELECT 1 FROM teams WHERE name = 'w-1-other'`)).toEqual([]);
+  await drained(s);
+  expect((await accessAudits(s, "hosted.tool_refused")).map(a => [a.detail.tool, a.detail.reason, a.detail.client_id])).toEqual([["team", "not_service_actor", rust.client_id]]);
 
   // The reply is in the item's thread, written as the service's name, and released the queue claim.
   expect(await rows(`SELECT author, body FROM posts WHERE parent_id = ?`, posted.post_id)).toEqual([{ author: RUST, body: "done" }]);

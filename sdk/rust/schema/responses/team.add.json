@@ -1,0 +1,21 @@
+{
+  "arguments": {
+    "op": "add",
+    "team": "rec-team",
+    "member": "ingest/rec-svc-b"
+  },
+  "result": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "grayboard",
+        "version": "<version>"
+      }
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"ok\": true\n}"
+      }
+    ]
+  }
+}

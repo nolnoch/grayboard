@@ -1,0 +1,20 @@
+{
+  "arguments": {
+    "op": "members",
+    "team": "rec-team"
+  },
+  "result": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "grayboard",
+        "version": "<version>"
+      }
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"members\": [],\n  \"actors\": [\n    {\n      \"actor\": \"actor:act_#1\",\n      \"label\": \"rec-agent-a\",\n      \"service\": \"ingest\",\n      \"owner\": true,\n      \"revoked\": false\n    },\n    {\n      \"actor\": \"actor:act_#2\",\n      \"label\": \"rec-agent-b\",\n      \"service\": \"ingest\",\n      \"owner\": false,\n      \"revoked\": false\n    }\n  ],\n  \"invitations\": [\n    {\n      \"email\": \"owner@example.com\",\n      \"role\": \"member\",\n      \"invited_by\": \"ingest\",\n      \"invited_by_label\": \"rec-agent-a\",\n      \"expires_at\": 1700000000000\n    }\n  ]\n}"
+      }
+    ]
+  }
+}

@@ -281,6 +281,23 @@ args! {
     }
 }
 
+args! {
+    no_default
+    /// `team`, the service view's own tool (#1698, #1727): listed to a service's connection, callable under an actor. Each op has its own method (`Session::team_create`, …), since the op decides the result's shape; this struct is what they send.
+    pub(crate) struct TeamArgs = "team" {
+        pub op: TeamOp,
+        pub team: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub member: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub role: Option<TeamRole>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub policy: Option<TeamPolicy>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+    }
+}
+
 // ---- Argument structs: the subscriber tools the delivery stream sends ----
 
 args! {
@@ -327,6 +344,56 @@ args! {
 }
 
 // ---- Argument enums and constructors ----
+
+/// A `team` op (`TEAM_OPS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TeamOp {
+    Create,
+    Add,
+    Remove,
+    Leave,
+    Policy,
+    Members,
+    Invite,
+    Withdraw,
+    Archive,
+    CreateAlias,
+    DeleteAlias,
+}
+
+/// The role `team_add` and `team_invite` give. `Owner` on an agent makes it its service's owner of the team, moving that from another of the service's agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TeamRole {
+    Member,
+    Owner,
+}
+
+/// A team's wake policy (`team_policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TeamPolicy {
+    Open,
+    Collaborative,
+    Delegating,
+}
+
+impl TeamArgs {
+    pub(crate) fn new(op: TeamOp, team: impl Into<String>) -> Self {
+        Self {
+            op,
+            team: team.into(),
+            member: None,
+            role: None,
+            policy: None,
+            name: None,
+        }
+    }
+}
 
 /// A `board_subscribe` mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -568,6 +635,15 @@ pub struct WhoAmI {
     /// The principal's kind, `user` or `service` (a service credential's run token); absent from an older server.
     #[serde(default)]
     pub principal_kind: Option<String>,
+    /// The agent the session acts for (`act_…`), under a service's `X-Grayboard-Actor`.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// That agent's label, as `Client::with_actor` named it.
+    #[serde(default)]
+    pub actor_label: Option<String>,
+    /// The teams a service's agent belongs to; `None` for a person or a service session with no actor.
+    #[serde(default)]
+    pub teams: Option<Vec<String>>,
     /// Every name the session holds, scoped.
     #[serde(default)]
     pub held: Vec<String>,
@@ -995,6 +1071,134 @@ pub struct Acked {
     pub note: Option<String>,
 }
 
+/// `team_create`'s result.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamCreated {
+    pub name: String,
+    #[serde(default)]
+    pub created_at: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `team_members`'s result: people, agents (a revoked one shows rather than disappearing) and pending invitations.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamMembers {
+    #[serde(default)]
+    pub members: Vec<TeamPerson>,
+    #[serde(default)]
+    pub actors: Vec<TeamActor>,
+    #[serde(default)]
+    pub invitations: Vec<TeamInvitation>,
+}
+
+/// A person on a team.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamPerson {
+    pub email: String,
+    #[serde(default)]
+    pub owner: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// An agent on a team: `actor` is `actor:<id>`, as `team_add` takes it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamActor {
+    pub actor: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub owner: bool,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A person's pending invitation into a team.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamInvitation {
+    pub email: String,
+    #[serde(default)]
+    pub role: Option<TeamRole>,
+    /// The inviting service, and its agent's label.
+    #[serde(default)]
+    pub invited_by: Option<String>,
+    #[serde(default)]
+    pub invited_by_label: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `team_add`'s and `team_invite`'s result. Adding a person to a team with agent members (always, for a service's agent) sends an invitation they accept; inviting someone already on the team adds nothing. Both are successes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "TeamAddedWire")]
+pub enum TeamAdded {
+    Added,
+    Invited { expires_at: Option<u64> },
+}
+
+#[derive(Deserialize)]
+struct TeamAddedWire {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    invited: bool,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
+impl TryFrom<TeamAddedWire> for TeamAdded {
+    type Error = String;
+    fn try_from(w: TeamAddedWire) -> Result<Self, String> {
+        match (w.invited, w.ok) {
+            (true, _) => Ok(Self::Invited {
+                expires_at: w.expires_at,
+            }),
+            (false, true) => Ok(Self::Added),
+            _ => Err("team add/invite: neither ok nor invited".into()),
+        }
+    }
+}
+
+/// `team_policy`'s result.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamPolicyChanged {
+    pub team: String,
+    pub policy: TeamPolicy,
+    #[serde(default)]
+    pub previous: Option<TeamPolicy>,
+}
+
+/// `team_archive`'s result: the team keeps its name, history and people, and loses its agents; its boards are archived.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamArchived {
+    pub team: String,
+    #[serde(default)]
+    pub boards: Vec<String>,
+    #[serde(default)]
+    pub actors_removed: u64,
+}
+
+/// `team_create_alias`'s result: the scoped name created.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamAliasCreated {
+    pub created: String,
+    #[serde(default)]
+    pub created_at: Option<u64>,
+}
+
+/// `team_delete_alias`'s result: the scoped name deleted.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeamAliasDeleted {
+    pub deleted: String,
+}
+
 // ---- Readers ----
 
 /// A value result: `structuredContent` or the first text block as JSON, read into `T`.
@@ -1084,6 +1288,174 @@ typed! {
     DmThreadArgs => Vec<Message>, value;
     PeerListArgs => PeerList, value;
     PeerStatusArgs => (), unit;
+}
+
+/// One `team` op: the op it sends, its result type and the reader its method uses. The fixture test reads each `team.<op>` recording through the same `read`, as `Typed` does for the other tools.
+pub(crate) trait TeamTyped {
+    const OP: TeamOp;
+    type Output;
+    fn read(result: &CallToolResult) -> Result<Reply<Self::Output>, Error>;
+}
+
+macro_rules! team_typed {
+    ($($marker:ident: $op:ident => $out:ty, $reader:ident;)*) => {$(
+        pub(crate) struct $marker;
+        impl TeamTyped for $marker {
+            const OP: TeamOp = TeamOp::$op;
+            type Output = $out;
+            fn read(result: &CallToolResult) -> Result<Reply<$out>, Error> {
+                typed!(@read $reader, "team", result)
+            }
+        }
+    )*};
+}
+
+team_typed! {
+    TeamCreate: Create => TeamCreated, value;
+    TeamAdd: Add => TeamAdded, value;
+    TeamRemove: Remove => (), unit;
+    TeamLeave: Leave => (), unit;
+    TeamPolicyOp: Policy => TeamPolicyChanged, value;
+    TeamMembersOp: Members => TeamMembers, value;
+    TeamInvite: Invite => TeamAdded, value;
+    TeamWithdraw: Withdraw => (), unit;
+    TeamArchive: Archive => TeamArchived, value;
+    TeamCreateAlias: CreateAlias => TeamAliasCreated, value;
+    TeamDeleteAlias: DeleteAlias => TeamAliasDeleted, value;
+}
+
+impl Session {
+    /// Every `team` method's one call: `args.op` is `O::OP`, and the result reads through `O::read`.
+    async fn team<O: TeamTyped>(&self, args: TeamArgs) -> Result<Reply<O::Output>, Error> {
+        debug_assert_eq!(args.op, O::OP);
+        O::read(&self.call_raw(TeamArgs::TOOL, to_arguments(&args)).await?)
+    }
+
+    fn team_args<O: TeamTyped>(team: impl Into<String>) -> TeamArgs {
+        TeamArgs::new(O::OP, team)
+    }
+
+    /// `team` `create`: a team with this session's agent as its member and its service's owner of it. Only a service's agent can call `team` (with no agent: `Error::Refusal` `not_service_actor`); a server set to `GRAYBOARD_TEAM_CREATE=admins` refuses every service.
+    pub async fn team_create(&self, team: impl Into<String>) -> Result<Reply<TeamCreated>, Error> {
+        self.team::<TeamCreate>(Self::team_args::<TeamCreate>(team))
+            .await
+    }
+
+    /// `team` `add`: `member` is `actor:<id>`, an address its live holder's agent answers for, or a person's email (who gets an invitation: `TeamAdded::Invited`). `role` defaults to member.
+    pub async fn team_add(
+        &self,
+        team: impl Into<String>,
+        member: impl Into<String>,
+        role: Option<TeamRole>,
+    ) -> Result<Reply<TeamAdded>, Error> {
+        let args = TeamArgs {
+            member: Some(member.into()),
+            role,
+            ..Self::team_args::<TeamAdd>(team)
+        };
+        self.team::<TeamAdd>(args).await
+    }
+
+    /// `team` `invite`: as `team_add`, but a person always gets an invitation; inviting someone already on the team is `TeamAdded::Added`.
+    pub async fn team_invite(
+        &self,
+        team: impl Into<String>,
+        member: impl Into<String>,
+        role: Option<TeamRole>,
+    ) -> Result<Reply<TeamAdded>, Error> {
+        let args = TeamArgs {
+            member: Some(member.into()),
+            role,
+            ..Self::team_args::<TeamInvite>(team)
+        };
+        self.team::<TeamInvite>(args).await
+    }
+
+    /// `team` `remove` a member, named as `team_add` names one.
+    pub async fn team_remove(
+        &self,
+        team: impl Into<String>,
+        member: impl Into<String>,
+    ) -> Result<Reply<()>, Error> {
+        let args = TeamArgs {
+            member: Some(member.into()),
+            ..Self::team_args::<TeamRemove>(team)
+        };
+        self.team::<TeamRemove>(args).await
+    }
+
+    /// `team` `leave`. The team's last owner is refused (`Error::Refusal` `conflict`): hand ownership on first.
+    pub async fn team_leave(&self, team: impl Into<String>) -> Result<Reply<()>, Error> {
+        self.team::<TeamLeave>(Self::team_args::<TeamLeave>(team))
+            .await
+    }
+
+    /// `team` `policy`: set the team's wake policy.
+    pub async fn team_policy(
+        &self,
+        team: impl Into<String>,
+        policy: TeamPolicy,
+    ) -> Result<Reply<TeamPolicyChanged>, Error> {
+        let args = TeamArgs {
+            policy: Some(policy),
+            ..Self::team_args::<TeamPolicyOp>(team)
+        };
+        self.team::<TeamPolicyOp>(args).await
+    }
+
+    /// `team` `members`: people, agents and pending invitations.
+    pub async fn team_members(&self, team: impl Into<String>) -> Result<Reply<TeamMembers>, Error> {
+        self.team::<TeamMembersOp>(Self::team_args::<TeamMembersOp>(team))
+            .await
+    }
+
+    /// `team` `withdraw` a person's pending invitation; `member` is their email.
+    pub async fn team_withdraw(
+        &self,
+        team: impl Into<String>,
+        member: impl Into<String>,
+    ) -> Result<Reply<()>, Error> {
+        let args = TeamArgs {
+            member: Some(member.into()),
+            ..Self::team_args::<TeamWithdraw>(team)
+        };
+        self.team::<TeamWithdraw>(args).await
+    }
+
+    /// `team` `archive`: the team keeps its name, history and people, loses its agents, and its boards are archived.
+    pub async fn team_archive(
+        &self,
+        team: impl Into<String>,
+    ) -> Result<Reply<TeamArchived>, Error> {
+        self.team::<TeamArchive>(Self::team_args::<TeamArchive>(team))
+            .await
+    }
+
+    /// `team` `create_alias`: a name under the team's scope.
+    pub async fn team_create_alias(
+        &self,
+        team: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<Reply<TeamAliasCreated>, Error> {
+        let args = TeamArgs {
+            name: Some(name.into()),
+            ..Self::team_args::<TeamCreateAlias>(team)
+        };
+        self.team::<TeamCreateAlias>(args).await
+    }
+
+    /// `team` `delete_alias`.
+    pub async fn team_delete_alias(
+        &self,
+        team: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<Reply<TeamAliasDeleted>, Error> {
+        let args = TeamArgs {
+            name: Some(name.into()),
+            ..Self::team_args::<TeamDeleteAlias>(team)
+        };
+        self.team::<TeamDeleteAlias>(args).await
+    }
 }
 
 impl Session {

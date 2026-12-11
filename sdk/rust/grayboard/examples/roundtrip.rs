@@ -13,7 +13,9 @@
 //! With `GRAYBOARD_RUN_TOKEN` in place of the issuer, client ID and secret, it uses that token as given (`StaticBearer`).
 //!
 //! With `GRAYBOARD_ACTOR` set, every request names that agent (`Client::with_actor`, #1691): one credential can then
-//! carry many workers, each attributed and given its own session by its label.
+//! carry many workers, each attributed and given its own session by its label. The agent then manages a team (#1727):
+//! it creates `<name>-team`, reads its members and its own `whoami` teams, and is refused leaving it as its last owner
+//! (`conflict`); a session of the same credential with no agent is refused `team` (`not_service_actor`).
 
 use futures_util::StreamExt;
 use grayboard::tools::{BindArgs, BoardPostArgs, BoardSubscribeArgs, DmAckArgs, SubscribeMode};
@@ -59,6 +61,17 @@ async fn job_token(
     Ok(answer.value)
 }
 
+/// The refusal code of `result`, or an error when it succeeded or failed some other way.
+fn refusal_code<T>(op: &str, result: Result<T, Error>) -> Result<String, Error> {
+    match result {
+        Err(Error::Refusal { code, .. }) => Ok(code),
+        Err(e) => Err(e),
+        Ok(_) => Err(Error::InvalidResponse(format!(
+            "{op} succeeded; expected a refusal"
+        ))),
+    }
+}
+
 /// Percent-encodes a query value (RFC 3986 unreserved kept).
 fn query_encode(value: &str) -> String {
     value
@@ -81,10 +94,12 @@ async fn main() -> Result<(), Error> {
     let url = env("GRAYBOARD_URL");
     let info = ClientInfo::new("grayboard-rust-roundtrip", env!("CARGO_PKG_VERSION"));
     // The service credential when one is configured; with a secret it's kept to revoke the run's token at the end.
+    // Each branch makes two clients on one credential (its clones share its token): the agent's, and one with no agent,
+    // kept to show that `team` needs one.
     let federated = std::env::var_os("GRAYBOARD_CLIENT_ID").is_some()
         && std::env::var_os("GRAYBOARD_CLIENT_SECRET").is_none()
         && std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some();
-    let (client, credential) = if federated {
+    let (client, actorless, credential) = if federated {
         let issuer = env("GRAYBOARD_ISSUER");
         let (http, token_url, bearer) = (
             reqwest::Client::new(),
@@ -100,7 +115,11 @@ async fn main() -> Result<(), Error> {
                 audience.clone(),
             )
         })?;
-        (Client::new(&url, credential, info)?, None)
+        (
+            Client::new(&url, credential.clone(), info.clone())?,
+            Client::new(&url, credential, info)?,
+            None,
+        )
     } else if std::env::var_os("GRAYBOARD_CLIENT_ID").is_some() {
         let credential = ClientCredentials::new(
             &url,
@@ -109,16 +128,22 @@ async fn main() -> Result<(), Error> {
             env("GRAYBOARD_CLIENT_SECRET"),
         )?;
         (
+            Client::new(&url, credential.clone(), info.clone())?,
             Client::new(&url, credential.clone(), info)?,
             Some(credential),
         )
     } else {
         let token = StaticBearer::new(env("GRAYBOARD_RUN_TOKEN"));
-        (Client::new(&url, token, info)?, None)
+        (
+            Client::new(&url, token.clone(), info.clone())?,
+            Client::new(&url, token, info)?,
+            None,
+        )
     };
-    let client = match std::env::var("GRAYBOARD_ACTOR") {
-        Ok(label) => client.with_actor(label)?,
-        Err(_) => client,
+    let actor = std::env::var("GRAYBOARD_ACTOR").ok();
+    let client = match &actor {
+        Some(label) => client.with_actor(label)?,
+        None => client,
     };
     let session = client.session(
         env("GRAYBOARD_SESSION"),
@@ -132,6 +157,31 @@ async fn main() -> Result<(), Error> {
         })
         .await?;
     println!("bound {}", bound.name);
+    if actor.is_some() {
+        let team = format!("{name}-team");
+        let created = session.team_create(&team).await?;
+        let members = session.team_members(&team).await?;
+        println!(
+            "created team {} with {} agent(s), {} owner",
+            created.name,
+            members.actors.len(),
+            members.actors.iter().filter(|a| a.owner).count()
+        );
+        let me = session.whoami().await?;
+        println!("whoami teams {:?}", me.teams.as_deref().unwrap_or_default());
+        // The team's last owner can't leave it: ownership has to move first.
+        let code = refusal_code("team_leave", session.team_leave(&team).await)?;
+        println!("team_leave refused: {code}");
+        let plain = actorless.session(
+            format!("{}-actorless", env("GRAYBOARD_SESSION")),
+            DeliveryMode::push("grayboard-rust-roundtrip")?,
+        );
+        let code = refusal_code(
+            "team_create",
+            plain.team_create(format!("{name}-other")).await,
+        )?;
+        println!("actorless team_create refused: {code}");
+    }
     session
         .board_subscribe(BoardSubscribeArgs::new(&board, SubscribeMode::Push))
         .await?;
