@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { headMention } from "../../src/bridge/commands.ts";
 import { ackBudget, measure, redact, summary } from "../../scripts/slack_measure.ts";
+import { until } from "../support/until.ts";
 import { FakeSlack } from "./fake_slack.ts";
 
 const dirs: string[] = [];
@@ -13,41 +14,40 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-test("every step runs against a Socket Mode app, and the fixtures carry no Slack ID or member name", async () => {
+// The operator at Slack: each instruction gets what Slack would send for it.
+function doAt(slack: FakeSlack, text: string) {
+  const run = /`\/grayboard ([^`]+)`/.exec(text) ?? /run: \/grayboard (.+)$/.exec(text);
+  if (run) {
+    slack.command(run[1]!, { channel: text.includes("private") ? "G0PRIVATE12" : "D0DMCHANNEL1" });
+  } else if (text.includes("send exactly: ")) {
+    const typed = text.split("send exactly: ")[1]!.split("  (")[0]!;
+    const raw = typed.replace("@alex", "<@U0ALEXID123>");
+    slack.say(raw, { extra: { blocks: [{ type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "user", user_id: "U0ALEXID123" }, { type: "text", text: raw.split(">")[1] }] }] }] } });
+  } else if (text.includes("type one letter")) {
+    slack.interact({ type: "block_suggestion", action_id: "pick", value: "a" });
+  } else if (text.includes("press Submit")) {
+    slack.interact({ type: "view_submission", view: { id: "V1" } });
+  }
+}
+
+function setup() {
   const slack = new FakeSlack({ channel: "D0DMCHANNEL1", owner: "U0OWNERID12", channelType: "im" });
   const root = mkdtempSync(join(tmpdir(), "slack-measure-"));
   dirs.push(root);
-  const fixtureDir = join(root, "fixtures");
+  const base = { appToken: "xapp-test", botToken: "xoxb-test", command: "/grayboard", apiUrl: slack.api, runDir: join(root, "run"), fixtureDir: join(root, "fixtures"), delays: [10, 40], redeliveryMs: 20 };
+  return { slack, root, fixtureDir: base.fixtureDir, base };
+}
+
+test("every step runs against a Socket Mode app, and the fixtures carry no Slack ID or member name", async () => {
+  const { slack, root, fixtureDir, base } = setup();
   const said: string[] = [];
-  let view: string | undefined;
   try {
     const results = await measure({
-      appToken: "xapp-test",
-      botToken: "xoxb-test",
-      command: "/grayboard",
+      ...base,
       steps: ["m1", "m3", "m4", "m2"],
-      apiUrl: slack.api,
-      runDir: join(root, "run"),
-      fixtureDir,
-      delays: [10, 40],
       waitMs: 2_000,
-      redeliveryMs: 20,
       ask: async (q) => (said.push(`? ${q}`), q.includes("which workspace member") ? "alex" : q.includes("40 ms") ? "operation_timeout" : "y"),
-      instruct: (text) => {
-        said.push(text);
-        const run = /`\/grayboard ([^`]+)`/.exec(text) ?? /run: \/grayboard (.+)$/.exec(text);
-        if (run) {
-          slack.command(run[1]!, { channel: text.includes("private") ? "G0PRIVATE12" : "D0DMCHANNEL1" });
-        } else if (text.includes("send exactly: ")) {
-          const typed = text.split("send exactly: ")[1]!.split("  (")[0]!;
-          const raw = typed.replace("@alex", "<@U0ALEXID123>");
-          slack.say(raw, { extra: { blocks: [{ type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "user", user_id: "U0ALEXID123" }, { type: "text", text: raw.split(">")[1] }] }] }] } });
-        } else if (text.includes("type one letter")) {
-          slack.interact({ type: "block_suggestion", action_id: "pick", value: "a" });
-        } else if (text.includes("press Submit")) {
-          slack.interact({ type: "view_submission", view: { id: (view ??= "V1") } });
-        }
-      },
+      instruct: (text) => (said.push(text), doAt(slack, text)),
     });
 
     expect(results.m1!.map((m) => m.received)).toEqual([true, true]);
@@ -89,3 +89,75 @@ test("the budget is the longest delay every kind accepted, less the trip back", 
 test("redaction maps each ID to one stand-in of its kind and replaces the member's name", () => {
   expect(redact({ a: "<@U0123ABCD> hi Alex", b: ["U0123ABCD", "T0TEAM12345"] }, "alex")).toEqual({ a: "<@U0EXAMPLE1> hi name", b: ["U0EXAMPLE1", "T0EXAMPLE2"] });
 });
+
+test("a command sent while the script asks the operator is acked in Slack's 3 s, and the step takes the one sent when asked", async () => {
+  const { slack, base } = setup();
+  try {
+    let stray: { envelope: string; ms: number } | undefined;
+    const results = await measure({
+      ...base,
+      steps: ["m3"],
+      waitMs: 2_000,
+      strayMs: 200,
+      ask: async (q) => {
+        if (!q.includes("which workspace member")) return "y";
+        // Run 1's failure: the command went in while the script sat in a question, and nothing acked it.
+        const t0 = Date.now();
+        const { envelope } = slack.command("dm @alex early");
+        await until(() => slack.ackPayloads.has(envelope), 2_500, "the stray command's ack");
+        stray = { envelope, ms: Date.now() - t0 };
+        return "alex";
+      },
+      instruct: (text) => doAt(slack, text),
+    });
+    expect(stray!.ms).toBeLessThan(3_000);
+    expect(slack.ackPayloads.get(stray!.envelope)).toEqual({ response_type: "ephemeral", text: "`/grayboard dm @alex early` arrived while the script wasn't waiting for it; run what the terminal asks for, when it asks." });
+    // Each command step took the command run for it, not the stray.
+    expect(results.m3!["m3-plain-command"]!.text).toBe("dm @alex hello");
+    expect(results.m3!["m3-mangled-command"]!.text).toBe("dm @alex.surname@example.com/lane hello");
+  } finally {
+    slack.stop();
+  }
+}, 30_000);
+
+test("a wait that runs out asks the operator: Enter repeats the instruction, and a command sent while asking is taken", async () => {
+  const { slack, base } = setup();
+  try {
+    const said: string[] = [];
+    let dmTries = 0;
+    const results = await measure({
+      ...base,
+      steps: ["m1"],
+      waitMs: 100,
+      ask: (q, signal) => {
+        said.push(`? ${q}`);
+        // The DM: Enter, then the repeated instruction is acted on.
+        if (dmTries === 1) return Promise.resolve("");
+        // The private channel: the command arrives while the question is open, which the script then abandons.
+        doAt(slack, "`/grayboard m1` in a private channel");
+        return new Promise((_, reject) => signal!.addEventListener("abort", () => reject(new Error("aborted"))));
+      },
+      instruct: (text) => {
+        said.push(text);
+        if (!text.startsWith("M1:")) return;
+        if (text.includes("Messages tab") && ++dmTries === 2) doAt(slack, text);
+      },
+    });
+    expect(results.m1!.map((m) => [m.received, m.channel_id])).toEqual([[true, "D0DMCHANNEL1"], [true, "G0PRIVATE12"]]);
+    expect(dmTries).toBe(2);
+    expect(said.filter((s) => s.startsWith("? Nothing arrived in"))).toHaveLength(2);
+  } finally {
+    slack.stop();
+  }
+}, 30_000);
+
+test("an operator's answer to a wait that ran out is recorded by M1 and stops a step that needs the payload", async () => {
+  const { slack, base } = setup();
+  try {
+    const results = await measure({ ...base, steps: ["m1"], waitMs: 50, ask: async () => "dispatch_failed", instruct: () => {} });
+    expect(results.m1!.map((m) => [m.received, m.seen])).toEqual([[false, "dispatch_failed"], [false, "dispatch_failed"]]);
+    await expect(measure({ ...base, steps: ["m4"], waitMs: 50, ask: async () => "dispatch_failed", instruct: () => {} })).rejects.toThrow("m4-command: nothing arrived; Slack showed: dispatch_failed");
+  } finally {
+    slack.stop();
+  }
+}, 30_000);

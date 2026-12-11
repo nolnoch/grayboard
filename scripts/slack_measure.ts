@@ -19,6 +19,8 @@ export const FIXTURE_DIR = join(import.meta.dir, "../tests/fixtures/slack-live")
 export const DELAYS = [1000, 2000, 2500, 3000, 3500];
 /** What an ack needs for the trip back to Slack: the budget is the longest delay Slack accepted, less this. */
 export const ACK_MARGIN_MS = 500;
+/** A command or interaction no step takes within this is acked anyway, under Slack's 3 s, so Slack never shows "did not respond". */
+export const STRAY_MS = 2000;
 const STEPS = ["m1", "m3", "m4", "m2"] as const;
 type Step = (typeof STEPS)[number];
 
@@ -31,14 +33,16 @@ export type MeasureOptions = {
   steps: Step[];
   /** Tell the operator to do something at Slack; the script then waits for what it sends. */
   instruct: (text: string) => void;
-  /** Ask the operator a question; resolves to the line typed. */
-  ask: (question: string) => Promise<string>;
+  /** Ask the operator a question; resolves to the line typed, or rejects once signal aborts. */
+  ask: (question: string, signal?: AbortSignal) => Promise<string>;
   runDir: string;
   fixtureDir?: string;
   apiUrl?: string;
   delays?: number[];
-  /** How long to wait for the operator to do what instruct said. */
+  /** How long to wait for the operator to do what instruct said before asking what Slack showed. */
   waitMs?: number;
+  /** How long a command or interaction no step takes waits before it is acked anyway. */
+  strayMs?: number;
   /** How long after a late ack to watch for Slack redelivering its envelope. */
   redeliveryMs?: number;
 };
@@ -55,7 +59,8 @@ export type Results = {
 export async function measure(o: MeasureOptions): Promise<Results> {
   const fixtures = o.fixtureDir ?? FIXTURE_DIR;
   const delays = o.delays ?? DELAYS;
-  const waitMs = o.waitMs ?? 180_000;
+  const waitMs = o.waitMs ?? 600_000;
+  const strayMs = o.strayMs ?? STRAY_MS;
   const redeliveryMs = o.redeliveryMs ?? 8_000;
   const api = o.apiUrl ?? SLACK_API;
   const app = new SlackWeb(o.appToken, api);
@@ -72,6 +77,16 @@ export async function measure(o: MeasureOptions): Promise<Results> {
   const queue: Envelope[] = [];
   let wake: (() => void) | null = null;
   const send = (frame: Record<string, unknown>) => (log("out", frame), ws.send(JSON.stringify(frame)));
+  const strays = new Map<Envelope, ReturnType<typeof setTimeout>>();
+  // An envelope no step wants. An event was acked on arrival; a first-try command is told why nothing happened, since
+  // otherwise its operator sees a silent success and the script waits on.
+  const discard = (e: Envelope) => {
+    if (e.type === "events_api") return;
+    const stray = e.type === "slash_commands" && !e.retry_attempt;
+    const text = `\`${e.payload.command} ${e.payload.text ?? ""}\` arrived while the script wasn't waiting for it; run what the terminal asks for, when it asks.`;
+    send({ envelope_id: e.envelope_id, ...(stray ? { payload: { response_type: "ephemeral", text } } : {}) });
+  };
+  const take = (e: Envelope) => (clearTimeout(strays.get(e)), strays.delete(e));
   await new Promise<void>((resolve, reject) => {
     ws.onerror = () => reject(new Error("Socket Mode connection failed"));
     ws.onmessage = (ev) => {
@@ -81,28 +96,67 @@ export async function measure(o: MeasureOptions): Promise<Results> {
       if (!frame.envelope_id) return;
       // An event is acked at once, as the bridge does; a command or an interaction waits for the step that wants it.
       if (frame.type === "events_api") send({ envelope_id: frame.envelope_id });
-      queue.push({ ...frame, received: performance.now() });
+      const e: Envelope = { ...frame, received: performance.now() };
+      queue.push(e);
+      // Nothing drains the queue while the script waits on the operator; Slack still needs its ack in 3 s.
+      if (frame.type !== "events_api") {
+        strays.set(e, setTimeout(() => {
+          strays.delete(e);
+          const i = queue.indexOf(e);
+          if (i >= 0) discard(queue.splice(i, 1)[0]!);
+        }, strayMs));
+      }
       wake?.();
     };
   });
 
-  // The next envelope the predicate takes, or null after waitMs. Envelopes before it that no step wants are acked empty.
-  const next = async (want: (e: Envelope) => boolean, ms = waitMs): Promise<Envelope | null> => {
+  // The next envelope the predicate takes, or null after ms (never, if Infinity) or once signal aborts. Envelopes before
+  // it that no step wants are discarded.
+  const next = async (want: (e: Envelope) => boolean, ms = waitMs, signal?: AbortSignal): Promise<Envelope | null> => {
     const until = Date.now() + ms;
     for (;;) {
+      if (signal?.aborted) return null;
       while (queue.length) {
         const e = queue.shift()!;
+        take(e);
         if (want(e)) return e;
-        if (e.type !== "events_api") send({ envelope_id: e.envelope_id });
+        discard(e);
       }
       const left = until - Date.now();
       if (left <= 0) return null;
       await new Promise<void>((r) => {
-        const t = setTimeout(r, left);
-        wake = () => (clearTimeout(t), r());
+        const t = Number.isFinite(left) ? setTimeout(r, left) : undefined;
+        const done = () => (clearTimeout(t), signal?.removeEventListener("abort", done), r());
+        signal?.addEventListener("abort", done);
+        wake = done;
       });
       wake = null;
     }
+  };
+  // Tell the operator what to do and wait for what it sends. After waitMs, ask what Slack showed while still taking a
+  // late arrival: Enter repeats the instruction; anything typed is returned as seen.
+  const waitFor = async (instruction: string, want: (e: Envelope) => boolean): Promise<Envelope | { seen: string }> => {
+    for (;;) {
+      o.instruct(instruction);
+      const e = await next(want);
+      if (e) return e;
+      const ac = new AbortController();
+      const late = next(want, Infinity, ac.signal);
+      const answer = o.ask(`Nothing arrived in ${Math.round(waitMs / 1000)} s. Enter to keep waiting, or type what Slack showed:`, ac.signal).catch(() => null);
+      const first = await Promise.race([late.then(() => null), answer]);
+      ac.abort();
+      // The envelope wins even if the operator answered in the same moment.
+      const got = await late;
+      await answer;
+      if (got) return got;
+      const seen = (first ?? "").trim();
+      if (seen) return { seen };
+    }
+  };
+  const need = async (name: string, instruction: string, want: (e: Envelope) => boolean): Promise<Envelope> => {
+    const r = await waitFor(instruction, want);
+    if ("seen" in r) throw new Error(`${name}: nothing arrived; Slack showed: ${r.seen}`);
+    return r;
   };
   const ackAt = async (e: Envelope, delay: number, payload?: Record<string, unknown>) => {
     const wait = e.received + delay - performance.now();
@@ -132,14 +186,12 @@ export async function measure(o: MeasureOptions): Promise<Results> {
     if (step === "m1") {
       results.m1 = [];
       for (const where of ["the app's Messages tab (its DM)", "a private channel the app's bot is a member of"]) {
-        o.instruct(`M1: run \`${o.command} m1\` in ${where}.`);
-        const e = await next(cmd("m1"));
-        if (e) {
+        const e = await waitFor(`M1: run \`${o.command} m1\` in ${where}.`, cmd("m1"));
+        if ("seen" in e) {
+          results.m1.push({ where, received: false, seen: e.seen });
+        } else {
           await ackAt(e, 0, { response_type: "ephemeral", text: `M1: received from ${e.payload.channel_id}` });
           results.m1.push({ where, received: true, channel_id: e.payload.channel_id, channel_name: e.payload.channel_name });
-        } else {
-          const seen = await o.ask(`M1: nothing arrived from ${where}. What did Slack show?`);
-          results.m1.push({ where, received: false, seen });
         }
       }
     }
@@ -157,16 +209,12 @@ export async function measure(o: MeasureOptions): Promise<Results> {
         : [["m4-command", "dm fe a<b & c", "command"]];
       for (const [name, typed, kind] of cases) {
         if (kind === "message") {
-          o.instruct(`${step.toUpperCase()}: in the app's DM, send exactly: ${typed}  (let Slack turn @${member} into a mention)`);
-          const e = await next(event);
-          if (!e) throw new Error(`${name}: no message arrived`);
+          const e = await need(name, `${step.toUpperCase()}: in the app's DM, send exactly: ${typed}  (let Slack turn @${member} into a mention)`, event);
           const { text, blocks } = e.payload.event;
           fixture(name, { source: "message", typed: typed.replace(member!, "name"), text, blocks }, member);
           (results.m3 ??= {})[name] = { text, blocks };
         } else {
-          o.instruct(`${step.toUpperCase()}: run: ${o.command} ${typed}`);
-          const e = await next((x) => x.type === "slash_commands" && String(x.payload.text ?? "").startsWith("dm "));
-          if (!e) throw new Error(`${name}: no command arrived`);
+          const e = await need(name, `${step.toUpperCase()}: run: ${o.command} ${typed}`, (x) => x.type === "slash_commands" && String(x.payload.text ?? "").startsWith("dm "));
           await ackAt(e, 0, { response_type: "ephemeral", text: `${step.toUpperCase()}: recorded` });
           const text = String(e.payload.text);
           fixture(name, { source: "command", command: e.payload.command, typed: member ? typed.replace(member, "name") : typed, text }, member);
@@ -180,26 +228,20 @@ export async function measure(o: MeasureOptions): Promise<Results> {
       const m2: NonNullable<Results["m2"]> = { slash_commands: [], block_suggestion: [], view_submission: [] };
       results.m2 = m2;
       for (const delay of delays) {
-        o.instruct(`M2: run \`${o.command} m2\` (ack after ${delay} ms).`);
-        const e = await next(cmd("m2"));
-        if (!e) throw new Error("M2: no command arrived");
+        const e = await need("M2", `M2: run \`${o.command} m2\` (ack after ${delay} ms).`, cmd("m2"));
         await ackAt(e, delay, { response_type: "ephemeral", text: `M2: acked ${delay} ms after receipt` });
         const again = await redelivered((x) => x.payload.trigger_id, e);
         const a = await yes(`M2: did Slack show "M2: acked ${delay} ms after receipt"?`);
         m2.slash_commands.push({ delay, accepted: a.ok, seen: a.seen, redelivered: again });
       }
 
-      o.instruct(`M2: run \`${o.command} m2modal\` to open the test modal.`);
-      const open = await next(cmd("m2modal"));
-      if (!open) throw new Error("M2: no m2modal command arrived");
+      const open = await need("M2", `M2: run \`${o.command} m2modal\` to open the test modal.`, cmd("m2modal"));
       await ackAt(open, 0);
       await bot.call("views.open", { trigger_id: open.payload.trigger_id, view: MODAL });
       const interaction = (kind: string) => (e: Envelope) => e.type === "interactive" && e.payload.type === kind;
 
       for (const delay of delays) {
-        o.instruct(`M2: in the modal, type one letter into the picker (options acked after ${delay} ms).`);
-        const e = await next(interaction("block_suggestion"));
-        if (!e) throw new Error("M2: no block_suggestion arrived");
+        const e = await need("M2", `M2: in the modal, type one letter into the picker (options acked after ${delay} ms).`, interaction("block_suggestion"));
         await ackAt(e, delay, { options: [{ text: { type: "plain_text", text: `acked after ${delay} ms` }, value: `d${delay}` }] });
         const again = await redelivered((x) => `${x.payload.action_id}:${x.payload.value}`, e);
         const a = await yes(`M2: did the picker offer "acked after ${delay} ms"?`);
@@ -209,9 +251,7 @@ export async function measure(o: MeasureOptions): Promise<Results> {
       }
 
       for (const delay of delays) {
-        o.instruct(`M2: press Submit in the modal (errors acked after ${delay} ms).`);
-        const e = await next(interaction("view_submission"));
-        if (!e) throw new Error("M2: no view_submission arrived");
+        const e = await need("M2", `M2: press Submit in the modal (errors acked after ${delay} ms).`, interaction("view_submission"));
         await ackAt(e, delay, { response_action: "errors", errors: { m2_text: `acked after ${delay} ms` } });
         const again = await redelivered((x) => x.payload.view?.id, e);
         const a = await yes(`M2: did the modal stay open with the field error "acked after ${delay} ms"?`);
@@ -222,6 +262,7 @@ export async function measure(o: MeasureOptions): Promise<Results> {
     }
   }
 
+  for (const t of strays.values()) clearTimeout(t);
   ws.close();
   writeFileSync(join(o.runDir, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
   return results;
@@ -308,7 +349,8 @@ if (import.meta.main) {
     command: flag("--command") ?? process.env.GRAYBOARD_SLACK_COMMAND ?? "/grayboard",
     steps: STEPS.filter((s) => only.includes(s)),
     instruct: (text) => console.log(`\n» ${text}`),
-    ask: (q) => rl.question(`? ${q} `),
+    // An aborted question (the awaited envelope arrived) rejects; the line the operator had begun is dropped.
+    ask: (q, signal) => (signal ? rl.question(`? ${q} `, { signal }) : rl.question(`? ${q} `)),
     runDir,
   });
   rl.close();
