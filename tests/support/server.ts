@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
 import { DEFAULT_RETENTION_DAYS } from "../../src/core/boards.ts";
-import { startServer, type StartOptions } from "../../src/server/app.ts";
+import { StartFailed, startServer, type StartOptions } from "../../src/server/app.ts";
 import { openRepo } from "../../src/server/open_repo.ts";
 import { DEFAULT_SERVICE_LIMITS, type Config } from "../../src/server/config.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT } from "../../src/server/rate_limit.ts";
@@ -124,7 +124,9 @@ export class TestServer {
       try {
         return new TestServer(startServer(config, { background: false, ...start, ...(repo ? { repo } : {}) }), config, dir, owned);
       } catch (error) {
-        if (repo && !start.repo) await repo.close();
+        // A failed start's unwind closes the Repo it served (#1612): wait for it rather than closing under it.
+        if (error instanceof StartFailed) await error.stopped;
+        else if (repo && !start.repo) await repo.close();
         throw error;
       }
     } catch (error) {

@@ -5,10 +5,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startLimits, startServer } from "./app.ts";
+import { StartFailed, startLimits, startServer } from "./app.ts";
 import { openDatabase } from "./db.ts";
 import { sessionEndPort } from "./session_end.ts";
-import { InstanceLockHeld } from "./sqlite_guards.ts";
 import { hashToken, mintToken } from "./auth.ts";
 import { Database } from "bun:sqlite";
 import { until } from "../../tests/support/until.ts";
@@ -199,12 +198,30 @@ test("a start that fails after its own open releases the instance lock (#1752)",
   const dir = mkdtempSync(join(tmpdir(), "gb-start-fails-"));
   const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   try {
-    expect(() => startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false })).toThrow();
-    // The close runs behind the throw; the lock frees once it settles.
-    const app = await until(() => { try { return startServer(restartConfig(dir), { hostname, background: false }); } catch (e) { if (e instanceof InstanceLockHeld) return undefined; throw e; } });
+    let failure: unknown;
+    try { await startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false }).stop(); } catch (e) { failure = e; }
+    // The unwind runs behind the throw (#1612): its promise settles once the Repo, and with it the lock, is closed.
+    expect(failure).toBeInstanceOf(StartFailed);
+    await (failure as StartFailed).stopped;
+    const app = startServer(restartConfig(dir), { hostname, background: false });
     await app.ready;
     await app.stop();
   } finally { void taken.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// #1612: a stop step that throws is logged and the rest still run, so stop() reaches the Repo's close and releases the
+// lock. Mutation: the step guard removed makes stop() throw synchronously and leaves the lock held.
+test("a stop step that throws is logged, and stop still closes the database", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-stop-step-"));
+  const said = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const app = startServer(restartConfig(dir), { hostname, background: false }); await app.ready;
+    app.touches.cancelAll = () => { throw new Error("cancel broke"); };
+    await app.stop();
+    expect(said.mock.calls.some(([line]) => String(line).includes("stop: touch queue cancel failed") && String(line).includes("cancel broke"))).toBe(true);
+    const again = startServer(restartConfig(dir), { hostname, background: false }); await again.ready;
+    await again.stop();
+  } finally { said.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a running server's liveness heartbeat advances", async () => {

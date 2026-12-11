@@ -255,6 +255,14 @@ export function createHostedSessions(application: Application, options: { now?: 
   type RowWatcher = { ids(): Iterable<string>; apply(rows: Map<string, HostedSession | undefined>): void };
   const watchers = new Set<RowWatcher>();
   let stopped = false;
+  // The background work in flight (#1612): full reconcile passes, heartbeats and the timer's sweeps, each from its start
+  // until it settles. close() waits for them, so the caller closes the database only after their last query.
+  const inFlight = new Set<Promise<unknown>>();
+  const tracked = <T>(work: Promise<T>): Promise<T> => {
+    inFlight.add(work);
+    void work.then(() => inFlight.delete(work), () => inFlight.delete(work));
+    return work;
+  };
   const gate = (id: string) => {
     const enter = async <T>(writer: boolean, fn: () => Promise<T>): Promise<T> => {
       let entry = gates.get(id);
@@ -464,7 +472,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       if (fullQueued === mine) fullQueued = undefined;
       return readAll(tx);
     }, applyAll);
-    mine.promise = atSite("reconcile", () => bg ? background(write) : write()).finally(() => { if (fullQueued === mine) fullQueued = undefined; });
+    mine.promise = tracked(atSite("reconcile", () => bg ? background(write) : write()).finally(() => { if (fullQueued === mine) fullQueued = undefined; }));
     return mine.promise;
   }
   async function readAll(tx: Tx) {
@@ -1558,8 +1566,10 @@ export function createHostedSessions(application: Application, options: { now?: 
       holders.clear(); listeners.clear(); watchers.clear();
       // A clean stop records its exact time, so the next start credits leases
       // with the real downtime rather than up to a heartbeat interval more.
-      // Returned, so the caller awaits its commit before it closes the database.
-      return heartbeat(now()).catch(e => hostedFailure("hosted.heartbeat", e));
+      // Returned with the startup writes and the background work still in flight (#1612), so the caller closes the
+      // database only after their last query: on Postgres a timer sweep reads on the pool before it queues anything.
+      const beat = heartbeat(now()).catch(e => hostedFailure("hosted.heartbeat", e));
+      return Promise.allSettled([ready, beat, ...inFlight]).then(() => {});
     },
     instructions: hostedUnboundInstruction,
   };
@@ -1579,7 +1589,7 @@ export function createHostedSessions(application: Application, options: { now?: 
   // `bg`: the timer's stamp, a background write (#1293); a failure retries next tick. Close's isn't.
   function heartbeat(t: number, bg = false): Promise<void> {
     const write = () => store.writeKeyed([HEARTBEAT_KEY], tx => store.heartbeat(tx, t));
-    return atSite("heartbeat", () => bg ? background(write) : write());
+    return tracked(atSite("heartbeat", () => bg ? background(write) : write()));
   }
   let beat = now(), tick = 0, sweeping = false, fullDue = false;
   const timer = setInterval(() => {
@@ -1592,7 +1602,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       sweeping = true; fullDue = false;
       // A full pass deferred or refused busy by another process's lock is due again next tick, not at the next
       // IDLE_EVERY; any other failure waits for IDLE_EVERY, so a persistent one doesn't rerun the pass every tick.
-      atSite("sweep", () => timerSweep(full)).catch(e => { if (full && (isDeferred(e) || isBusy(e))) fullDue = true; hostedFailure("hosted.sweep", e); }).finally(() => { sweeping = false; });
+      tracked(atSite("sweep", () => timerSweep(full))).catch(e => { if (full && (isDeferred(e) || isBusy(e))) fullDue = true; hostedFailure("hosted.sweep", e); }).finally(() => { sweeping = false; });
     }
     // The backstop: holds can change outside the hosted store's commits (#399).
     if (tick % RECONCILE_EVERY === 0) try { reconcile().catch(e => hostedFailure("hosted.reconcile", e)); } catch (e) { hostedFailure("hosted.reconcile", e); }
