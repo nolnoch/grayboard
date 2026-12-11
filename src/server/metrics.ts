@@ -6,6 +6,7 @@
 // reads from O(1) getters; nothing here counts rows or walks sessions.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import pkg from "../../package.json" with { type: "json" };
+import { ASSERTION_REFUSALS, type AssertionRefusal } from "./oauth-types.ts";
 
 // One per capacity refusal site; `count` the refusal where the request is turned away.
 export const REFUSAL_KINDS = [
@@ -34,21 +35,14 @@ const grantsInvalid = new Map<typeof GRANT_INVALID_REASONS[number], number>(GRAN
 export function countGrantInvalid(reason: typeof GRANT_INVALID_REASONS[number]) { grantsInvalid.set(reason, grantsInvalid.get(reason)! + 1); }
 export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]): number { return grantsInvalid.get(reason)!; }
 
-// JWT-bearer assertions at /oauth/token (#1683 C): every attempt, minted or refused by reason. A refusal's audit row is
-// budgeted to one per credential a minute, so this is where a refusal storm shows. The reasons are the verifier's and
-// the mint's fixed vocabulary (src/server/federation.ts, src/server/oauth.ts); anything outside it counts as `invalid`,
-// so the series stay bounded whatever jose reports.
-export const ASSERTION_REFUSALS = ["malformed", "issuer_not_configured", "no_rule", "algorithm", "expired", "signature", "key", "invalid",
-  "lifetime", "claim_shape", "no_match", "issuer_unavailable", "replay", "revoked",
-  "claim_iss", "claim_aud", "claim_sub", "claim_iat", "claim_nbf", "claim_exp", "claim_jti", "claim_typ"] as const;
-type AssertionRefusal = typeof ASSERTION_REFUSALS[number];
+// JWT-bearer assertions at /oauth/token (#1683 C): every assertion the token route verifies or refuses, minted or by
+// reason (ASSERTION_REFUSALS, src/server/oauth-types.ts). A refusal's audit row is budgeted to one per credential a
+// minute, so this is where a refusal storm shows; `throttled` is a slow_down after the assertion verified.
 let assertionsMinted = 0;
 const assertionRefusals = new Map<AssertionRefusal, number>(ASSERTION_REFUSALS.map(r => [r, 0]));
-const assertionReason = (reason: string): AssertionRefusal => (ASSERTION_REFUSALS as readonly string[]).includes(reason) ? reason as AssertionRefusal : "invalid";
-export function countAssertion(outcome: { minted: true } | { refused: string }) {
-  if ("minted" in outcome) { assertionsMinted++; return; }
-  const r = assertionReason(outcome.refused);
-  assertionRefusals.set(r, assertionRefusals.get(r)! + 1);
+export function countAssertion(outcome: { minted: true } | { refused: AssertionRefusal }) {
+  if ("minted" in outcome) assertionsMinted++;
+  else assertionRefusals.set(outcome.refused, assertionRefusals.get(outcome.refused)! + 1);
 }
 export function assertionCount(outcome: "minted" | AssertionRefusal): number { return outcome === "minted" ? assertionsMinted : assertionRefusals.get(outcome)!; }
 

@@ -7,7 +7,7 @@ import { decodeJwt, type JWTPayload } from "jose";
 import { LOOPBACK } from "../shared/endpoint.ts";
 import { OidcDiscoveryError, OidcIdentityError, OidcKeysError, oidcIssuer, type OidcIssuer } from "./oidc_issuer.ts";
 import { ASSERTION_SKEW_SECONDS, federationText } from "./oauth-rules.ts";
-import type { FederationRule, ServiceMintMethod } from "./oauth-types.ts";
+import type { AssertionRefusal, FederationRule, ServiceMintMethod } from "./oauth-types.ts";
 
 export const JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 // The algorithms a workload token may be signed with, before discovery narrows them: GitHub Actions and GitLab sign
@@ -26,7 +26,7 @@ export type FederationOptions = {
 
 // Why an assertion was refused, for oauth.assertion_refused: a fixed vocabulary, never the token's text. `iss` is
 // the assertion's issuer only when it is a configured one, so an attacker's string never reaches the audit log.
-export type FederationRefusal = { reason: string; iss: string | null };
+export type FederationRefusal = { reason: AssertionRefusal; iss: string | null };
 // A configured issuer's discovery or keys couldn't be read: the caller answers 503, uncharged. `iss` is that
 // configured issuer, for the refusal's audit row.
 export class FederationUnavailable extends Error {
@@ -50,7 +50,7 @@ export function createFederation(o: FederationOptions): Federation {
     ...(o.verifyDeadlineMs === undefined ? {} : { verifyDeadlineMs: o.verifyDeadlineMs }),
   }, () => ({}))]));
 
-  async function verify(assertion: string, rules: readonly FederationRule[]) {
+  async function verify(assertion: string, rules: readonly FederationRule[]): ReturnType<Federation["verify"]> {
     // The unverified iss picks the issuer object, whose verification then requires that same iss exactly.
     let peek: JWTPayload;
     try { peek = decodeJwt(assertion); } catch { return { reason: "malformed", iss: null }; }
@@ -88,10 +88,11 @@ export function createFederation(o: FederationOptions): Federation {
 
 // jose's refusal as a reason: the claim that failed (claim_exp, claim_aud…), or the error's code (signature,
 // algorithm, …). jose's codes and claim names are a closed set, so the vocabulary stays bounded.
-function joseReason(cause: unknown): string {
+const JOSE_CLAIMS: Record<string, AssertionRefusal> = { iss: "claim_iss", aud: "claim_aud", sub: "claim_sub", iat: "claim_iat", nbf: "claim_nbf", exp: "claim_exp", jti: "claim_jti", typ: "claim_typ" };
+function joseReason(cause: unknown): AssertionRefusal {
   const c = cause as { code?: unknown; claim?: unknown } | undefined;
   if (c?.code === "ERR_JWT_EXPIRED") return "expired";
-  if (c?.code === "ERR_JWT_CLAIM_VALIDATION_FAILED" && typeof c.claim === "string" && /^[a-z]{1,16}$/.test(c.claim)) return `claim_${c.claim}`;
+  if (c?.code === "ERR_JWT_CLAIM_VALIDATION_FAILED" && typeof c.claim === "string" && Object.hasOwn(JOSE_CLAIMS, c.claim)) return JOSE_CLAIMS[c.claim]!;
   if (c?.code === "ERR_JOSE_ALG_NOT_ALLOWED" || c?.code === "ERR_JOSE_NOT_SUPPORTED") return "algorithm";
   if (c?.code === "ERR_JWS_SIGNATURE_VERIFICATION_FAILED") return "signature";
   if (c?.code === "ERR_JWKS_NO_MATCHING_KEY" || c?.code === "ERR_JWKS_MULTIPLE_MATCHING_KEYS") return "key";
