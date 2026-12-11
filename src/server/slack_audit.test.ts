@@ -15,7 +15,9 @@ test("each action's row: its actor, its target, and a detail with no message tex
   auditSubmission(repo, repo.read, "alice@example.com", { verb: "dm", target: "eng/fe", outcome: "refused", code: "not_found", slack_user: "U0ALICE", channel_type: "im", callback_id: "gb_dm" });
   auditUnlinked(repo, repo.read, "U0BOB");
   auditMismatch(repo, repo.read, "/other", "U0ALICE");
-  expect(await accessAudits(srv, "slack.command")).toMatchObject([
+  // Each write is its own fire-and-forget transaction; on Postgres's several writers two can commit in either order.
+  const commands = (await accessAudits(srv, "slack.command")).sort((a, b) => String(a.detail.verb).localeCompare(String(b.detail.verb)));
+  expect(commands).toMatchObject([
     { actor: "alice@example.com", target: "be", detail: { verb: "dm", target: "be", outcome: "sent", slack_user: "U0ALICE", channel_type: "im" } },
     { actor: "alice@example.com", target: null, detail: { verb: "help", outcome: "answered", slack_user: "U0ALICE", channel_type: "channel" } },
   ]);
