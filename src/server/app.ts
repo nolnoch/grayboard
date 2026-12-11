@@ -84,6 +84,16 @@ function sqlitePath(config: Config): string {
   return config.store.path;
 }
 
+// A start that failed once its database was open (#1612): `cause` is the failure, `stopped` the unwind serve() began,
+// which closes the Repo (injected or not) and never rejects. A caller awaits it before it drops the database or exits,
+// or the unwind's last queries run on a closed pool.
+export class StartFailed extends Error {
+  constructor(cause: unknown, readonly stopped: Promise<void>) {
+    super((cause as Error)?.message ?? String(cause), { cause });
+    this.name = "StartFailed";
+  }
+}
+
 export function startServer(config: Config, opts: StartOptions = {}) {
   // Before the open: a refused IdP config has nothing to unwind. A later failure (a port in use) unwinds in serve().
   if (!opts.oauth?.providers) checkIdpConfig(config);
@@ -325,8 +335,15 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
     // Before the timers and the lag sampler, which stop() then has none of to end.
     metrics = config.metricsAddr ? serveMetrics(config.metricsAddr, gauges) : undefined;
   } catch (e) {
-    void stop().catch(failure => console.error(`[grayboard] unwinding a failed start: ${(failure as Error).stack ?? failure}`));
-    throw e;
+    // stop() starts now, as before. A throw from its synchronous prologue is logged, never replacing `e`, and the Repo
+    // still closes once the startup writes settle, so `stopped` always means the database is released.
+    const unwound = (failure: unknown) => console.error(`[grayboard] unwinding a failed start: ${(failure as Error).stack ?? failure}`);
+    let stopped: Promise<void>;
+    try { stopped = stop().catch(unwound); } catch (failure) {
+      unwound(failure);
+      stopped = ready.catch(() => {}).then(() => repo.close()).catch(unwound);
+    }
+    throw new StartFailed(e, stopped);
   }
   if (opts.background !== false) {
     timers.push(setInterval(sweepLimits, 30_000), setInterval(() => {

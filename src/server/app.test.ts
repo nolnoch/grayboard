@@ -5,10 +5,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startLimits, startServer } from "./app.ts";
+import { StartFailed, startLimits, startServer } from "./app.ts";
 import { openDatabase } from "./db.ts";
 import { sessionEndPort } from "./session_end.ts";
-import { InstanceLockHeld } from "./sqlite_guards.ts";
 import { hashToken, mintToken } from "./auth.ts";
 import { Database } from "bun:sqlite";
 import { until } from "../../tests/support/until.ts";
@@ -199,9 +198,12 @@ test("a start that fails after its own open releases the instance lock (#1752)",
   const dir = mkdtempSync(join(tmpdir(), "gb-start-fails-"));
   const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   try {
-    expect(() => startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false })).toThrow();
-    // The close runs behind the throw; the lock frees once it settles.
-    const app = await until(() => { try { return startServer(restartConfig(dir), { hostname, background: false }); } catch (e) { if (e instanceof InstanceLockHeld) return undefined; throw e; } });
+    let failure: unknown;
+    try { startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false }); } catch (e) { failure = e; }
+    // The unwind runs behind the throw (#1612): its promise settles once the Repo, and with it the lock, is closed.
+    expect(failure).toBeInstanceOf(StartFailed);
+    await (failure as StartFailed).stopped;
+    const app = startServer(restartConfig(dir), { hostname, background: false });
     await app.ready;
     await app.stop();
   } finally { void taken.stop(true); rmSync(dir, { recursive: true, force: true }); }

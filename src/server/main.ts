@@ -2,7 +2,7 @@ import "./zod_config.ts";
 import pkg from "../../package.json" with { type: "json" };
 import { describeBlobs, describeReauth, describeStore, loadConfig } from "./config.ts";
 import { pgTlsMode } from "./store/pg/sql.ts";
-import { startServer } from "./app.ts";
+import { StartFailed, startServer } from "./app.ts";
 import { lockPath } from "./sqlite_guards.ts";
 import { DatabaseOpenError, openRepo } from "./open_repo.ts";
 import { BUILTIN_CLIENT_IDS } from "./oauth-config.ts";
@@ -33,7 +33,17 @@ try {
   console.error(`grayboard server: startup failed: ${where}${(cause as Error)?.stack ?? cause}`);
   process.exit(1);
 }
-const { server, stop, metrics, ready } = startServer(config, { repo });
+let started;
+try {
+  started = startServer(config, { repo });
+} catch (e) {
+  // A listener that failed to open (a port in use): the unwind closes the database before the process exits (#1612).
+  if (e instanceof StartFailed) await e.stopped;
+  const cause = e instanceof StartFailed ? e.cause : e;
+  console.error(`grayboard server: startup failed: ${(cause as Error)?.stack ?? cause}`);
+  process.exit(1);
+}
+const { server, stop, metrics, ready } = started;
 
 // Handlers go in before the listening line: a supervisor (or test) that
 // signals on seeing it must reach shutdown, not the default kill (#422).
