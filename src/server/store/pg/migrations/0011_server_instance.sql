@@ -7,7 +7,7 @@ CREATE TABLE server_instance (
   id            int2 PRIMARY KEY CHECK (id = 1),
   instance_id   text COLLATE "C" NOT NULL,
   pid           int4 NOT NULL,
-  host          text NOT NULL,
+  host          text COLLATE "C" NOT NULL,
   release       text COLLATE "C" NOT NULL,
   started_at    int8 NOT NULL,
   backend_pid   int4 NOT NULL,

@@ -42,7 +42,8 @@ describePg("Postgres instance lock: servers", () => {
       expect(await srv.login("alice@example.com")).toBeString();
       const old = await lockBackend(db);
       // Queued behind the server's lock: granted as its backend exits, before the server can reconnect.
-      const taken = other`SELECT pg_advisory_lock(${INSTANCE_LOCK.toString()}::int8)`;
+      // .then() sends it: a Bun.SQL query is lazy until awaited or then'd.
+      const taken = other`SELECT pg_advisory_lock(${INSTANCE_LOCK.toString()}::int8)`.then(() => true);
       await until(async () => (await db.sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n === 1, 5000, "the second taker waiting");
       await db.sql`SELECT pg_terminate_backend(${old}, 5000)`;
