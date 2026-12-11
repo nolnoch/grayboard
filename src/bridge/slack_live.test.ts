@@ -19,9 +19,13 @@ const plainCommand = load("m3-plain-command");
 const m4 = load("m4-command");
 
 describe.skipIf(!mangledMessage || !plainMessage)("M3: a message starting with a mention", () => {
-  test("a handle Slack turned into a mention is refused as mangled, nothing guessed", () => {
+  // W1's operator typed a two-word member name, so Slack's mention ended at the space and the rest of the handle came
+  // as an email link: "<@U…> <mailto:…>/lane hello". That is a mention followed by whitespace, which §6 answers as a
+  // plain mention. A mention running straight into handle characters ("<@U…>.surname…") wasn't seen live; FakeSlack's
+  // shape for it is tested in tests/integration/slack.test.ts. Either way nothing is sent and no handle is guessed.
+  test("a handle Slack turned into a mention is refused, nothing guessed", () => {
     const r = headMention(mangledMessage!.text, null, "/grayboard");
-    expect(r.ok ? r.text : r.error).toStartWith("⚠️ not sent: Slack turned the start of that handle into a mention");
+    expect(r.ok ? r.text : r.error).toStartWith("⚠️ not sent: a Slack mention doesn't name a grayboard handle");
   });
 
   test("a plain mention at the head gets the one mention answer", () => {

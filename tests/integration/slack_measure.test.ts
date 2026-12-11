@@ -18,7 +18,8 @@ afterEach(() => {
 function doAt(slack: FakeSlack, text: string) {
   const run = /`\/grayboard ([^`]+)`/.exec(text) ?? /run: \/grayboard (.+)$/.exec(text);
   if (run) {
-    slack.command(run[1]!, { channel: text.includes("private") ? "G0PRIVATE12" : "D0DMCHANNEL1" });
+    // Slack writes a member picked from the autocomplete into a command's text as their username (W1's M3).
+    slack.command(run[1]!.replace("@alex", "@alex.smith"), { channel: text.includes("private") ? "G0PRIVATE12" : "D0DMCHANNEL1", userName: "owner.person" });
   } else if (text.includes("send exactly: ")) {
     const typed = text.split("send exactly: ")[1]!.split("  (")[0]!;
     const raw = typed.replace("@alex", "<@U0ALEXID123>");
@@ -32,6 +33,7 @@ function doAt(slack: FakeSlack, text: string) {
 
 function setup() {
   const slack = new FakeSlack({ channel: "D0DMCHANNEL1", owner: "U0OWNERID12", channelType: "im" });
+  slack.names.set("U0ALEXID123", { name: "alex.smith", real_name: "Alex Smithson", display_name: "Alexander" });
   const root = mkdtempSync(join(tmpdir(), "slack-measure-"));
   dirs.push(root);
   const base = { appToken: "xapp-test", botToken: "xoxb-test", command: "/grayboard", apiUrl: slack.api, runDir: join(root, "run"), fixtureDir: join(root, "fixtures"), delays: [10, 40], redeliveryMs: 20 };
@@ -65,7 +67,8 @@ test("every step runs against a Socket Mode app, and the fixtures carry no Slack
     expect(readdirSync(fixtureDir).sort()).toEqual(["m3-mangled-command.json", "m3-mangled-message.json", "m3-plain-command.json", "m3-plain-message.json", "m4-command.json"]);
     for (const f of readdirSync(fixtureDir)) {
       const body = readFileSync(join(fixtureDir, f), "utf8");
-      expect(body).not.toMatch(/alex|U0ALEXID123|U0OWNERID12|D0DMCHANNEL1/i);
+      // The typed name, the mentioned member's names and the sender's username, none of them in the typed text alone.
+      expect(body).not.toMatch(/alex|smith|person|owner|U0ALEXID123|U0OWNERID12|D0DMCHANNEL1/i);
     }
     const mangled = JSON.parse(readFileSync(join(fixtureDir, "m3-mangled-message.json"), "utf8"));
     expect(mangled.text).toBe("<@U0EXAMPLE1>.surname@example.com/lane hello");
@@ -86,8 +89,10 @@ test("the budget is the longest delay every kind accepted, less the trip back", 
   expect(ackBudget({ slash_commands: rows([1000, 2500]), block_suggestion: rows([1000, 2000]), view_submission: rows([1000, 2000]) })).toBe(500);
 });
 
-test("redaction maps each ID to one stand-in of its kind and replaces the member's name", () => {
-  expect(redact({ a: "<@U0123ABCD> hi Alex", b: ["U0123ABCD", "T0TEAM12345"] }, "alex")).toEqual({ a: "<@U0EXAMPLE1> hi name", b: ["U0EXAMPLE1", "T0EXAMPLE2"] });
+test("redaction maps each ID to one stand-in of its kind and replaces every name and each word of one", () => {
+  expect(redact({ a: "<@U0123ABCD> hi Alex", b: ["U0123ABCD", "T0TEAM12345"] }, ["alex"])).toEqual({ a: "<@U0EXAMPLE1> hi name", b: ["U0EXAMPLE1", "T0EXAMPLE2"] });
+  // A username whole, then a two-word name's words wherever they appear alone (W1's command text and mailto).
+  expect(redact({ a: "dm @alex.smith Smith.surname@example.com/lane hello" }, ["Alex Smith", "alex.smith"])).toEqual({ a: "dm @name name.surname@example.com/lane hello" });
 });
 
 test("a command sent while the script asks the operator is acked in Slack's 3 s, and the step takes the one sent when asked", async () => {
@@ -113,8 +118,8 @@ test("a command sent while the script asks the operator is acked in Slack's 3 s,
     expect(stray!.ms).toBeLessThan(3_000);
     expect(slack.ackPayloads.get(stray!.envelope)).toEqual({ response_type: "ephemeral", text: "`/grayboard dm @alex early` arrived while the script wasn't waiting for it; run what the terminal asks for, when it asks." });
     // Each command step took the command run for it, not the stray.
-    expect(results.m3!["m3-plain-command"]!.text).toBe("dm @alex hello");
-    expect(results.m3!["m3-mangled-command"]!.text).toBe("dm @alex.surname@example.com/lane hello");
+    expect(results.m3!["m3-plain-command"]!.text).toBe("dm @alex.smith hello");
+    expect(results.m3!["m3-mangled-command"]!.text).toBe("dm @alex.smith.surname@example.com/lane hello");
   } finally {
     slack.stop();
   }

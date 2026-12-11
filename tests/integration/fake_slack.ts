@@ -41,6 +41,8 @@ export class FakeSlack {
   /** users.info's profile.email per Slack user; null answers missing_scope (no users:read.email). */
   readonly emails = new Map<string, string>();
   emailScope = true;
+  /** users.info's names per Slack user, beside the email. */
+  readonly names = new Map<string, { name?: string; real_name?: string; display_name?: string }>();
   /** users.info answers HTTP 500 (Slack unreachable) while set. */
   usersInfoDown = false;
   /** The ts each successful chat.postMessage got. */
@@ -112,8 +114,10 @@ export class FakeSlack {
           if (this.usersInfoDown) return new Response("down", { status: 500 });
           if (!this.emailScope) return Response.json({ ok: false, error: "missing_scope" });
           const email = this.emails.get(String(body.user));
-          if (email === undefined) return Response.json({ ok: false, error: "user_not_found" });
-          return Response.json({ ok: true, user: { id: body.user, profile: { email } } });
+          const named = this.names.get(String(body.user));
+          if (email === undefined && !named) return Response.json({ ok: false, error: "user_not_found" });
+          const { display_name, ...names } = named ?? {};
+          return Response.json({ ok: true, user: { id: body.user, ...names, profile: { email, display_name, real_name: names.real_name } } });
         }
         case "files.getUploadURLExternal": {
           if (this.refuseUploads) return Response.json({ ok: false, error: this.refuseUploads });
@@ -209,11 +213,11 @@ export class FakeSlack {
   }
 
   /** A slash command from Slack, as the owner by default. Returns its envelope_id and response_url. */
-  command(text: string, opts: { user?: string; channel?: string; command?: string; envelope?: string } = {}): { envelope: string; responseUrl: string; triggerId: string } {
+  command(text: string, opts: { user?: string; userName?: string; channel?: string; command?: string; envelope?: string } = {}): { envelope: string; responseUrl: string; triggerId: string } {
     const envelope = opts.envelope ?? `env-${++this.envelope}`;
     const responseUrl = this.hook();
     const triggerId = `trig-${envelope}`;
-    const payload = { command: opts.command ?? "/grayboard", text, user_id: opts.user ?? this.o.owner, channel_id: opts.channel ?? this.o.channel, response_url: responseUrl, trigger_id: triggerId };
+    const payload = { command: opts.command ?? "/grayboard", text, user_id: opts.user ?? this.o.owner, ...(opts.userName ? { user_name: opts.userName } : {}), channel_id: opts.channel ?? this.o.channel, response_url: responseUrl, trigger_id: triggerId };
     this.send({ type: "slash_commands", envelope_id: envelope, accepts_response_payload: true, payload });
     return { envelope, responseUrl, triggerId };
   }

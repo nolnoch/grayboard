@@ -1,0 +1,6 @@
+{
+  "source": "command",
+  "command": "/grayboard",
+  "typed": "dm fe a<b & c",
+  "text": "dm fe a<b & c"
+}

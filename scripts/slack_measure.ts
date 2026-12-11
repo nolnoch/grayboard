@@ -7,7 +7,7 @@
 //
 // It writes every frame, raw, to .e2e-runs/slack-measure-<time>/frames.jsonl (gitignored: it holds real IDs), the
 // results to results.json there, prints the summary to record in #1736 §0, and writes M3's and M4's payloads, reduced to
-// the fields the tests read and with every Slack ID and the member's name replaced by stand-ins, to
+// the fields the tests read and with every Slack ID and every real name Slack could echo (see names) replaced by stand-ins, to
 // tests/fixtures/slack-live/, which src/bridge/slack_live.test.ts runs through the parsers.
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -181,9 +181,24 @@ export async function measure(o: MeasureOptions): Promise<Results> {
   const event = (e: Envelope) => e.type === "events_api" && e.payload.event?.type === "message" && !e.payload.event.bot_id && !e.payload.event.subtype;
 
   const results: Results = {};
-  const fixture = (name: string, value: unknown, member?: string) => {
+  // Every real name a fixture could carry: the member name typed, each command's sender (Slack writes an autocompleted
+  // member into a command's text as their username) and each mentioned member's names. A name learned late still
+  // reaches a fixture written early: every fixture is rewritten whenever one is added.
+  const names = new Set<string>();
+  const kept = new Map<string, unknown>();
+  const learn = (...xs: unknown[]) => { for (const x of xs) if (typeof x === "string" && x.trim()) names.add(x.trim()); };
+  const lookup = async (blocks: unknown, text: string) => {
+    const ids = new Set([...text.matchAll(/<@([UW][A-Z0-9]+)/g)].map((m) => m[1]!));
+    JSON.stringify(blocks ?? null, (k, v) => (k === "user_id" && typeof v === "string" && ids.add(v), v));
+    for (const user of ids) {
+      const r = await bot.call<{ user: { name?: string; real_name?: string; profile?: { display_name?: string; real_name?: string } } }>("users.info", { user });
+      learn(r.user.name, r.user.real_name, r.user.profile?.display_name, r.user.profile?.real_name);
+    }
+  };
+  const fixture = (name: string, value: unknown) => {
+    kept.set(name, value);
     mkdirSync(fixtures, { recursive: true });
-    writeFileSync(join(fixtures, `${name}.json`), `${JSON.stringify(redact(value, member), null, 2)}\n`);
+    for (const [n, v] of kept) writeFileSync(join(fixtures, `${n}.json`), `${JSON.stringify(redact(v, [...names]), null, 2)}\n`);
   };
 
   for (const step of o.steps) {
@@ -202,7 +217,8 @@ export async function measure(o: MeasureOptions): Promise<Results> {
 
     if (step === "m3" || step === "m4") {
       // Only the fields the tests read go into a committed fixture.
-      const member = step === "m3" ? (await o.ask("M3: which workspace member's name will you type after @ (it is replaced by \"name\" in the fixtures)?")).trim() : undefined;
+      const member = step === "m3" ? (await o.ask("M3: which workspace member will you type after @? Give one word, as Slack's autocomplete matches it (their names are replaced by \"name\" in the fixtures).")).trim() : undefined;
+      learn(member);
       const cases: [string, string, "message" | "command"][] = step === "m3"
         ? [
             ["m3-mangled-message", `@${member}.surname@example.com/lane hello`, "message"],
@@ -215,13 +231,15 @@ export async function measure(o: MeasureOptions): Promise<Results> {
         if (kind === "message") {
           const e = await need(name, `${step.toUpperCase()}: in the app's DM, send exactly: ${typed}  (let Slack turn @${member} into a mention)`, event);
           const { text, blocks } = e.payload.event;
-          fixture(name, { source: "message", typed: typed.replace(member!, "name"), text, blocks }, member);
+          await lookup(blocks, text);
+          fixture(name, { source: "message", typed, text, blocks });
           (results.m3 ??= {})[name] = { text, blocks };
         } else {
           const e = await need(name, `${step.toUpperCase()}: run: ${o.command} ${typed}`, (x) => x.type === "slash_commands" && String(x.payload.text ?? "").startsWith("dm "));
           await ackAt(e, 0, { response_type: "ephemeral", text: `${step.toUpperCase()}: recorded` });
           const text = String(e.payload.text);
-          fixture(name, { source: "command", command: e.payload.command, typed: member ? typed.replace(member, "name") : typed, text }, member);
+          learn(e.payload.user_name);
+          fixture(name, { source: "command", command: e.payload.command, typed, text });
           if (step === "m3") (results.m3 ??= {})[name] = { text };
           else results.m4 = { text, escaped: /&(amp|lt|gt);/.test(text) };
         }
@@ -296,10 +314,13 @@ export function ackBudget(m2: NonNullable<Results["m2"]>): number {
   return Math.max(0, Math.min(...Object.values(m2).map(longest)) - ACK_MARGIN_MS);
 }
 
-/** Every Slack ID becomes a stand-in with its kind's letter (the same ID, the same stand-in), and the member's name "name". */
-export function redact(value: unknown, member?: string): unknown {
+/** Every Slack ID becomes a stand-in with its kind's letter (the same ID, the same stand-in), and every real name, and
+ * each word of one (3 letters or more), "name". */
+export function redact(value: unknown, names: string[] = []): unknown {
   const ids = new Map<string, string>();
-  const name = member ? new RegExp(member.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi") : null;
+  const words = new Set(names.flatMap((n) => [n, ...n.split(/[\s._-]+/).filter((w) => w.length >= 3)]));
+  const alternation = [...words].sort((a, b) => b.length - a.length).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const name = alternation ? new RegExp(alternation, "gi") : null;
   const walk = (v: unknown): unknown => {
     if (typeof v === "string") {
       const s = v.replace(/\b([UWBTCDGEA])[A-Z0-9]{8,}\b/g, (id, kind: string) => {

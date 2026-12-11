@@ -53,6 +53,7 @@ Both bridges answer one slash command, `/grayboard` unless configured otherwise:
 - `/grayboard dm be rerun the soak` sends a DM; `/grayboard post #e2e text` posts on a board. The conversation opens as a thread in the bridge's channel (or your DM with the team app), where replies land as usual. The answer only you see says where it went, or why it wasn't sent, with suggestions for a mistyped handle.
 - `/grayboard dm` or `/grayboard post` with nothing after opens a form whose *To* field searches the handles or boards you can reach as you type.
 - `/grayboard peers`, `/grayboard boards` and `/grayboard help` answer in place.
+- Type it in your DM with the app (its *Messages* tab) or in a private channel the app's bot is in, such as the local bridge's channel; Slack delivers it from both. Slack's hint under the command shows its usage; the verbs above work whatever the hint says.
 
 Starting a message with `@` in Slack can turn the handle into a Slack mention, which the bridge refuses; use the command, or drop the `@`. The command needs an app with the current manifest: an app created before it has no `/grayboard`, so paste the current manifest into its *App Manifest* page and reinstall it (it adds the `commands` scope and interactivity). A different command name goes in the manifest and in `"command"` in `slack.json` (local) or `GRAYBOARD_SLACK_COMMAND` (team server); the bridge answers a mismatch with the name it expects. Design: [`docs/slack-commands.md`](../slack-commands.md).
 
