@@ -199,7 +199,7 @@ test("a start that fails after its own open releases the instance lock (#1752)",
   const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   try {
     let failure: unknown;
-    try { startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false }); } catch (e) { failure = e; }
+    try { await startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false }).stop(); } catch (e) { failure = e; }
     // The unwind runs behind the throw (#1612): its promise settles once the Repo, and with it the lock, is closed.
     expect(failure).toBeInstanceOf(StartFailed);
     await (failure as StartFailed).stopped;
@@ -207,6 +207,21 @@ test("a start that fails after its own open releases the instance lock (#1752)",
     await app.ready;
     await app.stop();
   } finally { void taken.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// #1612: a stop step that throws is logged and the rest still run, so stop() reaches the Repo's close and releases the
+// lock. Mutation: the step guard removed makes stop() throw synchronously and leaves the lock held.
+test("a stop step that throws is logged, and stop still closes the database", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-stop-step-"));
+  const said = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const app = startServer(restartConfig(dir), { hostname, background: false }); await app.ready;
+    app.touches.cancelAll = () => { throw new Error("cancel broke"); };
+    await app.stop();
+    expect(said.mock.calls.some(([line]) => String(line).includes("stop: touch queue cancel failed") && String(line).includes("cancel broke"))).toBe(true);
+    const again = startServer(restartConfig(dir), { hostname, background: false }); await again.ready;
+    await again.stop();
+  } finally { said.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a running server's liveness heartbeat advances", async () => {

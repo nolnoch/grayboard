@@ -38,9 +38,10 @@ try {
   started = startServer(config, { repo });
 } catch (e) {
   // A listener that failed to open (a port in use): the unwind closes the database before the process exits (#1612).
-  if (e instanceof StartFailed) await e.stopped;
+  // Logged first: the unwind has no deadline, and a hung one must not hide why the start failed.
   const cause = e instanceof StartFailed ? e.cause : e;
   console.error(`grayboard server: startup failed: ${(cause as Error)?.stack ?? cause}`);
+  if (e instanceof StartFailed) await e.stopped;
   process.exit(1);
 }
 const { server, stop, metrics, ready } = started;

@@ -9,7 +9,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { StartOptions } from "../../src/server/app.ts";
+import { StartFailed, type StartOptions } from "../../src/server/app.ts";
 import type { Config } from "../../src/server/config.ts";
 import { makePgRepo } from "../../src/server/pg_repo.ts";
 import { pgDatabase, type PgDatabase } from "./pg.ts";
@@ -46,7 +46,8 @@ export async function pgServers(n = 1, { overrides = {}, start = {}, now, sides 
       try {
         server = await TestServer.open({ ...o, blobDir }, { ...start, ...(now ? { now } : {}), repo });
       } catch (error) {
-        await repo.close();
+        // A failed start's unwind already closed the Repo it was given (#1612).
+        if (!(error instanceof StartFailed)) await repo.close();
         throw error;
       }
       servers.push(server);

@@ -335,15 +335,8 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
     // Before the timers and the lag sampler, which stop() then has none of to end.
     metrics = config.metricsAddr ? serveMetrics(config.metricsAddr, gauges) : undefined;
   } catch (e) {
-    // stop() starts now, as before. A throw from its synchronous prologue is logged, never replacing `e`, and the Repo
-    // still closes once the startup writes settle, so `stopped` always means the database is released.
-    const unwound = (failure: unknown) => console.error(`[grayboard] unwinding a failed start: ${(failure as Error).stack ?? failure}`);
-    let stopped: Promise<void>;
-    try { stopped = stop().catch(unwound); } catch (failure) {
-      unwound(failure);
-      stopped = ready.catch(() => {}).then(() => repo.close()).catch(unwound);
-    }
-    throw new StartFailed(e, stopped);
+    // stop() never throws synchronously (its steps log their own failures), so `stopped` always ends with the Repo closed.
+    throw new StartFailed(e, stop().catch(failure => console.error(`[grayboard] unwinding a failed start: ${(failure as Error).stack ?? failure}`)));
   }
   if (opts.background !== false) {
     timers.push(setInterval(sweepLimits, 30_000), setInterval(() => {
@@ -383,16 +376,19 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
   function stop(): Promise<void> {
     if (stopPromise) return stopPromise;
     stopping = true;
-    slack?.stop();
+    // Each step on its own (#1612): one that throws is logged and the rest still run, so stop() never throws before
+    // it reaches the closes below, and a failed start's unwind always releases the database.
+    const step = (what: string, run: () => void) => { try { run(); } catch (e) { console.error(`[grayboard] stop: ${what} failed: ${(e as Error).stack ?? e}`); } };
+    step("slack bridge stop", () => slack?.stop());
     for (const t of timers) clearInterval(t);
-    if (stopRetention) pass("retention pass", stopRetention());
-    stopLag?.();
-    void metrics?.stop(true);
+    step("retention stop", () => { if (stopRetention) pass("retention pass", stopRetention()); });
+    step("lag sampler stop", () => stopLag?.());
+    step("metrics listener stop", () => void metrics?.stop(true));
     // Events streams end with their last frame before the connections are cut (docs/server-events.md §6). First:
     // stopExpiry removes every source observer, whose close would otherwise end a stream as `terminated`.
-    void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server?.stop(true));
-    pass("claim expiry pass", stopExpiry());
-    touches.cancelAll();
+    step("events streams end", () => void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server?.stop(true)));
+    step("claim expiry stop", () => pass("claim expiry pass", stopExpiry()));
+    step("touch queue cancel", () => touches.cancelAll());
     // After the startup writes settle: closing the database under a queued one would fail it mid-flight. Then the
     // requests still in flight, once hosted MCP and the attachment routes have refused theirs (#218), and the
     // background passes already running (#1489).

@@ -567,13 +567,8 @@ export function createHostedSessions(application: Application, options: { now?: 
     try {
       const t = now();
       if ((await store.expired(repo.read, t)).length) return true;
-      // A close between reads ends the pass (#1612): close() waits for the read in flight, not the rest.
-      if (!full || stopped) return false;
-      if ((await store.disabled(repo.read)).length) return true;
-      if (stopped) return false;
-      if ((await store.grantExpired(repo.read, t)).length) return true;
-      if (stopped) return false;
-      return (await store.idle(repo.read, t - idle)).length > 0;
+      if (!full) return false;
+      return (await store.disabled(repo.read)).length > 0 || (await store.grantExpired(repo.read, t)).length > 0 || (await store.idle(repo.read, t - idle)).length > 0;
     } catch (e) { hostedFailure("hosted.sweep", e); return true; }
   }
   // The store parks it only if it is still idle (#807 P3 C8 R6): a touch committed since the read keeps it active.
