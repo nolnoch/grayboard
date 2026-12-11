@@ -6,8 +6,8 @@ import { isRelease, versionOrder } from "./semver.ts";
 // (release.test.ts). A server refuses an older client with one 426 answer at its authenticated gate sites
 // (src/server/client_gate.ts), and the image job stamps it as the OCI label org.grayboard.min-client-release. A
 // first-party client that sends no Grayboard-Release (every release before the header) is refused whatever this says.
-// The 4.1.0 bump sets it to 4.1.0 (AGENTS.md Releasing step 1).
-export const MIN_CLIENT_RELEASE = "4.0.1";
+// 4.1.0 raised it: the first release whose clients send the header (#1735, #1699's deleted admin credential routes).
+export const MIN_CLIENT_RELEASE = "4.1.0";
 
 // This build's release: what a client sends as Grayboard-Release and a server answers as Grayboard-Server-Release.
 export const RELEASE: string = pkg.version;
