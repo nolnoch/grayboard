@@ -17,7 +17,7 @@ function harness(opts: { take?: Awaited<ReturnType<LockOps["take"]>>; writeHolde
     held: true as boolean | Error | "hang",
     hung: [] as Pending<boolean>[],
     retakes: [] as Retake[],
-    calls: { held: 0, retake: 0, reset: 0, close: 0, terminate: [] as Backend[] },
+    calls: { held: 0, heldWith: [] as (Me | undefined)[], retake: 0, reset: 0, close: 0, terminate: [] as Backend[] },
     lost: [] as Error[],
     logs: [] as string[],
     events: { retake: 0, checkFailed: 0, fencedWrite: 0 },
@@ -29,15 +29,17 @@ function harness(opts: { take?: Awaited<ReturnType<LockOps["take"]>>; writeHolde
       take: async () => opts.take ?? { got: true },
       settings: async () => ({ backend: String(OURS.pid), tcp_keepalives_idle: "10", tcp_keepalives_interval: "5", tcp_keepalives_count: "3", tcp_user_timeout: "25000" }),
       writeHolder: async () => "writeHolder" in opts ? opts.writeHolder : OURS,
-      held: () => {
+      held: (me) => {
         s.calls.held++;
+        s.calls.heldWith.push(me);
         const h = s.held;
         if (h === "hang") return new Promise<boolean>((resolve, reject) => s.hung.push({ resolve, reject }));
         return h instanceof Error ? Promise.reject(h) : Promise.resolve(h);
       },
       retake: async () => { s.calls.retake++; const r = s.retakes.shift(); if (!r) throw new Error("no scripted retake"); return r; },
       terminate: async (b) => { s.calls.terminate.push(b); },
-      reset: () => { s.calls.reset++; },
+      // As Bun's close does, a reset rejects the statement in flight on the old connection.
+      reset: () => { s.calls.reset++; for (const p of s.hung.splice(0)) p.reject(new Error("connection closed")); },
       close: async () => { s.calls.close++; },
     };
   };
@@ -94,6 +96,7 @@ test("a re-take whose row is ours resumes; one whose row is another server's cal
   await h.advance(CHECK_MS);
   expect(h.s.lost.length).toBe(1);
   expect(h.s.lost[0]!.message).toContain("another server (pid 99 on host other-host");
+  expect(h.s.lost[0]!.message).toContain("(this server: instance me)");
   expect(() => lock.fence()).toThrow(InstanceLockUnverified);
   await lock.close();
 });
@@ -199,12 +202,69 @@ test("onclose runs a check at once, and only one is ever in flight", async () =>
   h.s.onclose(new Error("connection closed"));
   await h.flush();
   expect(h.s.calls.held).toBe(1);
+  // The onclose that arrived in flight checks again as that check settles.
+  h.s.held = true;
   h.s.hung.shift()!.resolve(true);
   await h.flush();
-  h.s.held = true;
+  expect(h.s.calls.held).toBe(2);
   h.s.onclose(null);
   await h.flush();
-  expect(h.s.calls.held).toBe(2);
+  expect(h.s.calls.held).toBe(3);
+  // A tick during a flight doesn't queue another.
+  h.s.held = "hang";
+  await h.advance(CHECK_MS);
+  expect(h.s.calls.held).toBe(4);
+  await h.advance(CHECK_MS);
+  h.s.held = true;
+  h.s.hung.shift()!.resolve(true);
+  await h.flush();
+  expect(h.s.calls.held).toBe(4);
+  await lock.close();
+});
+
+test("a check passes only on the row too once written: it asks with this instance, before the row without", async () => {
+  const h = harness();
+  const lock = await h.start();
+  await h.advance(CHECK_MS);
+  await lock.writeHolder();
+  await h.advance(CHECK_MS);
+  expect(h.s.calls.heldWith).toEqual([undefined, ME]);
+  await lock.close();
+});
+
+test("a pass dates from when its check was sent: one answered after a freeze leaves the server fenced", async () => {
+  const h = harness();
+  const lock = await h.start();
+  await lock.writeHolder();
+  h.s.held = "hang";
+  await h.advance(CHECK_MS);
+  // Frozen with the answer in hand; resumed a minute later, it arrives.
+  h.setNow(CHECK_MS + 60_000);
+  h.s.hung.shift()!.resolve(true);
+  await h.flush();
+  expect(() => lock.fence()).toThrow(InstanceLockUnverified);
+  expect(lock.verifiedAgeMs()).toBe(60_000);
+  await lock.close();
+});
+
+test("a check that finds the lock not held fences at once, until a re-take verifies", async () => {
+  const h = harness();
+  const lock = await h.start();
+  await lock.writeHolder();
+  h.s.held = false;
+  // No scripted retake: it fails.
+  await h.advance(CHECK_MS);
+  expect(h.s.calls.retake).toBe(1);
+  expect(() => lock.fence()).toThrow("doesn't hold the instance lock");
+  expect(h.s.events.fencedWrite).toBe(1);
+  expect(lock.state()).toBe("unverified");
+  // A failed re-take while fenced replaces the connection.
+  expect(h.s.calls.reset).toBe(1);
+  h.s.retakes.push({ kind: "ours", backend: { pid: 103, start: "later" } });
+  await h.advance(CHECK_MS);
+  expect(lock.state()).toBe("held");
+  expect(() => lock.fence()).not.toThrow();
+  expect(h.s.lost).toEqual([]);
   await lock.close();
 });
 

@@ -88,8 +88,15 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
     onLost: opts.instanceLock.onLost, applicationName: `${app}-lock`,
     events: { retake: () => countInstanceLock("retake"), checkFailed: () => countInstanceLock("check_failure"), fencedWrite: () => countInstanceLock("fenced_write") },
   });
-  const t = makePgTransactions(url, { max: opts.max, writers: opts.writers, applicationName: app, ownAuthCommit: () => gen.ownCommit(), ...(lock ? { fence: () => lock.fence() } : {}) });
-  gen = makePgAuthGeneration({ url, transactions: t, openListener: openPgListener(url, `${app}-listen`) });
+  let t!: ReturnType<typeof makePgTransactions>;
+  try {
+    t = makePgTransactions(url, { max: opts.max, writers: opts.writers, applicationName: app, ownAuthCommit: () => gen.ownCommit(), ...(lock ? { fence: () => lock.fence() } : {}) });
+    gen = makePgAuthGeneration({ url, transactions: t, openListener: openPgListener(url, `${app}-listen`) });
+  } catch (error) {
+    await t?.close().catch(() => {});
+    await lock?.close().catch(() => {});
+    throw error;
+  }
   const close = async () => {
     try { await gen.close(); await t.close(); } finally {
       await lock?.close();

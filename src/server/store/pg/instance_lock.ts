@@ -15,8 +15,12 @@
 //   `fence()` throws before every write COMMIT (pg/tx.ts) and /healthz fails: 15 s stays under the 25 s reaping floor,
 //   so the server commits nothing once another could hold the lock. A failover only fences; the re-take resumes.
 // - `onLost` (main.ts exits 1) when another server holds the lock, or held it while this one was away.
-// - The connection is never closed while the server isn't fenced: closing it frees the lock. A check hung past the
-//   fence replaces it; the guarded re-take then decides.
+// - A check passes only when this connection's backend holds the lock and, once the row is written, the row names this
+//   instance on that backend: a session lock survives a rolled-back re-take, and that alone proves nothing. A check that
+//   finds it doesn't fences at once, until a re-take verifies. A pass dates from when the check was sent, not answered,
+//   so an answer delivered after a freeze can't vouch for the time since.
+// - The connection is never closed while the server isn't fenced: closing it frees the lock. Fenced, a check hung past
+//   its timeout or a failing one replaces it (reset); the guarded re-take then decides.
 import { SQL } from "bun";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -51,8 +55,8 @@ export type LockOps = {
   settings(): Promise<Record<string, string>>;
   // The guarded upsert at start: the backend it ran on, or undefined when that backend doesn't hold the lock.
   writeHolder(me: Me, takenAt: number): Promise<Backend | undefined>;
-  // Whether this connection's backend holds the lock.
-  held(): Promise<boolean>;
+  // Whether this connection's backend holds the lock and, given `me`, the row names `me` on that backend.
+  held(me: Me | undefined): Promise<boolean>;
   // One transaction: take, then the guarded update of our own row (ours), or what stopped it.
   retake(me: Me, takenAt: number): Promise<Retake>;
   // pg_terminate_backend(pid, 1000) on our own unreaped backend.
@@ -111,9 +115,15 @@ export function pgLockOps(url: string, applicationName: string, onclose: (error:
         RETURNING backend_pid, backend_start::text AS start`;
       return r ? { pid: r.backend_pid, start: r.start } : undefined;
     },
-    async held() {
-      const [r] = await sql`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = ${CLASSID}::oid AND objid = ${OBJID}::oid
-        AND objsubid = 1 AND granted AND pid = pg_backend_pid()) AS held`;
+    async held(me) {
+      // Without `me` (before migrate, server_instance may not exist yet) the lock alone.
+      const [r] = me
+        ? await sql`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = ${CLASSID}::oid AND objid = ${OBJID}::oid
+              AND objsubid = 1 AND granted AND pid = pg_backend_pid())
+            AND EXISTS (SELECT 1 FROM server_instance s JOIN pg_stat_activity a ON a.pid = pg_backend_pid()
+              WHERE s.id = 1 AND s.instance_id = ${me.instance_id} AND s.backend_pid = a.pid AND s.backend_start = a.backend_start) AS held`
+        : await sql`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = ${CLASSID}::oid AND objid = ${OBJID}::oid
+              AND objsubid = 1 AND granted AND pid = pg_backend_pid()) AS held`;
       return r.held === true;
     },
     retake: (me, takenAt) => sql.begin(async (tx): Promise<Retake> => {
@@ -206,8 +216,8 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
   const log = opts.log ?? ((line: string, detail?: object) => detail ? console.error(line, detail) : console.error(line));
   const events = opts.events ?? {};
   const me: Me = opts.me ?? { instance_id: randomUUID(), pid: process.pid, host: hostname(), release: pkg.version, started_at: wallNow() };
-  let check = () => {};
-  const ops = (opts.ops ?? (onclose => pgLockOps(url, opts.applicationName ?? "grayboard-lock", onclose)))(() => { check(); });
+  let check = (_onclose?: boolean) => {};
+  const ops = (opts.ops ?? (onclose => pgLockOps(url, opts.applicationName ?? "grayboard-lock", onclose)))(() => { check(true); });
   let taken: Awaited<ReturnType<LockOps["take"]>>;
   try {
     taken = await ops.take();
@@ -220,17 +230,22 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
     throw new PgInstanceLockHeld(taken.holder);
   }
   let lastVerified = now();
-  let written = false, lost = false, closed = false;
+  // released: a check found this server's connection doesn't hold the lock, and no re-take has verified it since.
+  let written = false, lost = false, closed = false, released = false;
   // Our backend, once the row names it: a holder matching it is our own connection's unreaped backend.
   let mine: Backend | undefined;
-  // The check in flight, cleared only when its statement settles, and when it started.
+  // The check in flight, cleared only when its statement settles, and when it started. `again`: an onclose arrived
+  // while it was in flight, so another check runs as it settles.
   let inflight: { since: number } | undefined;
+  let again = false;
   // Logged once per unverified period, and once per fence.
   let unverifiedLogged = false, fenceLogged = false;
 
-  const fenced = () => lost || now() - lastVerified > FENCE_MS;
-  const verified = () => {
-    lastVerified = now();
+  const fenced = () => lost || released || now() - lastVerified > FENCE_MS;
+  // `at`: when the statement that verified was sent; the backend answered for that moment or later.
+  const verified = (at: number) => {
+    lastVerified = Math.max(lastVerified, at);
+    released = false;
     if (unverifiedLogged || fenceLogged) log("[grayboard] instance lock verified again; writes resume");
     unverifiedLogged = fenceLogged = false;
   };
@@ -244,16 +259,16 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
     if (lost || closed) return;
     lost = true;
     stop();
-    opts.onLost(new Error(why));
+    opts.onLost(new Error(`${why} (this server: instance ${me.instance_id})`));
   };
 
-  async function retake(): Promise<void> {
+  async function retake(at: number): Promise<void> {
     const r = await ops.retake(me, wallNow());
     if (r.kind === "ours") {
       log(`[grayboard] re-took the instance lock after its connection dropped (backend ${mine?.pid ?? "?"} -> ${r.backend.pid})`);
       mine = r.backend;
       events.retake?.();
-      verified();
+      verified(at);
       return;
     }
     if (r.kind === "other") return lose(r.row ? `another server (${describeRow(r.row)}) held the instance lock while this one's connection was down` : "the instance lock's holder row is gone, so this server can't show no other served meanwhile");
@@ -268,7 +283,7 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
       mine = again.backend;
       events.retake?.();
       log(`[grayboard] re-took the instance lock (backend ${again.backend.pid})`);
-      verified();
+      verified(at);
     } else if (again.kind === "other") {
       lose(again.row ? `another server (${describeRow(again.row)}) held the instance lock while this one's connection was down` : "the instance lock's holder row is gone");
     } else if (again.holder && !(again.holder.pid === h.pid && again.holder.start === h.start)) {
@@ -278,7 +293,7 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
     }
   }
 
-  check = () => {
+  check = (onclose = false) => {
     if (lost || closed) return;
     if (inflight) {
       // A check hung past the fence: the connection is replaced. Safe only now, fenced: closing it frees the lock.
@@ -286,6 +301,8 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
         log("[grayboard] instance lock check hung while writes are refused; reconnecting the lock connection");
         inflight = undefined;
         ops.reset();
+      } else if (onclose) {
+        again = true;
       }
       return;
     }
@@ -294,24 +311,34 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
     const timer = timers.after(CHECK_TIMEOUT_MS, () => { timedOut = true; unverified(`not answered within ${CHECK_TIMEOUT_MS / 1000} s`); });
     void (async () => {
       try {
-        const held = await ops.held();
+        const held = await ops.held(written ? me : undefined);
         if (lost || closed) return;
-        if (held) verified();
+        if (held) verified(mark.since);
         // Before the row is written, a lost lock only fails writeHolder: there's no row to re-take against.
-        else if (written) await retake();
+        else if (written) {
+          released = true;
+          await retake(mark.since);
+        }
       } catch (e) {
         if (!timedOut && !lost && !closed) unverified("failed", e);
         // Fenced, a failing connection may be replaced (closing it frees a lock it may still hold), so the next
-        // check opens a fresh one and the guarded re-take decides.
-        if (!lost && !closed && fenced()) ops.reset();
+        // check opens a fresh one and the guarded re-take decides. Not when this check was already abandoned and its
+        // connection replaced: it failed because of that reset, and the current connection is another.
+        if (inflight === mark && !lost && !closed && fenced()) ops.reset();
       } finally {
         timer();
-        if (inflight === mark) inflight = undefined;
+        if (inflight === mark) {
+          inflight = undefined;
+          if (again) {
+            again = false;
+            check();
+          }
+        }
       }
     })();
   };
   const stopTicks = timers.every(CHECK_MS, () => {
-    if (!fenceLogged && !lost && !closed && fenced()) {
+    if (!fenceLogged && !lost && !closed && now() - lastVerified > FENCE_MS) {
       fenceLogged = true;
       log(`[grayboard] instance lock unverified for over ${FENCE_MS / 1000} s: refusing writes, and /healthz fails, until it is verified again`);
     }
@@ -321,8 +348,9 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
 
   try {
     const s = await ops.settings();
-    log(`grayboard server: instance lock postgres advisory lock (backend ${s.backend}; keepalives ${s.tcp_keepalives_idle}/${s.tcp_keepalives_interval}/${s.tcp_keepalives_count}, tcp_user_timeout ${s.tcp_user_timeout})`);
+    log(`grayboard server: instance lock postgres advisory lock (instance ${me.instance_id}, backend ${s.backend}; keepalives ${s.tcp_keepalives_idle}/${s.tcp_keepalives_interval}/${s.tcp_keepalives_count}, tcp_user_timeout ${s.tcp_user_timeout})`);
   } catch (e) {
+    closed = true;
     stop();
     await ops.close().catch(() => {});
     throw e;
@@ -330,14 +358,18 @@ export async function takePgInstanceLock(url: string, opts: TakeOptions): Promis
 
   return {
     async writeHolder() {
+      const at = now();
       const b = await ops.writeHolder(me, wallNow());
       if (!b) throw new Error("the instance lock's connection no longer holds the lock (it reconnected after the take): refusing to start");
       mine = b;
       written = true;
-      verified();
+      verified(at);
     },
     fence() {
-      if (lost) throw new InstanceLockUnverified("the instance lock was lost");
+      if (lost || released) {
+        events.fencedWrite?.();
+        throw new InstanceLockUnverified(lost ? "the instance lock was lost" : "this server's lock connection doesn't hold the instance lock");
+      }
       if (now() - lastVerified > FENCE_MS) {
         events.fencedWrite?.();
         throw new InstanceLockUnverified(`the instance lock is unverified for ${Math.round((now() - lastVerified) / 1000)} s`);

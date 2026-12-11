@@ -1,6 +1,6 @@
 // One server per Postgres database, end to end (#1754 spec §8, server): two main.ts processes on one database. The
-// second exits 1 naming the first, which keeps serving; a server that loses its lock to another exits 1 at once and
-// writes nothing more. Without GRAYBOARD_TEST_PG_URL they skip.
+// second exits 1 naming the first, which keeps serving; a server that loses its lock to another exits 1 at once. The
+// lost path's skipping stop() is main.ts's; nothing here can observe a shutdown write. Without GRAYBOARD_TEST_PG_URL they skip.
 import { expect, test } from "bun:test";
 import { SQL } from "bun";
 import { hostname } from "node:os";
@@ -16,14 +16,13 @@ const MAIN = [process.execPath, join(ROOT, "src/server/main.ts")];
 
 const lockBackend = async (db: PgDatabase): Promise<number> =>
   (await db.sql`SELECT backend_pid FROM server_instance WHERE id = 1`)[0].backend_pid;
-const auditRows = async (db: PgDatabase): Promise<number> => (await db.sql`SELECT count(*)::int AS n FROM access_log`)[0].n;
 
 describePg("Postgres instance lock: servers", () => {
   test("a second server on the database exits 1 naming the first, which keeps serving", async () => {
     await using db = await pgDatabase({ max: 2 });
     const first = await ServerProcess.start(MAIN, { url: db.url });
     try {
-      expect(first.log()).toMatch(/instance lock postgres advisory lock \(backend \d+; keepalives 10s?\/5s?\/3, tcp_user_timeout 25(000|s)\)/);
+      expect(first.log()).toMatch(/instance lock postgres advisory lock \(instance [0-9a-f-]{36}, backend \d+; keepalives 10s?\/5s?\/3, tcp_user_timeout 25(000|s)\)/);
       const refused = await ServerProcess.start(MAIN, { url: db.url }).then(() => "listened", (e: Error) => e.message);
       expect(refused).toContain("exited before listening (code 1)");
       expect(refused).toContain("another grayboard-server holds this database's instance lock");
@@ -35,7 +34,7 @@ describePg("Postgres instance lock: servers", () => {
     }
   });
 
-  test("a server that loses its lock to another taker exits 1 with the reason, and writes nothing after", async () => {
+  test("a server that loses its lock to another taker exits 1 with the reason, naming its instance", async () => {
     await using db = await pgDatabase({ max: 2 });
     const srv = await ServerProcess.start(MAIN, { url: db.url });
     const other = new SQL({ url: db.url, max: 1 });
@@ -46,13 +45,11 @@ describePg("Postgres instance lock: servers", () => {
       const taken = other`SELECT pg_advisory_lock(${INSTANCE_LOCK.toString()}::int8)`;
       await until(async () => (await db.sql`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0].n === 1, 5000, "the second taker waiting");
-      const before = await auditRows(db);
       await db.sql`SELECT pg_terminate_backend(${old}, 5000)`;
       await taken;
       expect(await srv.proc.exited).toBe(1);
       expect(srv.log()).toContain("grayboard server: lost the instance lock: another server holds the instance lock");
-      expect(srv.log()).toContain("exiting so two servers never serve one database");
-      expect(await auditRows(db)).toBe(before);
+      expect(srv.log()).toMatch(/\(this server: instance [0-9a-f-]{36}\); exiting so two servers never serve one database/);
     } finally {
       await other.close();
       await srv.stop();

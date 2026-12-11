@@ -74,7 +74,8 @@ describePg("instance lock on Postgres", () => {
       await a.lock.writeHolder();
       const before = (await row(db))!;
       await db.sql`SELECT pg_terminate_backend(${before.backend_pid}, 5000)`;
-      await until(() => a.events.retake === 1, 10_000, "the re-take");
+      // Under CHECK_MS: the onclose check re-takes it, not the next tick.
+      await until(() => a.events.retake === 1, CHECK_MS - 2000, "the re-take");
       const after = (await row(db))!;
       expect(after.instance_id).toBe(before.instance_id);
       expect(after.backend_pid).not.toBe(before.backend_pid);
@@ -98,11 +99,26 @@ describePg("instance lock on Postgres", () => {
       expect(await taken).toBe(true);
       await other`UPDATE server_instance SET instance_id = 'other', host = 'host-b', backend_pid = pg_backend_pid(),
         backend_start = (SELECT backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()) WHERE id = 1`;
-      await until(() => a.lost.length === 1, 10_000, "onLost");
+      await until(() => a.lost.length === 1, CHECK_MS - 2000, "onLost (the onclose check)");
       expect(a.lost[0]!.message).toContain("another server holds the instance lock");
       expect(() => a.lock.fence()).toThrow(InstanceLockUnverified);
       expect(a.events.retake).toBe(0);
     } finally { await a.lock.close(); await other.close(); }
+  });
+
+  test("the lock still held but the row another instance's: the check fails, the re-take finds the row, and onLost fires", async () => {
+    await using db = await pgDatabase({ max: 2 });
+    const a = await take(db.url, "host-a");
+    try {
+      await a.lock.writeHolder();
+      const pid = await holderPid(db);
+      await db.sql`UPDATE server_instance SET instance_id = 'other', host = 'host-b' WHERE id = 1`;
+      await until(() => a.lost.length === 1, CHECK_MS * 2, "onLost");
+      expect(a.lost[0]!.message).toContain("another server (pid 4242 on host host-b");
+      // Its backend held the lock throughout: the lock alone didn't pass the check.
+      expect(await holderPid(db)).toBe(pid);
+      expect(() => a.lock.fence()).toThrow(InstanceLockUnverified);
+    } finally { await a.lock.close(); }
   });
 
   test("a guarded row write from a backend that doesn't hold the lock affects no row", async () => {
