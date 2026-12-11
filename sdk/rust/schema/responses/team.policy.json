@@ -1,0 +1,21 @@
+{
+  "arguments": {
+    "op": "policy",
+    "team": "rec-team",
+    "policy": "collaborative"
+  },
+  "result": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "grayboard",
+        "version": "<version>"
+      }
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"ok\": true,\n  \"team\": \"rec-team\",\n  \"policy\": \"collaborative\",\n  \"previous\": \"open\"\n}"
+      }
+    ]
+  }
+}

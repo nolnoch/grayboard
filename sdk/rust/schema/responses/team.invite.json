@@ -1,0 +1,21 @@
+{
+  "arguments": {
+    "op": "invite",
+    "team": "rec-team",
+    "member": "owner@example.com"
+  },
+  "result": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "grayboard",
+        "version": "<version>"
+      }
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"invited\": true,\n  \"expires_at\": 1700000000000\n}"
+      }
+    ]
+  }
+}
