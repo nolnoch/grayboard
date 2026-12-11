@@ -166,19 +166,20 @@ test("install.sh installs the latest release; setup --local registers it with ev
 
 test("setup --server keeps the sign-in at mode 600; logout truncates it; setup --local removes it", async () => {
   label = "setup-server-logout";
-  srv = await TestServer.open();
+  const server = await TestServer.open();
+  srv = server;
   releases = new ReleaseServer(REPO, TAG, { [TAG]: { [ASSET]: built } });
   await expectOk(install({ GRAYBOARD_VERSION: TAG }));
-  await expectOk(grayboard("login", "--dev", "you@example.com", "--server", srv.base));
+  await expectOk(grayboard("login", "--dev", "you@example.com", "--server", server.base));
   expect(statSync(CREDENTIALS()).mode & 0o777).toBe(0o600);
 
-  const setup = await expectOk(grayboard("setup", "-y", "--server", srv.base));
-  expect(setup).toContain(`Signed in to ${srv.base} as you@example.com.`);
-  expect(setup).toContain(`grayboard setup-opencode --url ${srv.base}/mcp`);
+  const setup = await expectOk(grayboard("setup", "-y", "--server", server.base));
+  expect(setup).toContain(`Signed in to ${server.base} as you@example.com.`);
+  expect(setup).toContain(`grayboard setup-opencode --url ${server.base}/mcp`);
   // The closing tip (#544 item 5): no repo-name suggestion on a server, and OpenCode's start name is setup-opencode's.
   expect(setup).toContain("To bind a name at start, set BUS_IDENTITY in the launch command (OpenCode: grayboard setup-opencode --name).");
   expect(setup).not.toContain("is suggested first");
-  expectRegistered(srv.base);
+  expectRegistered(server.base);
 
   await expectOk(grayboard("logout"));
   // Still there, so the server-mode commands stay in server mode and say why they can't run.
