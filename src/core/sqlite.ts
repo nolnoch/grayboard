@@ -296,7 +296,17 @@ export function openReader(path: string): Database {
 
 // SQLITE_BUSY and its extended codes (_RECOVERY, _SNAPSHOT, _TIMEOUT): Bun's
 // `code` names the extended code, the primary code is errno's low byte.
-const isBusy = (e: unknown) => e instanceof SQLiteError && (e.errno & 0xff) === 5;
+export const isBusy = (e: unknown) => e instanceof SQLiteError && (e.errno & 0xff) === 5;
+
+// Runs fn with the connection's busy wait set to `ms`, and restores the wait it read however fn ends (#1293: a server's
+// background write waits briefly for another process's write lock, not the full timeout; local mode's reap waits none). Set, fn and restore are synchronous on the one connection, so no other statement runs under
+// it; in WAL a BEGIN IMMEDIATE takes the write lock up front, so the transaction's later statements don't wait on
+// another writer either.
+export function withBusyTimeout<T>(db: Database, ms: number, fn: () => T): T {
+  const was = (db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
+  db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(ms))};`);
+  try { return fn(); } finally { db.exec(`PRAGMA busy_timeout = ${was};`); }
+}
 
 // `PRAGMA journal_mode = WAL` doesn't throw when it can't switch: it returns
 // the mode the file stayed in (#178). Rollback-journal mode still works, but
@@ -324,8 +334,10 @@ export function journalModeWarning(path: string, pragmas: string, actual: string
 //   opener waits, then sees the column.
 // Each step can wait up to the busy timeout, so a contended open can take
 // about twice it. A failure names the file, the step and the wait; an open
-// that needed retries says so on stderr.
-export function openSqlite(path: string, pragmas: string, schema: (db: Database) => void): Database {
+// that needed retries says so on stderr. `requireJournalMode` makes a journal
+// mode that didn't take a failed open rather than a warning: a server's
+// readers (backups, the inspector) would otherwise block its writes (#1752).
+export function openSqlite(path: string, pragmas: string, schema: (db: Database) => void, opts: { requireJournalMode?: boolean } = {}): Database {
   const db = new Database(path);
   trackCommits(db);
   cacheStatements(db);
@@ -346,6 +358,7 @@ export function openSqlite(path: string, pragmas: string, schema: (db: Database)
       }
     }
     const warning = journalModeWarning(path, pragmas, db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode);
+    if (warning && opts.requireJournalMode) throw new Error(warning);
     if (warning) console.error(`[grayboard] ${warning}`);
     step = "schema";
     db.transaction(() => schema(db)).immediate();

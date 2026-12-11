@@ -4,11 +4,15 @@ import { Client, InsufficientScopeError, SdkError, SdkErrorCode, SdkHttpError, S
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect as tcpConnect, type LookupFunction, type Socket } from "node:net";
 import { createHash } from "node:crypto";
+import { RELEASE_HEADER } from "./http.js";
 
 // A session is named by its handle, a tool argument (#1690 §2): nothing rides in a request's `_meta`. `actor`: the
 // agent every request names in X-Grayboard-Actor (#1691 §7), the harness session's label (actorLabel); none for a
 // connection no agent owns.
-export type WireOptions = { url: string; client: { name: string; version: string }; actor?: string };
+// `client.update`: how this client is updated, named when the server refuses it as outdated (426 client_outdated, #1735);
+// without one the server's own message stands, which names `grayboard update`.
+export type ClientInfo = { name: string; version: string; update?: string };
+export type WireOptions = { url: string; client: ClientInfo; actor?: string };
 export const ACTOR_HEADER = "X-Grayboard-Actor";
 // The first server that resolves X-Grayboard-Actor (#1691 §10). An older one ignores the header, so an adapter that
 // sent it and gets a bind answer without `actor` stops, naming this version: there is no actor-less fallback.
@@ -36,8 +40,26 @@ export class ServerTooOld extends Error {
 export function actorChecked(tool: string, actor: string | undefined, structured: unknown): void {
   if (tool === "bind" && actor !== undefined && typeof (structured as { actor?: unknown } | undefined)?.actor !== "string") throw new ServerTooOld();
 }
-function revokedIn(error: unknown): AgentRevoked | undefined {
-  for (let e = error, depth = 0; e && depth < 8; e = (e as { cause?: unknown }).cause, depth++) if (e instanceof AgentRevoked) return e;
+// The server refused this client as older than its release floor (#1735, 426 client_outdated). Terminal: only updating
+// the client fixes it, so nothing retries, rebinds or signs in again. Its message is the server's, which names
+// `grayboard update`, unless the client names its own way to update.
+export class ClientOutdated extends Error {}
+const OUTDATED_FALLBACK = "This grayboard client is older than the server supports: update it (run `grayboard update`)";
+// A 426 naming client_outdated, in either of the server's shapes (an MCP JSON-RPC error's data, or a byte route's body).
+export async function clientOutdated(response: Response, client: { version: string; update?: string }): Promise<ClientOutdated | undefined> {
+  if (response.status !== 426) return undefined;
+  const body = await response.clone().json().catch(() => undefined) as { code?: unknown; message?: unknown; min_release?: unknown; error?: { message?: unknown; data?: { code?: unknown; min_release?: unknown } } } | undefined;
+  if ((body?.code ?? body?.error?.data?.code) !== "client_outdated") return undefined;
+  if (client.update !== undefined) {
+    const floor = body?.min_release ?? body?.error?.data?.min_release;
+    return new ClientOutdated(`grayboard ${client.version} is older than this server supports (≥ ${shownText(floor) ? serverText(floor) : "a newer release"}): update it (${client.update})`);
+  }
+  const message = body?.message ?? body?.error?.message;
+  return new ClientOutdated(shownText(message) ? serverText(message) : OUTDATED_FALLBACK);
+}
+// A terminal refusal on an error's cause chain: the SDK wraps what the fetch wrapper threw.
+function terminalIn(error: unknown): AgentRevoked | ClientOutdated | undefined {
+  for (let e = error, depth = 0; e && depth < 8; e = (e as { cause?: unknown }).cause, depth++) if (e instanceof AgentRevoked || e instanceof ClientOutdated) return e;
   return undefined;
 }
 // A refused request's body says "agent revoked" (`src/server/actors.ts`): that one 403 is AgentRevoked, never a scope refusal.
@@ -81,7 +103,7 @@ export class LeaseUnavailable extends SubscriberError {
 }
 // The server's refusal codes hosted-core keeps; any other code reads invalid_response. session_register's own
 // refusals are here so a degraded root's diagnostic names the real one (#1349).
-const domainCodes = new Set(["identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown"]);
+const domainCodes = new Set(["identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown", "client_outdated"]);
 export function subscriberError(value: unknown, leaseOperation: boolean): SubscriberError {
   const code = (value as { code?: unknown } | undefined)?.code;
   const domain = typeof code === "string" && domainCodes.has(code) ? code : "invalid_response";
@@ -279,7 +301,7 @@ abstract class Connection {
   private answeredAt = -Infinity;
   protected probes = false;
   protected constructor(protected readonly wireOptions: WireOptions, authProvider: AuthProvider, readonly signal: AbortSignal, beforeRetry?: () => Promise<void>) {
-    this.client = new Client(wireOptions.client, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    this.client = new Client({ name: wireOptions.client.name, version: wireOptions.client.version }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
     const endpoint = new URL(wireOptions.url);
     const transport = new StreamableHTTPClientTransport(endpoint, {
       authProvider, onInsufficientScope: "throw", requestInit: { redirect: "error" },
@@ -308,6 +330,8 @@ abstract class Connection {
           const response = await fetch(request.clone(), { headers: outgoing, redirect: "error", signal });
           this.answeredAt = performance.now();
           if (await agentRevoked(response)) throw new AgentRevoked();
+          const outdated = await clientOutdated(response, this.wireOptions.client);
+          if (outdated) throw outdated;
           if (connecting && !response.ok && ![401, 403, 429].includes(response.status) && !gatewayStatuses.has(response.status)) {
             this.refusal = new ConnectRefused(response.status, (await response.clone().text().catch(() => "")).slice(0, 4096));
           }
@@ -332,8 +356,9 @@ abstract class Connection {
       catch (error) { throw this.refusal ?? (!this.signal.aborted || (this.signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError" ? this.busy : undefined) ?? error; }
     };
   }
-  // Role headers, and the connection's actor.
+  // Role headers, the connection's actor, and the grayboard release this client was built from (#1735).
   protected decorate(headers: Headers): void {
+    headers.set(RELEASE_HEADER, this.wireOptions.client.version);
     if (this.wireOptions.actor !== undefined) headers.set(ACTOR_HEADER, this.wireOptions.actor);
   }
   // An abort of this wire's own signal is the controller stopping, never an outage.
@@ -341,8 +366,8 @@ abstract class Connection {
     try { return await pending; }
     catch (error) {
       capServerText(error);
-      const revoked = revokedIn(error);
-      if (revoked) throw revoked;
+      const terminal = terminalIn(error);
+      if (terminal) throw terminal;
       if (!(error instanceof ConnectRefused) && scopeRefusal(error)) throw new InsufficientScope(error);
       throw !this.signal.aborted && !(error instanceof ServerUnreachable) && unreachable(error) ? new ServerUnreachable(error) : error;
     }

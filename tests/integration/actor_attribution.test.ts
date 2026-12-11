@@ -9,6 +9,8 @@ import { hostedServer, type HostedServer } from "../support/hosted_oauth.ts";
 import { exec, rows } from "../support/repo_sql.ts";
 import { serviceRun } from "../support/service_token.ts";
 import { TestServer } from "../support/server.ts";
+import { RELEASE } from "../../src/shared/release.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com";
 let srv: TestServer | HostedServer | undefined;
@@ -24,7 +26,7 @@ const roots = (on: TestServer) => rows<{ session_id: string; actor_id: string | 
 const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "actor-test", version: "1" }, "io.modelcontextprotocol/clientCapabilities": {} };
 // A raw tools/call under `token`, naming `actor` or none: its HTTP status.
 async function status(on: TestServer, token: string, actor?: string): Promise<number> {
-  const r = await fetch(`${on.base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "whoami", ...(actor ? { "X-Grayboard-Actor": actor } : {}) },
+  const r = await fetch(`${on.base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "whoami", ...(actor ? { "X-Grayboard-Actor": actor } : {}) },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {}, _meta: META } }) });
   await r.body?.cancel();
   return r.status;
@@ -72,7 +74,7 @@ test("9: re-consent with the same label reaches the same agent and its root atta
 test("12: one client_credentials run token naming 200 labels makes 200 agents with 200 separate roots, from one mint", async () => {
   const s = srv = await hostedServer({ admins: [ROOT] });
   const run = await serviceRun(s);
-  const wire = new NativeWire({ url: `${s.base}/mcp`, client: { name: "ingest-run", version: "1.0.0" } }, { token: async () => run.token }, new AbortController().signal);
+  const wire = new NativeWire({ url: `${s.base}/mcp`, client: { name: "ingest-run", version: RELEASE } }, { token: async () => run.token }, new AbortController().signal);
   await wire.connect();
   try {
     const labels = Array.from({ length: 200 }, (_, i) => `run-${String(i).padStart(3, "0")}`);

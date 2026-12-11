@@ -550,6 +550,7 @@ impl Task {
             Error::Unauthorized(_)
             | Error::InsufficientScope
             | Error::AgentRevoked
+            | Error::ClientOutdated { .. }
             | Error::ServerTooOld { .. }
             | Error::Incompatible { .. }
             | Error::ConnectRefused { .. }

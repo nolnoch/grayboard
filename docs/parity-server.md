@@ -1,10 +1,10 @@
-# Parity evidence: repo names, cross-user grants, roles, services, sign-ins, actors and agent teams
+# Parity evidence: repo names, cross-user grants, roles, services, sign-ins, actors, agent teams and client releases
 
 ```doc-meta
-owns: proof and reasons for parity.md rows 17–25 (repo-name suggestion, msg.wake, delegate.to, role bindings, service sign-in, service invoke, sign-in list and revoke, per-agent identity, agent teams)
+owns: proof and reasons for parity.md rows 17–26 (repo-name suggestion, msg.wake, delegate.to, role bindings, service sign-in, service invoke, sign-in list and revoke, per-agent identity, agent teams, the client release floor)
 invariants: mechanisms stay in their owner docs; a row here holds per-cell proof (a test or measurement) and the reason for each gap or n/a; row numbers match parity.md's matrix
 code-pointers: tests/integration/, src/server/, adapters/hosted-core/src/, adapters/opencode-v2/src/, plugins/claude-code/src/
-companions: parity.md (the matrix and the maintaining-parity rule), parity-delivery.md, parity-access.md, server-access.md, server-services.md, server-actors.md, server-teams.md, delegation.md
+companions: parity.md (the matrix and the maintaining-parity rule), parity-delivery.md, parity-access.md, server-access.md, server-services.md, server-actors.md, server-teams.md, delegation.md, server-client-releases.md
 ```
 
 ## 17. Repo-name suggestion while unbound
@@ -64,3 +64,11 @@ companions: parity.md (the matrix and the maintaining-parity rule), parity-deliv
 - pi H, omp H, CC H: hosted core registers the server's live tools/list once signed in (`adapters/hosted-core/src/proxy.ts`), so a service's agent gets `team` with no adapter change. Open: no hosted-core test signs in under a service credential and calls `team`.
 - OC V2: the plugin replaces every tool OpenCode lists from the native entry, so `team` is served when a service credential lists it (`adapters/opencode-v2/src/native-tools.ts`). Open: no OpenCode test lists `team`.
 - Not a cell: the Rust SDK's typed methods come from the native-tools snapshot, a person's view, so it reaches `team` only through `Session::call_raw` and its `WhoAmI` has no `teams` (#1727).
+
+## 26. An outdated client is refused with `client_outdated`, and one behind the server is told to update
+
+- Local (all four): n/a. A local bus is the same binary as its CLI and never reaches a server, so there is no wire for a release to fall behind (`server-client-releases.md` §2).
+- Server side, every hosted cell (#1735; `server-client-releases.md`): the gate judges a declared release, a CLI session and a first-party OAuth client with no header, and leaves anything else alone; one 426 shape per surface; refusals audited in streaks; the bind and whoami notice. Proof: `src/server/client_gate.test.ts`, `tests/integration/client_gate.test.ts` (each surface's answer over HTTP, a refused `/mcp` holding no capacity, a generic client unaffected, 401 before 426, the notice on bind and whoami and never in connect text), `src/server/client_releases.test.ts` and `client_releases.contract.pg.test.ts` (the Releases view's record), `tests/integration/slack_org.test.ts` ("a client behind the server's release is told once in its person's Slack DM…", "…told nothing in Slack while the bridge is down…").
+- pi H, omp H, CC H: hosted core sends `Grayboard-Release` on every request and stops on `client_outdated` with the server's message instead of retrying. Proof: `tests/integration/hosted_core_root.test.ts` ("a root whose client is below the server's release floor stops on client_outdated…"), `tests/integration/hosted_core_wire.test.ts`; a released adapter before the header shows the message: `tests/integration/upgrade.test.ts` ("…hosted adapter shows the server's `grayboard update` message").
+- OC V2: the plugin's tool executes and subscriber send its `VERSION`, lockstep with the release (`tests/integration/opencode_version.test.ts`); OpenCode's native MCP requests carry no header and are not judged. On `client_outdated` hosted core builds the plugin's own message from the floor, naming `setup-opencode --revision` (`adapters/hosted-core/tests/wire.test.ts`). Open (unfiled): no OpenCode test drives a refusal end to end.
+- Not cells: the CLI in server mode is refused with the message and prints the notice once a day on a TTY (`src/cli/update_notice.test.ts`; a released CLI: `tests/integration/upgrade.test.ts`, "…CLI is told to run `grayboard update` on a command and on login"). The Rust SDK sends the header (`sdk/rust/grayboard/src/tests.rs`'s wire fixture) and surfaces a refusal as the terminal `Error::ClientOutdated { release, min_release }` (`a_426_client_outdated_is_client_outdated`).

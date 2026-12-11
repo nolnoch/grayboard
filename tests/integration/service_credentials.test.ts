@@ -22,6 +22,8 @@ import { ROOT as REPO_ROOT } from "../support/paths.ts";
 import { ServerProcess, TestServer, testSqlite } from "../support/server.ts";
 import { until } from "../support/until.ts";
 import { everyRow, everyRowIn, exec, row, rows as sqlRows } from "../support/repo_sql.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com", ROOT = "root@example.com", SVC = "ingest";
 const LIMIT = { burst: 10_000, perSec: 10_000 };
@@ -81,7 +83,7 @@ const refusedText = async (p: Promise<unknown>) => {
 describe("add: the secret reaches the launcher only", () => {
   test("add answers the secret once, no-store; the store keeps only its SHA-256 and no audit row carries it", async () => {
     const root = await service();
-    const r = await fetch(`${srv.base}/api/services/${SVC}/credentials`, { method: "POST", headers: { Authorization: `Bearer ${root}` }, body: "{}" });
+    const r = await fetch(`${srv.base}/api/services/${SVC}/credentials`, { method: "POST", headers: { Authorization: `Bearer ${root}`, [RELEASE_HEADER]: RELEASE }, body: "{}" });
     expect(r.status).toBe(201);
     expect(r.headers.get("cache-control")).toBe("no-store");
     const c = (await r.json()) as Credential;
@@ -798,7 +800,7 @@ test("against the compiled server: an owner's CLI credential, client_credentials
     const base = server.base;
     const root = await server.login(ROOT);
     const owner = await server.login(A);
-    const call = (method: string, path: string, body: unknown) => fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${root}` }, body: JSON.stringify(body) });
+    const call = (method: string, path: string, body: unknown) => fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${root}`, [RELEASE_HEADER]: RELEASE }, body: JSON.stringify(body) });
     expect((await call("POST", "/api/admin/services", { name: SVC, owners: [A] })).status).toBe(201);
     const creds = join(dir, "owner.credentials");
     writeFileSync(creds, JSON.stringify({ session_token: owner, server: base, user_email: A }), { mode: 0o600 });

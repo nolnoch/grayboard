@@ -7,17 +7,18 @@ import { createIdpRecheck, type IdpRecheck } from "./idp_recheck.ts";
 import type { AuthPeek, Repo, User } from "./db.ts";
 import type { Read, Tx } from "./store/tx.ts";
 import { ADMIN_CLIENT_ID, ADMIN_SCOPE, adminClient, BUILTIN_CLIENT_IDS, BUILTIN_CLIENTS, CLI_CLIENT, CLI_CLIENT_ID, isServiceClientId, LOGIN_SCOPE, matchesRedirect, mcpResource, oauthPublicUrl, OAUTH_SCOPES, OPENCODE_CLIENT, parseCimdWriteClients, parseOAuthClients, preCapabilityWriteIds, writeTrusted, type OAuthClient } from "./oauth-config.ts";
-import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type CredentialSource, type ServiceMintMethod, type OAuthActor, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
+import { DEFAULT_SERVICE_TOKEN_LIMITS, OAUTH_TTL, newGrantId, type AssertionRefusal, type CredentialSource, type ServiceMintMethod, type OAuthActor, type OAuthRequest, type OAuthAccess } from "./oauth-types.ts";
 import { isValidEmail } from "../shared/addressing.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
 import { CimdUnavailable, createCimdResolver, type CimdOptions } from "./oauth-cimd.ts";
 import { userAgent, writeAudit, type AuditAction } from "./audit.ts";
 import { RateLimiter, retrySecs, type RateLimit } from "./rate_limit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
+import { countAssertion } from "./metrics.ts";
 import { isTrustedOrigin } from "./origin.ts";
 import { SITE_LIMIT_FACTOR } from "./auth_gate.ts";
 import { settleAll } from "./settle.ts";
-import { atSite } from "./store/queue.ts";
+import { atSite, background } from "./store/queue.ts";
 import { createActorResolver, type RequestActor } from "./actors.ts";
 
 // `writable` (#1683 B): the grant's consent-time bit AND writeTrusted under the startup config; a pure function of the
@@ -268,7 +269,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   // loop presenting a bad assertion writes one, not one per retry (#1691 §6b). Its request_refused rows stay budgeted
   // by refusalRows as every refusal's are.
   const assertionRefused = new Map<string, number>();
-  const refuseAssertion = (clientId: string, r: { reason: string; iss: string | null }) => {
+  const refuseAssertion = (clientId: string, r: { reason: AssertionRefusal; iss: string | null }) => {
+    countAssertion({ refused: r.reason });
     const t = now(), last = assertionRefused.get(clientId);
     if (last !== undefined && t <= last + STREAK_MS) return;
     assertionRefused.set(clientId, t);
@@ -285,7 +287,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
     for (const [id, at] of assertionRefused) if (at + STREAK_MS < t) assertionRefused.delete(id);
     // The store's cleanup is async (#807 P3 A6c), so its failure arrives as a rejection: caught here, as the timer
     // catches a synchronous one, so neither reaches a log that prints the error itself.
-    atSite("oauth", () => repo.write(async tx => { await repo.oauth.cleanup(tx, t); await actors.prune(tx); })).catch(e => hostedFailure("oauth.sweep", e));
+    // Background (#1293): deferred under another process's SQLite write lock; the next tick retries it.
+    atSite("oauth", () => background(() => repo.write(async tx => { await repo.oauth.cleanup(tx, t); await actors.prune(tx); }))).catch(e => hostedFailure("oauth.sweep", e));
   };
   // A failed housekeeping transaction is retried next tick, never treated as credential failure.
   const timer = setInterval(() => { try { sweep(); } catch (e) { hostedFailure("oauth.sweep", e); } }, 60_000);
@@ -680,7 +683,10 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
           // status and body, uncharged and unaudited (inside the streak the hold's row began), so a caller can't tell a
           // probe in flight from a hold. invalid_client would be false for a live credential, and waiting on the
           // probe's result would hold one connection per retry for the length of a write.
-          if (probing.has(client.clientId) || (held !== undefined && now() < held)) throw new OAuthError("slow_down", 429, false, false);
+          if (probing.has(client.clientId) || (held !== undefined && now() < held)) {
+            if (grantType === JWT_BEARER) countAssertion({ refused: "throttled" });
+            throw new OAuthError("slow_down", 429, false, false);
+          }
           const probe = held !== undefined;
           if (probe) probing.add(client.clientId);
           try {
@@ -699,6 +705,8 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
               const last = mintBackoff.get(client.clientId);
               const streak = last !== undefined && t <= last + STREAK_MS;
               mintBackoff.set(client.clientId, t + 60_000 / serviceTokens.mintsPerMinute);
+              // The insert spent the assertion's jti before it met the bucket, so the caller retries with a fresh one.
+              if (grantType === JWT_BEARER) countAssertion({ refused: "throttled" });
               throw new OAuthError("slow_down", 429, false, !streak);
             }
             // A spent jti (the store's replay), an assertion expired inside the verifier's skew, or a rule (or its
@@ -711,6 +719,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
               fail("invalid_grant");
             }
             mintBackoff.delete(client.clientId);
+            if ("federation" in method) countAssertion({ minted: true });
             return json({ access_token: token, token_type: "Bearer", expires_in: Math.floor((minted.value.expiresAt - t) / 1000), scope: selected.join(" ") });
           } finally { if (probe) probing.delete(client.clientId); }
         }

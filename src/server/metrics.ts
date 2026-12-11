@@ -6,12 +6,13 @@
 // reads from O(1) getters; nothing here counts rows or walks sessions.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import pkg from "../../package.json" with { type: "json" };
+import { ASSERTION_REFUSALS, type AssertionRefusal } from "./oauth-types.ts";
 
 // One per capacity refusal site; `count` the refusal where the request is turned away.
 export const REFUSAL_KINDS = [
   "mcp_post", "mcp_listen", "mcp_legacy", "mcp_dormant", "mcp_exchange",
   "hosted_session", "hosted_child", "delivery_lease", "delivery_receipts", "resource_watch", "source_observer",
-  "attachment_requests",
+  "attachment_requests", "client_outdated",
 ] as const;
 export type RefusalKind = typeof REFUSAL_KINDS[number];
 
@@ -33,6 +34,17 @@ export const GRANT_INVALID_REASONS = ["no_write_capable"] as const;
 const grantsInvalid = new Map<typeof GRANT_INVALID_REASONS[number], number>(GRANT_INVALID_REASONS.map(r => [r, 0]));
 export function countGrantInvalid(reason: typeof GRANT_INVALID_REASONS[number]) { grantsInvalid.set(reason, grantsInvalid.get(reason)! + 1); }
 export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]): number { return grantsInvalid.get(reason)!; }
+
+// JWT-bearer assertions at /oauth/token (#1683 C): every assertion the token route verifies or refuses, minted or by
+// reason (ASSERTION_REFUSALS, src/server/oauth-types.ts). A refusal's audit row is budgeted to one per credential a
+// minute, so this is where a refusal storm shows; `throttled` is a slow_down after the assertion verified.
+let assertionsMinted = 0;
+const assertionRefusals = new Map<AssertionRefusal, number>(ASSERTION_REFUSALS.map(r => [r, 0]));
+export function countAssertion(outcome: { minted: true } | { refused: AssertionRefusal }) {
+  if ("minted" in outcome) assertionsMinted++;
+  else assertionRefusals.set(outcome.refused, assertionRefusals.get(outcome.refused)! + 1);
+}
+export function assertionCount(outcome: "minted" | AssertionRefusal): number { return outcome === "minted" ? assertionsMinted : assertionRefusals.get(outcome)!; }
 
 // Hosted MCP tool calls refused by the grant, not the call (#1683 B): `read_only`, a write tool called under a grant
 // that isn't writable; `session_unknown`, a `session` handle that is malformed, unknown or another authContext's
@@ -148,6 +160,15 @@ export function queueSkipped(site: QueueSite, waited: boolean) {
   queueSkips.set(site, queueSkips.get(site)! + 1);
 }
 export function queueSkippedCount(site: QueueSite): number { return queueSkips.get(site)!; }
+// A background write refused before its BEGIN because another process held the SQLite write lock moments ago (#1293,
+// store/busy_backoff.ts): its caller retries it later.
+const queueDeferred = new Map<QueueSite, number>(QUEUE_SITES.map(s => [s, 0]));
+export function queueDeferredBody(site: QueueSite) { queueDeferred.set(site, queueDeferred.get(site)! + 1); }
+export function queueDeferredCount(site: QueueSite): number { return queueDeferred.get(site)!; }
+// A SQLite write's wait at BEGIN IMMEDIATE (#1293): the busy handler's, for another process's write lock; ~0 otherwise.
+const beginWait = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
+export function observeBeginWait(site: QueueSite, seconds: number) { bin(beginWait.get(site)!, QUEUE_BUCKETS, seconds); }
+export function beginWaitTotals(site: QueueSite): { count: number; sum: number } { const b = beginWait.get(site)!; return { count: b.count, sum: b.sum }; }
 // Bodies waiting now, across every queue in the process.
 export function queueWaitersNow(): number { return queueWaiters; }
 // A span in which an exclusive body waited or ran (store/queue.ts): every keyed body arriving meanwhile waits behind it,
@@ -330,6 +351,10 @@ export function render(gauges: Gauges = {}): string {
   family("grayboard_oauth_grants_invalid_total", "counter", "Access-token lookups refused because the grant's record lacks a required field, by reason; each is a 401.");
   for (const [reason, n] of grantsInvalid) out.push(`grayboard_oauth_grants_invalid_total${labelText({ reason })} ${n}`);
 
+  family("grayboard_oauth_assertions_total", "counter", "JWT-bearer assertions presented at the token endpoint (workload federation): minted, or refused by reason.");
+  out.push(`grayboard_oauth_assertions_total${labelText({ result: "minted" })} ${assertionsMinted}`);
+  for (const [reason, n] of assertionRefusals) out.push(`grayboard_oauth_assertions_total${labelText({ result: "refused", reason })} ${n}`);
+
   family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
   for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);
 
@@ -364,6 +389,10 @@ export function render(gauges: Gauges = {}): string {
   for (const [site, b] of queueHold) out.push(`grayboard_write_queue_bodies_total${labelText({ site })} ${b.count}`);
   family("grayboard_write_queue_skipped_bodies_total", "counter", "Write-queue bodies skipped, never run, because the request that queued them aborted before they started, by calling site.");
   for (const [site, n] of queueSkips) out.push(`grayboard_write_queue_skipped_bodies_total${labelText({ site })} ${n}`);
+  family("grayboard_write_queue_deferred_bodies_total", "counter", "Background write-queue bodies refused before their BEGIN while another process held the SQLite write lock, by calling site; each is retried by its caller.");
+  for (const [site, n] of queueDeferred) out.push(`grayboard_write_queue_deferred_bodies_total${labelText({ site })} ${n}`);
+  family("grayboard_write_queue_begin_wait_seconds", "histogram", "SQLite write bodies' wait at BEGIN IMMEDIATE, by calling site: time in the busy handler while another process held the write lock.");
+  for (const [site, b] of beginWait) if (b.count) histogram(out, "grayboard_write_queue_begin_wait_seconds", { site }, QUEUE_BUCKETS, b);
   family("grayboard_write_queue_keyed_bodies_total", "counter", "Write-queue bodies released that ran keyed (overlapping other keyed bodies), by calling site; the rest ran exclusive.");
   for (const [site, n] of queueKeyed) out.push(`grayboard_write_queue_keyed_bodies_total${labelText({ site })} ${n}`);
   family("grayboard_hosted_gate_bodies_total", "counter", "Hosted gate and delivery requests by site, the call the gate (or, for prior, the reused selection verdict) served (method), and how the write body ran: keyed (the fast path), miss (a keyed attempt, then the exclusive body), skipped (exclusive without an attempt).");

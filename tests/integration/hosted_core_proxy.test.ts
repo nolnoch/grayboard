@@ -28,6 +28,7 @@ import { holderOf } from "../support/hosted_rows.ts";
 import { BIND_SENTENCE } from "../../adapters/hosted-core/src/handles.ts";
 import { PASS_SESSION } from "../../src/shared/session_meta.ts";
 import { memorySessions } from "../support/sessions.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const CLIENT = "grayboard-pi";
 let srv: TestServer, dir: string;
@@ -57,7 +58,7 @@ function proxy(auth: AuthProvider, extra: Partial<ProxyOptions> = {}) {
   const reports: [string, unknown][] = [];
   const p = new ToolProxy({
     sessions: memorySessions(),
-    wire: { url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } },
+    wire: { url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: RELEASE } },
     harness: "pi", loginAction: "run /grayboard login", auth, roots: attachRoots({ BUS_ATTACH_ROOTS: dir }, dir), env: { GRAYBOARD_ATTACHMENTS_DIR: join(dir, "saved") },
     report: (operation, error) => { reports.push([operation, error]); }, ...extra,
   });
@@ -108,7 +109,7 @@ test("before login: the snapshot's tools with local-path attachments, and every 
 });
 
 test("the MCP URL must be canonical HTTPS or loopback HTTP, without credentials, query or fragment", () => {
-  const wire = { client: { name: "grayboard-pi", version: "1.0.0" }, delivery: { mode: "push" as const, source: "grayboard-pi" } };
+  const wire = { client: { name: "grayboard-pi", version: RELEASE }, delivery: { mode: "push" as const, source: "grayboard-pi" } };
   for (const url of ["http://grayboard.example.com/mcp", "https://user:pw@grayboard.example.com/mcp", "https://grayboard.example.com/mcp?x=1", "https://grayboard.example.com/mcp#f"])
     expect(() => proxy({ token: async () => undefined }, { wire: { ...wire, url } })).toThrow("Grayboard MCP URL must be canonical HTTPS (or HTTP loopback)");
   expect(proxy({ token: async () => undefined }, { wire: { ...wire, url: "https://grayboard.example.com/mcp" } }).tools()).toEqual(hostTools(snapshotTools()));
@@ -603,7 +604,7 @@ test("uploads are checked against the server's published caps; a server that pub
     return fetch0(input, init);
   }) as typeof fetch;
   // hosted-core resolves its own copy of the SDK: patch the Client its wire uses.
-  const HostedClient = Object.getPrototypeOf(new NativeWire({ url: `${srv.base}/mcp`, client: { name: CLIENT, version: "1.0.0" } }, { token: async () => undefined }, AbortSignal.abort()).client) as Client;
+  const HostedClient = Object.getPrototypeOf(new NativeWire({ url: `${srv.base}/mcp`, client: { name: CLIENT, version: RELEASE } }, { token: async () => undefined }, AbortSignal.abort()).client) as Client;
   const capabilities = HostedClient.getServerCapabilities;
   try {
     // Published: the 16-byte cap refuses the file before any byte leaves the host.
@@ -825,7 +826,7 @@ test("a call cut off after its request left reports its outcome unknown and is s
     mode = "pass";
 
     // A shared connect that can't open its socket: unreachable, as before.
-    const dead = proxy({ token: async () => token }, { wire: { url: `http://127.0.0.1:${deadPort}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } } });
+    const dead = proxy({ token: async () => token }, { wire: { url: `http://127.0.0.1:${deadPort}/mcp`, client: { name: "grayboard-pi", version: RELEASE } } });
     const down = await dead.call("board_post", { board: "outage", body: "down" }, "pi-root").then(() => undefined, (error: unknown) => error);
     expect(down).toBeInstanceOf(ServerUnreachable);
     expect(down).not.toBeInstanceOf(OutcomeUnknown);

@@ -400,7 +400,7 @@ describe("loadtest pilot gate (#1537)", () => {
     // Every request at 1 s: within the pilot edge, past the latency bar's.
     expect(judge({ ...base(on), dashboard: { result: slow, rows: reads } }).failures).toEqual([]);
     const latency = judge({ ...base(["--dashboard-period", "1"]), dashboard: { result: slow, rows: reads } });
-    expect(latency.tagged.filter(f => f.text.startsWith("dashboard"))).toEqual([{ text: expect.stringMatching(/^dashboard: 0\.00% of 340 requests at ≤ 100 ms/), item: "p99" }]);
+    expect(latency.tagged.filter(f => f.text.startsWith("dashboard"))).toEqual([{ text: expect.stringMatching(/^dashboard: 0\.00% of 360 requests at ≤ 100 ms/), item: "p99" }]);
   });
 
   test("the latency bar is unchanged", () => {
@@ -465,8 +465,8 @@ describe("loadtest dashboard leg (#1651)", () => {
     const { thread: _, ...noThread } = result().views;
     expect(judged(result({ views: noThread, skipped: { thread: 20 } }))).toEqual(["dashboard thread: no request answered (no target in 20 polls)"]);
     expect(judged(result({ errors: { "users:500": 1 }, firstErrors: ["users: HTTP 500"] }))[0]).toMatch(/^dashboard errors: \{"users:500":1\} \(e\.g\. users: HTTP 500\)$/);
-    // 340 requests may hold 4 slow ones (1% rounded up); 5 fail the pool.
-    expect(judged(result({ views: { ...result().views, users: hist(20, 15) } }))[0]).toMatch(/^dashboard: 98\.53% of 340 requests at ≤ 100 ms/);
+    // 360 requests may hold 4 slow ones (1% rounded up); 5 fail the pool.
+    expect(judged(result({ views: { ...result().views, users: hist(20, 15) } }))[0]).toMatch(/^dashboard: 98\.61% of 360 requests at ≤ 100 ms/);
     expect(judged(result({ views: { ...result().views, users: hist(20, 16) } }))).toEqual([]);
     expect(judged(result(), [...gateRows(), ...reads(), { action: "authz.decision", target: null, route: "/api/admin/users", view: null, allow: false }])).toEqual(["dashboard: 1 gate denies for the dashboard admin (e.g. /api/admin/users)"]);
     // One gate row per route and target per window: a second for the same key is over, one for another target isn't.

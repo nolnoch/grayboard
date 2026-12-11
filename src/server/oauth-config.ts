@@ -60,6 +60,9 @@ export const CLI_CLIENT: OAuthClient = {
   clientId: CLI_CLIENT_ID, name: "Grayboard for the CLI", redirectUris: ["http://127.0.0.1/callback", "http://[::1]/callback"],
   scopes: [LOGIN_SCOPE], tokenEndpointAuthMethod: "none", allowRefresh: false,
 };
+// The OAuth clients only a grayboard release uses (#1735): one of them sending no Grayboard-Release is a release from
+// before the header, below every client floor (src/server/client_gate.ts).
+export const FIRST_PARTY_CLIENT_IDS: ReadonlySet<string> = new Set([CLI_CLIENT_ID, ...BUILTIN_CLIENT_IDS]);
 // The admin dashboard's sign-in (#1651 D4): a public PKCE client whose one scope reads the GET /api/admin/ dashboard
 // routes and nothing else. Like LOGIN_SCOPE, ADMIN_SCOPE is never a member of OAUTH_SCOPES, so no other client can ask
 // for it and no MCP route accepts it. Its one redirect is this server's own /admin/callback, which needs the issuer, so

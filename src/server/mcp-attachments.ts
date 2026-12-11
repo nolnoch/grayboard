@@ -11,6 +11,7 @@ import { countRefusal } from "./metrics.ts";
 import { domainData } from "./mcp-resources.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
+import type { ClientGate } from "./client_gate.ts";
 
 class Refusal extends Error {
   constructor(readonly response: Response) { super("attachment request refused"); }
@@ -24,7 +25,7 @@ const privateResponse = (response: Response) => {
   return response;
 };
 
-export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "resource">, uploads: UploadGate, opts: { trustedOrigin: string; sessions: HostedSessions }) {
+export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "resource">, uploads: UploadGate, opts: { trustedOrigin: string; sessions: HostedSessions; gate?: ClientGate }) {
   const origin = new URL(opts.trustedOrigin).origin;
   const paths = new Set(["/mcp/attachments", `${new URL(oauth.resource).pathname}/attachments`]);
   const pending = new Set<Promise<Response>>();
@@ -38,6 +39,8 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
       const principal = await oauth.authenticate(req, ["grayboard:tools"]);
       if (principal instanceof Response) return principal;
       setRequestClient(principal.clientId, principal.actor?.id ?? null);
+      const outdated = opts.gate?.check(req, { kind: "grant", id: principal.grantId, clientId: principal.clientId, email: principal.authed.user_email }, "api");
+      if (outdated) return outdated;
       if (pending.size >= 128) { countRefusal("attachment_requests"); return error("unavailable", "too many attachment requests", 503); }
       if (url.hash || url.search.length > 2048 || /%(?![0-9a-f]{2})/i.test(url.search)) return error("bad_request", "invalid query", 400);
       const allowed = req.method === "POST" ? ["identity", "filename"] : ["identity"];

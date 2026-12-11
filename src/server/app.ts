@@ -26,7 +26,20 @@ import { testPauseAsync } from "../shared/testpause.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 import { createTeamOps } from "./team_ops.ts";
+import { createClientGate } from "./client_gate.ts";
+import { createClientReleaseRecorder } from "./client_releases.ts";
+import { MIN_CLIENT_RELEASE, RELEASE } from "../shared/release.ts";
+import { SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import type { HeartbeatBounds } from "./events.ts";
+
+// A Response built here has mutable headers; one passed through from a fetch() or Response.redirect() doesn't, so it is
+// rebuilt around the same body.
+function withServerRelease(res: Response, release: string): Response {
+  try { res.headers.set(SERVER_RELEASE_HEADER, release); return res; } catch {
+    const headers = new Headers(res.headers); headers.set(SERVER_RELEASE_HEADER, release);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
+}
 
 export type StartOptions = ApplicationOptions & {
   hostname?: string;
@@ -42,6 +55,9 @@ export type StartOptions = ApplicationOptions & {
   stopDrainMs?: number;
   // Trusted test injection: an events stream's heartbeat bounds (docs/server-events.md §4), so a test needn't wait 5 s.
   eventsHeartbeat?: HeartbeatBounds;
+  // Trusted test injection: the release this server names and judges clients against (#1735), so a test can run a
+  // server ahead of its floor. Defaults to this build's.
+  release?: string;
 };
 
 // stop()'s default drain deadline: inside a supervisor's usual stop grace (systemd's 90 s, Kubernetes' 30 s).
@@ -68,14 +84,28 @@ function sqlitePath(config: Config): string {
   return config.store.path;
 }
 
+// A start that failed once its database was open (#1612): `cause` is the failure, `stopped` the unwind serve() began,
+// which closes the Repo (injected or not) and never rejects. A caller awaits it before it drops the database or exits,
+// or the unwind's last queries run on a closed pool.
+export class StartFailed extends Error {
+  constructor(cause: unknown, readonly stopped: Promise<void>) {
+    super((cause as Error)?.message ?? String(cause), { cause });
+    this.name = "StartFailed";
+  }
+}
+
 export function startServer(config: Config, opts: StartOptions = {}) {
+  // Before the open: a refused IdP config has nothing to unwind. A later failure (a port in use) unwinds in serve().
+  if (!opts.oauth?.providers) checkIdpConfig(config);
+  // No SQLite handle behind an injected Repo: `db` (tests only) is undefined there, typed as SQLite's until C11c-d
+  // move the tests that read it onto the Repo. The injected Repo's own attachment limits and session-end reach apply,
+  // not config's: openRepo sets them from the same config.
+  if (opts.repo) return serve(config, opts, { db: undefined as unknown as ReturnType<typeof openDatabase>["db"], repo: opts.repo });
+  return serve(config, opts, openDatabase(sqlitePath(config), { blobDir: config.blobDir, sessionEnd: sessionEndPort(config.humanReach ?? "team"), attachmentLimits: config.attachmentLimits, attachmentUserQuota: config.attachmentUserQuota, ...(opts.now ? { now: opts.now } : {}), instanceLock: true }));
+}
+
+function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnType<typeof openDatabase>) {
   const humanReach = config.humanReach ?? "team";
-  const { db: testDb, repo } = opts.repo
-    // No SQLite handle behind an injected Repo: `db` (tests only) is undefined there, typed as SQLite's until C11c-d
-    // move the tests that read it onto the Repo. The injected Repo's own attachment limits and session-end reach apply,
-    // not config's: openRepo sets them from the same config.
-    ? { db: undefined as unknown as ReturnType<typeof openDatabase>["db"], repo: opts.repo }
-    : openDatabase(sqlitePath(config), { blobDir: config.blobDir, sessionEnd: sessionEndPort(humanReach), attachmentLimits: config.attachmentLimits, attachmentUserQuota: config.attachmentUserQuota, ...(opts.now ? { now: opts.now } : {}) });
   let slack: SlackBridge | undefined;
   // Dev sign-in mints tokens for any email; they must not outlive it (#805 F-04). A
   // server started without dev auth revokes them, so a re-enable doesn't revive them.
@@ -103,7 +133,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     try { running = run(() => stopping); } catch (e) { running = Promise.reject(e); }
     pass(what, running.catch(e => console.error(`[grayboard] ${what} failed:`, e)));
   };
-  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
+  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, updateNotify: (person, behind) => background("slack update notice", async () => slack?.notifyUpdate(person, behind)), ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
   const { revalidate, disconnectUser, accessChanged, stopExpiry, wake } = application;
   // The team operations (#1698), one instance for the HTTP routes and the hosted `team` tool, so a service's
   // creation and invitation buckets are one per server.
@@ -113,20 +143,24 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     trustedProxies: config.trustedProxies, limit: config.authFailLimit,
     ...(opts.now ? { now: opts.now } : {}),
   });
-  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); };
+  // The client release floor (#1735): judged at the three authenticated sites, handleHttp, mcp.fetch and attachments.
+  const release = opts.release ?? RELEASE;
+  // The connected releases the dashboard shows (#1735 S4), recorded from the gate's passing requests.
+  const clientReleases = createClientReleaseRecorder(repo);
+  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, onRelease: (caller, declared) => { void clientReleases.record(caller, declared); }, ...(opts.now ? { now: opts.now } : {}) });
+  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); clientGate.sweep(); clientReleases.sweep(); };
 
   // The deferred session-touch queue this server owns; stop() cancels it
   // before closing the db (a fired-after-close touch is an unhandled crash).
   const touches = createTouchQueue();
   // The IdP re-check (#930 A2) over the providers the AS signs in with, shared by refresh and CLI-token auth: one
   // process-wide record of which providers answered positive, one breaker, one in-flight call per user.
-  if (!opts.oauth?.providers) checkIdpConfig(config);
   const providers = opts.oauth?.providers ?? defaultProviders(config);
   const recheck = createIdpRecheck(repo, providers, recheckConfig(config), {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, gate: clientGate, release, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
@@ -145,7 +179,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
 
   // Room for four messages' worth of upload bodies at once, one per user.
   const uploads = new UploadGate(4 * repo.attachmentLimits.total, repo.attachmentLimits.total);
-  const attachments = createMcpAttachments(repo, oauth, uploads, { trustedOrigin: new URL(config.publicUrl).origin, sessions: mcp.sessions });
+  const attachments = createMcpAttachments(repo, oauth, uploads, { trustedOrigin: new URL(config.publicUrl).origin, sessions: mcp.sessions, gate: clientGate });
   // The startup writes, each through the write queue in the order queued (#807 P3 A4): the dev-session revocation,
   // the leftover sessions' ends, OAuth's built-in client cutovers, and hosted's downtime credit and first sweep. The listener serves nothing until
   // all have settled; a failure then rejects it, and every request fails, so the caller (main.ts) exits on it.
@@ -229,7 +263,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (!isJsonRequest(req)) return Response.json({ code: "unsupported_media_type", message: "sign-in takes Content-Type: application/json" }, { status: 415 });
       authGate.charge(caller, req, path, "sign-in");
     }
-    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, teams, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
+    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, teams, recheck, adminBearer: oauth.authenticateAdmin, adminOverview, clientGate }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
   }
 
   // Every value an O(1) getter (vision P13): no row count, no walk over sessions.
@@ -260,41 +294,50 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     };
   }
 
-  const server = Bun.serve({
-    hostname: opts.hostname,
-    port: config.httpPort,
-    idleTimeout: IDLE_TIMEOUT_S,
-    // The largest body is an attachment upload (src/server/http.ts); the
-    // margin covers a JSON request carrying a full message body.
-    maxRequestBodySize: repo.attachmentLimits.file + MAX_BODY_BYTES,
-
-    async fetch(req, server) {
-      return track(`${req.method} ${new URL(req.url).pathname}`, (async () => {
-        if (!started) await ready;
-        // First, before anything reads the database (#240).
-        const caller = authGate.caller(req, server.requestIP(req)?.address);
-        // Every audit row this request writes carries where it came from (security audit F-19).
-        return inRequest({ ip: caller.ip, ua: userAgent(req) }, () => route(req, caller));
-      })());
-    },
-
-    // A route that throws something other than a refusal it maps itself. Bun's
-    // default answer, without NODE_ENV=production, is a dev page carrying the
-    // message (blob paths, errno text); the client gets a bare 500 instead.
-    error(e) {
-      console.error(`[grayboard] request failed: ${e.stack ?? e.message}`);
-      return Response.json({ code: "internal", message: "internal error" }, { status: 500 });
-    },
-  });
-
-  // Before the timers and the lag sampler: a metrics port in use fails startup with only the main listener to unwind.
+  // Declared before the listeners: a start that fails while opening one (a port in use) unwinds through stop(), which
+  // also closes the Repo, releasing a SQLite server's instance lock (#1752), so nothing keeps running on a closed database.
+  let server: ReturnType<typeof Bun.serve> | undefined;
   let metrics: ReturnType<typeof serveMetrics> | undefined;
-  try { metrics = config.metricsAddr ? serveMetrics(config.metricsAddr, gauges) : undefined; }
-  catch (e) { void server.stop(true); throw e; }
-
   const timers: ReturnType<typeof setInterval>[] = [];
   let stopRetention: (() => Promise<void>) | undefined;
+  let stopLag: (() => void) | undefined;
   let stopPromise: Promise<void> | undefined;
+  try {
+    server = Bun.serve({
+      hostname: opts.hostname,
+      port: config.httpPort,
+      idleTimeout: IDLE_TIMEOUT_S,
+      // The largest body is an attachment upload (src/server/http.ts); the
+      // margin covers a JSON request carrying a full message body.
+      maxRequestBodySize: repo.attachmentLimits.file + MAX_BODY_BYTES,
+
+      async fetch(req, server) {
+        return track(`${req.method} ${new URL(req.url).pathname}`, (async () => {
+          if (!started) await ready;
+          // First, before anything reads the database (#240).
+          const caller = authGate.caller(req, server.requestIP(req)?.address);
+          // Every audit row this request writes carries where it came from (security audit F-19).
+          const res = await inRequest({ ip: caller.ip, ua: userAgent(req) }, () => route(req, caller));
+          // Every answer names this server's release (#1735), so a client learns it's behind without another call.
+          return withServerRelease(res, release);
+        })());
+      },
+
+      // A route that throws something other than a refusal it maps itself. Bun's
+      // default answer, without NODE_ENV=production, is a dev page carrying the
+      // message (blob paths, errno text); the client gets a bare 500 instead.
+      error(e) {
+        console.error(`[grayboard] request failed: ${e.stack ?? e.message}`);
+        return Response.json({ code: "internal", message: "internal error" }, { status: 500 });
+      },
+    });
+
+    // Before the timers and the lag sampler, which stop() then has none of to end.
+    metrics = config.metricsAddr ? serveMetrics(config.metricsAddr, gauges) : undefined;
+  } catch (e) {
+    // stop() never throws synchronously (its steps log their own failures), so `stopped` always ends with the Repo closed.
+    throw new StartFailed(e, stop().catch(failure => console.error(`[grayboard] unwinding a failed start: ${(failure as Error).stack ?? failure}`)));
+  }
   if (opts.background !== false) {
     timers.push(setInterval(sweepLimits, 30_000), setInterval(() => {
       // A throw here would surface as an unhandled error every 30 s with no context; log it and let the next tick retry.
@@ -305,7 +348,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     stopRetention = startRetentionJobs(repo, config, opts.retentionFirstDelayMs !== undefined ? { firstDelayMs: opts.retentionFirstDelayMs } : undefined, application.boardsChanged);
   }
   // The lag sampler runs with or without a listener: /healthz's lag gate reads it (#805).
-  const stopLag = opts.background !== false ? startLagSampler() : undefined;
+  stopLag = opts.background !== false ? startLagSampler() : undefined;
 
   return {
     server,
@@ -328,34 +371,38 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     touches,
     // The metrics listener, when GRAYBOARD_METRICS_ADDR configured one.
     metrics,
-    stop() {
-      if (stopPromise) return stopPromise;
-      stopping = true;
-      slack?.stop();
-      for (const t of timers) clearInterval(t);
-      if (stopRetention) pass("retention pass", stopRetention());
-      stopLag?.();
-      void metrics?.stop(true);
-      // Events streams end with their last frame before the connections are cut (docs/server-events.md §6). First:
-      // stopExpiry removes every source observer, whose close would otherwise end a stream as `terminated`.
-      void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server.stop(true));
-      pass("claim expiry pass", stopExpiry());
-      touches.cancelAll();
-      // After the startup writes settle: closing the database under a queued one would fail it mid-flight. Then the
-      // requests still in flight, once hosted MCP and the attachment routes have refused theirs (#218), and the
-      // background passes already running (#1489).
-      stopPromise = ready.catch(() => {}).then(() => Promise.allSettled([mcp.close(), attachments.close()])).then(async outcomes => {
-        const drained = await drain(opts.stopDrainMs ?? STOP_DRAIN_MS).then(() => undefined, (error: unknown) => error);
-        const failure = outcomes.find(outcome => outcome.status === "rejected");
-        if (failure?.status === "rejected") throw failure.reason;
-        if (drained) throw drained;
-      }).finally(async () => {
-        // Awaited (#807 P3 C11a): a Postgres Repo's pool and LISTEN connection close over the network, and a caller
-        // that exits once stop() settles would otherwise cut them off and leave its database in use. The Repo closes
-        // even if oauth's close throws.
-        try { oauth.close(); } finally { await repo.close(); }
-      });
-      return stopPromise;
-    },
+    stop,
   };
+  function stop(): Promise<void> {
+    if (stopPromise) return stopPromise;
+    stopping = true;
+    // Each step on its own (#1612): one that throws is logged and the rest still run, so stop() never throws before
+    // it reaches the closes below, and a failed start's unwind always releases the database.
+    const step = (what: string, run: () => void) => { try { run(); } catch (e) { console.error(`[grayboard] stop: ${what} failed: ${(e as Error).stack ?? e}`); } };
+    step("slack bridge stop", () => slack?.stop());
+    for (const t of timers) clearInterval(t);
+    step("retention stop", () => { if (stopRetention) pass("retention pass", stopRetention()); });
+    step("lag sampler stop", () => stopLag?.());
+    step("metrics listener stop", () => void metrics?.stop(true));
+    // Events streams end with their last frame before the connections are cut (docs/server-events.md §6). First:
+    // stopExpiry removes every source observer, whose close would otherwise end a stream as `terminated`.
+    step("events streams end", () => void mcp.endEventStreams().catch(e => console.error(`[grayboard] events streams not ended: ${(e as Error).message}`)).finally(() => server?.stop(true)));
+    step("claim expiry stop", () => pass("claim expiry pass", stopExpiry()));
+    step("touch queue cancel", () => touches.cancelAll());
+    // After the startup writes settle: closing the database under a queued one would fail it mid-flight. Then the
+    // requests still in flight, once hosted MCP and the attachment routes have refused theirs (#218), and the
+    // background passes already running (#1489).
+    stopPromise = ready.catch(() => {}).then(() => Promise.allSettled([mcp.close(), attachments.close()])).then(async outcomes => {
+      const drained = await drain(opts.stopDrainMs ?? STOP_DRAIN_MS).then(() => undefined, (error: unknown) => error);
+      const failure = outcomes.find(outcome => outcome.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
+      if (drained) throw drained;
+    }).finally(async () => {
+      // Awaited (#807 P3 C11a): a Postgres Repo's pool and LISTEN connection close over the network, and a caller
+      // that exits once stop() settles would otherwise cut them off and leave its database in use. The Repo closes
+      // even if oauth's close throws.
+      try { oauth.close(); } finally { await repo.close(); }
+    });
+    return stopPromise;
+  }
 }

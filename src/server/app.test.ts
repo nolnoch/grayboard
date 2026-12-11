@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startLimits, startServer } from "./app.ts";
+import { StartFailed, startLimits, startServer } from "./app.ts";
+import { openDatabase } from "./db.ts";
+import { sessionEndPort } from "./session_end.ts";
 import { hashToken, mintToken } from "./auth.ts";
 import { Database } from "bun:sqlite";
 import { until } from "../../tests/support/until.ts";
@@ -15,6 +17,8 @@ import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { child, mint } from "../../tests/support/hosted_mint.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
+import { RELEASE_HEADER } from "../shared/http.ts";
+import { RELEASE } from "../shared/release.ts";
 
 const hostname = "127.0.0.1";
 
@@ -182,10 +186,42 @@ test("a second opener during a credited restart doesn't credit the outage again"
     } finally { outage.close(); }
     app = startServer(config, { hostname, background: false }); await app.ready;
     const credited = (await app.repo.hosted.all(app.repo.read)).find(row => !row.root_session_id)!.lease_deadline!;
-    second = startServer(config, { hostname, background: false }); await second.ready;
-    expect(restartCredits(second)).toEqual([expect.objectContaining({ before: alive + 20_000, after: credited })]);
+    // Two servers can't share a SQLite file (#1752), but a Postgres store has no instance lock yet (#1754): the second
+    // opener is a server on an unlocked open of the same file, standing in for one on the same database.
+    second = startServer(config, { hostname, background: false, repo: openDatabase(config.store.path, { blobDir: config.blobDir, sessionEnd: sessionEndPort("team") }).repo }); await second.ready;
+    expect(restartCredits(app)).toEqual([expect.objectContaining({ before: alive + 20_000, after: credited })]);
     expect((await second.repo.hosted.all(second.repo.read)).find(row => !row.root_session_id)!.lease_deadline).toBe(credited);
   } finally { await second?.stop(); await app?.stop(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a start that fails after its own open releases the instance lock (#1752)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-start-fails-"));
+  const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  try {
+    let failure: unknown;
+    try { await startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false }).stop(); } catch (e) { failure = e; }
+    // The unwind runs behind the throw (#1612): its promise settles once the Repo, and with it the lock, is closed.
+    expect(failure).toBeInstanceOf(StartFailed);
+    await (failure as StartFailed).stopped;
+    const app = startServer(restartConfig(dir), { hostname, background: false });
+    await app.ready;
+    await app.stop();
+  } finally { void taken.stop(true); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// #1612: a stop step that throws is logged and the rest still run, so stop() reaches the Repo's close and releases the
+// lock. Mutation: the step guard removed makes stop() throw synchronously and leaves the lock held.
+test("a stop step that throws is logged, and stop still closes the database", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-stop-step-"));
+  const said = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const app = startServer(restartConfig(dir), { hostname, background: false }); await app.ready;
+    app.touches.cancelAll = () => { throw new Error("cancel broke"); };
+    await app.stop();
+    expect(said.mock.calls.some(([line]) => String(line).includes("stop: touch queue cancel failed") && String(line).includes("cancel broke"))).toBe(true);
+    const again = startServer(restartConfig(dir), { hostname, background: false }); await again.ready;
+    await again.stop();
+  } finally { said.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a running server's liveness heartbeat advances", async () => {
@@ -369,7 +405,7 @@ test("a server started without dev auth revokes dev sign-in tokens for good", as
   const dir = mkdtempSync(join(tmpdir(), "gb-dev-revoke-"));
   const config = restartConfig(dir);
   let app: ReturnType<typeof startServer> | undefined;
-  const whoami = (token: string) => fetch(`http://${hostname}:${app!.server.port}/api/whoami`, { headers: { Authorization: `Bearer ${token}` } }).then(res => res.status);
+  const whoami = (token: string) => fetch(`http://${hostname}:${app!.server.port}/api/whoami`, { headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE } }).then(res => res.status);
   try {
     app = startServer(config, { hostname, background: false }); await app.ready;
     const login = await fetch(`http://${hostname}:${app.server.port}/api/auth/dev-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: "you@example.com" }) });

@@ -4,7 +4,7 @@
 // reads (its backstop reconcile, every RECONCILE_EVERY ticks), never through the committing instance's notices.
 // hosted.test.ts's #1473 test pins the same refusal when the unbind runs on the lease's own instance. Without
 // GRAYBOARD_TEST_PG_URL it skips.
-import { beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import { beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3396,5 +3396,65 @@ describePg("an actor's revoke races a write on its root (#1691) (Postgres)", () 
     // Every later request naming the label is refused before it reaches a body.
     const again = await w.x.oauth!.authenticate(new Request(RESOURCE, { headers: { Authorization: `Bearer ${(await issued(w.x)).access}`, "X-Grayboard-Actor": "a" } }), ["grayboard:tools"]);
     expect(again instanceof Response ? again.status : "admitted").toBe(403);
+  });
+});
+
+describePg("hosted close (Postgres)", () => {
+  // #1612: on Postgres the timer's sweep reads on the pool before it queues anything, so close()'s heartbeat used to
+  // commit first and the caller closed the Repo under the read. close() now settles only once that read has. The tick
+  // is driven by hand (hosted.test.ts's #807 pattern). Mutation: close() returning only its heartbeat settles while the
+  // read is held, and the read then runs on a closed pool, an unhandled Connection closed.
+  test("close waits for a timer sweep's pool read in flight; the Repo then closes with no query after it", async () => {
+    await using db = await pgDatabase({ max: 2 });
+    const blobDir = mkdtempSync(join(tmpdir(), "gb-pg-blobs-"));
+    const repo = await makePgRepo(db.url, { blobDir, applicationName: "gb-test-close", max: 4 });
+    const application = createApplication(repo);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => { unhandled.push(e); };
+    process.on("unhandledRejection", onUnhandled);
+    let closed = false;
+    try {
+      const real = setInterval;
+      let tick!: () => void;
+      const interval = spyOn(globalThis, "setInterval").mockImplementation(((fn: () => void, ms?: number, ...args: unknown[]) => {
+        if (ms !== 250) return real(fn, ms, ...args);
+        tick = fn;
+        return real(() => {}, 1 << 30);
+      }) as unknown as typeof setInterval);
+      let hosted: ReturnType<typeof createHostedSessions>;
+      try { hosted = createHostedSessions(application, { isAuthorized: () => true }); } finally { interval.mockRestore(); }
+      await hosted.ready;
+
+      const expired = repo.hosted.expired.bind(repo.hosted);
+      let reached!: () => void, open!: () => void, read = false;
+      const atRead = new Promise<void>(r => { reached = r; });
+      const held = new Promise<void>(r => { open = r; });
+      const gated = spyOn(repo.hosted, "expired").mockImplementation(async (...args: Parameters<typeof expired>) => {
+        reached();
+        await held;
+        try { return await expired(...args); } finally { read = true; }
+      });
+      try {
+        tick();
+        await atRead;
+        const closedAt = Date.now();
+        let settled = false;
+        const closing = hosted.close().then(() => { settled = true; });
+        // close()'s own heartbeat commits while the sweep's read is held; close() still waits.
+        await until(async () => ((await repo.hosted.aliveAt(repo.read)) ?? 0) >= closedAt, 10_000, "close's heartbeat committed");
+        expect(settled).toBe(false);
+        open();
+        await closing;
+        expect(read).toBe(true);
+      } finally { open(); gated.mockRestore(); }
+      await application.stopExpiry();
+      await repo.close(); closed = true;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      if (!closed) await repo.close().catch(() => {});
+      rmSync(blobDir, { recursive: true, force: true });
+    }
   });
 });

@@ -544,6 +544,36 @@ const VIEWS = {
     return { title: p.key, nav: "claims", crumbs: [link(hashOf("claims"), "claims")], model, note: "History, newest first." };
   },
 
+  // Which client releases are connected (#1735 S4): live credentials seen in the last week by (client, release), each
+  // group marked against the floor the server refuses below. One bounded read, no pages.
+  releases() {
+    let data = null;
+    return {
+      title: "Client releases", nav: "releases",
+      note: "Live CLI tokens and OAuth grants seen in the window, by client and declared release. Recorded at most hourly per credential.",
+      model: {
+        async load() { data = (await api("client-releases")).rows[0]; }, poll() { return this.load(); },
+        render() {
+          if (!data) return [];
+          const tile = (k, v, s, kind) => h("div", { class: "tile" }, h("div", { class: "k" }, k), h("div", { class: "v" + (kind ? " " + kind : "") }, v), s ? h("div", { class: "s" }, s) : null);
+          const total = data.groups.reduce((n, g) => n + g.credentials, 0);
+          return [
+            h("div", { class: "tiles" },
+              tile("floor", data.floor, "oldest release served"),
+              tile("below floor", String(data.below_floor), "credentials refused on their next request", data.below_floor ? "warn" : "ok"),
+              tile("seen", String(total), `last ${data.window_days} days`)),
+            ...(data.truncated ? [h("div", { class: "notice" }, `Showing the ${data.groups.length} largest groups only.`)] : []),
+            table(["client", "release", "credentials#", "state"], data.groups.map(g => [
+              h("td", { class: "mono ink" }, g.client_id ?? "grayboard CLI"),
+              h("td", { class: "mono" }, g.release),
+              h("td", { class: "num" }, String(g.credentials)),
+              h("td", {}, g.below_floor ? chip("below floor", "bad") : chip("served", "ok"))])),
+          ];
+        },
+      },
+    };
+  },
+
   teams() {
     const model = listView({
       route: "teams", params: {}, cursor: after => ({ after }), key: t => t.id, cmp: byIdAsc,

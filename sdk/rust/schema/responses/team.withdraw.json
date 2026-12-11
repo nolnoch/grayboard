@@ -1,0 +1,21 @@
+{
+  "arguments": {
+    "op": "withdraw",
+    "team": "rec-team",
+    "member": "owner@example.com"
+  },
+  "result": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "grayboard",
+        "version": "<version>"
+      }
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"ok\": true\n}"
+      }
+    ]
+  }
+}

@@ -20,6 +20,8 @@ import type { Context } from "@opencode/plugin/promise/plugin";
 import { startServer } from "../../../src/server/app.ts";
 import { DEFAULT_HELLO_LIMIT, DEFAULT_AUTH_FAIL_LIMIT } from "../../../src/server/rate_limit.ts";
 import { DEFAULT_TRUSTED_PROXIES } from "../../../src/server/client_addr.ts";
+import { RELEASE_HEADER } from "../../../src/shared/http.ts";
+import { RELEASE } from "../../../src/shared/release.ts";
 
 const codeMode = process.env.GRAYBOARD_TEST_CODEMODE === "1";
 const root = process.env.GRAYBOARD_GIT_TEST_ROOT!;
@@ -37,9 +39,10 @@ const app = startServer(config, { hostname: "127.0.0.1", background: false });
 const local = `http://127.0.0.1:${app.server.port}`;
 const fetch0 = globalThis.fetch;
 
-// The launcher's half, on the server's own port: an admin, the service, its OpenCode credential and a run token.
+// The launcher's half, on the server's own port: an admin, the service, its OpenCode credential and a run token. Its
+// admin calls declare this tree's release, as the CLI does (#1735).
 const admin = ((await (await fetch0(`${local}/api/auth/dev-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: ADMIN }) })).json()) as { session_token: string }).session_token;
-const api = async (path: string, body: unknown) => { const r = await fetch0(local + path, { method: "POST", headers: { Authorization: `Bearer ${admin}` }, body: JSON.stringify(body) }); const value = await r.json(); assert(r.ok, `${path}: ${r.status} ${JSON.stringify(value)}`); return value as Record<string, any>; };
+const api = async (path: string, body: unknown) => { const r = await fetch0(local + path, { method: "POST", headers: { Authorization: `Bearer ${admin}`, [RELEASE_HEADER]: RELEASE }, body: JSON.stringify(body) }); const value = await r.json(); assert(r.ok, `${path}: ${r.status} ${JSON.stringify(value)}`); return value as Record<string, any>; };
 await api("/api/admin/services", { name: SERVICE, owners: [ADMIN] });
 const credential = await api(`/api/services/${SERVICE}/credentials`, { source: "opencode" });
 const minted = await fetch0(`${local}/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: `Basic ${btoa(`${credential.client_id}:${credential.client_secret}`)}` }, body: new URLSearchParams({ grant_type: "client_credentials" }) });

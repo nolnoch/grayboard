@@ -21,7 +21,8 @@ import type { AliasUse } from "./store/bindings.ts";
 import type { Writer } from "./store/messages.ts";
 import { sweepStoredBlobs } from "./attachments.ts";
 import { afterCommitOf, isTx, type Read, type Tx } from "./store/tx.ts";
-import { atSite } from "./store/queue.ts";
+import { atSite, background as backgroundWrite } from "./store/queue.ts";
+import { isDeferred } from "./store/busy_backoff.ts";
 import { MissingParent } from "./store/errors.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, formatTeamAddress } from "../shared/addressing.ts";
 import { describeLocation } from "../shared/identity.ts";
@@ -31,6 +32,7 @@ import { writeAudit } from "./audit.ts";
 import { endSessionServer } from "./session_end.ts";
 import { principalOfAuthed, type AuthedUser } from "./auth.ts";
 import type { RequestActor } from "./actors.ts";
+import type { ClientBehind } from "./client_gate.ts";
 import {
   DEFAULT_RETENTION_DAYS, age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
   normalizeBoard, getBoard, mentionTokens, postBranch,
@@ -102,6 +104,9 @@ export type InboxResult = {
 export type ApplicationOptions = {
   humanReach?: HumanReach;
   slackRunning?: () => boolean;
+  // Tell a person through their linked Slack that a client of theirs is behind (#1735 S3): the bridge's notifyUpdate,
+  // called after the bind that saw it commits. It writes client.update_notified once its post succeeds.
+  updateNotify?: (person: { id: number; email: string }, behind: ClientBehind) => void;
   helloLimit?: RateLimit;
   hostedRequestLimit?: RateLimit;
   // Delivery upkeep (role=subscriber) has a bucket of its own (#845).
@@ -254,6 +259,7 @@ type Hub = {
   // Board visibility on a caller's handle (#807 P3 B5a1).
   access: BoardAccess;
   slackRunning: () => boolean;
+  updateNotify: (person: { id: number; email: string }, behind: ClientBehind) => void;
   helloLimiter: RateLimiter;
   // A service principal's bind bucket (#270 D4), in place of helloLimiter's per-user one.
   serviceHelloLimiter: RateLimiter;
@@ -504,6 +510,20 @@ export async function owedBridgeNotice(repo: Repo, tx: Tx, email: string): Promi
   return `your Slack bridge stopped at ${stop.detailAt} (${stop.reason}); linked humans are offline until it reconnects or the server restarts`;
 }
 
+// Whether a person is owed the Slack update notice for this server release (#1735 S3): once per (person, server
+// release), so a second stale machine of theirs isn't told twice (its agent notice covers it). An unlocked read: the
+// row is written by the bridge once its post succeeds (notifyUpdate), which re-checks it before posting and under a
+// lock before writing, so a failed post leaves it owed and a bind never waits on another's notice.
+export async function owedUpdateNotice(repo: Repo, tx: Tx, email: string, server: string): Promise<boolean> {
+  return !updateNotified(await repo.audit.last(tx, UPDATE_NOTIFIED, email), server);
+}
+export const UPDATE_NOTIFIED = "client.update_notified";
+// A client.update_notified row for this server release.
+export function updateNotified(row: { detail: string | null } | null | undefined, server: string): boolean {
+  if (!row?.detail) return false;
+  try { return (JSON.parse(row.detail) as { server_release?: unknown }).server_release === server; } catch { return false; }
+}
+
 // The last bridge stop for target, when it's live (not suppressed, with its time and reason).
 async function liveBridgeStop(repo: Repo, tx: Tx, target: string): Promise<{ at: number; detailAt: string; reason: string } | undefined> {
   const stop = await repo.audit.last(tx, "bridge.stopped", target);
@@ -702,6 +722,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     humanReach: opts.humanReach ?? "team",
     access: boardAccess(repo, opts.humanReach ?? "team"),
     slackRunning: opts.slackRunning ?? (() => false),
+    updateNotify: opts.updateNotify ?? (() => {}),
     now,
     background,
     // Logged and audited once per run of refusals, so a loop floods neither.
@@ -824,8 +845,10 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // on the pool (#807 P3 B2).
   const claimTimer = expiryTimer({
     next: () => repo.claims.nextExpiry(repo.read),
-    sweep: () => atSite("claims", () => repo.write(tx => sweepClaims(repo, hub.access, tx, repo.now()))),
+    // Background (#1293): deferred under another process's SQLite write lock; the timer retries it in 5 s.
+    sweep: () => atSite("claims", () => backgroundWrite(() => repo.write(tx => sweepClaims(repo, hub.access, tx, repo.now())))),
     now: () => repo.now(),
+    quiet: isDeferred,
   }, handles => wake(hub, backgroundCommit("claim expiry wake"), handles));
   const expiry = { arm: () => detached(() => claimTimer.arm()), stop: () => claimTimer.stop() };
   // The session leaves the hub's registry: superseded, revoked or closed.
@@ -1043,7 +1066,9 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // makes it wait behind the holder.
   // Its promise settles once the revocations are written: in the caller's body (which awaits it: its savepoints are
   // awaited), or, outside one, committed through the queue; a failure there is logged, not rejected.
-  function recheckAliases(principal: string | null, by: string | null, h: Read = repo.read, actor?: string): Promise<void> {
+  // `bg`: revalidate's 30 s backstop, a background write (#1293): deferred under another process's SQLite write lock,
+  // and retried by the next tick.
+  function recheckAliases(principal: string | null, by: string | null, h: Read = repo.read, actor?: string, bg = false): Promise<void> {
     const body = async (tx: Tx) => {
       const revoked: (AliasUse & { reason: string })[] = [];
       // One decision per (principal, holder actor, scope): the sweep holds the write queue while it reads. A service
@@ -1077,7 +1102,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       afterEnds(ends.woken, ends.bounces);
     };
     if (isTx(h)) return body(h).then(value => { h.afterCommit(() => committed(value)); });
-    return atSite("alias", () => repo.write(body, committed)).then(() => {}, error => console.error("[grayboard] alias recheck failed:", error));
+    const write = () => repo.write(body, committed);
+    return atSite("alias", () => bg ? backgroundWrite(write) : write()).then(() => {}, error => { if (!isDeferred(error)) console.error("[grayboard] alias recheck failed:", error); });
   }
   // Takes aliases from sessions whose principals may no longer act in their
   // scopes (S9). A holder keeps its ID and its other holds: only the revoked
@@ -1178,7 +1204,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // `tx`: the body the bind runs in; its alias reads and lazy create run on it.
   // `replays`: the caller replays the alias next, so a push session's commit raises its drain gate (#1090), as
   // attachHuman's does; a caller that never replays leaves it down, or live direct messages would wait forever.
-  async function bindNow(tx: Tx, session: ApplicationSession, m: Omit<BindRequest, "type" | "req_id">, replays = false): Promise<BindResult> {
+  // `behind`: the client's release when it is behind the server's (#1735 S3, hosted binds).
+  async function bindNow(tx: Tx, session: ApplicationSession, m: Omit<BindRequest, "type" | "req_id">, replays = false, behind?: ClientBehind): Promise<BindResult> {
     await valid(session, true, tx);
     const { authed } = session;
     if (session.human) fail("bad_request", `the Slack bridge's connection is its user's "${HUMAN_NAME}"; it binds nothing`);
@@ -1290,6 +1317,12 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     setHolds(hub, session, held);
     // The first bind of a user's session after the bridge died carries the death notice, once.
     const owed = await owedBridgeNotice(repo, tx, authed.user_email);
+    // A person's client behind the server's release: their Slack is told once per server release, after the commit;
+    // with no bridge running there is no one to tell, so nothing is read.
+    if (behind && authed.kind === "user" && hub.slackRunning() && await owedUpdateNotice(repo, tx, authed.user_email, behind.server)) {
+      const person = { id: authed.user_id, email: authed.user_email };
+      tx.afterCommit(() => hub.updateNotify(person, behind));
+    }
     const notices = await noticesFor(hub, tx, session.addresses, owed ? [owed] : []);
     if (replays) tx.afterCommit(() => owe(session));
     return { alias: address, held: [...session.holds], ...(notices.length ? { notices } : {}) };
@@ -1759,7 +1792,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       })));
       for (const [i, id] of ids.entries()) if (disabled[i]) application.disconnectUser(id);
       await testPauseAsync("revalidate:between");
-      return recheckAliases(null, null);
+      return recheckAliases(null, null, repo.read, undefined, true);
     },
     sweepHellos: () => {
       hub.helloLimiter.sweep(); hub.serviceHelloLimiter.sweep(); hostedRequestLimiter.sweep(); hostedSubscriberLimiter.sweep();

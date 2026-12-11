@@ -11,7 +11,7 @@
 // writes from the base's file, pinned to a release newer than the base's.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { versionOrder } from "../src/cli/update.ts";
+import { versionOrder } from "../src/shared/semver.ts";
 import { RELEASE_TAG } from "../src/shared/release_verify.ts";
 
 export const MARKETPLACE = join(resolve(import.meta.dir, ".."), ".claude-plugin/marketplace.json");

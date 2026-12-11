@@ -39,6 +39,7 @@ import type { RotateEntry } from "./store/identity.ts";
 import { ensureTeamBoard, onAliasCreated, onTeamJoined, onTeamLeft } from "./teams.ts";
 import type { SlackLinker } from "./slack.ts";
 import type { IdpRecheck } from "./idp_recheck.ts";
+import type { ClientGate } from "./client_gate.ts";
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -1072,6 +1073,8 @@ export type SessionHooks = {
   adminBearer?: (req: Request) => Promise<AuthedUser | undefined>;
   // The dashboard Overview's in-process numbers (#1651 D6); absent, /api/admin/overview answers 501.
   adminOverview?: AdminContext["overview"];
+  // The client release floor (#1735): judges a request a CLI session token authenticated; absent, nothing is judged.
+  clientGate?: ClientGate;
 };
 
 export async function handleHttp(
@@ -1098,6 +1101,11 @@ export async function handleHttp(
     // Not a 401: the token stands, so the auth gate charges nothing and the CLI says to retry, not to sign in.
     if (!(e instanceof IdpUnavailable)) throw e;
     return json({ code: "temporarily_unavailable", message: "the identity provider is unreachable; retry in a minute" }, 503, { "Retry-After": "60" });
+  }
+  // The client release floor (#1735) judges CLI session tokens only: the dashboard's bearer below is not judged.
+  if (authed && sessions.clientGate) {
+    const outdated = sessions.clientGate.check(req, { kind: "session", id: authed.session_id, email: authed.user_email, service: authed.kind === "service" }, "api");
+    if (outdated) return outdated;
   }
   // The dashboard's token reaches the read routes and nothing else: every other route, admin writes included, takes a
   // CLI token alone. The /api/admin/ gate below still authorizes it (org_admin) on every request.
@@ -1185,7 +1193,7 @@ export async function handleHttp(
       recordDecision(repo, repo.read, { user: authed.user_email }, req, decision, read ? { route: path, target: read.target } : { route: path });
     }
     if (!decision.allow) return forbidden(decision.reason);
-    if (read) return serveAdminRead(read.name, url, repo, authed.user_email, { overview: sessions.adminOverview, admins: config.admins, cliIdleDays: config.cliTokenIdleDays ?? DEFAULT_CLI_TOKEN_IDLE_DAYS });
+    if (read) return serveAdminRead(read.name, url, repo, authed.user_email, { overview: sessions.adminOverview, admins: config.admins, cliIdleDays: config.cliTokenIdleDays ?? DEFAULT_CLI_TOKEN_IDLE_DAYS, ...(sessions.clientGate ? { floor: sessions.clientGate.floor } : {}) });
     gate = decision;
   }
   if (path === "/api/admin/roles"          && method === "GET")  return adminRoleList(url, repo, config);

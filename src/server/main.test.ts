@@ -16,7 +16,7 @@ import { mock } from "bun:test";
 const keepAlive = setInterval(() => {}, 1000);
 mock.module(${JSON.stringify(config)}, () => ({ loadConfig: () => ({ store: { kind: "sqlite" as const, path: ":memory:" } }), describeStore: () => "sqlite :memory:", describeBlobs: () => "directory :memory:", describeReauth: () => "off" }));
 mock.module(${JSON.stringify(openRepo)}, () => ({ openRepo: async () => ({}), DatabaseOpenError: class extends Error {} }));
-mock.module(${JSON.stringify(app)}, () => ({ startServer: () => ({
+mock.module(${JSON.stringify(app)}, () => ({ StartFailed: class extends Error {}, startServer: () => ({
   server: { port: 0 },
   stop: ${failure === "throw" ? "" : "async"} () => {
     console.log("stop started");

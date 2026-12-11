@@ -1,0 +1,58 @@
+[
+  {
+    "name": "team",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "create",
+            "add",
+            "remove",
+            "leave",
+            "policy",
+            "members",
+            "invite",
+            "withdraw",
+            "archive",
+            "create_alias",
+            "delete_alias"
+          ]
+        },
+        "team": {
+          "type": "string"
+        },
+        "member": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "member",
+            "owner"
+          ]
+        },
+        "policy": {
+          "type": "string",
+          "enum": [
+            "open",
+            "collaborative",
+            "delegating"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "team"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

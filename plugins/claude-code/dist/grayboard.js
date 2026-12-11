@@ -14157,7 +14157,7 @@ class StdioServerTransport {
 // package.json
 var package_default = {
   name: "grayboard",
-  version: "4.0.1",
+  version: "4.1.0",
   description: "Durable Claude-to-Claude message bus over the channels protocol",
   type: "module",
   private: true,
@@ -31560,6 +31560,18 @@ var StreamableHTTPClientTransport = class {
 import { setTimeout as sleep3 } from "timers/promises";
 import { connect as tcpConnect } from "net";
 import { createHash } from "crypto";
+
+// src/shared/http.ts
+var HTTP_TIMEOUT_MS = 30000;
+function transferTimeoutMs(bytes) {
+  return HTTP_TIMEOUT_MS + Math.ceil(bytes / 128);
+}
+function describeFetchError(e, ms) {
+  return e instanceof Error && e.name === "TimeoutError" ? `no answer within ${Math.round(ms / 1000)}s` : e.message;
+}
+var RELEASE_HEADER = "Grayboard-Release";
+
+// adapters/hosted-core/src/wire.ts
 var ACTOR_HEADER = "X-Grayboard-Actor";
 var ACTOR_MIN_SERVER = "4.1.0";
 var LABEL = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -31584,9 +31596,28 @@ function actorChecked(tool, actor, structured) {
   if (tool === "bind" && actor !== undefined && typeof structured?.actor !== "string")
     throw new ServerTooOld;
 }
-function revokedIn(error) {
+
+class ClientOutdated extends Error {
+}
+var OUTDATED_FALLBACK = "This grayboard client is older than the server supports: update it (run `grayboard update`)";
+async function clientOutdated(response, client) {
+  if (response.status !== 426)
+    return;
+  const body = await response.clone().json().catch(() => {
+    return;
+  });
+  if ((body?.code ?? body?.error?.data?.code) !== "client_outdated")
+    return;
+  if (client.update !== undefined) {
+    const floor = body?.min_release ?? body?.error?.data?.min_release;
+    return new ClientOutdated(`grayboard ${client.version} is older than this server supports (\u2265 ${shownText(floor) ? serverText(floor) : "a newer release"}): update it (${client.update})`);
+  }
+  const message = body?.message ?? body?.error?.message;
+  return new ClientOutdated(shownText(message) ? serverText(message) : OUTDATED_FALLBACK);
+}
+function terminalIn(error) {
   for (let e = error, depth = 0;e && depth < 8; e = e.cause, depth++)
-    if (e instanceof AgentRevoked)
+    if (e instanceof AgentRevoked || e instanceof ClientOutdated)
       return e;
   return;
 }
@@ -31637,7 +31668,7 @@ class LeaseUnavailable extends SubscriberError {
     super(code);
   }
 }
-var domainCodes = new Set(["identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown"]);
+var domainCodes = new Set(["identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown", "client_outdated"]);
 function subscriberError(value, leaseOperation) {
   const code = value?.code;
   const domain = typeof code === "string" && domainCodes.has(code) ? code : "invalid_response";
@@ -31820,7 +31851,7 @@ class Connection {
   constructor(wireOptions, authProvider, signal, beforeRetry) {
     this.wireOptions = wireOptions;
     this.signal = signal;
-    this.client = new Client(wireOptions.client, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    this.client = new Client({ name: wireOptions.client.name, version: wireOptions.client.version }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
     const endpoint = new URL(wireOptions.url);
     const transport = new StreamableHTTPClientTransport(endpoint, {
       authProvider,
@@ -31862,6 +31893,9 @@ class Connection {
           this.answeredAt = performance.now();
           if (await agentRevoked(response))
             throw new AgentRevoked;
+          const outdated = await clientOutdated(response, this.wireOptions.client);
+          if (outdated)
+            throw outdated;
           if (connecting && !response.ok && ![401, 403, 429].includes(response.status) && !gatewayStatuses.has(response.status)) {
             this.refusal = new ConnectRefused(response.status, (await response.clone().text().catch(() => "")).slice(0, 4096));
           }
@@ -31893,6 +31927,7 @@ class Connection {
     };
   }
   decorate(headers) {
+    headers.set(RELEASE_HEADER, this.wireOptions.client.version);
     if (this.wireOptions.actor !== undefined)
       headers.set(ACTOR_HEADER, this.wireOptions.actor);
   }
@@ -31901,9 +31936,9 @@ class Connection {
       return await pending;
     } catch (error) {
       capServerText(error);
-      const revoked = revokedIn(error);
-      if (revoked)
-        throw revoked;
+      const terminal = terminalIn(error);
+      if (terminal)
+        throw terminal;
       if (!(error instanceof ConnectRefused) && scopeRefusal(error))
         throw new InsufficientScope(error);
       throw !this.signal.aborted && !(error instanceof ServerUnreachable) && unreachable(error) ? new ServerUnreachable(error) : error;
@@ -32953,6 +32988,14 @@ ${config.clientId}`)}.json`);
       if (await hash() !== e.configuration.configHash)
         throw new Refusal("binding", `Grayboard sign-in changed in ${this.config.harness}`);
     };
+    const checked = async (e, f) => {
+      await check(e);
+      try {
+        return await f();
+      } finally {
+        await check(e);
+      }
+    };
     return {
       capture: async (sessionID) => {
         const s = await this.live();
@@ -32975,14 +33018,8 @@ ${config.clientId}`)}.json`);
           watcher.dispose();
         } };
       },
-      token: async (e) => {
-        await check(e);
-        return this.token();
-      },
-      unauthorized: async (e, token) => {
-        await check(e);
-        await this.unauthorized(token);
-      },
+      token: (e) => checked(e, () => this.token()),
+      unauthorized: (e, token) => checked(e, () => this.unauthorized(token)),
       rotated: (_e, changed) => {
         const listener = () => changed();
         this.rotations.add(listener);
@@ -35229,7 +35266,7 @@ var fields = ["state", "message", "sessionID", "time", "held", "ownership", "ope
 var states = new Set(["approved", "active", "paused", "unbound", "unenrolled", "retrying", "rebinding", "degraded"]);
 var OPERATIONS = ["diagnostic_save", "diagnostic_emit", "pause", "configured_bind", "delivery", "enroll", "prepare", "subscriber", "reopen", "restore", "event", "stream", "before_bind", "after", "hook_dispose", "rpc_dispose", "latch_save", "wire_close", "subscription_close", "delivery_release", "release_upload", "session_end", "pause_save", "child_end", "watch_dispose", "login", "logout", "refresh", "child_register", "receipt_hook", "instructions", "login_link", "recover", "session_update"];
 var operations = new Set(OPERATIONS);
-var codes = new Set(["retry_exhausted", "operation_failed", "identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown", "invalid_response", "server_unreachable", "server_busy", "subscription_closed", "native_access_expired", "login_required", "refresh_outcome_unknown", "server_outdated", "delivery_held_elsewhere", "refresh_in_progress", "revoke_queued"]);
+var codes = new Set(["retry_exhausted", "operation_failed", "identity_unknown", "alias_held", "not_found", "unbound", "refused", "internal_error", "bad_request", "unauthenticated", "forbidden", "rate_limited", "receipt_capacity", "root_is_child", "invalid_registration", "session_ended", "session_unknown", "invalid_response", "server_unreachable", "server_busy", "subscription_closed", "native_access_expired", "login_required", "refresh_outcome_unknown", "server_outdated", "client_outdated", "delivery_held_elsewhere", "refresh_in_progress", "revoke_queued"]);
 function failureCode(error) {
   if (error instanceof DeliveryStopped)
     return "retry_exhausted";
@@ -35243,6 +35280,8 @@ function failureCode(error) {
     return error.reason === "expired" ? "native_access_expired" : error.reason;
   if (error instanceof ServerOutdated)
     return "server_outdated";
+  if (error instanceof ClientOutdated)
+    return "client_outdated";
   if (error instanceof DeliveryHeldElsewhere)
     return "delivery_held_elsewhere";
   if (error instanceof RefreshInProgress)
@@ -35263,7 +35302,7 @@ function failureMessage(error, resumeHint) {
     return `Server at capacity; ${resumeHint}`;
   if (error instanceof ServerUnreachable)
     return `Server unreachable; ${resumeHint}`;
-  if (error instanceof AccessExpired || error instanceof ServerOutdated || error instanceof DeliveryHeldElsewhere)
+  if (error instanceof AccessExpired || error instanceof ServerOutdated || error instanceof ClientOutdated || error instanceof DeliveryHeldElsewhere)
     return error.message;
   if (error instanceof RefreshInProgress)
     return `${error.message}; ${resumeHint}`;
@@ -36101,15 +36140,6 @@ var native_tools_default = [
   }
 ];
 
-// src/shared/http.ts
-var HTTP_TIMEOUT_MS = 30000;
-function transferTimeoutMs(bytes) {
-  return HTTP_TIMEOUT_MS + Math.ceil(bytes / 128);
-}
-function describeFetchError(e, ms) {
-  return e instanceof Error && e.name === "TimeoutError" ? `no answer within ${Math.round(ms / 1000)}s` : e.message;
-}
-
 // adapters/hosted-core/src/attachments.ts
 class AttachmentRefused extends Error {
   status;
@@ -36199,7 +36229,7 @@ class HostedAttachments {
       const token = await this.options.auth.token();
       if (!token)
         throw new AccessExpired(this.options.harness, this.options.loginAction, "login_required");
-      const headers = new Headers({ Authorization: `Bearer ${token}`, ...as.handle ? { "X-Grayboard-Session": as.handle } : {}, ...as.actor !== undefined ? { [ACTOR_HEADER]: as.actor } : {} });
+      const headers = new Headers({ Authorization: `Bearer ${token}`, ...as.handle ? { "X-Grayboard-Session": as.handle } : {}, ...as.actor !== undefined ? { [ACTOR_HEADER]: as.actor } : {}, [RELEASE_HEADER]: this.options.release });
       if (body) {
         headers.set("Content-Type", "application/octet-stream");
         headers.set("Content-Length", String(body.length));
@@ -36223,6 +36253,9 @@ class HostedAttachments {
       }
       if (await agentRevoked(response))
         throw new AgentRevoked;
+      const outdated = await clientOutdated(response, { version: this.options.release, update: this.options.update });
+      if (outdated)
+        throw outdated;
       const refusal = object({ code: string2(), message: string2() }).safeParse(await response.json().catch(() => {
         return;
       }));
@@ -36536,6 +36569,8 @@ class ToolProxy {
       resource,
       auth: options.auth,
       harness: options.harness,
+      release: options.wire.client.version,
+      update: options.wire.client.update,
       loginAction: options.loginAction,
       signal: this.closing.signal,
       roots: options.roots ?? attachRoots(),
@@ -37972,7 +38007,7 @@ class Controller {
           await this.wait(ROTATION_POLL_MS, signal);
           continue;
         }
-        if (error instanceof Refusal || error instanceof DeliveryStopped || error instanceof AgentRevoked || error instanceof ServerTooOld)
+        if (error instanceof Refusal || error instanceof DeliveryStopped || error instanceof AgentRevoked || error instanceof ServerTooOld || error instanceof ClientOutdated)
           throw error;
         if (error instanceof LeaseUnavailable || error instanceof SessionEnded) {
           if (error instanceof SessionEnded && wire?.handle)

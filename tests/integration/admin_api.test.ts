@@ -9,6 +9,7 @@ import { drained, exec, row } from "../support/repo_sql.ts";
 import { AdminRows, adminReadRoute, serveAdminRead } from "../../src/server/admin_api.ts";
 import { seed } from "../support/seed.ts";
 import pkg from "../../package.json" with { type: "json" };
+import { MIN_CLIENT_RELEASE, RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com";
 const ROOT = "root@example.com";
@@ -234,6 +235,30 @@ describe("reads", () => {
     ]);
     expect((await srv.api(root, "GET", "/api/admin/user-actors?email=nobody@example.com")).body.rows).toEqual([]);
     expect((await srv.api(root, "GET", "/api/admin/user-actors")).status).toBe(400);
+  });
+
+  test("client-releases counts the live credentials seen in the window by (client, release), against the floor", async () => {
+    const [a, root] = await Promise.all([srv.login(A), srv.login(ROOT)]);
+    expect((await srv.api(a, "GET", "/api/whoami")).status).toBe(200);
+    expect((await srv.api(root, "GET", "/api/whoami")).status).toBe(200);
+    await until(async () => Number((await row<{ n: number }>(srv, "SELECT count(*) AS n FROM client_releases"))!.n) === 2);
+    // A's session also seen on an old release an hour ago, as before its upgrade.
+    const aSession = (await row<{ id: number }>(srv, "SELECT s.id FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ? ORDER BY s.id DESC LIMIT 1", A))!.id;
+    await exec(srv, "INSERT INTO client_releases (credential_kind, credential_id, release, client_id, seen_at) VALUES ('session', ?, '1.0.0', NULL, ?)", String(aSession), Date.now() - 3_600_000);
+    expect((await srv.api(a, "GET", "/api/admin/client-releases")).status).toBe(403);
+    const r = await srv.api(root, "GET", "/api/admin/client-releases");
+    expect(r.status).toBe(200);
+    expect(r.body.next).toBeNull();
+    expect(r.body.rows).toEqual([{
+      floor: MIN_CLIENT_RELEASE, window_days: 7, below_floor: 1, truncated: false,
+      groups: [
+        { client_id: null, release: RELEASE, credentials: 2, below_floor: false },
+        { client_id: null, release: "1.0.0", credentials: 1, below_floor: true },
+      ],
+    }]);
+    // A revoked session leaves the view at once.
+    await exec(srv, "UPDATE sessions SET revoked_at = ? WHERE id = ?", Date.now(), aSession);
+    expect((await srv.api(root, "GET", "/api/admin/client-releases")).body.rows[0].groups).toEqual([{ client_id: null, release: RELEASE, credentials: 1, below_floor: false }]);
   });
 
   test("overview is a 501 where the server serves no overview getters", async () => {

@@ -24,6 +24,7 @@ import { accessAudits } from "../support/audit.ts";
 import { browse as browseConsent } from "../support/hosted_oauth.ts";
 import { until } from "../support/until.ts";
 import { stubProvider } from "../support/stub_provider.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const CLIENT = "grayboard-pi";
 const FIXTURE = join(import.meta.dir, "../../adapters/hosted-core/tests/fixtures/login-client.ts");
@@ -165,7 +166,7 @@ test("login round trip: PKCE through the real consent page, a 0600 store, and a 
   expect(s.loginRequired).toBeUndefined();
   expect((await Bun.file(l.path).stat()).mode & 0o777).toBe(0o600);
   expect(grants()).toBe(1);
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } }, { token: () => l.token() }, new AbortController().signal);
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } }, { token: () => l.token() }, new AbortController().signal);
   await wire.connect();
   expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
   await wire.close();
@@ -607,7 +608,7 @@ test("403 insufficient_scope needs a new login, never a refresh", async () => {
   const l = login();
   const credential = l.credential();
   const e = await credential.capture("raw-root");
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } },
     { token: () => credential.token(e), onUnauthorized: async () => credential.unauthorized(e, "") }, new AbortController().signal);
   const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined, undefined)).then(() => undefined, err => err);
   await wire.close();
@@ -619,7 +620,7 @@ test("a 401 runs one forced refresh, then the retried request succeeds", async (
   await seed({ access: "unknown-access-token-0123456789abcdefghijklmnopqr", expiresIn: 3_600_000 });
   const l = login();
   let current = "";
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } },
     { token: async () => (current = await l.token()), onUnauthorized: async () => l.unauthorized(current) }, new AbortController().signal);
   await wire.connect();
   expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
@@ -637,7 +638,7 @@ test("a 401's forced refresh fires rotated once, when the retried request is ser
   const e = await port.capture("raw-root");
   let heard = 0, current = "";
   const watching = port.rotated!(e, () => { heard++; });
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } },
     { token: async () => (current = await port.token(e)), onUnauthorized: async () => port.unauthorized(e, current) }, new AbortController().signal);
   try {
     await wire.connect();
@@ -674,6 +675,69 @@ test("credential port: capture, check, token; logout revokes the grant, drifts e
   expect(audits("oauth.revoked")).toBe(1);
   expect(liveGrants()).toBe(0);
   expect(refreshes).toBe(0);
+});
+
+// #1753: another process's sign-in change that lands between the port's store reads is the binding refusal every
+// root drifts on, never a sign-out of this enrollment (a pause with the wrong message) or the new sign-in's token.
+// `between` runs once, after the port's first read (its check) and before any later one.
+function interleave(l: Login, between: () => Promise<void>) {
+  const read = l.read.bind(l);
+  let first = true;
+  l.read = async () => {
+    const s = await read();
+    if (first) { first = false; await between(); }
+    return s;
+  };
+}
+const binding = (error: unknown) => {
+  expect(error).toBeInstanceOf(Refusal);
+  expect(error).not.toBeInstanceOf(AccessExpired);
+  expect((error as Refusal).code).toBe("binding");
+  // A cause would let the controller's accessExpiry unwrap the sign-out again.
+  expect((error as Error).cause).toBeUndefined();
+};
+
+test("credential port: a logout between the check and the token read is the binding refusal, not a sign-out", async () => {
+  await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  interleave(l, () => login().logout());
+  binding(await credential.token(e).then(() => undefined, error => error));
+});
+
+test("credential port: a new login between the check and the token read is the binding refusal, never the new sign-in's token", async () => {
+  const { store } = await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  const other = await issueOAuth(app.repo, resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), CLIENT);
+  interleave(l, () => writeJsonAtomic(l.path, { ...store, epoch: "signed-in-again", access: other.token, refresh: other.refreshToken }));
+  const outcome = await credential.token(e).then(token => token, error => error);
+  expect(outcome).not.toBe(other.token);
+  binding(outcome);
+});
+
+test("credential port: a logout between a 401's check and its refresh is the binding refusal", async () => {
+  const { store } = await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  interleave(l, () => login().logout());
+  binding(await credential.unauthorized(e, store.access!).then(() => undefined, error => error));
+});
+
+test("credential port: with no sign-in change, token serves, and a refresh within the epoch serves the refreshed token", async () => {
+  await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  expect(await credential.token(e)).toBe((await l.read())!.access!);
+  await writeJsonAtomic(l.path, { ...(await l.read())!, accessExpiresAt: Date.now() - 1_000 });
+  const refreshed = await credential.token(e);
+  expect(refreshes).toBe(1);
+  expect(refreshed).toBe((await l.read())!.access!);
+  await credential.check(e);
 });
 
 test("a revoke the server doesn't confirm stays queued and says why: on an unknown refresh outcome and on logout", async () => {

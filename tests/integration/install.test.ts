@@ -93,6 +93,7 @@ over() { [ -n "$max" ] && [ "$(wc -c < "$1")" -gt "$max" ]; }
 # " -w " as its own word: the temp dir's random name can hold "-w".
 case " $args " in
   *" -w "*) echo "\${STUB_LATEST:-https://github.com/x/grayboard/releases/tag/v9.9.9}"; exit 0 ;;
+  *"/contents/.claude-plugin/marketplace.json"*) echo "$args" >> "${dir}/pin.log"; [ -f "${dir}/marketplace.json" ] || exit 22; cat "${dir}/marketplace.json"; exit 0 ;;
   *"/repos/"*) echo "$args" >> "${dir}/api.log"; over "${dir}/digests.json" && exit 63; cat "${dir}/digests.json"; exit 0 ;;
 esac
 if [ -n "$out" ]; then
@@ -119,7 +120,15 @@ case "$1 $2 $3" in
 esac`);
   writeFileSync(join(dir, "env"), "GRAYBOARD_DB_PATH=/x\nGRAYBOARD_HTTP_PORT=9123\n");
   writeFileSync(join(dir, "bin", "grayboard-server"), "old");
+  pinPlugin("v9.9.9");
 });
+
+// The default branch's Claude Code plugin pin, as the contents API serves it raw (#1735); null: not served.
+function pinPlugin(ref: string | null) {
+  const p = join(dir, "marketplace.json");
+  if (ref === null) return rmSync(p, { force: true });
+  writeFileSync(p, JSON.stringify({ name: "grayboard", plugins: [{ name: "grayboard", source: { source: "git-subdir", url: "https://github.com/nolnoch/grayboard.git", path: "plugins/claude-code", ref, sha: "0".repeat(40) } }] }, null, 2));
+}
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
@@ -695,4 +704,34 @@ test("an install removes staging dirs an interrupted install left, keeping a rec
   expect(r.out).toContain(`grayboard: removed ${stale}, left by an interrupted install`);
   expect(existsSync(stale)).toBe(false);
   expect(existsSync(join(fresh, "grayboard"))).toBe(true);
+});
+
+test("a server whose client release floor is past the Claude Code plugin pin is refused, naming the pin-first order (#1735)", () => {
+  // The stub server reports 9.9.9 as its floor.
+  pinPlugin("v9.9.8");
+  expectRefused(install(), "v9.9.9's server refuses clients below 9.9.9, but the Claude Code plugin is pinned to v9.9.8, so `grayboard update` can't bring plugins up to it. Merge v9.9.9's plugin-pin PR first");
+  pinPlugin("v9.9.9-rc1");
+  expectRefused(install(), "pinned to v9.9.9-rc1");
+  expect(readFileSync(join(dir, "pin.log"), "utf8")).toContain("https://api.github.com/repos/nolnoch/grayboard/contents/.claude-plugin/marketplace.json");
+});
+
+test("a plugin pin at or past the server's floor installs; a CLI-only install doesn't read the pin (#1735)", () => {
+  pinPlugin("v10.0.0");
+  expect(install().code).toBe(0);
+  rmSync(join(dir, "pin.log"));
+  pinPlugin("v1.0.0");
+  const r = install({ server: false });
+  expect(r.code, r.out + r.err).toBe(0);
+  expect(existsSync(join(dir, "pin.log"))).toBe(false);
+});
+
+test("an unreadable plugin pin, or a server reporting no floor, is refused (#1735)", () => {
+  pinPlugin(null);
+  expectRefused(install(), "couldn't read the Claude Code plugin pin from https://api.github.com/repos/nolnoch/grayboard/contents/.claude-plugin/marketplace.json");
+  writeFileSync(join(dir, "marketplace.json"), "{}");
+  expectRefused(install(), "the Claude Code plugin pin at https://api.github.com/repos/nolnoch/grayboard/contents/.claude-plugin/marketplace.json names no release");
+  pinPlugin("v9.9.9");
+  const quiet = "#!/bin/sh\n[ \"$1\" = --version ] && echo 9.9.9\n";
+  publish({ ...RELEASE, "grayboard-server": quiet });
+  expectRefused(install(), "the downloaded grayboard-server reports no client release floor ('')");
 });

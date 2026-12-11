@@ -13,6 +13,8 @@ import { LeaseUnavailable, NativeWire, SubscriberError, Wire, type WireOptions }
 import type { DeliveryEvent } from "../../src/server/application.ts";
 import type { PendingDelivery } from "../../src/server/delivery.ts";
 import { until } from "./until.ts";
+import { RELEASE } from "../../src/shared/release.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
 
 export const HOSTED_CLIENT = "grayboard-pi";
 export const HOSTED_SCOPES = ["grayboard:tools", "grayboard:delivery"];
@@ -44,6 +46,8 @@ export type HostedOptions = {
   launcher?: true;
   // The agent every request names in X-Grayboard-Actor (#1691 §7), as hosted-core's harness session does; default none.
   actor?: string;
+  // The grayboard release its wires and byte requests declare in Grayboard-Release (#1735); default this tree's RELEASE.
+  release?: string;
 };
 
 // One item of the lease's inbox: { id, actionable, event } and the lease
@@ -117,7 +121,7 @@ export class HostedSession {
   ) {
     const client = opts.clientName ?? HOSTED_CLIENT;
     this.sessionId = opts.sessionId ?? `test-${randomBytes(8).toString("hex")}`;
-    const options: WireOptions = { url, client: { name: client, version: "1.0.0" } };
+    const options: WireOptions = { url, client: { name: client, version: opts.release ?? RELEASE } };
     const auth = { token: opts.token ?? (async () => token) };
     this.wireOptions = options;
     this.native = new NativeWire(options, auth, this.abort.signal);
@@ -216,7 +220,7 @@ export class HostedSession {
   // One request to the hosted attachment routes, its response unchecked. `path`
   // follows `<url>/attachments`: `?filename=…` or `/<id>`.
   attachmentRaw(method: "POST" | "GET" | "DELETE", path: string, body?: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>): Promise<Response> {
-    const headers = new Headers({ Authorization: `Bearer ${this.token}`, ...(this.handle === undefined ? {} : { "X-Grayboard-Session": this.handle }), ...(this.opts.actor === undefined ? {} : { "X-Grayboard-Actor": this.opts.actor }) });
+    const headers = new Headers({ Authorization: `Bearer ${this.token}`, ...(this.handle === undefined ? {} : { "X-Grayboard-Session": this.handle }), ...(this.opts.actor === undefined ? {} : { "X-Grayboard-Actor": this.opts.actor }), [RELEASE_HEADER]: this.wireOptions.client.version });
     if (body) headers.set("Content-Type", "application/octet-stream");
     return fetch(`${this.wireOptions.url}/attachments${path}`, { method, headers, ...(body ? { body } : {}) });
   }

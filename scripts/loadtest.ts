@@ -92,6 +92,8 @@ import { HOSTED_CLIENT, HOSTED_SCOPES } from "../tests/support/hosted_session.ts
 import { devLogin, ServerProcess } from "../tests/support/server.ts";
 import { startDelayProxy, type DelayProxy } from "../tests/support/delay_proxy.ts";
 import { ADMIN_CLIENT_ID, ADMIN_SCOPE } from "../src/server/oauth-config.ts";
+import { RELEASE_HEADER } from "../src/shared/http.ts";
+import { RELEASE } from "../src/shared/release.ts";
 import { dashSummary, judgeDashboard, optionalViews, startDashboard, type DashResult, type DashRow } from "./loadtest_dashboard.ts";
 import { BUCKETS, PROOF_OPS, SVC_READS, type DriverConfig, type DriverFinal, type DriverSession, type DriverWindow, type Hist, type ReadProof } from "./loadtest_driver.ts";
 
@@ -535,7 +537,7 @@ type AdminApi = (method: string, path: string, body: unknown, want: number) => P
 async function seedService(base: string, o: Options, emails: string[], runS: number): Promise<{ token: string; api: AdminApi }> {
   const admin = await devLogin(base, ADMIN);
   const api: AdminApi = async (method, path, body, want) => {
-    const r = await fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${admin}` }, body: JSON.stringify(body) });
+    const r = await fetch(`${base}${path}`, { method, headers: { Authorization: `Bearer ${admin}`, [RELEASE_HEADER]: RELEASE }, body: JSON.stringify(body) });
     const text = await r.text();
     if (r.status !== want) throw new Error(`${method} ${path}: ${r.status} ${text}`);
     return JSON.parse(text);

@@ -28,6 +28,7 @@ export const DASH_VIEWS: DashView[] = [
   { view: "teams", route: "teams", params: () => ({}) },
   { view: "team", route: "team", params: t => t.team === null ? null : { name: t.team } },
   { view: "team-bindings", route: "role-bindings", params: t => t.team === null ? null : { scope: t.team, role: "team_owner" } },
+  { view: "releases", route: "client-releases", params: () => ({}) },
 ];
 
 // What the leg measured: polls run, requests per view (latency histogram, client seconds; errors: any answer but a

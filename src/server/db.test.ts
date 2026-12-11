@@ -27,6 +27,8 @@ import { cursorsContract } from "./store/cursors.contract.ts";
 import { sqliteCursorsBackend } from "./store/cursors.contract.sqlite.ts";
 import { writeReceiptsContract } from "./store/write_receipts.contract.ts";
 import { sqliteWriteReceiptsBackend } from "./store/write_receipts.contract.sqlite.ts";
+import { clientReleasesContract } from "./store/client_releases.contract.ts";
+import { sqliteClientReleasesBackend } from "./store/client_releases.contract.sqlite.ts";
 import { auditContract } from "./store/audit.contract.ts";
 import { sqliteAuditBackend } from "./store/audit.contract.sqlite.ts";
 import { slackContract } from "./store/slack.contract.ts";
@@ -401,6 +403,8 @@ describe("cursors contract (SQLite)", () => cursorsContract(sqliteCursorsBackend
 describe("write receipts contract (SQLite)", () => writeReceiptsContract(sqliteWriteReceiptsBackend));
 describe("audit contract (SQLite)", () => auditContract(sqliteAuditBackend));
 describe("slack contract (SQLite)", () => slackContract(sqliteSlackBackend));
+// The client releases group's rows, shared with the Postgres store (#1735 S4).
+describe("client releases contract (SQLite)", () => clientReleasesContract(sqliteClientReleasesBackend));
 // The hosted sessions group's rows, shared with the Postgres store (#807 P3 C8a); its settled-Tx refusals moved there.
 describe("hosted contract (SQLite)", () => hostedContract(sqliteHostedBackend));
 describe("auth cache contract (SQLite)", () => authCacheContract(sqliteAuthCacheBackend));

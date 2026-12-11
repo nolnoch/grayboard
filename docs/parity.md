@@ -2,9 +2,9 @@
 
 ```doc-meta
 owns: capability parity across harnesses and modes: per harness × mode cell, supported, gap (issue) or n/a (reason), and where it is proven
-invariants: parity by addition (a cell becomes supported without taking anything from another cell); a feature or fix PR names the cells it changes; a gap cell links an issue or says unfiled; mechanisms stay in their owner docs, this doc holds status; each row's reasons and proof are in parity-delivery.md (rows 1–8), parity-access.md (rows 9–16) and parity-server.md (rows 17–25)
+invariants: parity by addition (a cell becomes supported without taking anything from another cell); a feature or fix PR names the cells it changes; a gap cell links an issue or says unfiled; mechanisms stay in their owner docs, this doc holds status; each row's reasons and proof are in parity-delivery.md (rows 1–8), parity-access.md (rows 9–16) and parity-server.md (rows 17–26)
 code-pointers: adapters/pi/, adapters/omp/, adapters/opencode/, adapters/pi-family/, adapters/opencode-v2/, adapters/hosted-core/src/, plugins/claude-code/src/, src/local/mcp.ts, src/server/hosted.ts
-companions: parity-delivery.md (rows 1–8), parity-access.md (rows 9–16), parity-server.md (rows 17–25), adapters.md, adapters-hosted.md (adapter and push mechanics), handles.md, child-sessions.md, sessions.md (handles, child sessions, name record), server-hosted-mcp.md, server-oauth.md (hosted wire and login), slack-bridge.md (human handles)
+companions: parity-delivery.md (rows 1–8), parity-access.md (rows 9–16), parity-server.md (rows 17–26), adapters.md, adapters-hosted.md (adapter and push mechanics), handles.md, child-sessions.md, sessions.md (handles, child sessions, name record), server-hosted-mcp.md, server-oauth.md (hosted wire and login), slack-bridge.md (human handles)
 ```
 
 The baseline every later change is measured against: as of v2.4.0, every cell is supported or n/a, with no open gap. A cell says what a user of that harness in that mode gets; how it works is in the owner doc the evidence links. "Proof" names a test or e2e suite only where one exercises that cell; `—` means none does.
@@ -51,10 +51,11 @@ The baseline every later change is measured against: as of v2.4.0, every cell is
 | 23 | List and revoke one sign-in (an OAuth grant or a CLI token) at a time, own or (admin) another user's | n/a | yes | n/a | yes | n/a | yes | n/a | yes |
 | 24 | Per-agent identity (actor): each harness session names its agent beside the credential, holds one root session, and is revoked and restored on its own | n/a | yes | n/a | yes | n/a | yes | n/a | yes |
 | 25 | A service's agents form teams and invite people (`team` tool) | n/a | yes | n/a | yes | n/a | yes | n/a | yes |
+| 26 | An outdated client is refused with `client_outdated`, and one behind the server is told to update | n/a | yes | n/a | yes | n/a | yes | n/a | yes |
 
 ## Evidence by row
 
-Rows 1–8: `parity-delivery.md`. Rows 9–16: `parity-access.md`. Rows 17–25: `parity-server.md`.
+Rows 1–8: `parity-delivery.md`. Rows 9–16: `parity-access.md`. Rows 17–26: `parity-server.md`.
 
 ## Notes (known limits, not cells)
 
@@ -68,7 +69,7 @@ Rows 1–8: `parity-delivery.md`. Rows 9–16: `parity-access.md`. Rows 17–25:
 
 ## Maintaining parity
 
-- A feature or fix PR names the cells it changes (row number and column) and updates this doc and the row's proof (`parity-delivery.md`, rows 1–8; `parity-access.md`, rows 9–16; `parity-server.md`, rows 17–25) in the same change.
+- A feature or fix PR names the cells it changes (row number and column) and updates this doc and the row's proof (`parity-delivery.md`, rows 1–8; `parity-access.md`, rows 9–16; `parity-server.md`, rows 17–26) in the same change.
 - A new capability lands in every applicable cell, or files a gap issue per cell it leaves and adds the row with those gap cells. An n/a cell states why the capability can't apply. Local mode is the single-user edition (`vision.md` §1): a capability that only means something with more than one principal (roles, grants, service principals, cross-user policy) is n/a in every local cell, not a gap.
 - Parity by addition: moving a cell to supported never removes a capability from another cell.
 
@@ -82,4 +83,4 @@ The hosted MCP Events view (`events/list`, `events/poll`, `events/stream`, and `
 
 Per-grant write capability and grant-expiry ends (#1683 B; `server-grant-write.md`, `server-hosted-ownership.md`) are server-side: every hosted cell's client (the built-ins, OpenCode's CIMD client) stays write-trusted and its grants are migrated writable, so no cell changes; local cells would be n/a (grants exist only on a server). Proof: `tests/integration/hosted_read_only.test.ts`, `tests/integration/hosted_grant_expiry.test.ts`.
 
-The Rust client SDK (`sdk/rust`, #929) is a library for services, not a harness adapter: no column, no cell. Its envelope is proved equal to hosted-core's by `tests/integration/rust_fixtures.test.ts` and the Rust test `requests_match_the_reference_clients_recording`, and its round trip by `tests/integration/rust_sdk.test.ts` (`scripts/e2e.sh rust-sdk`); its push delivery stream (`sdk-rust.md` §2), a typed method per native tool (`sdk-rust.md` §3) and its conformance driver, which runs every hosted scenario of `tests/conformance/` as `hosted/rust` (`sdk-rust.md` §4), are built, and so is its use of the server's service credential (row 21): `ClientCredentials` mints its own run tokens with a `generic` credential, which the example and the conformance run use, and `Federated` with a CI job's OIDC token and no secret (`sdk-rust-credentials.md`; proof: `credential_tests.rs` `federated_*`, `rust_sdk.test.ts`'s federated run). Row 24's actor is built too: `Client::with_actor` names one agent per client under any credential (`sdk-rust.md` §1). Proof: the crate's `the_actor_rides_every_request_of_both_connections`, `a_bind_answered_without_the_actor_is_server_too_old` and `a_revoked_agents_403_is_agent_revoked`, and `tests/integration/rust_sdk.test.ts`, whose example run sets `GRAYBOARD_ACTOR` and finds its root under that actor.
+The Rust client SDK (`sdk/rust`, #929) is a library for services, not a harness adapter: no column, no cell. Its envelope is proved equal to hosted-core's by `tests/integration/rust_fixtures.test.ts` and the Rust test `requests_match_the_reference_clients_recording`, and its round trip by `tests/integration/rust_sdk.test.ts` (`scripts/e2e.sh rust-sdk`); its push delivery stream (`sdk-rust.md` §2), a typed method per native tool (`sdk-rust.md` §3) and its conformance driver, which runs every hosted scenario of `tests/conformance/` as `hosted/rust` (`sdk-rust.md` §4), are built, and so is its use of the server's service credential (row 21): `ClientCredentials` mints its own run tokens with a `generic` credential, which the example and the conformance run use, and `Federated` with a CI job's OIDC token and no secret (`sdk-rust-credentials.md`; proof: `credential_tests.rs` `federated_*`, `rust_sdk.test.ts`'s federated run). Row 24's actor is built too: `Client::with_actor` names one agent per client under any credential (`sdk-rust.md` §1). Proof: the crate's `the_actor_rides_every_request_of_both_connections`, `a_bind_answered_without_the_actor_is_server_too_old` and `a_revoked_agents_403_is_agent_revoked`, and `tests/integration/rust_sdk.test.ts`, whose example run sets `GRAYBOARD_ACTOR` and finds its root under that actor. Row 25's `team` is built as typed per-op methods (`Session::team_*`, `sdk-rust.md` §3, #1727). Proof: `tools_tests.rs`'s schema test against `sdk/rust/schema/service-tools.json`, `every_recorded_response_reads` over every `team.<op>` recording and `team_methods_send_their_op`, and `rust_sdk.test.ts`, whose example creates a team and reads its members and its `whoami` teams under its actor, is refused leaving as the last owner (`conflict`), and is refused `team` with no actor (`not_service_actor`).

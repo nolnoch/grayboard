@@ -26,8 +26,9 @@ let srv: TestServer;
 let slack: FakeSlack;
 
 // Inbox polling spends hosted requests.
-const serve = (apiUrl: string) =>
-  TestServer.open({ admins: ["root@example.com"], slack: { appToken: "xapp-1-t", botToken: "xoxb-t", apiUrl }, hostedRequestLimit: { burst: 10_000, perSec: 10_000 } });
+// `opts.release`: the server's own release (#1735), for a client behind it.
+const serve = (apiUrl: string, opts: { release?: string } = {}) =>
+  TestServer.open({ admins: ["root@example.com"], slack: { appToken: "xapp-1-t", botToken: "xoxb-t", apiUrl }, hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }, opts);
 
 beforeEach(async () => {
   slack = new FakeSlack({ channel: DM, owner: ALICE_SLACK, channelType: "im" });
@@ -1700,3 +1701,64 @@ test("#1736: post works by command and through the board picker", async () => {
     { verb: "post", target: "e2e", outcome: "sent", slack_user: ALICE_SLACK, channel_type: "modal", callback_id: "gb_post" },
   ]);
 }, 30_000);
+
+test("a client behind the server's release is told once in its person's Slack DM, the row written only after the post succeeds (#1735 S3)", async () => {
+  await srv.stop();
+  srv = await serve(slack.api, { release: "9.9.9" });
+  await srv.app.slackReady;
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const notify = spyOn(srv.app.slack!, "notifyUpdate");
+  // Accepted posts only: the fake records a refused one too, without a ts.
+  const notices = () => slack.posts().filter((p) => slack.postTs.has(p) && p.channel === DM && String(p.markdown_text ?? "").includes("behind the server's 9.9.9"));
+  const sent = async () => { await Promise.all(notify.mock.results.map((r) => r.value)); };
+
+  // A refused post writes no row, so the notice stays owed.
+  slack.refusePosts = "msg_too_long";
+  const a1 = await hosted("alice@example.com", "a1");
+  await until(() => notify.mock.calls.length === 1);
+  await sent();
+  expect(notify.mock.calls[0]![1]).toEqual({ mine: expect.any(String), server: "9.9.9" });
+  expect(await accessAudits(srv, "client.update_notified")).toEqual([]);
+  slack.refusePosts = null;
+  await a1.close();
+
+  // The next bind posts it, and the row follows.
+  const a2 = await hosted("alice@example.com", "a2");
+  await until(() => notify.mock.calls.length === 2);
+  await sent();
+  expect(notices()).toHaveLength(1);
+  const rowsAfter = await accessAudits(srv, "client.update_notified");
+  expect(rowsAfter).toMatchObject([{ actor: "alice@example.com", target: "alice@example.com", detail: { server_release: "9.9.9" } }]);
+  await a2.close();
+
+  // A bind that read "owed" before that row landed calls the bridge after it: the bridge re-reads the row and posts nothing.
+  await srv.app.slack!.notifyUpdate(notify.mock.calls[1]![0], notify.mock.calls[1]![1]);
+  expect(notices()).toHaveLength(1);
+
+  // Owed no longer: a third stale bind doesn't call the bridge, nor does a current client's.
+  const a3 = await hosted("alice@example.com", "a3");
+  const current = await srv.hosted("alice@example.com", "a4", { release: "9.9.9" });
+  await a3.close();
+  await current.close();
+  expect(notify).toHaveBeenCalledTimes(3);
+  expect(notices()).toHaveLength(1);
+  expect(await accessAudits(srv, "client.update_notified")).toHaveLength(1);
+});
+
+test("a client behind the server's release is told nothing in Slack while the bridge is down: the bind calls no bridge, and no row is written (#1735 S3)", async () => {
+  await srv.stop();
+  srv = await serve(slack.api, { release: "9.9.9" });
+  await srv.app.slackReady;
+  const alice = await login("alice@example.com");
+  await link(alice);
+  const notify = spyOn(srv.app.slack!, "notifyUpdate");
+  const before = slack.posts().length;
+  srv.app.slack!.stop();
+  // The bind doesn't call the bridge at all: with none running there is no one to tell.
+  const a1 = await hosted("alice@example.com", "a1");
+  await a1.close();
+  expect(notify).not.toHaveBeenCalled();
+  expect(slack.posts().slice(before).filter((p) => String(p.markdown_text ?? "").includes("behind the server's 9.9.9"))).toEqual([]);
+  expect(await accessAudits(srv, "client.update_notified")).toEqual([]);
+});

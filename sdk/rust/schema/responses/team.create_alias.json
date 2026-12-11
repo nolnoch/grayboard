@@ -1,0 +1,21 @@
+{
+  "arguments": {
+    "op": "create_alias",
+    "team": "rec-team",
+    "name": "rec-alias"
+  },
+  "result": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "grayboard",
+        "version": "<version>"
+      }
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"created\": \"rec-team/rec-alias\",\n  \"created_at\": 1700000000000\n}"
+      }
+    ]
+  }
+}

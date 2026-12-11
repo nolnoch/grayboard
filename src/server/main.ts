@@ -2,13 +2,22 @@ import "./zod_config.ts";
 import pkg from "../../package.json" with { type: "json" };
 import { describeBlobs, describeReauth, describeStore, loadConfig } from "./config.ts";
 import { pgTlsMode } from "./store/pg/sql.ts";
-import { startServer } from "./app.ts";
+import { StartFailed, startServer } from "./app.ts";
+import { lockPath } from "./sqlite_guards.ts";
 import { DatabaseOpenError, openRepo } from "./open_repo.ts";
 import { BUILTIN_CLIENT_IDS } from "./oauth-config.ts";
+import { MIN_CLIENT_RELEASE } from "../shared/release.ts";
 
 // Before loadConfig, which refuses to run without the server's env.
 if (process.argv.includes("--version")) {
   console.log(pkg.version);
+  process.exit(0);
+}
+// The client release floor this release enforces (#1735): install.sh refuses to install a server whose floor is past
+// the Claude Code plugin pin, since `grayboard update` can't move the plugin beyond it. The compiled floor, not
+// GRAYBOARD_MIN_CLIENT_RELEASE, which is the deployment's own choice.
+if (process.argv.includes("--min-client-release")) {
+  console.log(MIN_CLIENT_RELEASE);
   process.exit(0);
 }
 
@@ -24,7 +33,18 @@ try {
   console.error(`grayboard server: startup failed: ${where}${(cause as Error)?.stack ?? cause}`);
   process.exit(1);
 }
-const { server, stop, metrics, ready } = startServer(config, { repo });
+let started;
+try {
+  started = startServer(config, { repo });
+} catch (e) {
+  // A listener that failed to open (a port in use): the unwind closes the database before the process exits (#1612).
+  // Logged first: the unwind has no deadline, and a hung one must not hide why the start failed.
+  const cause = e instanceof StartFailed ? e.cause : e;
+  console.error(`grayboard server: startup failed: ${(cause as Error)?.stack ?? cause}`);
+  if (e instanceof StartFailed) await e.stopped;
+  process.exit(1);
+}
+const { server, stop, metrics, ready } = started;
 
 // Handlers go in before the listening line: a supervisor (or test) that
 // signals on seeing it must reach shutdown, not the default kill (#422).
@@ -53,6 +73,8 @@ try {
 }
 console.log(`grayboard server ${pkg.version} listening on port ${server.port}`);
 console.log(`grayboard server: store ${describeStore(config.store, { writers: config.databaseWriters, ...(config.store.kind === "postgres" ? { tls: pgTlsMode(config.store.url) } : {}) })}`);
+// One server per SQLite file (#1752): the lock openRepo took and holds until shutdown.
+if (config.store.kind === "sqlite") console.log(`grayboard server: instance lock ${lockPath(config.store.path)}`);
 console.log(`grayboard server: attachments ${describeBlobs(config)}`);
 // An unauthenticated listener: say where it bound, every start.
 console.log(`grayboard server: metrics ${metrics ? `on ${metrics.hostname}:${metrics.port}` : "off"}`);

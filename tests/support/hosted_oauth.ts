@@ -7,6 +7,7 @@ import { expect } from "bun:test";
 import { Login } from "../../adapters/hosted-core/src/login.ts";
 import { writeJsonAtomic } from "../../adapters/hosted-core/src/storage.ts";
 import { DEFAULT_ACTOR_LIMITS, type Config } from "../../src/server/config.ts";
+import { StartFailed } from "../../src/server/app.ts";
 import type { IdentityProvider } from "../../src/server/idp.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { Browser, consentForm, submitConsent } from "./oauth_browser.ts";
@@ -42,7 +43,9 @@ export async function hostedServer(overrides: Partial<Config> = {}, email = "ali
       srv = await TestServer.open({ httpPort: port, publicUrl: issuer, hostedRequestLimit: UNTHROTTLED, actorLimits: { ...DEFAULT_ACTOR_LIMITS, hostedRequest: UNTHROTTLED, hostedSubscriber: UNTHROTTLED, hostedLease: UNTHROTTLED }, oauthClients: [], ...overrides },
         { ...start, hostname: "127.0.0.1", oauth: { providers: providers ?? [stubProvider(async () => ({ email, displayName: email.split("@")[0]!, subject: "google-" + email }))] } });
     } catch (error) {
-      if (attempt < 5 && /EADDRINUSE|in use/i.test(`${(error as { code?: string }).code ?? ""} ${error}`)) continue;
+      // A failed bind is a StartFailed (#1612) whose cause is the listener's error.
+      const bind = error instanceof StartFailed ? error.cause : error;
+      if (attempt < 5 && /EADDRINUSE|in use/i.test(`${(bind as { code?: string }).code ?? ""} ${bind}`)) continue;
       throw error;
     }
     return Object.assign(srv, { issuer, resource: srv.app.oauth.resource });
