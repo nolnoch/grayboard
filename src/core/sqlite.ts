@@ -298,14 +298,14 @@ export function openReader(path: string): Database {
 // `code` names the extended code, the primary code is errno's low byte.
 export const isBusy = (e: unknown) => e instanceof SQLiteError && (e.errno & 0xff) === 5;
 
-// Runs fn, which begins a top-level transaction, with the connection's busy wait set to `ms`, and restores the
-// configured wait however fn ends (#1293: a server's background write waits briefly for another process's write lock,
-// not the full timeout). Set, fn and restore are synchronous on the one connection, so no other statement runs under
+// Runs fn with the connection's busy wait set to `ms`, and restores the wait it read however fn ends (#1293: a server's
+// background write waits briefly for another process's write lock, not the full timeout; local mode's reap waits none). Set, fn and restore are synchronous on the one connection, so no other statement runs under
 // it; in WAL a BEGIN IMMEDIATE takes the write lock up front, so the transaction's later statements don't wait on
 // another writer either.
 export function withBusyTimeout<T>(db: Database, ms: number, fn: () => T): T {
+  const was = (db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
   db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(ms))};`);
-  try { return fn(); } finally { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`); }
+  try { return fn(); } finally { db.exec(`PRAGMA busy_timeout = ${was};`); }
 }
 
 // `PRAGMA journal_mode = WAL` doesn't throw when it can't switch: it returns

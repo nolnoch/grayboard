@@ -25,6 +25,7 @@ import { rowBudget } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, background, RequestAbortedError } from "./store/queue.ts";
 import { isDeferred } from "./store/busy_backoff.ts";
+import { isBusy } from "../core/sqlite.ts";
 import { updateNotice, type ClientBehind } from "./client_gate.ts";
 
 // The model and effort a session reports (#364, session_update): display facts that grant nothing. An absent field keeps
@@ -1589,8 +1590,9 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (!sweeping) {
       const full = fullDue;
       sweeping = true; fullDue = false;
-      // A failed or deferred full pass is due again next tick, not at the next IDLE_EVERY.
-      atSite("sweep", () => timerSweep(full)).catch(e => { if (full) fullDue = true; hostedFailure("hosted.sweep", e); }).finally(() => { sweeping = false; });
+      // A full pass deferred or refused busy by another process's lock is due again next tick, not at the next
+      // IDLE_EVERY; any other failure waits for IDLE_EVERY, so a persistent one doesn't rerun the pass every tick.
+      atSite("sweep", () => timerSweep(full)).catch(e => { if (full && (isDeferred(e) || isBusy(e))) fullDue = true; hostedFailure("hosted.sweep", e); }).finally(() => { sweeping = false; });
     }
     // The backstop: holds can change outside the hosted store's commits (#399).
     if (tick % RECONCILE_EVERY === 0) try { reconcile().catch(e => hostedFailure("hosted.reconcile", e)); } catch (e) { hostedFailure("hosted.reconcile", e); }

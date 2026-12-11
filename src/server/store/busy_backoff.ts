@@ -32,7 +32,7 @@ function line(fields: Record<string, unknown>) {
 export type BusyBackoff = ReturnType<typeof createBusyBackoff>;
 
 export function createBusyBackoff(now: () => number = Date.now) {
-  let until = 0, delay = 0, since = 0, deferred = 0;
+  let until = 0, delay = 0, since = 0, deferred = 0, openedAt: QueueSite = "other";
   const held = () => since !== 0;
   return {
     // Whether a background write must be refused now.
@@ -49,6 +49,7 @@ export function createBusyBackoff(now: () => number = Date.now) {
       const t = now();
       if (!held()) {
         since = t;
+        openedAt = site;
         delay = BACKOFF_FIRST_MS;
         line({ operation: "db.background_deferred", category: "contention", site, ...errorDiagnostic(error) });
       } else delay = Math.min(delay * 2, BACKOFF_MAX_MS);
@@ -57,7 +58,8 @@ export function createBusyBackoff(now: () => number = Date.now) {
     // A BEGIN succeeded, background or request: the lock is free, so the window closes.
     succeeded(site: QueueSite): void {
       if (!held()) return;
-      line({ operation: "db.background_resumed", category: "contention", site, deferred, held_ms: now() - since });
+      // `site` closed it; `opened_site` pairs it with its db.background_deferred line.
+      line({ operation: "db.background_resumed", category: "contention", site, opened_site: openedAt, deferred, held_ms: now() - since });
       until = delay = since = deferred = 0;
     },
   };

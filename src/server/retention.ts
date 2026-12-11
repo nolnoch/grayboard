@@ -15,6 +15,7 @@ export { RECLAIM_PAGES_PER_RUN };
 // How many times a retention step deferred by another process's write lock is tried before the pass gives it up
 // (#1293): with the waits doubling from BACKOFF_FIRST_MS to BACKOFF_MAX_MS, about half a minute in all.
 export const RETENTION_DEFER_ATTEMPTS = 10;
+const STOP_SLICE_MS = 100;
 
 // How long an ended session's handle is kept (#1690 §2): a handle presented after its session ended answers
 // session_ended until then, session_unknown after. GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS overrides it.
@@ -73,7 +74,8 @@ export async function runRetention(repo: Repo, config: Config, now = Date.now(),
           return;
         }
       }
-      await new Promise(resolve => setTimeout(resolve, wait));
+      // In short slices, so a server's stop, which awaits this pass, isn't held for a whole wait.
+      for (let left = wait; left > 0 && !stopped(); left -= STOP_SLICE_MS) await new Promise(resolve => setTimeout(resolve, Math.min(STOP_SLICE_MS, left)));
       wait = Math.min(wait * 2, BACKOFF_MAX_MS);
     }
   };
@@ -103,10 +105,12 @@ export async function runRetention(repo: Repo, config: Config, now = Date.now(),
   if (swept) console.error(`[grayboard] retention: deleted ${swept} attachment blobs`);
   if (stopped()) return;
   try {
-    // As the queue's holder: no other write is mid-transaction while the pages go.
-    await atSite("retention", () => repo.write(() => reclaimFreePages(repo)));
+    // As the queue's holder: no other write is mid-transaction while the pages go. Background (#1293): under another
+    // process's lock it is left to the next night's pass, which reclaims what this one would have.
+    await atSite("retention", () => background(() => repo.write(() => reclaimFreePages(repo))));
   } catch (e) {
-    console.error("[grayboard] retention: reclaiming free pages failed:", e);
+    if (isDeferred(e) || isBusy(e)) console.error("[grayboard] retention: reclaiming free pages deferred to the next pass (another process holds the write lock)");
+    else console.error("[grayboard] retention: reclaiming free pages failed:", e);
   }
 }
 

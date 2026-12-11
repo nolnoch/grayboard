@@ -68,7 +68,7 @@ describe("busy backoff window", () => {
       expect(w.lines.filter(l => l.includes("db.background_deferred"))).toHaveLength(1);
       const resumed = w.lines.filter(l => l.includes("db.background_resumed"));
       expect(resumed).toHaveLength(1);
-      expect(JSON.parse(resumed[0].slice(resumed[0].indexOf("{")))).toMatchObject({ deferred: 1, site: "retention" });
+      expect(JSON.parse(resumed[0].slice(resumed[0].indexOf("{")))).toMatchObject({ deferred: 1, site: "retention", opened_site: "retention" });
     } finally { w.restore(); }
   });
 });
@@ -316,7 +316,10 @@ describe("retention's bounded retry", () => {
     try {
       await runRetention(repo, { messageRetentionDays: 1, auditRetentionDays: 1 } as Config, Date.now(), undefined, () => false).catch(() => {});
       expect(attempts.get("messages")).toBe(RETENTION_DEFER_ATTEMPTS);
-      expect(waits).toEqual([BACKOFF_FIRST_MS, 500, 1000, 2000, 4000, BACKOFF_MAX_MS, BACKOFF_MAX_MS, BACKOFF_MAX_MS, BACKOFF_MAX_MS]);
+      // The waits double from BACKOFF_FIRST_MS to BACKOFF_MAX_MS, slept in slices a stop can cut short.
+      const total = [BACKOFF_FIRST_MS, 500, 1000, 2000, 4000, BACKOFF_MAX_MS, BACKOFF_MAX_MS, BACKOFF_MAX_MS, BACKOFF_MAX_MS].reduce((a, b) => a + b);
+      expect(waits.reduce((a, b) => a + b, 0)).toBe(total);
+      expect(Math.max(...waits)).toBeLessThanOrEqual(100);
       expect(attempts.get("other")).toBeGreaterThanOrEqual(8);
       const lines = errors.mock.calls.map(c => String(c[0]));
       expect(lines).toContain(`[grayboard] retention gave up (messages) after ${RETENTION_DEFER_ATTEMPTS} deferred attempts`);
@@ -324,6 +327,21 @@ describe("retention's bounded retry", () => {
       timer.mockRestore();
       errors.mockRestore();
     }
+  });
+});
+
+describe("retention's wait under a stop", () => {
+  test("a stop during a deferred step's wait ends the pass within a slice, not the whole wait", async () => {
+    let stop = false, calls = 0;
+    const repo = new Proxy({} as Repo, {
+      get: (_, key) => key === "write" ? () => { calls++; return Promise.reject(new BackgroundDeferredError()); } : undefined,
+    });
+    const began = performance.now();
+    // The stop lands 30 ms into the first 250 ms wait.
+    setTimeout(() => { stop = true; }, 30);
+    await runRetention(repo, { messageRetentionDays: 1, auditRetentionDays: 1 } as Config, Date.now(), undefined, () => stop);
+    expect(calls).toBe(1);
+    expect(performance.now() - began).toBeLessThan(200);
   });
 });
 
@@ -351,7 +369,7 @@ describeSqlite("a hosted server under another process's write lock", () => {
         let slowest = 0;
         while (child.exitCode === null) {
           const began = performance.now();
-          expect((await fetch(`${srv.base}/healthz`)).status).toBeLessThan(600);
+          expect((await fetch(`${srv.base}/healthz`)).status).toBe(200);
           slowest = Math.max(slowest, performance.now() - began);
           await Bun.sleep(100);
         }
