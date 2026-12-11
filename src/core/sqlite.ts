@@ -324,8 +324,10 @@ export function journalModeWarning(path: string, pragmas: string, actual: string
 //   opener waits, then sees the column.
 // Each step can wait up to the busy timeout, so a contended open can take
 // about twice it. A failure names the file, the step and the wait; an open
-// that needed retries says so on stderr.
-export function openSqlite(path: string, pragmas: string, schema: (db: Database) => void): Database {
+// that needed retries says so on stderr. `requireJournalMode` makes a journal
+// mode that didn't take a failed open rather than a warning: a server's
+// readers (backups, the inspector) would otherwise block its writes (#1752).
+export function openSqlite(path: string, pragmas: string, schema: (db: Database) => void, opts: { requireJournalMode?: boolean } = {}): Database {
   const db = new Database(path);
   trackCommits(db);
   cacheStatements(db);
@@ -346,6 +348,7 @@ export function openSqlite(path: string, pragmas: string, schema: (db: Database)
       }
     }
     const warning = journalModeWarning(path, pragmas, db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode);
+    if (warning && opts.requireJournalMode) throw new Error(warning);
     if (warning) console.error(`[grayboard] ${warning}`);
     step = "schema";
     db.transaction(() => schema(db)).immediate();

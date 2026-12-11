@@ -61,6 +61,8 @@ try {
 }
 console.log(`grayboard server ${pkg.version} listening on port ${server.port}`);
 console.log(`grayboard server: store ${describeStore(config.store, { writers: config.databaseWriters, ...(config.store.kind === "postgres" ? { tls: pgTlsMode(config.store.url) } : {}) })}`);
+// One server per SQLite file (#1752): the lock openRepo took and holds until shutdown.
+if (config.store.kind === "sqlite") console.log(`grayboard server: instance lock ${config.store.path}.lock`);
 console.log(`grayboard server: attachments ${describeBlobs(config)}`);
 // An unauthenticated listener: say where it bound, every start.
 console.log(`grayboard server: metrics ${metrics ? `on ${metrics.hostname}:${metrics.port}` : "off"}`);

@@ -85,13 +85,23 @@ function sqlitePath(config: Config): string {
 }
 
 export function startServer(config: Config, opts: StartOptions = {}) {
+  // No SQLite handle behind an injected Repo: `db` (tests only) is undefined there, typed as SQLite's until C11c-d
+  // move the tests that read it onto the Repo. The injected Repo's own attachment limits and session-end reach apply,
+  // not config's: openRepo sets them from the same config.
+  if (opts.repo) return serve(config, opts, { db: undefined as unknown as ReturnType<typeof openDatabase>["db"], repo: opts.repo });
+  const opened = openDatabase(sqlitePath(config), { blobDir: config.blobDir, sessionEnd: sessionEndPort(config.humanReach ?? "team"), attachmentLimits: config.attachmentLimits, attachmentUserQuota: config.attachmentUserQuota, ...(opts.now ? { now: opts.now } : {}), instanceLock: true });
+  try {
+    return serve(config, opts, opened);
+  } catch (e) {
+    // A start that throws after its own open (an IdP config check, a port in use) closes the database, releasing the
+    // instance lock (#1752), so the same process can start a server on the file again.
+    void opened.repo.close().catch(() => {});
+    throw e;
+  }
+}
+
+function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnType<typeof openDatabase>) {
   const humanReach = config.humanReach ?? "team";
-  const { db: testDb, repo } = opts.repo
-    // No SQLite handle behind an injected Repo: `db` (tests only) is undefined there, typed as SQLite's until C11c-d
-    // move the tests that read it onto the Repo. The injected Repo's own attachment limits and session-end reach apply,
-    // not config's: openRepo sets them from the same config.
-    ? { db: undefined as unknown as ReturnType<typeof openDatabase>["db"], repo: opts.repo }
-    : openDatabase(sqlitePath(config), { blobDir: config.blobDir, sessionEnd: sessionEndPort(humanReach), attachmentLimits: config.attachmentLimits, attachmentUserQuota: config.attachmentUserQuota, ...(opts.now ? { now: opts.now } : {}) });
   let slack: SlackBridge | undefined;
   // Dev sign-in mints tokens for any email; they must not outlive it (#805 F-04). A
   // server started without dev auth revokes them, so a re-enable doesn't revive them.

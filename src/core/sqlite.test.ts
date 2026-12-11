@@ -29,6 +29,22 @@ test("an open left in another journal mode names the file and both modes", () =>
   expect(lines).toEqual([`[grayboard] ${path} is in journal_mode delete, not wal: SQLite couldn't switch it (a filesystem without shared-memory locking, such as a network mount, can't use WAL)`]);
 });
 
+test("requireJournalMode refuses an open left in another journal mode, and closes it", () => {
+  dir = mkdtempSync(join(tmpdir(), "gb-sqlite-"));
+  const path = join(dir, "a.db");
+  const spy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(() => openSqlite(path, "PRAGMA journal_mode = WAL; PRAGMA journal_mode = DELETE;", () => { throw new Error("schema ran"); }, { requireJournalMode: true }))
+      .toThrow(`opening ${path} (pragmas, after 0 busy retries`);
+    expect(() => openSqlite(path, "PRAGMA journal_mode = WAL; PRAGMA journal_mode = DELETE;", () => {}, { requireJournalMode: true }))
+      .toThrow("is in journal_mode delete, not wal: SQLite couldn't switch it (a filesystem without shared-memory locking, such as a network mount, can't use WAL)");
+    expect(spy).not.toHaveBeenCalled();
+  } finally { spy.mockRestore(); }
+  // The refused open left no connection behind: the file takes WAL on the next open.
+  expect(opened(path, "PRAGMA journal_mode = WAL;")).toEqual([]);
+  expect(opened(":memory:", "PRAGMA journal_mode = WAL;")).toEqual([]);
+});
+
 test("journalModeWarning: no journal_mode asked, in-memory and temporary databases, and case", () => {
   expect(journalModeWarning("/x.db", "PRAGMA synchronous = NORMAL;", "delete")).toBeUndefined();
   expect(journalModeWarning(":memory:", "PRAGMA journal_mode = WAL;", "memory")).toBeUndefined();

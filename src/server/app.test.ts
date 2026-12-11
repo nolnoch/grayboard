@@ -6,6 +6,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startLimits, startServer } from "./app.ts";
+import { openDatabase } from "./db.ts";
+import { sessionEndPort } from "./session_end.ts";
+import { InstanceLockHeld } from "./sqlite_guards.ts";
 import { hashToken, mintToken } from "./auth.ts";
 import { Database } from "bun:sqlite";
 import { until } from "../../tests/support/until.ts";
@@ -184,10 +187,24 @@ test("a second opener during a credited restart doesn't credit the outage again"
     } finally { outage.close(); }
     app = startServer(config, { hostname, background: false }); await app.ready;
     const credited = (await app.repo.hosted.all(app.repo.read)).find(row => !row.root_session_id)!.lease_deadline!;
-    second = startServer(config, { hostname, background: false }); await second.ready;
-    expect(restartCredits(second)).toEqual([expect.objectContaining({ before: alive + 20_000, after: credited })]);
+    // Two servers can't share a SQLite file (#1752), but a Postgres store has no instance lock yet (#1754): the second
+    // opener is a server on an unlocked open of the same file, standing in for one on the same database.
+    second = startServer(config, { hostname, background: false, repo: openDatabase(config.store.path, { blobDir: config.blobDir, sessionEnd: sessionEndPort("team") }).repo }); await second.ready;
+    expect(restartCredits(app)).toEqual([expect.objectContaining({ before: alive + 20_000, after: credited })]);
     expect((await second.repo.hosted.all(second.repo.read)).find(row => !row.root_session_id)!.lease_deadline).toBe(credited);
   } finally { await second?.stop(); await app?.stop(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a start that fails after its own open releases the instance lock (#1752)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-start-fails-"));
+  const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  try {
+    expect(() => startServer({ ...restartConfig(dir), metricsAddr: { hostname: "127.0.0.1", port: taken.port! } }, { hostname, background: false })).toThrow();
+    // The close runs behind the throw; the lock frees once it settles.
+    const app = await until(() => { try { return startServer(restartConfig(dir), { hostname, background: false }); } catch (e) { if (e instanceof InstanceLockHeld) return undefined; throw e; } });
+    await app.ready;
+    await app.stop();
+  } finally { void taken.stop(true); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a running server's liveness heartbeat advances", async () => {

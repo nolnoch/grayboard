@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
 import { grantExpiredDue, type HostedPatch, type HostedStore } from "./store/hosted.ts";
 import { testPause } from "../shared/testpause.ts";
+import { refuseNetworkFilesystem, takeInstanceLock } from "./sqlite_guards.ts";
 import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
 import { queueFor } from "./store/queue.ts";
 import { isThenable } from "./store/tx_base.ts";
@@ -361,7 +362,9 @@ export interface Repo {
 // `sessionEnd`: the session end a released hosted child's ID ends through (session_end.ts sessionEndPort), made from
 // the Repo on first use; a child end without it throws.
 // The attachment bytes' store: `blobs` when given (an S3 store, #1509), else a directory store at `blobDir`.
-export type OpenOptions = { blobDir?: string; blobs?: BlobStore; attachmentLimits?: AttachmentLimits; attachmentUserQuota?: number; now?: () => number; sessionEnd?: (repo: Repo) => SessionEndPort };
+// instanceLock: the open is a server's, which holds `<path>.lock` until repo.close() (#1752, sqlite_guards.ts). Tests and test children
+// that open a server's file beside it, or twice on purpose, leave it off.
+export type OpenOptions = { blobDir?: string; blobs?: BlobStore; attachmentLimits?: AttachmentLimits; attachmentUserQuota?: number; now?: () => number; sessionEnd?: (repo: Repo) => SessionEndPort; instanceLock?: boolean };
 
 // undeliveredFrom: messages a sender has sent that the recipient's read point
 // hasn't reached. The read point is the last delivered-and-handled message id
@@ -404,6 +407,23 @@ export const ACCESS_LOG_LAST_SQL = `SELECT at, actor, action, target, detail FRO
 // a core helper through `repo.coreOn(handle)`, so nothing outside this file writes without a live `Tx`.
 export function openDatabase(path: string, opts: OpenOptions): { db: Database; repo: Repo } {
   mkdirSync(dirname(path), { recursive: true });
+  // Before the open, so a refused server never runs the schema step (#1752).
+  refuseNetworkFilesystem(path);
+  const lock = opts.instanceLock ? takeInstanceLock(path) : undefined;
+  try {
+    const opened = openServerDatabase(path, opts);
+    if (lock) {
+      const close = opened.repo.close;
+      opened.repo.close = async () => { try { await close(); } finally { lock.release(); } };
+    }
+    return opened;
+  } catch (e) {
+    lock?.release();
+    throw e;
+  }
+}
+
+function openServerDatabase(path: string, opts: OpenOptions): { db: Database; repo: Repo } {
   // auto_vacuum must precede the first page write.
   const db = openSqlite(path, "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;", (d) => {
     // The first open under #284 creates aliases; that open seeds it.
@@ -419,7 +439,8 @@ export function openDatabase(path: string, opts: OpenOptions): { db: Database; r
     recordChildRoots(d);
     sweepStaleLaunchers(d, (opts.now ?? Date.now)());
     seedSchema(d, first, firstRoles);
-  });
+    // A server can't run out of WAL (#1752): a backup or the inspector reading the file would block its writes.
+  }, { requireJournalMode: true });
   authGenerationTriggers(db);
   // Core's board and claim functions judge visibility through the Access installed on their connection, and fall back
   // to local mode's open one. No server path calls them (its ports check the async boardAccess), so a server database
