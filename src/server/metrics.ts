@@ -34,6 +34,24 @@ const grantsInvalid = new Map<typeof GRANT_INVALID_REASONS[number], number>(GRAN
 export function countGrantInvalid(reason: typeof GRANT_INVALID_REASONS[number]) { grantsInvalid.set(reason, grantsInvalid.get(reason)! + 1); }
 export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]): number { return grantsInvalid.get(reason)!; }
 
+// JWT-bearer assertions at /oauth/token (#1683 C): every attempt, minted or refused by reason. A refusal's audit row is
+// budgeted to one per credential a minute, so this is where a refusal storm shows. The reasons are the verifier's and
+// the mint's fixed vocabulary (src/server/federation.ts, src/server/oauth.ts); anything outside it counts as `invalid`,
+// so the series stay bounded whatever jose reports.
+export const ASSERTION_REFUSALS = ["malformed", "issuer_not_configured", "no_rule", "algorithm", "expired", "signature", "key", "invalid",
+  "lifetime", "claim_shape", "no_match", "issuer_unavailable", "replay", "revoked",
+  "claim_iss", "claim_aud", "claim_sub", "claim_iat", "claim_nbf", "claim_exp", "claim_jti", "claim_typ"] as const;
+type AssertionRefusal = typeof ASSERTION_REFUSALS[number];
+let assertionsMinted = 0;
+const assertionRefusals = new Map<AssertionRefusal, number>(ASSERTION_REFUSALS.map(r => [r, 0]));
+const assertionReason = (reason: string): AssertionRefusal => (ASSERTION_REFUSALS as readonly string[]).includes(reason) ? reason as AssertionRefusal : "invalid";
+export function countAssertion(outcome: { minted: true } | { refused: string }) {
+  if ("minted" in outcome) { assertionsMinted++; return; }
+  const r = assertionReason(outcome.refused);
+  assertionRefusals.set(r, assertionRefusals.get(r)! + 1);
+}
+export function assertionCount(outcome: "minted" | AssertionRefusal): number { return outcome === "minted" ? assertionsMinted : assertionRefusals.get(outcome)!; }
+
 // Hosted MCP tool calls refused by the grant, not the call (#1683 B): `read_only`, a write tool called under a grant
 // that isn't writable; `session_unknown`, a `session` handle that is malformed, unknown or another authContext's
 // (#1690 §7). Every refusal counts here, past the audit-row budget too.
@@ -329,6 +347,10 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_oauth_grants_invalid_total", "counter", "Access-token lookups refused because the grant's record lacks a required field, by reason; each is a 401.");
   for (const [reason, n] of grantsInvalid) out.push(`grayboard_oauth_grants_invalid_total${labelText({ reason })} ${n}`);
+
+  family("grayboard_oauth_assertions_total", "counter", "JWT-bearer assertions presented at the token endpoint (workload federation): minted, or refused by reason.");
+  out.push(`grayboard_oauth_assertions_total${labelText({ result: "minted" })} ${assertionsMinted}`);
+  for (const [reason, n] of assertionRefusals) out.push(`grayboard_oauth_assertions_total${labelText({ result: "refused", reason })} ${n}`);
 
   family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
   for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);

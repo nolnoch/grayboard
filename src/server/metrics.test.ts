@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ACTOR_REFUSALS, actorRefusalCount, countActorRefusal, countGate, countRefusal, forgetToolSeries, gateCount, lagSamplerUsers, PRIOR_METHODS, lagWindow, LATENCY_BUCKETS, observeTool, queueStatementsBody, render, startLagSampler, statementTotals } from "./metrics.ts";
+import { ACTOR_REFUSALS, actorRefusalCount, ASSERTION_REFUSALS, assertionCount, countActorRefusal, countAssertion, countGate, countRefusal, forgetToolSeries, gateCount, lagSamplerUsers, PRIOR_METHODS, lagWindow, LATENCY_BUCKETS, observeTool, queueStatementsBody, render, startLagSampler, statementTotals } from "./metrics.ts";
 import { DEFAULT_MCP_LIMITS, parseMetricsAddr } from "./config.ts";
 import { TestServer } from "../../tests/support/server.ts";
 import { until } from "../../tests/support/until.ts";
@@ -83,6 +83,19 @@ test("actor-tier refusals render one series per kind and carry no caller labels"
   expect(text).toContain("# TYPE grayboard_hosted_actor_refused_total counter");
   for (const k of ACTOR_REFUSALS) expect(sample(text, `grayboard_hosted_actor_refused_total{kind="${k}"}`)).toBe(at[k]! + (k === "native" ? 1 : k === "actor_limiter_full" ? 3 : 0));
   expect(text.split("\n").filter(l => l.startsWith("grayboard_hosted_actor_refused_total{"))).toHaveLength(ACTOR_REFUSALS.length);
+});
+
+// #1683 C: every JWT-bearer assertion, one series for mints and one per refusal reason, none per issuer or credential;
+// a reason outside the vocabulary counts as invalid, so the series stay bounded.
+test("assertions render minted and one series per refusal reason; an unknown reason counts as invalid", () => {
+  const minted = assertionCount("minted"), invalid = assertionCount("invalid"), replay = assertionCount("replay");
+  countAssertion({ minted: true }); countAssertion({ refused: "replay" }); countAssertion({ refused: "claim_zzz" });
+  const text = render();
+  expect(text).toContain("# TYPE grayboard_oauth_assertions_total counter");
+  expect(sample(text, 'grayboard_oauth_assertions_total{result="minted"}')).toBe(minted + 1);
+  expect(sample(text, 'grayboard_oauth_assertions_total{result="refused",reason="replay"}')).toBe(replay + 1);
+  expect(sample(text, 'grayboard_oauth_assertions_total{result="refused",reason="invalid"}')).toBe(invalid + 1);
+  expect(text.split("\n").filter(l => l.startsWith("grayboard_oauth_assertions_total{"))).toHaveLength(ASSERTION_REFUSALS.length + 1);
 });
 
 // A capacity refusal that doesn't count itself reads zero on the dashboard while clients are refused.

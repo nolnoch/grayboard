@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../../src/server/config.ts";
 import { JWT_BEARER } from "../../src/server/federation.ts";
+import { assertionCount } from "../../src/server/metrics.ts";
 import { accessAudits } from "../support/audit.ts";
 import { runCli } from "../support/cli.ts";
 import { cleanEnv } from "../support/env.ts";
@@ -75,6 +76,12 @@ const session = async (token: string | (() => Promise<string>), identity = "w-1"
   return s;
 };
 const refusedReasons = async () => (await accessAudits(srv, "oauth.assertion_refused")).map(r => r.detail);
+// grayboard_oauth_assertions_total's series this file drives. The server is in this process, and the counters are
+// process-wide, so a test compares two reads.
+type AssertionCounts = Record<"minted" | "no_match" | "replay" | "issuer_unavailable", number>;
+const assertionCounts = async (): Promise<AssertionCounts> =>
+  ({ minted: assertionCount("minted"), no_match: assertionCount("no_match"), replay: assertionCount("replay"), issuer_unavailable: assertionCount("issuer_unavailable") });
+const delta = (a: AssertionCounts, b: AssertionCounts) => Object.fromEntries(Object.entries(b).map(([k, v]) => [k, v - a[k as keyof AssertionCounts]]));
 
 describe("the JWT-bearer grant", () => {
   test("a matching assertion mints a run token, audited with the rule and the assertion's iss, sub and jti, never the assertion", async () => {
@@ -197,6 +204,7 @@ describe("the JWT-bearer grant", () => {
     await open({ oauthLimit: { burst: 3, perSec: 0.001 } });
     const { c } = await setup();
     f.discovery({ jwks_uri: "http://127.0.0.1:1/keys" });
+    const before = await assertionCounts();
     const logged = spyOn(console, "error").mockImplementation(() => {});
     try {
       for (let i = 0; i < 5; i++) {
@@ -211,6 +219,8 @@ describe("the JWT-bearer grant", () => {
       expect(lines).toEqual(Array(1).fill(`[grayboard] ${JSON.stringify({ operation: "oauth.federation", category: "failure", level: "error", class: "OidcKeysError" })}`));
     } finally { logged.mockRestore(); }
     expect(await refusedReasons()).toEqual([{ credential: c.client_id, iss: f.issuer, reason: "issuer_unavailable" }]);
+    // One audit row, five counted (#1683 C).
+    expect(delta(before, await assertionCounts())).toEqual({ minted: 0, no_match: 0, replay: 0, issuer_unavailable: 5 });
     // The bucket is whole: three bad assertions (refused before any fetch) spend it, and only then does the address wait.
     for (let i = 0; i < 3; i++) expect((await exchange(c.client_id, await assertion({ iss: "https://elsewhere.example.com" }))).status).toBe(400);
     expect(await exchange(c.client_id, await assertion())).toMatchObject({ status: 429, body: { error: "temporarily_unavailable" } });
@@ -239,6 +249,29 @@ describe("rules", () => {
     expect(await sec.call("whoami")).toMatchObject({ primary: `${SVC}/w-2` });
     expect(await exchange(c.client_id, await assertion())).toMatchObject({ status: 400, body: { error: "invalid_grant" } });
     expect((await api(root, "POST", `/api/services/${SVC}/credentials/federations/revoke`, { federation })).status).toBe(404);
+  });
+
+  test("disabling the service refuses a federated token at its next call, and refuses the next assertion (#1683 C)", async () => {
+    const { root, c } = await setup();
+    const fed = await session((await exchange(c.client_id, await assertion())).body.access_token);
+    expect(await fed.call("whoami")).toMatchObject({ primary: `${SVC}/w-1` });
+    expect(await api(root, "POST", "/api/admin/services/disable", { name: SVC })).toMatchObject({ status: 200 });
+    await expect(fed.call("whoami")).rejects.toThrow();
+    const m = await exchange(c.client_id, await assertion());
+    expect(m.status, JSON.stringify(m.body)).toBeGreaterThanOrEqual(400);
+    expect(m.body.access_token).toBeUndefined();
+  });
+
+  test("grayboard_oauth_assertions_total counts every assertion, past the audit row's per-minute budget (#1683 C)", async () => {
+    const { c } = await setup({ claims: { repository: "o/r" } });
+    const before = await assertionCounts();
+    const ok = await assertion({ repository: "o/r", jti: "jti-m" });
+    expect((await exchange(c.client_id, ok)).status).toBe(200);
+    expect((await exchange(c.client_id, ok)).body).toEqual({ error: "invalid_grant" });
+    for (const jti of ["n-1", "n-2", "n-3"]) expect((await exchange(c.client_id, await assertion({ repository: "x/y", jti }))).status).toBe(400);
+    expect(delta(before, await assertionCounts())).toEqual({ minted: 1, no_match: 3, replay: 1, issuer_unavailable: 0 });
+    // The audit rows stay budgeted: the replay began the streak, so the three no_match wrote none.
+    expect((await refusedReasons()).map(r => (r as { reason: string }).reason)).toEqual(["replay"]);
   });
 
   test("a federation-only credential: its secret revoked, assertions still mint and the secret is refused; its last rule can't be revoked alone", async () => {

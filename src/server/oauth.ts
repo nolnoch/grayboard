@@ -14,6 +14,7 @@ import { CimdUnavailable, createCimdResolver, type CimdOptions } from "./oauth-c
 import { userAgent, writeAudit, type AuditAction } from "./audit.ts";
 import { RateLimiter, retrySecs, type RateLimit } from "./rate_limit.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
+import { countAssertion } from "./metrics.ts";
 import { isTrustedOrigin } from "./origin.ts";
 import { SITE_LIMIT_FACTOR } from "./auth_gate.ts";
 import { settleAll } from "./settle.ts";
@@ -269,6 +270,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
   // by refusalRows as every refusal's are.
   const assertionRefused = new Map<string, number>();
   const refuseAssertion = (clientId: string, r: { reason: string; iss: string | null }) => {
+    countAssertion({ refused: r.reason });
     const t = now(), last = assertionRefused.get(clientId);
     if (last !== undefined && t <= last + STREAK_MS) return;
     assertionRefused.set(clientId, t);
@@ -711,6 +713,7 @@ export function createOAuthServer(repo: Repo, config: Config, options: OAuthOpti
               fail("invalid_grant");
             }
             mintBackoff.delete(client.clientId);
+            if ("federation" in method) countAssertion({ minted: true });
             return json({ access_token: token, token_type: "Bearer", expires_in: Math.floor((minted.value.expiresAt - t) / 1000), scope: selected.join(" ") });
           } finally { if (probe) probing.delete(client.clientId); }
         }
