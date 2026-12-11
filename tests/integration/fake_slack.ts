@@ -212,12 +212,17 @@ export class FakeSlack {
     return `http://hooks.localhost:${this.server.port}/hooks/${++this.hookN}`;
   }
 
-  /** A slash command from Slack, as the owner by default. Returns its envelope_id and response_url. */
-  command(text: string, opts: { user?: string; userName?: string; channel?: string; command?: string; envelope?: string } = {}): { envelope: string; responseUrl: string; triggerId: string } {
+  /**
+   * A slash command from Slack, as the owner by default. Returns its envelope_id and response_url. The text is typed
+   * text, escaped as Slack escapes it under the manifest's should_escape: true (& < >); `raw` sends it as given, for a
+   * mention or link Slack would have made from its autocomplete.
+   */
+  command(text: string, opts: { user?: string; userName?: string; channel?: string; command?: string; envelope?: string; raw?: boolean } = {}): { envelope: string; responseUrl: string; triggerId: string } {
     const envelope = opts.envelope ?? `env-${++this.envelope}`;
     const responseUrl = this.hook();
     const triggerId = `trig-${envelope}`;
-    const payload = { command: opts.command ?? "/grayboard", text, user_id: opts.user ?? this.o.owner, ...(opts.userName ? { user_name: opts.userName } : {}), channel_id: opts.channel ?? this.o.channel, response_url: responseUrl, trigger_id: triggerId };
+    const sent = opts.raw ? text : text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const payload = { command: opts.command ?? "/grayboard", text: sent, user_id: opts.user ?? this.o.owner, ...(opts.userName ? { user_name: opts.userName } : {}), channel_id: opts.channel ?? this.o.channel, response_url: responseUrl, trigger_id: triggerId };
     this.send({ type: "slash_commands", envelope_id: envelope, accepts_response_payload: true, payload });
     return { envelope, responseUrl, triggerId };
   }

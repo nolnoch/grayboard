@@ -12,7 +12,7 @@ features:
     - command: /grayboard
       description: Message an agent or post to a board
       usage_hint: "dm <handle> <text> | post #board <text> | help"
-      should_escape: false
+      should_escape: true
 oauth_config:
   scopes:
     bot:

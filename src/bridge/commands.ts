@@ -10,6 +10,7 @@
 // can't (it has no trigger_id), so there it's a usage error.
 import { addressParts } from "../core/addresses.ts";
 import { SESSION_ID_PATTERN } from "../core/session_id.ts";
+import { ENTITY_OPEN } from "./slack_text.ts";
 
 /** The command's name when the configuration gives none. */
 export const DEFAULT_COMMAND = "/grayboard";
@@ -57,12 +58,14 @@ export function parseCommand(raw: string, source: Source, command = DEFAULT_COMM
       return post(rest, source, command, false);
     case "new": {
       const h = HEAD.exec(rest.trim());
+      if (h?.[1]!.includes(ENTITY_OPEN)) return fail(picked(command, "new #board what it's for"));
       const b = h && BOARD.exec(h[1]!);
       if (!b) return fail(usage(command, "new #board what it's for"));
       return ok({ verb: "new", board: b[1]!.toLowerCase(), purpose: (h![2] ?? "").trim() });
     }
     case "archive":
     case "reopen": {
+      if (rest.includes(ENTITY_OPEN)) return fail(picked(command, `${verb.toLowerCase()} #board`));
       const b = BOARD.exec(rest.trim());
       if (!b) return fail(usage(command, `${verb.toLowerCase()} #board`));
       return ok({ verb: verb.toLowerCase() as "archive" | "reopen", board: b[1]!.toLowerCase() });
@@ -90,6 +93,7 @@ function dm(rest: string, source: Source, command: string, shortcut: boolean): P
     return fail(usage(command, "dm <handle> <text>"));
   }
   const target = h[1]!.replace(/^@/, "");
+  if (source === "command" && target.includes(ENTITY_OPEN)) return fail(picked(command, "dm <handle> <text>"));
   const parts = addressParts(target);
   if (!parts) {
     // "@ hello" or "@!!" isn't a handle; neither is a message that only looks like one.
@@ -106,9 +110,16 @@ function post(rest: string, source: Source, command: string, shortcut: boolean):
     if (source === "command") return ok({ verb: "post", board: null, text: "" });
     return fail(usage(command, "post #board <text>"));
   }
+  if (source === "command" && h[1]!.includes(ENTITY_OPEN)) return fail(picked(command, "post #board <text>"));
   const b = BOARD.exec(h[1]!);
   if (!b) return fail(shortcut ? hint(command) : `"${h[1]}" isn't a board name: 1-32 of a-z 0-9 _ - (${usage(command, "post #board <text>")})`);
   return ok({ verb: "post", board: b[1]!.toLowerCase(), text: (h[2] ?? "").trim() });
+}
+
+// A command's target that decodeCommand (slack_text.ts) held as a Slack mention or channel link: Slack's autocomplete
+// replaced what was typed, so nothing is guessed from its label (#1736 §6).
+function picked(command: string, form: string): string {
+  return `⚠️ not sent: Slack turned that into a Slack mention or channel link; type the handle (or #board) without picking it from Slack's autocomplete (${command} ${form})`;
 }
 
 // A Slack user mention as a message's raw text carries it: <@U…>, or <@U…|label>; Enterprise Grid users are W….

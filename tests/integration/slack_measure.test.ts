@@ -53,7 +53,7 @@ test("every step runs against a Socket Mode app, and the fixtures carry no Slack
     });
 
     expect(results.m1!.map((m) => m.received)).toEqual([true, true]);
-    expect(results.m4).toEqual({ text: "dm fe a<b & c", escaped: false });
+    expect(results.m4).toEqual({ text: "dm fe a&lt;b &amp; c", escaped: true });
     expect(results.m2!.slash_commands.map((r) => [r.delay, r.accepted])).toEqual([[10, true], [40, false]]);
     expect(results.m2!.view_submission.map((r) => r.seen)).toEqual(["y", "operation_timeout"]);
     expect(results.ackBudgetMs).toBe(0);
@@ -62,7 +62,7 @@ test("every step runs against a Socket Mode app, and the fixtures carry no Slack
     const payloads = [...slack.ackPayloads.values()];
     expect(payloads).toContainEqual({ response_action: "errors", errors: { m2_text: "acked after 40 ms" } });
     expect(payloads).toContainEqual({ options: [{ text: { type: "plain_text", text: "acked after 10 ms" }, value: "d10" }] });
-    expect(summary(results)).toContain("M4: text \"dm fe a<b & c\": not escaped");
+    expect(summary(results)).toContain("M4: text \"dm fe a&lt;b &amp; c\": entity-escaped");
 
     expect(readdirSync(fixtureDir).sort()).toEqual(["m3-mangled-command.json", "m3-mangled-message.json", "m3-plain-command.json", "m3-plain-message.json", "m4-command.json"]);
     for (const f of readdirSync(fixtureDir)) {

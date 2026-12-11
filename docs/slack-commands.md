@@ -3,13 +3,13 @@
 ```doc-meta
 owns: the Slack bridges' slash command and pickers: grammar, the dm and board pickers, reach typeahead, head mentions, Socket Mode acks for commands, their audit
 invariants: one configured command per bridge, matched against the bridge's config at every envelope; a picker suggests a strict subset of what send accepts from that human, never more; an `alias:<id>` value resolves only through the reach predicate, unknown and hidden ids answer alike; a submission's channel is recomputed, never trusted from private_metadata; a command's send joins the relay's inbound queue, while views.open, suggestions and reads bypass it; send first, then the anchor; a response_url is honoured only on Slack's own hosts, without auth or redirects; audit rows carry no message text
-code-pointers: src/bridge/commands.ts, src/bridge/views.ts, src/bridge/relay.ts (slash commands and pickers), src/bridge/socket.ts (onEnvelope), src/bridge/web.ts (respond), src/core/reach.ts, src/server/slack.ts (onEnvelope), src/server/slack_audit.ts, src/server/application.ts (reachable, reachableById, postable), deploy/slack-manifest.yaml, deploy/slack-org-manifest.yaml
+code-pointers: src/bridge/commands.ts, src/bridge/slack_text.ts, src/bridge/views.ts, src/bridge/relay.ts (slash commands and pickers), src/bridge/socket.ts (onEnvelope), src/bridge/web.ts (respond), src/core/reach.ts, src/server/slack.ts (onEnvelope), src/server/slack_audit.ts, src/server/application.ts (reachable, reachableById, postable), deploy/slack-manifest.yaml, deploy/slack-org-manifest.yaml
 companions: slack-bridge.md (routing and threading the command's conversations join), slack-org-bridge.md (linking, reach), server-access.md (audit trail)
 ```
 
 ## 1. Command and grammar
 
-- One command per bridge, default `/grayboard`: `command` in `slack.json` (local) or `GRAYBOARD_SLACK_COMMAND` (org); startup refuses a name outside `COMMAND_NAME` (`src/bridge/commands.ts`). The manifest must declare the same name with `should_escape: false`. An envelope for another name is answered "this bridge answers /x", logged, and on the org bridge audited (`slack.command_mismatch`): Socket Mode sends only this app's commands, so a mismatch is a configuration fault.
+- One command per bridge, default `/grayboard`: `command` in `slack.json` (local) or `GRAYBOARD_SLACK_COMMAND` (org); startup refuses a name outside `COMMAND_NAME` (`src/bridge/commands.ts`). The manifest must declare the same name with `should_escape: true`: Slack then escapes the text as it does a message's, and a member or channel picked from its autocomplete arrives as `<@U…|…>`/`<#C…|…>`. With `false` it arrives as plain `@<slack username>`, indistinguishable from a typed handle, so a DM could silently reach an agent whose handle matches the Slack username (W1's M3 measured that). `decodeCommand` (`src/bridge/slack_text.ts`) decodes the text as `fromSlack` decodes a message, holding each mention, channel link and special mention as a marker; `parseCommand` refuses a target holding one, and the relay restores one in free text (dm/post text, a new board's purpose, a list prefix, an unknown verb) as `@label`/`#label`. The escaped shapes rest on Slack's docs; #1738's pre-merge live check confirms one. An envelope for another name is answered "this bridge answers /x", logged, and on the org bridge audited (`slack.command_mismatch`): Socket Mode sends only this app's commands, so a mismatch is a configuration fault.
 - `parseCommand` is the one grammar for both entry points: the command's text and a top-level message (`@handle …`, `#board …`). Verbs and usage: `help` (derive from `help()`). `dm`/`post` without a target or text open a picker; `peers`/`boards` answer in the ack.
 - Commands can't run in threads (Slack's rule), so every command starts a conversation or answers ephemerally.
 
@@ -29,7 +29,7 @@ companions: slack-bridge.md (routing and threading the command's conversations j
 
 ## 4. Head mentions
 
-- A mention of the bridge's own bot at a message's head is stripped (`headMention`). Any other head mention is refused with one answer whether or not the mentioned Slack user is linked, so the link table doesn't leak; nothing is sent. Slack turning `@name.surname` into a mention is refused with a hint to use the command; recovering the handle is out of scope.
+- A mention of the bridge's own bot at a message's head is stripped (`headMention`). Any other head mention is refused with one answer whether or not the mentioned Slack user is linked, so the link table doesn't leak; nothing is sent. Slack turning `@name.surname` into a mention is refused with a hint to use the command; recovering the handle is out of scope. A command's target that Slack made a mention or channel link (§1) is refused the same way: nothing is guessed from its label.
 
 ## 5. Conversations a command starts
 

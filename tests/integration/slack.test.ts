@@ -465,12 +465,18 @@ test("#1736: /grayboard dm and post send and anchor in the channel; the picker o
   expect(be.pushes.length).toBe(pushed);
 }, 30_000);
 
-test("#1736: a mangled mention in a command is answered with the hint and sends nothing", async () => {
+test("#1736: a mention Slack made of a command's target is refused, and the text's escaping is decoded", async () => {
   const be = await agent("be");
   await startBridge();
-  const { responseUrl, envelope } = slack.command("dm <@U0EXAMPLE>.surname hi");
+  const { responseUrl, envelope } = slack.command("dm <@U0EXAMPLE>.surname hi", { raw: true });
   await until(() => slack.acks.includes(envelope));
   const text = await until(() => (slack.ackPayloads.get(envelope)?.text as string | undefined) ?? slack.responses.get(new URL(responseUrl).pathname)?.[0]?.text, 5000);
-  expect(text).toBe(`"<@U0EXAMPLE>.surname" isn't a handle: a name, scope/name, or id:… (usage: /grayboard dm <handle> <text>)`);
+  expect(text).toBe("⚠️ not sent: Slack turned that into a Slack mention or channel link; type the handle (or #board) without picking it from Slack's autocomplete (/grayboard dm <handle> <text>)");
   expect(be.pushes).toEqual([]);
+
+  // In the text, Slack's escaping is decoded and a mention reads as @name.
+  slack.command("dm be a<b & c");
+  expect((await until(() => be.pushes.find((p) => p.content.startsWith("a<b")))).content).toBe("a<b & c");
+  slack.command("dm be ask <@U0EXAMPLE|alex> &amp; co", { raw: true });
+  expect((await until(() => be.pushes.find((p) => p.content.startsWith("ask")))).content).toBe("ask @alex & co");
 }, 30_000);

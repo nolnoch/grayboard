@@ -20,6 +20,7 @@ import { closestNames } from "../core/bindings.ts";
 import { addressParts } from "../core/addresses.ts";
 import { REACH_MIN_PREFIX, SUGGEST_MAX, SUGGEST_PROBE_LIMIT, suggestCutoff, suggestPrefixes, type PostableBoard, type ReachRow } from "../core/reach.ts";
 import { BOARD, DEFAULT_COMMAND, headMention, help, hint, parseCommand, type Command } from "./commands.ts";
+import { decodeCommand, fromSlack } from "./slack_text.ts";
 import type { EnvelopeType } from "./socket.ts";
 import { ALIAS_VALUE, DM_VIEW, ephemeralAck, OPTIONS_MAX, OPTION_VALUE_MAX, POST_VIEW, handleOption, option, pickerView, readSubmission, type Option, type PickerKind } from "./views.ts";
 import { viaLabel } from "../shared/notifications.ts";
@@ -711,12 +712,15 @@ export class Relay {
   async onCommand(p: Record<string, any>): Promise<Record<string, unknown> | undefined> {
     if (this.stopped) return undefined;
     const url = typeof p.response_url === "string" ? p.response_url : null;
-    const parsed = parseCommand(String(p.text ?? ""), "command", this.command);
+    // The manifest's should_escape: true makes Slack escape the text as it does a message's; a mention or channel link
+    // it made from its autocomplete is held, so the parser refuses one as a target, and comes back as @name in a text.
+    const { text: decoded, restore } = decodeCommand(String(p.text ?? ""));
+    const parsed = parseCommand(decoded, "command", this.command);
     if (!parsed.ok) {
       this.record(p, { kind: "command", verb: "help", outcome: "answered", code: "usage" });
       return ephemeralAck(parsed.error);
     }
-    const c = parsed.command;
+    const c = restored(parsed.command, restore);
     switch (c.verb) {
       case "help":
         this.record(p, { kind: "command", verb: "help", outcome: "answered", ...(c.unknown ? { code: "unknown_command" } : {}) });
@@ -1075,19 +1079,23 @@ export function format(from: string, board: string | null, body: string, id: num
   return `${head}${text.includes("\n") ? "\n" : " "}${text}${tail}`;
 }
 
-/** Slack message text as plain text: links unwrapped, entities unescaped. */
-export function fromSlack(s: string): string {
-  return s
-    .replace(/<([^<>|]+)\|([^<>]*)>/g, (_, target: string, label: string) => {
-      if (target.startsWith("#C") || target.startsWith("#G")) return `#${label}`;
-      if (target.startsWith("@") || target.startsWith("!")) return `@${label}`;
-      if (target.startsWith("mailto:")) return label || target.slice(7);
-      return !label || label === target ? target : `${label} (${target})`;
-    })
-    .replace(/<([^<>]+)>/g, (_, t: string) => (t.startsWith("mailto:") ? t.slice(7) : t.startsWith("!") ? `@${t.slice(1)}` : t))
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
+// A parsed command's free text with decodeCommand's held Slack entities put back as @name/#name. Targets never hold one:
+// the parser refuses those. A list prefix is matched as typed, so its leading @/# goes as the parser's does.
+function restored(c: Command, restore: (s: string) => string): Command {
+  switch (c.verb) {
+    case "dm":
+    case "post":
+      return { ...c, text: restore(c.text) };
+    case "new":
+      return { ...c, purpose: restore(c.purpose) };
+    case "boards":
+    case "peers":
+      return { ...c, prefix: restore(c.prefix).replace(/^[#@]/, "").toLowerCase() };
+    case "help":
+      return c.unknown === undefined ? c : { ...c, unknown: restore(c.unknown) };
+    default:
+      return c;
+  }
 }
 
 // A reply in a mapped DM thread whose session can't receive it, worded for the

@@ -344,7 +344,7 @@ export function summary(r: Results): string {
   }
   if (r.ackBudgetMs !== undefined) lines.push(`- ACK_BUDGET_MS: ${r.ackBudgetMs} (src/bridge/socket.ts)`);
   for (const [name, m] of Object.entries(r.m3 ?? {})) lines.push(`- M3 ${name}: text ${JSON.stringify(m.text)}`);
-  if (r.m4) lines.push(`- M4: text ${JSON.stringify(r.m4.text)}: ${r.m4.escaped ? "entity-escaped, so the command path must decode (fromSlack)" : "not escaped; the command path stays as it is"}`);
+  if (r.m4) lines.push(`- M4: text ${JSON.stringify(r.m4.text)}: ${r.m4.escaped ? "entity-escaped, as the manifest's should_escape: true asks; Relay.onCommand decodes it (decodeCommand)" : "not escaped: the manifest's should_escape isn't true"}`);
   return lines.join("\n");
 }
 

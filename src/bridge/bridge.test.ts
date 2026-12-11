@@ -7,7 +7,7 @@ import { until } from "../../tests/support/until.ts";
 
 import { sha256Hex } from "../shared/hash.ts";
 import { ConfigError, loadConfig } from "./config.ts";
-import { Relay, format, fromSlack, lateAnswer, type Bus, type RelayOptions } from "./relay.ts";
+import { Relay, format, lateAnswer, type Bus, type RelayOptions } from "./relay.ts";
 import { SocketMode } from "./socket.ts";
 import { Store } from "./store.ts";
 import { SlackError, SlackUnavailable, SlackWeb, type Fetch } from "./web.ts";
@@ -19,16 +19,6 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 // ── text ─────────────────────────────────────────────────────────────────────
-
-test("fromSlack unwraps links and unescapes entities", () => {
-  expect(fromSlack("a &lt;b&gt; &amp; c")).toBe("a <b> & c");
-  expect(fromSlack("see <https://x.dev/a|the doc> and <https://x.dev/b>")).toBe("see the doc (https://x.dev/a) and https://x.dev/b");
-  expect(fromSlack("<https://x.dev|https://x.dev>")).toBe("https://x.dev");
-  expect(fromSlack("<#C123|e2e> status")).toBe("#e2e status");
-  expect(fromSlack("<mailto:a@b.co|a@b.co>")).toBe("a@b.co");
-  expect(fromSlack("<!here> ping")).toBe("@here ping");
-  expect(fromSlack("@be plain")).toBe("@be plain");
-});
 
 test("format leads with the handle, names the board on a new thread, and truncates", () => {
   expect(format("be", null, "one line", 1)).toBe("**be** one line");
