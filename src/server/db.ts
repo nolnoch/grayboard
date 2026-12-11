@@ -19,6 +19,7 @@ import { type AliasUse as CoreAliasUse, addressSet, aliasUser, aliasUses, dropHo
 import type { AuditAction } from "./audit.ts";
 import { bindAttachments, blobNamed, dropAttachments, dropBlobEntry, dropUnsentUploads, getAttachment, insertUpload, pruneUnbound, removeUpload, unnamedBlobs, uploadDigests, withAttachments, type BlobStore, type Uploader } from "../core/attachments.ts";
 import { addressParts } from "../core/addresses.ts";
+import { aliasByIdIn, aliasPrefixProbes, postableBoards, type Reacher, type SqlFilter } from "../core/reach.ts";
 import { HUMAN_NAME } from "../shared/addressing.ts";
 import type { Principal } from "../core/resolver.ts";
 import { initCoreSchema } from "../core/schema.ts";
@@ -1160,6 +1161,42 @@ export const INVOKE_BINDING_SQL = `SELECT id, team FROM (
           WHERE ?2 = 'user' AND h.name = ?1 AND h.kind = 'user')
        ORDER BY team IS NOT NULL, team LIMIT 1`;
 
+// The picker's reach predicate (#1736 §4) on SQLite: prepareSend's rules for the viewer's `human` as one predicate per
+// probe row, so a probe is one statement and no app-side team or service list can pair states that never coexisted.
+// Narrower than prepareSend on purpose: an archived team counts for nothing (actIn and shareAny ignore archival). Each
+// subquery drives from the viewer's users row (users.email), then team_members_user, then the teams or principals key:
+// a lookup per probe row, never a scan. Parameters: $email, the viewer's; $all, 1 when human reach is "all".
+const REACH_MEMBER_SQL = (team: string) => `EXISTS (SELECT 1 FROM users me JOIN team_members m ON m.user_id = me.id
+    JOIN teams t ON t.id = m.team_id AND t.archived_at IS NULL WHERE me.email = $email AND t.name = ${team})`;
+// INVOKE_BINDING_SQL's two arms (its own binding, a member team's), the team unarchived, and its CROSS JOIN order: from
+// the viewer through their teams to idx_role_bindings_scoped, never a walk of the service's holders (reach_plan.test.ts).
+const REACH_INVOKE_SQL = (service: string) => `(EXISTS (SELECT 1 FROM principals h
+    CROSS JOIN principals s ON s.name = ${service} AND s.kind = 'service'
+    CROSS JOIN role_bindings b ON b.principal_id = h.id AND b.role = 'service_invoke' AND b.scope_id = s.id
+    WHERE h.name = $email AND h.kind = 'user')
+  OR EXISTS (SELECT 1 FROM principals h CROSS JOIN team_members tm ON tm.user_id = h.user_id
+    CROSS JOIN teams t ON t.id = tm.team_id AND t.archived_at IS NULL
+    CROSS JOIN principals pt ON pt.team_id = tm.team_id AND pt.kind = 'team'
+    CROSS JOIN principals s ON s.name = ${service} AND s.kind = 'service'
+    CROSS JOIN role_bindings b ON b.principal_id = pt.id AND b.role = 'service_invoke' AND b.scope_id = s.id
+    WHERE h.name = $email AND h.kind = 'user'))`;
+// humanRule's teammates test (shareAny), the shared team unarchived.
+const REACH_SHARE_SQL = `EXISTS (SELECT 1 FROM users me JOIN team_members ta ON ta.user_id = me.id
+    JOIN teams t ON t.id = ta.team_id AND t.archived_at IS NULL
+    JOIN users u ON u.email = a.scope_ref JOIN team_members tb ON tb.team_id = ta.team_id AND tb.user_id = u.id
+    WHERE me.email = $email)`;
+export const REACH_ALIAS_SQL = `CASE a.scope_kind
+    WHEN 'person' THEN a.name <> '${HUMAN_NAME}' OR a.scope_ref = $email OR $all OR ${REACH_SHARE_SQL}
+    WHEN 'team' THEN (a.name <> '${HUMAN_NAME}' OR $all) AND ${REACH_MEMBER_SQL("a.scope_ref")}
+    WHEN 'service' THEN (a.name <> '${HUMAN_NAME}' OR $all) AND ${REACH_INVOKE_SQL("a.scope_ref")}
+    ELSE 0 END`;
+// principalSees for a user: an open board, a member team's (team:<name>), an invokable service's (service:<name>).
+export const REACH_BOARD_SQL = `b.scope IS NULL
+    OR substr(b.scope, 1, 5) = 'team:' AND ${REACH_MEMBER_SQL("substr(b.scope, 6)")}
+    OR substr(b.scope, 1, 8) = 'service:' AND ${REACH_INVOKE_SQL("substr(b.scope, 9)")}`;
+export const reachAliasFilter = (v: Reacher): SqlFilter => ({ sql: REACH_ALIAS_SQL, args: { $email: v.email, $all: v.reachAll ? 1 : 0 } });
+export const reachBoardFilter = (v: Reacher): SqlFilter => ({ sql: REACH_BOARD_SQL, args: { $email: v.email } });
+
 // A user's service_owner binding on a service (#1699 S1): one probe of idx_role_bindings_scoped from the user's
 // principal and the service's (src/server/db.test.ts pins the plan).
 export const SERVICE_OWNER_BINDING_SQL = `SELECT b.id FROM principals h
@@ -1615,6 +1652,8 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       isHuman: async (r, handle) => isHuman(sqliteOf(r), handle),
       scopesOf: async (r, addresses) => aliasScopeRows(sqliteOf(r), addresses),
       humansAmong: async (r, handles) => humansAmong(sqliteOf(r), handles),
+      reachable: async (r, q) => aliasPrefixProbes(sqliteOf(r), { prefix: q.prefix, limit: q.limit, own: q.viewer.email, where: reachAliasFilter(q.viewer) }),
+      reachableById: async (r, id, viewer) => aliasByIdIn(sqliteOf(r), id, reachAliasFilter(viewer)),
     },
 
     bindings: {
@@ -1771,6 +1810,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       lockForPost: async (tx, name) => getBoard(sqliteOf(tx), name),
       post: async (r, id) => getPost(sqliteOf(r), id),
       catalogPage: async (r, cursor) => catalogPage(sqliteOf(r), cursor),
+      postable: async (r, q) => postableBoards(sqliteOf(r), { prefix: q.prefix, limit: q.limit, where: reachBoardFilter(q.viewer) }),
       snapshotPage: async (r, board, opts) => snapshotPage(sqliteOf(r), board, opts),
       postsAfter: async (r, board, afterId, limit) => postsAfter(sqliteOf(r), board, afterId, limit),
       lastPostId: async (r, board) => lastPostId(sqliteOf(r), board),

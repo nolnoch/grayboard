@@ -89,6 +89,7 @@ flowchart TD
 | A hosted adapter's sessions: handle forwarding and persistence, the actor label it sends, recovery, the pre-actor switch-over | `docs/adapters-hosted-sessions.md` |
 | The local Slack bridge, the routing and threading both bridges share, human handles | `docs/slack-bridge.md` |
 | The org Slack bridge inside the server: `<email>/human`, linking, reach, death notices | `docs/slack-org-bridge.md` |
+| The Slack bridges' slash command and pickers: grammar, reach typeahead, head mentions, command acks, their audit | `docs/slack-commands.md` |
 | Capability parity across harnesses and modes: the parity matrix, its gap cells, the maintaining-parity rule | `docs/parity.md` |
 | Parity proof and reasons, rows 1–8 (tools, delivery, names, child sessions) | `docs/parity-delivery.md` |
 | Parity proof and reasons, rows 9–16 (sign-in, attachments, humans, setup, update) | `docs/parity-access.md` |

@@ -68,6 +68,7 @@ import { bindLocked, dropAttachments, lockUnsent, withAttachments } from "./atta
 import { foreignKeyViolation } from "./errors.ts";
 import { int8, int8OrNull } from "./sql.ts";
 import { insertClaimEvent, queueBoardKey } from "./claims.ts";
+import { pgPostable } from "./reach.ts";
 import { appendedOn, memoized, pgOf, refuseKeyed, type PgFragment, type PgSql } from "./tx.ts";
 
 type Row = Record<string, unknown>;
@@ -297,6 +298,7 @@ export function makePgBoards({ clock }: { clock: () => number }): BoardsStore {
       const sql = pgOf(r);
       return (await sql`SELECT ${boardCols(sql)} FROM boards b WHERE b.name > ${cursor} ORDER BY b.name COLLATE "C" LIMIT ${CATALOG_PAGE}`).map(toBoard);
     },
+    postable: (r, q) => pgPostable(pgOf(r), q),
     async snapshotPage(r, board, opts) {
       const limit = opts.limit === undefined ? 20 : opts.limit;
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new CoreError("snapshot limit must be an integer from 1 to 100");

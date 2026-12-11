@@ -16,6 +16,13 @@ import {
   type AttachmentFile, type AttachmentInfo, type AttachmentLimits,
 } from "../shared/attachments.ts";
 import { sha256Hex } from "../shared/hash.ts";
+import { closestNames } from "../core/bindings.ts";
+import { addressParts } from "../core/addresses.ts";
+import { REACH_MIN_PREFIX, SUGGEST_MAX, SUGGEST_PROBE_LIMIT, suggestCutoff, suggestPrefixes, type PostableBoard, type ReachRow } from "../core/reach.ts";
+import { BOARD, DEFAULT_COMMAND, headMention, help, hint, parseCommand, type Command } from "./commands.ts";
+import { decodeCommand, fromSlack } from "./slack_text.ts";
+import type { EnvelopeType } from "./socket.ts";
+import { ALIAS_VALUE, DM_VIEW, ephemeralAck, OPTIONS_MAX, OPTION_VALUE_MAX, POST_VIEW, handleOption, option, pickerView, readSubmission, type Option, type PickerKind } from "./views.ts";
 import { viaLabel } from "../shared/notifications.ts";
 import type { SendResult } from "../shared/protocol.ts";
 import type { Store, ThreadRow } from "./store.ts";
@@ -43,6 +50,25 @@ export type Bus = {
   attachment(id: number): Promise<AttachmentInfo & { data: Uint8Array }>;
   /** Runs `send` with the dm_send/board_post arguments that carry `files`. */
   withFiles<T>(files: SlackFile[], send: (extra: Record<string, unknown>) => Promise<T>): Promise<T>;
+  /** The handles the human may reach whose address or name starts with `prefix` (lowercased), ranked, at most `limit` (#1736 §4). */
+  reachable(prefix: string, limit: number): Promise<ReachRow[]>;
+  /** The alias with this id if the human may reach it, else undefined, the same for an unknown id and a hidden one (§3). */
+  reachableById(id: number): Promise<ReachRow | undefined>;
+  /** The unarchived boards the human may post to whose name starts with `prefix`, in name order, at most `limit` (§4). */
+  postable(prefix: string, limit: number): Promise<PostableBoard[]>;
+};
+
+/** How a command or a picker's submission ended, for the org bridge's audit (#1736 §8) or the local bridge's log. */
+export type CommandRecord = {
+  kind: "command" | "submission";
+  verb: Command["verb"];
+  /** As resolved when a send was accepted; on a refusal as typed, never an address an `alias:` id resolved to. */
+  target?: string;
+  outcome: "sent" | "refused" | "failed" | "answered";
+  code?: string;
+  callback_id?: PickerKind;
+  /** The channel a command was typed in; a submission names none. */
+  channel?: string;
 };
 
 export type RelayOptions = {
@@ -65,7 +91,20 @@ export type RelayOptions = {
   onFileRefused?: (f: Refused) => void;
   /** How long to look in files.info for the message a file share made, which can lag the share. */
   shareWaitMs?: number;
+  /** The configured slash command, named in the hint and the help (#1736). */
+  command?: string;
+  /** The bridge's own bot user (auth.test's user_id): a mention of it at a message's head is stripped (#1736 §6). */
+  bot?: string;
+  /** Where conversations a command starts land, as the answer names it: "your DM with this app", "this bridge's channel". */
+  home?: string;
+  /** Each command and submission's outcome (#1736 §8). */
+  onCommandOutcome?: (r: CommandRecord) => void;
+  /** The bus scopes handles per user (a server), so a short prefix still finds the user's own; in local mode it finds none. */
+  ownScope?: boolean;
 };
+
+// A board or send operation's result, for a message (a reaction and a thread reply) or a command (an ephemeral answer).
+type Outcome = { ok: boolean; text?: string; code?: string; target?: string; failed?: boolean; react?: boolean };
 
 // via: the child session (a harness subagent, #523) that wrote it under `from`, from the channel meta.
 type Item = { kind: "dm" | "board"; board: string | null; root: number; id: number; from: string; via?: string; body: string; attachments: number[] };
@@ -96,9 +135,14 @@ const MAX_BODY = 11_500;
 const MAX_NOTE = 3_000;
 const SHARE_POLLS = 10;
 const CHECK = "white_check_mark";
+// A picker's keystroke slower than this logs a warning: a measurement, not a cutoff (§3).
+const SUGGEST_WARN_MS = 500;
+// The `peers` and `boards` lists' length (§2).
+const LIST_MAX = 50;
+// An anchor's excerpt of the text that started its conversation (§5).
+const ANCHOR_MAX = 200;
+const UNREACHABLE = "that handle isn't one you can reach";
 
-const HINT =
-  'To start a conversation, begin a message with "@handle" (a direct message to that agent) or "#board" (a post on that board). To answer an agent, reply in its thread. To make a board: "new #board what it\'s for"; to archive or reopen one: "archive #board", "reopen #board".';
 
 export class Relay {
   private draining = false;
@@ -111,6 +155,8 @@ export class Relay {
   private readonly retryMs: number;
   private readonly limits: AttachmentLimits;
   private readonly shareWaitMs: number;
+  private readonly command: string;
+  private readonly home: string;
   // Slack → bus events, one at a time in arrival order: a reply reads its
   // thread's last_id, which the message before it may still be sending.
   private inbound: Promise<void> = Promise.resolve();
@@ -130,6 +176,8 @@ export class Relay {
     this.retryMs = o.retryMs ?? 5000;
     this.limits = o.attachmentLimits ?? DEFAULT_ATTACHMENT_LIMITS;
     this.shareWaitMs = o.shareWaitMs ?? 10_000;
+    this.command = o.command ?? DEFAULT_COMMAND;
+    this.home = o.home ?? "this bridge's channel";
   }
 
   stop(): void {
@@ -446,11 +494,18 @@ export class Relay {
       if (e.channel === this.o.channel) this.debug(`ignored message ${e.ts}: subtype=${e.subtype ?? "-"} bot_id=${e.bot_id ?? "-"} user=${e.user ?? "-"}`);
       return;
     }
-    const text = fromSlack(String(e.text ?? "")).trim();
-    const files: Record<string, any>[] = Array.isArray(e.files) ? e.files : [];
-    if (!text && !files.length) return;
     const ts = String(e.ts);
     const threadTs = e.thread_ts && e.thread_ts !== e.ts ? String(e.thread_ts) : null;
+    // A new conversation's head is checked raw, before fromSlack turns a mention into "@U…" (#1736 §6).
+    const head = threadTs ? { ok: true as const, text: String(e.text ?? ""), bot: false } : headMention(String(e.text ?? ""), this.o.bot ?? null, this.command);
+    if (!head.ok) return this.say(ts, head.error);
+    const text = fromSlack(head.text).trim();
+    const files: Record<string, any>[] = Array.isArray(e.files) ? e.files : [];
+    if (!text && !files.length) {
+      // The bot alone: it was addressed, so it answers.
+      if (head.bot) await this.say(ts, hint(this.command));
+      return;
+    }
     try {
       if (threadTs) await this.reply(threadTs, ts, text, files);
       else await this.start(ts, text, files);
@@ -480,7 +535,7 @@ export class Relay {
       row = await this.store.byTs(threadTs);
     }
     if (!row) {
-      await this.say(threadTs, `This thread isn't connected to a grayboard conversation. ${HINT}`);
+      await this.say(threadTs, `This thread isn't connected to a grayboard conversation. ${hint(this.command)}`);
       return;
     }
     if (row.kind === "dm") await this.sendDm(row.peer!, text, files, row.last_id, ts, row);
@@ -489,17 +544,33 @@ export class Relay {
 
   // With files attached, "@handle" or "#board" alone is a whole message.
   private async start(ts: string, text: string, files: Record<string, any>[]): Promise<void> {
-    // A bare handle, or on a server user@org/name for someone else's agent.
-    const dm = /^@((?:[a-z0-9._%+-]+@[a-z0-9.-]+\/)?[a-z0-9_-]{1,32})(?:[\s:,]+(\S[\s\S]*))?$/i.exec(text);
-    if (dm && (dm[2] || files.length)) return this.sendDm(dm[1]!.toLowerCase(), dm[2] ?? "", files, undefined, ts, null);
-    const nb = /^new\s+#([a-z0-9_-]{1,32})(?:[\s:,]+(\S[\s\S]*))?$/i.exec(text);
-    if (nb && files.length) return this.say(ts, `⚠️ not created: files don't come along when making a board; make #${nb[1]!.toLowerCase()} first, then post them with "#${nb[1]!.toLowerCase()} …"`);
-    if (nb) return this.createBoard(nb[1]!.toLowerCase(), nb[2], ts);
-    const ar = /^(archive|reopen)\s+#([a-z0-9_-]{1,32})\s*$/i.exec(text);
-    if (ar && !files.length) return this.archiveBoard(ar[2]!.toLowerCase(), ar[1]!.toLowerCase() === "archive", ts);
-    const bp = /^#([a-z0-9_-]{1,32})(?:\s+(\S[\s\S]*))?$/i.exec(text);
-    if (bp && (bp[2] || files.length)) return this.sendPost(bp[1]!.toLowerCase(), bp[2] ?? "", files, undefined, ts, null);
-    await this.say(ts, HINT);
+    const p = parseCommand(text, "message", this.command);
+    if (!p.ok) return this.say(ts, p.error);
+    const c = p.command;
+    switch (c.verb) {
+      case "dm":
+        if (c.text || files.length) return this.sendDm(c.to!, c.text, files, undefined, ts, null);
+        break;
+      case "post":
+        if (c.text || files.length) return this.sendPost(c.board!, c.text, files, undefined, ts, null);
+        break;
+      case "new":
+        if (files.length) return this.say(ts, `⚠️ not created: files don't come along when making a board; make #${c.board} first, then post them with "#${c.board} …"`);
+        return this.answer(ts, await this.createBoard(c.board, c.purpose));
+      case "archive":
+      case "reopen":
+        if (!files.length) return this.answer(ts, await this.archiveBoard(c.board, c.verb === "archive"));
+        break;
+      case "peers":
+        if (!files.length) return this.say(ts, await this.peersList(c.prefix));
+        break;
+      case "boards":
+        if (!files.length) return this.say(ts, await this.boardsList(c.prefix));
+        break;
+      case "help":
+        return this.say(ts, help(this.command));
+    }
+    await this.say(ts, hint(this.command));
   }
 
   // The owner's Slack files, downloaded and checked, carried on the bus call
@@ -563,7 +634,7 @@ export class Relay {
       ),
     );
     const where = row?.thread_ts ?? ts;
-    if (!r.ok) return this.say(where, row ? threadBounce(r) ?? `⚠️ not sent: ${r.error}` : `⚠️ not sent: ${r.error}`);
+    if (!r.ok) return this.say(where, row ? threadBounce(r) ?? `⚠️ not sent: ${r.error}` : `⚠️ not sent: ${r.error}${await this.didYouMean(to, r)}`);
     const v = r.value as Pick<SendResult, "message_id" | "delivered_now" | "recipient_last_seen" | "wakes" | "wake_note">;
     if (row) await this.store.advance(row.thread_ts, v.message_id);
     if (v.delivered_now) await this.react(ts);
@@ -591,6 +662,26 @@ export class Relay {
     if (v.unresolved?.length) await this.say(where, `posted, but no handle matches ${v.unresolved.map((h) => `@${h}`).join(", ")}`);
   }
 
+  // The closest handles the human may reach to an unknown `to`, as a sentence to end the refusal with, or "" (§4). Only
+  // for a new conversation's not_found: a mapped thread's bounce is about a session (threadBounce), and an `id:` names one,
+  // where a near name means nothing. Candidates come only from the reach probes, so nothing outside reach is suggested
+  // (#348); they're compared and shown as the relay labels handles, the way the human reads and types them.
+  private async didYouMean(to: string, r: { code?: string }): Promise<string> {
+    if (r.code !== "not_found" || to.startsWith("id:")) return "";
+    const typed = to.toLowerCase();
+    let rows: ReachRow[][];
+    try {
+      rows = await Promise.all(suggestPrefixes(typed).map((p) => this.bus.reachable(p, SUGGEST_PROBE_LIMIT)));
+    } catch (e) {
+      // The refusal still reaches the human; only the suggestions are lost, and the log says why.
+      this.log(`slack: no suggestions for ${JSON.stringify(to)}: ${(e as Error).message}`);
+      return "";
+    }
+    const known = [...new Set(rows.flat().map((row) => this.o.label?.(row.address) ?? row.address))];
+    const near = closestNames(typed, known, SUGGEST_MAX, suggestCutoff(typed));
+    return near.length ? ` Did you mean ${near.map((h) => `\`${h}\``).join(", ")}?` : "";
+  }
+
   // A bus call that starts a new thread (row null), held in `unmapped` from
   // the call until `map` stores its Slack mapping: the bus delivers the root,
   // and an agent can answer it, before the call returns (#232). Only that span
@@ -610,26 +701,317 @@ export class Relay {
     }
   }
 
+  // ── slash commands and pickers (#1736) ─────────────────────────────────────
+
+  /**
+   * A slash_commands payload from the owner: what to ack with ({text} answers in place), or undefined for an empty ack.
+   * help, usage errors and the peers and boards lists are reads answered in the ack; a picker opens before it, outside
+   * `inbound`, while its trigger_id lives. A send or board change joins `inbound`, serialised with messages, and answers
+   * through the payload's response_url.
+   */
+  async onCommand(p: Record<string, any>): Promise<Record<string, unknown> | undefined> {
+    if (this.stopped) return undefined;
+    const url = typeof p.response_url === "string" ? p.response_url : null;
+    // The manifest's should_escape: true makes Slack escape the text as it does a message's; a mention or channel link
+    // it made from its autocomplete is held, so the parser refuses one as a target, and comes back as @name in a text.
+    const { text: decoded, restore } = decodeCommand(String(p.text ?? ""));
+    const parsed = parseCommand(decoded, "command", this.command);
+    if (!parsed.ok) {
+      this.record(p, { kind: "command", verb: "help", outcome: "answered", code: "usage" });
+      return ephemeralAck(parsed.error);
+    }
+    const c = restored(parsed.command, restore);
+    switch (c.verb) {
+      case "help":
+        this.record(p, { kind: "command", verb: "help", outcome: "answered", ...(c.unknown ? { code: "unknown_command" } : {}) });
+        return ephemeralAck(help(this.command, c.unknown));
+      case "peers":
+      case "boards":
+        try {
+          const text = c.verb === "peers" ? await this.peersList(c.prefix) : await this.boardsList(c.prefix);
+          this.record(p, { kind: "command", verb: c.verb, outcome: "answered" });
+          return ephemeralAck(text);
+        } catch (e) {
+          this.log(`slack: ${c.verb} failed: ${(e as Error).message}`);
+          this.record(p, { kind: "command", verb: c.verb, outcome: "failed" });
+          return ephemeralAck(`⚠️ couldn't list ${c.verb}: ${(e as Error).message}`);
+        }
+      case "picker":
+        return this.openPicker(DM_VIEW, p, url, "picker");
+      case "dm":
+        if (!c.to || !c.text) return this.openPicker(DM_VIEW, p, url, "dm", c.to ?? undefined);
+        return this.queued(p, url, "dm", c.to, () => this.commandDm(c.to!, c.text));
+      case "post":
+        if (!c.board || !c.text) return this.openPicker(POST_VIEW, p, url, "post", c.board ?? undefined);
+        return this.queued(p, url, "post", c.board, () => this.commandPost(c.board!, c.text));
+      case "new":
+        return this.queued(p, url, "new", c.board, () => this.createBoard(c.board, c.purpose));
+      case "archive":
+      case "reopen":
+        return this.queued(p, url, c.verb, c.board, () => this.archiveBoard(c.board, c.verb === "archive"));
+    }
+  }
+
+  /**
+   * An interactive payload from the owner: a picker's block_suggestion (answered with options in the ack) or its
+   * view_submission (acked with field errors, or empty to close the modal). Anything else acks empty.
+   */
+  async onInteraction(p: Record<string, any>): Promise<Record<string, unknown> | undefined> {
+    if (this.stopped) return undefined;
+    if (p.type === "block_suggestion") return { options: await this.suggest(p) };
+    if (p.type === "view_submission") return this.submit(p);
+    return undefined;
+  }
+
+  // views.open before the ack: a trigger_id expires in 3 s and opens one view. `target` preselects what was typed.
+  private async openPicker(kind: PickerKind, p: Record<string, any>, url: string | null, verb: Command["verb"], target?: string): Promise<undefined> {
+    const initial: Option | undefined =
+      target === undefined ? undefined
+      : kind === POST_VIEW ? option(`#${target}`, target)
+      : target.length <= OPTION_VALUE_MAX ? option(this.o.label?.(target) ?? target, target) : undefined;
+    try {
+      await this.slack.call("views.open", { trigger_id: String(p.trigger_id ?? ""), view: pickerView(kind, this.o.channel, initial) });
+      this.record(p, { kind: "command", verb, ...(target ? { target } : {}), outcome: "answered" });
+    } catch (e) {
+      const code = e instanceof SlackError ? e.code : "slack_unavailable";
+      this.log(`slack: couldn't open the ${kind} picker: ${(e as Error).message}`);
+      this.record(p, { kind: "command", verb, ...(target ? { target } : {}), outcome: "refused", code });
+      void this.respond(url, `⚠️ couldn't open the picker (${code}); try again, or use ${this.command} help`);
+    }
+    return undefined;
+  }
+
+  // A send or board change from a command: in `inbound` behind the messages before it, answered by response_url.
+  private queued(p: Record<string, any>, url: string | null, verb: Command["verb"], target: string, work: () => Promise<Outcome>): undefined {
+    void this.enqueue(async () => {
+      const o = await this.settle(work);
+      this.record(p, { kind: "command", verb, target: o.target ?? target, outcome: outcomeOf(o), ...(o.code ? { code: o.code } : {}) });
+      await this.respond(url, o.text ?? "done");
+    });
+    return undefined;
+  }
+
+  // A picker keystroke: at most OPTIONS_MAX options from the reach probes, outside `inbound`. Its time is logged, and a
+  // slow one warned of; a failure answers no options, and the log says why.
+  private async suggest(p: Record<string, any>): Promise<Option[]> {
+    const kind = p.view?.callback_id;
+    const value = String(p.value ?? "").trim().toLowerCase();
+    const t0 = performance.now();
+    let options: Option[];
+    try {
+      if (kind === DM_VIEW) {
+        const label = (a: string) => this.o.label?.(a) ?? a;
+        options = (await this.bus.reachable(value.replace(/^@/, ""), OPTIONS_MAX)).map((r) => handleOption(r, label));
+      } else if (kind === POST_VIEW) {
+        options = (await this.bus.postable(value.replace(/^#/, ""), OPTIONS_MAX)).map((b) => option(`#${b.name}`, b.name));
+      } else return [];
+    } catch (e) {
+      this.log(`slack: no options for ${JSON.stringify(value)}: ${(e as Error).message}`);
+      return [];
+    }
+    const ms = Math.round(performance.now() - t0);
+    this.debug(`suggest ${kind} ${JSON.stringify(value)}: ${options.length} options in ${ms}ms`);
+    if (ms > SUGGEST_WARN_MS) this.log(`slack: picker query for ${JSON.stringify(value)} took ${ms}ms (${options.length} options)`);
+    return options;
+  }
+
+  // A picker's submission. Its value is untrusted: an `alias:<id>` resolves only through the reach predicate, a plain
+  // address as a typed handle, and the send re-authorizes either way. A view_submission has no response_url, so a
+  // refusal answers in the ack, keeping the modal open with the reason on its field. If the ack's budget runs out
+  // first, the socket acks empty (the modal closes) and hands the refusal to lateAnswer; a send's note always goes by
+  // chat.postEphemeral.
+  private async submit(p: Record<string, any>): Promise<Record<string, unknown> | undefined> {
+    const s = readSubmission(p.view);
+    if (!s) return undefined;
+    const verb = s.kind === DM_VIEW ? "dm" : "post";
+    const refuse = (block: "to" | "text", text: string, code: string, target?: string) => {
+      this.record(p, { kind: "submission", callback_id: s.kind, verb, ...(target ? { target } : {}), outcome: "refused", code });
+      return { response_action: "errors", errors: { [block]: text } };
+    };
+    // The metadata's channel is the bridge's own record, never trusted: a form opened for another conversation is refused.
+    if (s.channel !== this.o.channel) return refuse("to", `this form belongs to another conversation; run ${this.command} again`, "channel_mismatch");
+    if (!s.to) return refuse("to", verb === "dm" ? "pick who to message" : "pick a board", "usage");
+    let target: string;
+    let typed: string | undefined;
+    if (verb === "dm") {
+      const m = ALIAS_VALUE.exec(s.to);
+      if (m) {
+        const row = await this.bus.reachableById(Number(m[1])).catch((e) => (this.log(`slack: alias lookup failed: ${(e as Error).message}`), undefined));
+        if (!row) return refuse("to", UNREACHABLE, "not_reachable");
+        target = row.address;
+      } else {
+        const parts = addressParts(s.to);
+        if (!parts) return refuse("to", UNREACHABLE, "not_reachable");
+        target = typed = parts.address;
+      }
+    } else {
+      const b = BOARD.exec(s.to);
+      if (!b) return refuse("to", "that isn't a board you can post to", "not_found");
+      target = typed = b[1]!.toLowerCase();
+    }
+    if (!s.text) return refuse("text", "write a message", "usage", typed);
+    const work = this.enqueue(() => this.settle(() => (verb === "dm" ? this.commandDm(target, s.text) : this.commandPost(target, s.text))));
+    const record = (o: Outcome) =>
+      this.record(p, { kind: "submission", callback_id: s.kind, verb, ...(o.ok ? { target } : typed ? { target: typed } : {}), outcome: outcomeOf(o), ...(o.code ? { code: o.code } : {}) });
+    const o = await work;
+    record(o);
+    // A field error is plain text: the did-you-mean's code spans become quotes there.
+    if (!o.ok) return { response_action: "errors", errors: { to: (o.text ?? "not sent").replace(/`([^`]*)`/g, "\"$1\"") } };
+    void this.ephemeral(o.text ?? "sent");
+    return undefined;
+  }
+
+  // A DM a command or picker starts: sent first, then anchored in the bridge's channel inside `mapping`, so an agent's
+  // immediate answer waits for the thread it lands in (§5). A refusal posts nothing there.
+  private async commandDm(to: string, text: string): Promise<Outcome> {
+    const label = this.o.label?.(to) ?? to;
+    let anchored = false;
+    const r = await this.mapping(null, () => this.bus.call("dm_send", { to, body: text }), async (v) => {
+      const ts = await this.anchor(`→ ${label}: ${text}`);
+      anchored = !!ts && (await this.mapAnchor({ thread_ts: ts, kind: "dm", board: null, root_id: v.message_id, peer: to, last_id: v.message_id }));
+    });
+    if (!r.ok) return { ok: false, code: r.code ?? "refused", text: `⚠️ not sent: ${r.error}${await this.didYouMean(to, r)}` };
+    const v = r.value as Pick<SendResult, "message_id" | "delivered_now" | "recipient_last_seen" | "wakes" | "wake_note">;
+    const notes = [
+      anchored ? `sent to ${label}; replies thread in ${this.home}.` : `sent to ${label}, but the bridge couldn't open its thread in ${this.home}; replies arrive as new messages.`,
+      ...(v.delivered_now ? [] : [`${label} is offline${v.recipient_last_seen ? ` (last seen ${v.recipient_last_seen})` : ""}; it gets this when its next session starts.`]),
+      ...(v.wakes === false ? [v.wake_note ?? `delivered as mail: ${label} won't act on it until its user does.`] : []),
+    ];
+    return { ok: true, target: to, text: notes.join(" ") };
+  }
+
+  private async commandPost(board: string, text: string): Promise<Outcome> {
+    let anchored = false;
+    const r = await this.mapping(null, () => this.bus.call("board_post", { board, body: text }), async (v) => {
+      const ts = await this.anchor(`→ #${v.board}: ${text}`);
+      anchored = !!ts && (await this.mapAnchor({ thread_ts: ts, kind: "board", board: v.board, root_id: v.post_id, peer: null, last_id: v.post_id }));
+    });
+    if (!r.ok) return { ok: false, code: r.code ?? "refused", text: `⚠️ not posted: ${/no such board/.test(r.error) ? await this.noBoard(board) : r.error}` };
+    const v = r.value as { post_id: number; board: string; unresolved?: string[] };
+    const notes = [
+      anchored ? `posted on #${v.board}; replies thread in ${this.home}.` : `posted on #${v.board}, but the bridge couldn't open its thread in ${this.home}; replies arrive as new messages.`,
+      ...(v.unresolved?.length ? [`No handle matches ${v.unresolved.map((h) => `@${h}`).join(", ")}.`] : []),
+    ];
+    return { ok: true, target: v.board, text: notes.join(" ") };
+  }
+
+  // An anchor's thread mapping. The send already happened, so a failure here is the unanchored case ("sent, but …"),
+  // never a failure the user would retry into a second send.
+  private async mapAnchor(row: ThreadRow): Promise<boolean> {
+    try {
+      await this.store.addThread(row);
+      return true;
+    } catch (e) {
+      this.log(`slack: couldn't map a conversation's anchor: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  // The message a command's conversation threads under: its first line, cut to ANCHOR_MAX, posted as `text` with
+  // Slack's three entities escaped, so a <!channel> or <@U…> typed in the command doesn't fire. Null if Slack refused it.
+  private async anchor(line: string): Promise<string | null> {
+    const first = line.split("\n", 1)[0]!;
+    const cut = [...first].length > ANCHOR_MAX ? `${[...first].slice(0, ANCHOR_MAX - 1).join("")}…` : first;
+    try {
+      const r = await this.slack.call<{ ts: string }>("chat.postMessage", { channel: this.o.channel, text: escapeSlack(cut) });
+      return r.ts;
+    } catch (e) {
+      this.log(`slack: couldn't post a conversation's anchor: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  // Work in `inbound`, behind the Slack events and commands before it; settles with its result, never holding the queue
+  // on a failure.
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.inbound.then(fn);
+    this.inbound = run.then(() => {}, () => {});
+    return run;
+  }
+
+  // A command's work as an outcome: a throw is a failure to report, not a refusal.
+  private async settle(work: () => Promise<Outcome>): Promise<Outcome> {
+    try {
+      return await work();
+    } catch (e) {
+      this.log(`slack: command failed: ${(e as Error).message}`);
+      return { ok: false, failed: true, code: e instanceof SlackError ? e.code : "internal", text: `⚠️ failed: ${(e as Error).message}` };
+    }
+  }
+
+  // The record with the channel the envelope came from, which a submission's doesn't name.
+  private record(p: Record<string, any>, r: Omit<CommandRecord, "channel">): void {
+    try {
+      this.o.onCommandOutcome?.(typeof p.channel_id === "string" ? { ...r, channel: p.channel_id } : r);
+    } catch (e) {
+      this.log(`slack: couldn't record a command: ${(e as Error).message}`);
+    }
+  }
+
+  // An answer only the invoking user sees, through the command's response_url.
+  private async respond(url: string | null, text: string): Promise<void> {
+    if (!url) return this.log("slack: a command came without a response_url; its answer is lost");
+    try {
+      await this.slack.respond(url, { response_type: "ephemeral", text });
+    } catch (e) {
+      this.log(`slack: couldn't answer a command: ${(e as Error).message}`);
+    }
+  }
+
+  // An answer only the owner sees, in the bridge's channel: a submission's, which has no response_url.
+  private async ephemeral(text: string): Promise<void> {
+    try {
+      await this.slack.call("chat.postEphemeral", { channel: this.o.channel, user: this.o.owner, text });
+    } catch (e) {
+      this.log(`slack: couldn't post an ephemeral answer: ${(e as Error).message}`);
+    }
+  }
+
   // The owner's board starts quiet: replies to their posts and @mentions
   // still reach them in every mode, but not every post on the board.
-  private async createBoard(board: string, purpose: string | undefined, ts: string): Promise<void> {
-    if (!purpose) return this.say(ts, `⚠️ not created: say what #${board} is for, e.g. "new #${board} release timing questions"`);
+  private async createBoard(board: string, purpose: string): Promise<Outcome> {
+    if (!purpose) return { ok: false, code: "usage", text: `⚠️ not created: say what #${board} is for, e.g. "new #${board} release timing questions"` };
     const r = await this.bus.call("board_create", { name: board, purpose });
-    if (!r.ok) return this.say(ts, `⚠️ not created: ${r.error}`);
+    if (!r.ok) return { ok: false, code: r.code, text: `⚠️ not created: ${r.error}` };
     await this.bus.call("board_subscribe", { board, mode: "quiet" });
-    await this.react(ts);
-    await this.say(ts, `created #${board}. Post with "#${board} …"; @mention the agents you want to hear from, since no one else is subscribed yet.`);
+    return { ok: true, text: `created #${board}. Post with "#${board} …"; @mention the agents you want to hear from, since no one else is subscribed yet.` };
   }
 
   // The owner's way to archive a board (#848): board_archive lets the creator's
   // own user's human archive or reopen it.
-  private async archiveBoard(board: string, archived: boolean, ts: string): Promise<void> {
+  private async archiveBoard(board: string, archived: boolean): Promise<Outcome> {
     const r = await this.bus.call("board_archive", { board, archived });
     const verb = archived ? "archived" : "reopened";
-    if (!r.ok) return this.say(ts, `⚠️ not ${verb}: ${/no such board/.test(r.error) ? await this.noBoard(board) : r.error}`);
+    if (!r.ok) return { ok: false, code: r.code, text: `⚠️ not ${verb}: ${/no such board/.test(r.error) ? await this.noBoard(board) : r.error}` };
     const v = r.value as { note?: string };
-    if (v.note) return this.say(ts, v.note);
-    await this.react(ts);
+    return v.note ? { ok: true, text: v.note, react: false } : { ok: true, text: `${verb} #${board}`, react: true };
+  }
+
+  // A board operation's outcome under the message that asked for it: a check mark for one done, and its words, unless a
+  // plain success says nothing the mark doesn't.
+  private async answer(ts: string, o: Outcome): Promise<void> {
+    if (o.ok && o.react !== false) await this.react(ts);
+    if (o.text && !(o.ok && o.react === true)) await this.say(ts, o.text);
+  }
+
+  // The handles the human may reach starting with `prefix`, ranked; outside their own scope a prefix needs
+  // REACH_MIN_PREFIX characters (§4).
+  private async peersList(prefix: string): Promise<string> {
+    const rows = await this.bus.reachable(prefix, LIST_MAX);
+    const more = prefix.length >= REACH_MIN_PREFIX ? ""
+      : this.o.ownScope ? ` Give at least ${REACH_MIN_PREFIX} letters to look beyond your own agents: ${this.command} peers <prefix>.`
+      : ` Give at least ${REACH_MIN_PREFIX} letters: ${this.command} peers <prefix>.`;
+    if (!rows.length) return `No handle you can reach starts with "${prefix}".${more}`;
+    const list = rows.map((r) => `• \`${this.o.label?.(r.address) ?? r.address}\``).join("\n");
+    return `${prefix ? `Handles starting with "${prefix}"` : "Handles"} you can message${rows.length === LIST_MAX ? ` (the first ${LIST_MAX})` : ""}:\n${list}${more ? `\n${more.trim()}` : ""}`;
+  }
+
+  private async boardsList(prefix: string): Promise<string> {
+    const boards = await this.bus.postable(prefix, LIST_MAX);
+    if (!boards.length) return `No board you can post to starts with "${prefix}".`;
+    // A purpose is any agent's text on an open board: escaped, so a <url|label> in it can't pass as the bridge's link.
+    const list = boards.map((b) => `• #${b.name}${b.purpose ? `: ${escapeSlack(b.purpose)}` : ""}`).join("\n");
+    return `Boards you can post to${prefix ? ` starting with "${prefix}"` : ""}${boards.length === LIST_MAX ? ` (the first ${LIST_MAX})` : ""}:\n${list}`;
   }
 
   // The bus's "no such board" points agents at board_list; the owner gets the
@@ -658,6 +1040,12 @@ export class Relay {
     }
   }
 }
+
+
+const outcomeOf = (o: Outcome): CommandRecord["outcome"] => (o.failed ? "failed" : o.ok ? "sent" : "refused");
+
+// Text for a chat.postMessage `text` field: Slack reads &, < and > there as markup.
+const escapeSlack = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 // Why Slack refused a file. Rethrows what a retry might fix (Slack
 // unavailable) or nothing here can (a dead token); a missing files:write is a
@@ -691,19 +1079,23 @@ export function format(from: string, board: string | null, body: string, id: num
   return `${head}${text.includes("\n") ? "\n" : " "}${text}${tail}`;
 }
 
-/** Slack message text as plain text: links unwrapped, entities unescaped. */
-export function fromSlack(s: string): string {
-  return s
-    .replace(/<([^<>|]+)\|([^<>]*)>/g, (_, target: string, label: string) => {
-      if (target.startsWith("#C") || target.startsWith("#G")) return `#${label}`;
-      if (target.startsWith("@") || target.startsWith("!")) return `@${label}`;
-      if (target.startsWith("mailto:")) return label || target.slice(7);
-      return !label || label === target ? target : `${label} (${target})`;
-    })
-    .replace(/<([^<>]+)>/g, (_, t: string) => (t.startsWith("mailto:") ? t.slice(7) : t.startsWith("!") ? `@${t.slice(1)}` : t))
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
+// A parsed command's free text with decodeCommand's held Slack entities put back as @name/#name. Targets never hold one:
+// the parser refuses those. A list prefix is matched as typed, so its leading @/# goes as the parser's does.
+function restored(c: Command, restore: (s: string) => string): Command {
+  switch (c.verb) {
+    case "dm":
+    case "post":
+      return { ...c, text: restore(c.text) };
+    case "new":
+      return { ...c, purpose: restore(c.purpose) };
+    case "boards":
+    case "peers":
+      return { ...c, prefix: restore(c.prefix).replace(/^[#@]/, "").toLowerCase() };
+    case "help":
+      return c.unknown === undefined ? c : { ...c, unknown: restore(c.unknown) };
+    default:
+      return c;
+  }
 }
 
 // A reply in a mapped DM thread whose session can't receive it, worded for the
@@ -717,4 +1109,27 @@ export function threadBounce(r: { error: string; code?: string }): string | unde
   const held = /it held (.+)$/.exec(r.error)?.[1];
   const names = held && held !== "no alias" ? held : undefined;
   return `⚠️ Your reply wasn't sent: the agent session this thread was with has ended${at ? ` (${at})` : ""}, so replies here reach nobody.${names ? ` Its names outlive it: message ${names} to reach whoever holds them now.` : " Start a new message to a named agent instead."}`;
+}
+
+/**
+ * An envelope's answer that never rode its ack (SocketMode's onUnacked: the handler outlived the budget, or its
+ * connection closed): a command's goes through its response_url, a submission's field errors to `to` by
+ * chat.postEphemeral, so a refusal is never lost with the modal. A picker's late options have nowhere to go; the
+ * socket has logged them. `to` is null when the bridge has nowhere to say it (an unlinked user): logged only.
+ */
+export async function lateAnswer(slack: SlackWeb, type: EnvelopeType, payload: Record<string, any>, answer: Record<string, unknown>, to: { channel: string; user: string } | null, log: (msg: string) => void): Promise<void> {
+  try {
+    if (type === "slash_commands") {
+      if (typeof payload.response_url !== "string") return log("slack: a late command answer had no response_url; lost");
+      await slack.respond(payload.response_url, answer);
+      return;
+    }
+    const errors = answer.response_action === "errors" ? Object.values((answer.errors ?? {}) as Record<string, string>) : [];
+    if (!errors.length) return;
+    if (!to) return log(`slack: a late submission refusal had nowhere to go: ${errors.join("; ")}`);
+    const text = errors.map((e) => (e.startsWith("⚠️") ? e : `⚠️ not sent: ${e}`)).join("\n");
+    await slack.call("chat.postEphemeral", { channel: to.channel, user: to.user, text });
+  } catch (e) {
+    log(`slack: couldn't deliver a late ${type} answer: ${(e as Error).message}`);
+  }
 }

@@ -22,6 +22,7 @@ import { keycloakRealm, type KeycloakDirectoryConfig } from "./idp_keycloak_dire
 import { oktaOrgUrl, parseOktaDirectoryKey, type OktaDirectoryConfig } from "./idp_okta_directory.ts";
 import { describeCredentials, type AwsCredentialSpec } from "./aws_credentials.ts";
 import { LOOPBACK } from "../shared/endpoint.ts";
+import { COMMAND_NAME, DEFAULT_COMMAND } from "../bridge/commands.ts";
 import type { RecheckConfig } from "./idp_recheck.ts";
 
 // The rate's floor caps one token's refill at 10s, so a limited caller is
@@ -187,7 +188,8 @@ export type Config = {
   metricsAddr?: { hostname: string; port: number };
   trustedProxies: readonly string[];
   // The org Slack bridge (src/server/slack.ts); off unless both tokens are set.
-  slack?: { appToken: string; botToken: string; apiUrl?: string };
+  /** command: the slash command the org app's manifest declares (#1736). */
+  slack?: { appToken: string; botToken: string; apiUrl?: string; command?: string };
 };
 
 // The secrets a deploy may mount as files (#1418): NAME_FILE names a file whose contents become NAME, the
@@ -605,7 +607,9 @@ function slackConfig(): { slack?: Config["slack"] } {
   if (!appToken || !botToken) throw new Error("set both SLACK_APP_TOKEN and SLACK_BOT_TOKEN to run the Slack bridge, or neither");
   if (!appToken.startsWith("xapp-")) throw new Error("SLACK_APP_TOKEN should be an app-level token (xapp-…)");
   if (!botToken.startsWith("xoxb-")) throw new Error("SLACK_BOT_TOKEN should be a bot token (xoxb-…)");
-  return { slack: { appToken, botToken, ...(process.env.SLACK_API_URL ? { apiUrl: process.env.SLACK_API_URL } : {}) } };
+  const command = process.env.GRAYBOARD_SLACK_COMMAND || DEFAULT_COMMAND;
+  if (!COMMAND_NAME.test(command)) throw new Error(`GRAYBOARD_SLACK_COMMAND "${command}" isn't a slash command name (/ and 1-31 chars of a-z 0-9 _ -)`);
+  return { slack: { appToken, botToken, command, ...(process.env.SLACK_API_URL ? { apiUrl: process.env.SLACK_API_URL } : {}) } };
 }
 
 function parseList(raw: string | undefined): string[] {

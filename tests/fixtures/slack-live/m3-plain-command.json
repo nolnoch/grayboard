@@ -1,0 +1,6 @@
+{
+  "source": "command",
+  "command": "/grayboard",
+  "typed": "dm @name hello",
+  "text": "dm @name hello"
+}

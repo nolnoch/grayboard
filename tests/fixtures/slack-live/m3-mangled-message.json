@@ -1,0 +1,35 @@
+{
+  "source": "message",
+  "typed": "@name.surname@example.com/lane hello",
+  "text": "<@U0EXAMPLE1> <mailto:name.surname@example.com|name.surname@example.com>/lane hello",
+  "blocks": [
+    {
+      "type": "rich_text",
+      "block_id": "j6QQW",
+      "elements": [
+        {
+          "type": "rich_text_section",
+          "elements": [
+            {
+              "type": "user",
+              "user_id": "U0EXAMPLE1"
+            },
+            {
+              "type": "text",
+              "text": " "
+            },
+            {
+              "type": "link",
+              "url": "mailto:name.surname@example.com",
+              "text": "name.surname@example.com"
+            },
+            {
+              "type": "text",
+              "text": "/lane hello"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

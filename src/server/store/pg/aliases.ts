@@ -19,6 +19,7 @@
 import type { ScopeKind } from "../../../core/addresses.ts";
 import { HUMAN_NAME } from "../../../shared/addressing.ts";
 import type { Alias, AliasesStore, AliasScopeRow } from "../aliases.ts";
+import { pgReachable, pgReachableById } from "./reach.ts";
 import { int8 } from "./sql.ts";
 import { pgOf, type PgSql } from "./tx.ts";
 
@@ -97,5 +98,7 @@ export function makePgAliases({ clock }: { clock: () => number }): AliasesStore 
       const rows: Row[] = await pgOf(r)`SELECT address FROM aliases WHERE human AND address = ANY(${[...new Set(handles)]}::text[])`;
       return new Set(rows.map(x => x.address as string));
     },
+    reachable: (r, q) => pgReachable(pgOf(r), q),
+    reachableById: (r, id, viewer) => pgReachableById(pgOf(r), id, viewer),
   };
 }
