@@ -16,7 +16,8 @@ import { until } from "../../../../tests/support/until.ts";
 import { OAUTH_SCOPES } from "../../oauth-config.ts";
 import { OAUTH_TTL, type OAuthAuthorization, type ServiceTokenLimits } from "../../oauth-types.ts";
 import type { Tx } from "../tx_base.ts";
-import { AUTH_CHANNEL, RETRY_FIRST_MS, RETRY_MAX_MS, realTimers } from "./auth_generation.ts";
+import { AUTH_CHANNEL, RETRY_FIRST_MS, RETRY_MAX_MS } from "./auth_generation.ts";
+import { realTimers } from "./timers.ts";
 import { pgOf } from "./tx.ts";
 
 const RESOURCE = "https://bus.example.com/mcp";

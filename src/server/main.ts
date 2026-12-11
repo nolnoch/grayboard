@@ -25,7 +25,16 @@ const config = loadConfig();
 // The open migrates a Postgres store (#807 P3 C11b): a failure there is a failed startup, before anything listens.
 let repo;
 try {
-  repo = await openRepo(config);
+  // A Postgres server that lost its instance lock (#1754) exits at once, without stop(): another server may be
+  // serving, so this one writes nothing more, its shutdown writes included. In-flight transactions roll back.
+  repo = await openRepo(config, {
+    instanceLock: {
+      onLost(error) {
+        console.error(`grayboard server: lost the instance lock: ${error.message}; exiting so two servers never serve one database`);
+        process.exit(1);
+      },
+    },
+  });
 } catch (e) {
   // Only the database half names the store (#1609): an attachment store's or STS's refusal names itself.
   const where = e instanceof DatabaseOpenError ? `opening ${describeStore(config.store)}: ` : "";

@@ -20,7 +20,10 @@ const NOT_CARRIED = new Set([
   "sqlite_sequence", // SQLite's AUTOINCREMENT bookkeeping; identity columns keep their own sequences
 ]);
 // Tables Postgres has that the SQLite server schema doesn't.
-const PG_ONLY_TABLES = new Set(["schema_migrations"]); // migrate.ts's record, not 0001's
+const PG_ONLY_TABLES = new Set([
+  "schema_migrations", // migrate.ts's record, not 0001's
+  "server_instance", // the instance lock's holder (#1754); a SQLite server's is its `<db>.lock` file
+]);
 
 // Columns SQLite keeps only because its schema is additive (D7).
 const DROPPED = new Set([

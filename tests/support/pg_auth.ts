@@ -23,7 +23,8 @@
 // ticks it. A pod's `holdSends` holds the heartbeat's sends until `failHeldSends()` rejects them.
 import type { SQL } from "bun";
 import type { AuthCache } from "../../src/server/store/auth_cache.ts";
-import { AUTH_CHANNEL, HEARTBEAT_PREFIX, makePgAuthCache, makePgAuthGeneration, openPgListener, realTimers, type AuthTimers, type OpenListener, type PgAuthGeneration } from "../../src/server/store/pg/auth_generation.ts";
+import { AUTH_CHANNEL, HEARTBEAT_PREFIX, makePgAuthCache, makePgAuthGeneration, openPgListener, type OpenListener, type PgAuthGeneration } from "../../src/server/store/pg/auth_generation.ts";
+import { realTimers, type PgTimers } from "../../src/server/store/pg/timers.ts";
 import { makePgCursors } from "../../src/server/store/pg/cursors.ts";
 import { makePgIdentity, type PgIdentity } from "../../src/server/store/pg/identity.ts";
 import { makePgOAuth } from "../../src/server/store/pg/oauth.ts";
@@ -161,7 +162,7 @@ export function testListener(url: string, applicationName: string): TestListener
 
 // Timers a test drives: `tick()` runs the heartbeat, `fire()` the pending retries. `delays` lists every retry delay
 // asked for, in order.
-export type ManualTimers = AuthTimers & {
+export type ManualTimers = PgTimers & {
   tick(): void;
   fire(): number;
   readonly intervals: number;

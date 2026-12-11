@@ -267,6 +267,8 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
       resource_watches: { help: "Open board resource watches.", values: [{ value: mcp.activeWatches }] },
       source_observers: { help: "Source observers server-wide (the resource watch global cap bounds them).", values: [{ value: application.observerCount }] },
       hosted_refusal_rows_lost: { help: "Refusal audit rows that failed to write.", values: [{ value: mcp.sessions.refusalRowsLost }] },
+      // A Postgres server's instance lock (#1754): writes are fenced past 15 s, so an alert can fire before that.
+      ...(repo.instanceLock ? { instance_lock_verified_age_seconds: { help: "Seconds since the Postgres instance lock was last verified; past 15 the server refuses writes and /healthz fails.", values: [{ value: repo.instanceLock.verifiedAgeMs() / 1000 }] } } : {}),
     };
   };
 

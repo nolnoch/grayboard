@@ -139,7 +139,7 @@ test("openBlobs checks the store before the database opens, naming it on refusal
 
 // The server's own attachment flows (src/server/attachments.ts) on an S3 store: upload, read, release and sweep.
 test("a server's uploads live in S3: stored, read back, released and swept", async () => {
-  const repo = await openRepo({ store: { kind: "sqlite", path: scratchDbPath() }, ...s3Config() } as Config);
+  const repo = await openRepo({ store: { kind: "sqlite", path: scratchDbPath() }, ...s3Config() } as Config, { instanceLock: null });
   try {
     expect(repo.blobs).toBeInstanceOf(S3Blobs);
     const row = await storeUpload(repo, "alice@example.com", "be", { filename: "notes.txt", type: "text/plain", data: bytes("s3 bytes") });

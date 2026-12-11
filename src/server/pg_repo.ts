@@ -4,9 +4,12 @@
 // session_end.ts sessionEndPort, which reaches the SQLite modules through access.ts, and pg/isolation.test.ts keeps
 // store/pg/ off every path to them. It imports no bun:sqlite itself.
 //
-// Open, in order (c11-scope §1.1): migrate on a connection of its own, under migrate's advisory lock, and close it;
-// then the auth generation's LISTEN (gen.start). The Repo comes back only after both, so nothing reads the pool
-// before the schema is there. Close: the generation (its heartbeat, retry and LISTEN connection), then the pool.
+// Open, in order (c11-scope §1.1): with `instanceLock`, take the instance lock first (#1754, store/pg/instance_lock.ts),
+// so a refused second server never migrates a database another serves; migrate on a connection of its own, under
+// migrate's advisory lock, and close it; write the lock's holder row; then the auth generation's LISTEN (gen.start).
+// The Repo comes back only after all of them, so nothing reads the pool before the schema is there, and nothing is
+// served before the holder row names this server. Close: the generation (its heartbeat, retry and LISTEN
+// connection), the pool, then the lock.
 import type { Repo, RepoHosted } from "./db.ts";
 import { blobStore } from "./blobs.ts";
 import type { BlobStore } from "../core/attachments.ts";
@@ -22,6 +25,8 @@ import { makePgBindings } from "./store/pg/bindings.ts";
 import { makePgBoards } from "./store/pg/boards.ts";
 import { makePgClaims } from "./store/pg/claims.ts";
 import { makePgCursors } from "./store/pg/cursors.ts";
+import { takePgInstanceLock, type PgInstanceLock } from "./store/pg/instance_lock.ts";
+import { countInstanceLock } from "./metrics.ts";
 import { makePgAdmin } from "./store/pg/admin.ts";
 import { makePgDelegation } from "./store/pg/delegation.ts";
 import { makePgHosted } from "./store/pg/hosted.ts";
@@ -58,6 +63,9 @@ export type PgRepoOptions = {
   max?: number;
   // Write pool size and the write scheduler's cap (store/pg/tx.ts makePgTransactions; default DEFAULT_DATABASE_WRITERS).
   writers?: number;
+  // One server per database (#1754): the server's open takes the instance lock, and `onLost` runs (main.ts exits 1)
+  // when another server holds or held it. Tests that open several Repos on one database on purpose leave it off.
+  instanceLock?: { onLost(error: Error): void };
 };
 
 // `writeQueue`: the store's write scheduler, for a test's queue-state signals (store/queue.ts waitingAt); the server
@@ -75,12 +83,22 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
   // The write path bumps the generation (ownAuthCommit), which reads the store's queue: each needs the other, so the
   // generation binds late.
   let gen!: PgAuthGeneration;
-  const t = makePgTransactions(url, { max: opts.max, writers: opts.writers, applicationName: app, ownAuthCommit: () => gen.ownCommit() });
+  // Taken before anything else opens; the write path's fence binds to it late, as the generation does.
+  const lock: PgInstanceLock | undefined = opts.instanceLock && await takePgInstanceLock(url, {
+    onLost: opts.instanceLock.onLost, applicationName: `${app}-lock`,
+    events: { retake: () => countInstanceLock("retake"), checkFailed: () => countInstanceLock("check_failure"), fencedWrite: () => countInstanceLock("fenced_write") },
+  });
+  const t = makePgTransactions(url, { max: opts.max, writers: opts.writers, applicationName: app, ownAuthCommit: () => gen.ownCommit(), ...(lock ? { fence: () => lock.fence() } : {}) });
   gen = makePgAuthGeneration({ url, transactions: t, openListener: openPgListener(url, `${app}-listen`) });
-  const close = async () => { await gen.close(); await t.close(); };
+  const close = async () => {
+    try { await gen.close(); await t.close(); } finally {
+      await lock?.close();
+    }
+  };
   try {
     const m = openPg(url, { max: 1, applicationName: `${app}-migrate` });
     try { await migrate(m, undefined, { now: clock }); } finally { await m.close(); }
+    await lock?.writeHolder();
     await gen.start();
   } catch (error) {
     await close().catch(() => {});
@@ -188,6 +206,7 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
     // No server path calls a core helper on a Postgres handle: core's statements are SQLite's.
     coreOn() { throw new Error("coreOn on a Postgres Repo: core's helpers run SQLite statements"); },
     close,
+    ...(lock ? { instanceLock: { state: () => lock.state(), verifiedAgeMs: () => lock.verifiedAgeMs() } } : {}),
     cursors: makePgCursors(),
     admin: makePgAdmin(),
     audit: makePgAudit(),

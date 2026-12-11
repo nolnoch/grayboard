@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ACTOR_REFUSALS, actorRefusalCount, assertionCount, countActorRefusal, countAssertion, countGate, countRefusal, forgetToolSeries, gateCount, lagSamplerUsers, PRIOR_METHODS, lagWindow, LATENCY_BUCKETS, observeTool, queueStatementsBody, render, startLagSampler, statementTotals } from "./metrics.ts";
+import { ACTOR_REFUSALS, actorRefusalCount, assertionCount, countActorRefusal, countAssertion, countGate, countInstanceLock, countRefusal, instanceLockCount, INSTANCE_LOCK_EVENTS, forgetToolSeries, gateCount, lagSamplerUsers, PRIOR_METHODS, lagWindow, LATENCY_BUCKETS, observeTool, queueStatementsBody, render, startLagSampler, statementTotals } from "./metrics.ts";
 import { DEFAULT_MCP_LIMITS, parseMetricsAddr } from "./config.ts";
 import { ASSERTION_REFUSALS } from "./oauth-types.ts";
 import { TestServer } from "../../tests/support/server.ts";
@@ -35,6 +35,19 @@ test("render writes the exposition format: types, cumulative buckets, escaped la
   expect(text).toMatch(/^grayboard_build_info\{version="[^"]+"\} 1$/m);
   expect(sample(text, "grayboard_process_resident_memory_bytes")).toBeGreaterThan(0);
   expect(LATENCY_BUCKETS).toEqual([...LATENCY_BUCKETS].sort((a, b) => a - b));
+});
+
+// #1754: each instance lock event renders as its own counter, present at zero from the start.
+test("instance lock events render one counter each, counted by kind", () => {
+  const before = Object.fromEntries(INSTANCE_LOCK_EVENTS.map(k => [k, instanceLockCount(k)]));
+  countInstanceLock("retake");
+  countInstanceLock("fenced_write");
+  countInstanceLock("fenced_write");
+  const text = render();
+  expect(text).toContain("# TYPE grayboard_instance_lock_retakes_total counter");
+  expect(sample(text, "grayboard_instance_lock_retakes_total")).toBe(before.retake! + 1);
+  expect(sample(text, "grayboard_instance_lock_check_failures_total")).toBe(before.check_failure!);
+  expect(sample(text, "grayboard_instance_lock_fenced_writes_total")).toBe(before.fenced_write! + 2);
 });
 
 // #1537 PR 0. Mutations: queueStatementsBody binning round trips into the statements histogram (the round-trip

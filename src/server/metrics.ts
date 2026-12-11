@@ -165,6 +165,12 @@ export function queueSkippedCount(site: QueueSite): number { return queueSkips.g
 const queueDeferred = new Map<QueueSite, number>(QUEUE_SITES.map(s => [s, 0]));
 export function queueDeferredBody(site: QueueSite) { queueDeferred.set(site, queueDeferred.get(site)! + 1); }
 export function queueDeferredCount(site: QueueSite): number { return queueDeferred.get(site)!; }
+// A Postgres server's instance lock (#1754, store/pg/instance_lock.ts), counted by pg_repo.ts: re-takes after its
+// connection dropped, failed or unanswered checks, and write commits refused while it was unverified.
+export const INSTANCE_LOCK_EVENTS = ["retake", "check_failure", "fenced_write"] as const;
+const instanceLockEvents = new Map<typeof INSTANCE_LOCK_EVENTS[number], number>(INSTANCE_LOCK_EVENTS.map(k => [k, 0]));
+export function countInstanceLock(kind: typeof INSTANCE_LOCK_EVENTS[number]) { instanceLockEvents.set(kind, instanceLockEvents.get(kind)! + 1); }
+export function instanceLockCount(kind: typeof INSTANCE_LOCK_EVENTS[number]): number { return instanceLockEvents.get(kind)!; }
 // A SQLite write's wait at BEGIN IMMEDIATE (#1293): the busy handler's, for another process's write lock; ~0 otherwise.
 const beginWait = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 export function observeBeginWait(site: QueueSite, seconds: number) { bin(beginWait.get(site)!, QUEUE_BUCKETS, seconds); }
@@ -409,6 +415,13 @@ export function render(gauges: Gauges = {}): string {
   out.push(`grayboard_write_queue_waiters ${queueWaiters}`);
   family("grayboard_write_queue_running", "gauge", "Bodies running now; above 1 only while keyed bodies overlap.");
   out.push(`grayboard_write_queue_running ${queueRunning}`);
+
+  family("grayboard_instance_lock_retakes_total", "counter", "Times a Postgres server re-took its instance lock after the lock connection dropped, its holder row proving no other server served meanwhile.");
+  out.push(`grayboard_instance_lock_retakes_total ${instanceLockEvents.get("retake")}`);
+  family("grayboard_instance_lock_check_failures_total", "counter", "Postgres instance lock checks that failed or went unanswered; 15 s without a good one fences writes.");
+  out.push(`grayboard_instance_lock_check_failures_total ${instanceLockEvents.get("check_failure")}`);
+  family("grayboard_instance_lock_fenced_writes_total", "counter", "Write commits refused because the Postgres instance lock was unverified.");
+  out.push(`grayboard_instance_lock_fenced_writes_total ${instanceLockEvents.get("fenced_write")}`);
 
   for (const [suffix, g] of Object.entries(gauges)) {
     const name = `grayboard_${suffix}`;

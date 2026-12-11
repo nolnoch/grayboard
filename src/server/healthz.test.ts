@@ -57,6 +57,28 @@ test("each repo has its own cache", async () => {
   } finally { other.db.close(); }
 });
 
+// #1754: a Postgres server whose instance lock is unverified fences writes; /healthz says so, read live (not cached
+// with the probe), with one journal line per change of state.
+test("an unverified instance lock fails healthz with its own code, and recovery is seen at once", async () => {
+  let state: "held" | "unverified" = "held";
+  store.repo.instanceLock = { state: () => state, verifiedAgeMs: () => 0 };
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect((await healthz(store.repo, 2_000)).status).toBe(200);
+    state = "unverified";
+    for (let i = 0; i < 5; i++) {
+      const r = await healthz(store.repo, 2_001 + i);
+      expect(r.status).toBe(503);
+      expect(await r.json()).toMatchObject({ ok: false, version: expect.any(String), code: "instance_lock_unverified" });
+    }
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(String(log.mock.calls[0]![0])).toContain("instance lock is unverified");
+    state = "held";
+    expect((await healthz(store.repo, 2_010)).status).toBe(200);
+    expect(log).toHaveBeenCalledTimes(2);
+  } finally { log.mockRestore(); }
+});
+
 // The lag gate (#805) is pure over the finished windows: fed them directly, no timers.
 test("healthz fails only on sustained event-loop lag, keeps the version, and recovers", async () => {
   const gate = { p99Ms: 1000, windows: 3 };
