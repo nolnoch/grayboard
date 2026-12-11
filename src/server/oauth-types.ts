@@ -1,6 +1,14 @@
 import { randomBytes } from "node:crypto";
 import type { Read, Tx } from "./store/tx.ts";
 
+// Why a JWT-bearer assertion wasn't minted (#1691 §6b, #1683 C): oauth.assertion_refused's reason and
+// grayboard_oauth_assertions_total's label. A closed set, typed, so a new reason is added here or doesn't compile.
+// The verifier's (src/server/federation.ts), the mint's (replay, expired, revoked, throttled) and the issuer's outage.
+export const ASSERTION_REFUSALS = ["malformed", "issuer_not_configured", "no_rule", "algorithm", "expired", "signature", "key", "invalid",
+  "lifetime", "claim_shape", "no_match", "issuer_unavailable", "replay", "revoked", "throttled",
+  "claim_iss", "claim_aud", "claim_sub", "claim_iat", "claim_nbf", "claim_exp", "claim_jti", "claim_typ"] as const;
+export type AssertionRefusal = typeof ASSERTION_REFUSALS[number];
+
 // All times are epoch milliseconds; capability inputs are SHA-256 hex digests, never secrets.
 export const OAUTH_TTL = {
   access: 60 * 60_000, code: 5 * 60_000, request: 10 * 60_000,
