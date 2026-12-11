@@ -404,7 +404,7 @@ test("refresh-adapters disables the grayboard entry of each adapter it rewrites,
 test("4.0.1's own update moves the binary and the Claude Code plugin to the floor release, and both then pass the gate", async () => {
   label = "update-past-floor";
   const OLD = "v4.0.1", NEXT = "v4.1.0", email = "alice@example.com";
-  const source = await releaseSource(OLD, ["src", "package.json", "adapters/pi-family", "adapters/pi", "adapters/omp", "adapters/opencode", "plugins", "assets"]);
+  const source = await releaseSource(OLD, ["src", "package.json", "adapters/hosted-core", "adapters/pi-family", "adapters/pi", "adapters/omp", "adapters/opencode", "plugins", "assets"]);
   const old = await buildCli(join(dir, "grayboard-v4.0.1"), { root: source, keys: testKeys() });
   const next = await buildCli(join(dir, "grayboard-v4.1.0"), { version: NEXT.slice(1), keys: testKeys() });
   releases = new ReleaseServer(REPO, NEXT, { [NEXT]: { [ASSET]: next }, [OLD]: { [ASSET]: old } });

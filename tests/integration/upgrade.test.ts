@@ -45,6 +45,9 @@ const HOSTED_ONLY = !newer("v2.3.0", FROM);
 // A 4.0.0-or-later server mints a session handle at bind (#1690): this tree's HostedSession speaks its protocol, and
 // ReleaseHostedSession the raw-session-ID one before it (#1713).
 const HANDLES = !newer("v4.0.0", FROM);
+// A release whose `login` reaches a 4.x server: before 3.0.0 it starts at /api/auth/config, which 3.0.0 removed, so its
+// login was refused as unauthenticated by every server since, floor or not.
+const OAUTH_LOGIN = !newer("v3.0.0", FROM);
 
 let rel: ReleaseBinaries;
 let dir: string;
@@ -606,8 +609,8 @@ test(`server: ${FROM}'s \`mcp --mode server\` gets no session from this tree's s
 }, 30_000);
 
 // #1735: a release before 4.1.0 sends no Grayboard-Release, so this tree's server finds it below every floor. Its CLI
-// prints the server's message, which names `grayboard update`, on a command and on `login`: the browser sign-in
-// succeeds, and its whoami is refused before the credentials are written.
+// prints the server's message, which names `grayboard update`, on a command and, from 3.0.0 (OAUTH_LOGIN), on
+// `login`: the browser sign-in succeeds, and its whoami is refused before the credentials are written.
 test.if(newer("v4.1.0", FROM))(`server: ${FROM}'s CLI is told to run \`grayboard update\` on a command and on login`, async () => {
   label = "outdated-cli";
   const hosted = await hostedServer({}, "alice@example.com");
@@ -619,6 +622,7 @@ test.if(newer("v4.1.0", FROM))(`server: ${FROM}'s CLI is told to run \`grayboard
   const command = await runCli(["whoami"], { bin: rel.cli, cwd: dir, env: serverEnv(dir, hosted.issuer, token, null, { GRAYBOARD_CREDENTIALS: creds }) });
   expect(command.code, command.out).not.toBe(0);
   expect(command.err).toContain(message);
+  if (!OAUTH_LOGIN) return;
   // The CLI's browser (`xdg-open`; `open` on macOS) records the authorize URL for a scripted browser to walk.
   const bin = join(dir, "bin"), opened = join(dir, "opened");
   mkdirSync(bin);
@@ -639,7 +643,8 @@ test.if(newer("v4.1.0", FROM))(`server: ${FROM}'s CLI is told to run \`grayboard
 // #1735: a hosted adapter before 4.1.0 (pi, omp and the Claude Code plugin share its hosted core) meets the floor's
 // /mcp answer as a refused connect. It retries that (only 4.1.0 on stops), but what it shows the user and the model is
 // the server's message: the release's own wire and failure text, from its source, against this tree's server.
-test.if(newer("v4.1.0", FROM))(`server: ${FROM}'s hosted adapter shows the server's \`grayboard update\` message`, async () => {
+// The hosted core shipped in v2.3.0 (HOSTED_ONLY).
+test.if(newer("v4.1.0", FROM) && HOSTED_ONLY)(`server: ${FROM}'s hosted adapter shows the server's \`grayboard update\` message`, async () => {
   label = "outdated-hosted";
   srv = await TestServer.open({ dbPath: join(dir, "grayboard.db") });
   const core = join(await releaseSource(FROM, ["adapters/hosted-core", "src", "package.json"]), "adapters/hosted-core");
