@@ -21,7 +21,8 @@ import type { AliasUse } from "./store/bindings.ts";
 import type { Writer } from "./store/messages.ts";
 import { sweepStoredBlobs } from "./attachments.ts";
 import { afterCommitOf, isTx, type Read, type Tx } from "./store/tx.ts";
-import { atSite } from "./store/queue.ts";
+import { atSite, background as backgroundWrite } from "./store/queue.ts";
+import { isDeferred } from "./store/busy_backoff.ts";
 import { MissingParent } from "./store/errors.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, formatTeamAddress } from "../shared/addressing.ts";
 import { describeLocation } from "../shared/identity.ts";
@@ -843,8 +844,10 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // on the pool (#807 P3 B2).
   const claimTimer = expiryTimer({
     next: () => repo.claims.nextExpiry(repo.read),
-    sweep: () => atSite("claims", () => repo.write(tx => sweepClaims(repo, hub.access, tx, repo.now()))),
+    // Background (#1293): deferred under another process's SQLite write lock; the timer retries it in 5 s.
+    sweep: () => atSite("claims", () => backgroundWrite(() => repo.write(tx => sweepClaims(repo, hub.access, tx, repo.now())))),
     now: () => repo.now(),
+    quiet: isDeferred,
   }, handles => wake(hub, backgroundCommit("claim expiry wake"), handles));
   const expiry = { arm: () => detached(() => claimTimer.arm()), stop: () => claimTimer.stop() };
   // The session leaves the hub's registry: superseded, revoked or closed.
@@ -1062,7 +1065,9 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // makes it wait behind the holder.
   // Its promise settles once the revocations are written: in the caller's body (which awaits it: its savepoints are
   // awaited), or, outside one, committed through the queue; a failure there is logged, not rejected.
-  function recheckAliases(principal: string | null, by: string | null, h: Read = repo.read, actor?: string): Promise<void> {
+  // `bg`: revalidate's 30 s backstop, a background write (#1293): deferred under another process's SQLite write lock,
+  // and retried by the next tick.
+  function recheckAliases(principal: string | null, by: string | null, h: Read = repo.read, actor?: string, bg = false): Promise<void> {
     const body = async (tx: Tx) => {
       const revoked: (AliasUse & { reason: string })[] = [];
       // One decision per (principal, holder actor, scope): the sweep holds the write queue while it reads. A service
@@ -1096,7 +1101,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       afterEnds(ends.woken, ends.bounces);
     };
     if (isTx(h)) return body(h).then(value => { h.afterCommit(() => committed(value)); });
-    return atSite("alias", () => repo.write(body, committed)).then(() => {}, error => console.error("[grayboard] alias recheck failed:", error));
+    const write = () => repo.write(body, committed);
+    return atSite("alias", () => bg ? backgroundWrite(write) : write()).then(() => {}, error => { if (!isDeferred(error)) console.error("[grayboard] alias recheck failed:", error); });
   }
   // Takes aliases from sessions whose principals may no longer act in their
   // scopes (S9). A holder keeps its ID and its other holds: only the revoked
@@ -1769,7 +1775,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       })));
       for (const [i, id] of ids.entries()) if (disabled[i]) application.disconnectUser(id);
       await testPauseAsync("revalidate:between");
-      return recheckAliases(null, null);
+      return recheckAliases(null, null, repo.read, undefined, true);
     },
     sweepHellos: () => {
       hub.helloLimiter.sweep(); hub.serviceHelloLimiter.sweep(); hostedRequestLimiter.sweep(); hostedSubscriberLimiter.sweep();

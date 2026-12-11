@@ -606,6 +606,9 @@ export type ExpirySource = {
   sweep(): ClaimChanges | Promise<ClaimChanges>;
   // The clock next() and the sweep read, which the timer's delay is measured against; Date.now when absent.
   now?(): number;
+  // A sweep failure that isn't logged (it still retries after retryMs): a server's deferred background write (#1293),
+  // which its own backoff reports.
+  quiet?(error: unknown): boolean;
 };
 
 // One timer, armed for the next expiry of a claim with a board, so a lapse is
@@ -656,7 +659,7 @@ export function expiryTimer(
       const { wake } = await source.sweep();
       if (!stopped && wake.length) onWake(wake);
     } catch (e) {
-      console.error("[grayboard] claim expiry sweep failed:", e);
+      if (!source.quiet?.(e)) console.error("[grayboard] claim expiry sweep failed:", e);
       return set(clock() + retryMs);
     }
     arm();

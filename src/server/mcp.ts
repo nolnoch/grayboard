@@ -27,7 +27,7 @@ import { forwardMcpStream, readMcpBody, type OwnedStream } from "./mcp-streams.t
 import { AsyncLocalStorage } from "node:async_hooks";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { diagnosticOrigin, failureDiagnostic, type FailureSource } from "./diagnostics.ts";
-import { atSite, RequestAbortedError } from "./store/queue.ts";
+import { atSite, background, RequestAbortedError } from "./store/queue.ts";
 import { permitsOrigin } from "./origin.ts";
 import { rateLimitedResponse, rowBudget } from "./rate_limit.ts";
 import { actorShare, DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
@@ -319,7 +319,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     // closed. It goes through the write queue, not post: authorize also runs from the queue's holder (a board
     // commit's afterCommit hint), where an async post throws; a write queues behind the holder. The settle judges
     // the root when it runs, which may find a body it waited behind renewed the lease.
-    void atSite("settle", () => application.repo.write(tx => hosted.settle(tx, root.session_id))).catch(e => hostedFailure("hosted.settle", e));
+    // Background (#1293): under another process's SQLite write lock it is deferred; the next check or the sweep settles it.
+    void atSite("settle", () => background(() => application.repo.write(tx => hosted.settle(tx, root.session_id)))).catch(e => hostedFailure("hosted.settle", e));
     return { row: undefined, seq: start };
   }
   // authorize's checks that read no hosted row: the request, the token and grant, the session and its user. The

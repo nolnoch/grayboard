@@ -10,6 +10,7 @@
 // loop is busy can't lose its name to a socket probe (#80). The wakeup socket
 // follows the hold: only the holder listens.
 import type { Database } from "bun:sqlite";
+import { withBusyTimeout } from "../core/sqlite.ts";
 
 import { ALIAS_SESSION_SQL, cleanFact, declareHuman, ensureAlias, humanHandles, idCollisionText, isHuman, registerId, setAliasMeta, setIdFacts, touchAlias, touchId, viewers, type AliasMetaSet, type IdSessionFacts } from "../core/boards.ts";
 import { coreAuditSink, writeCoreAudit } from "../core/audit.ts";
@@ -533,9 +534,7 @@ export function liveSessions(db: Database, opts: { wait?: boolean } = {}): Ended
     }
   };
   // The connection's timeout is set and restored with no await between: nothing else runs on it meanwhile.
-  const timeout = opts.wait === false ? (db.prepare(`PRAGMA busy_timeout`).get() as { timeout: number }).timeout : null;
-  if (timeout !== null) db.exec(`PRAGMA busy_timeout = 0`);
-  try {
+  const run = () => {
     for (const r of dead) each(r.session_id, (now) => reap(db, [r], now));
     for (const { id } of orphans) {
       each(id, (now) => {
@@ -548,9 +547,8 @@ export function liveSessions(db: Database, opts: { wait?: boolean } = {}): Ended
         return out;
       });
     }
-  } finally {
-    if (timeout !== null) db.exec(`PRAGMA busy_timeout = ${timeout}`);
-  }
+  };
+  if (opts.wait === false) withBusyTimeout(db, 0, run); else run();
   return { alive, ...ended };
 }
 

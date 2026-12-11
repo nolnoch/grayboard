@@ -160,6 +160,15 @@ export function queueSkipped(site: QueueSite, waited: boolean) {
   queueSkips.set(site, queueSkips.get(site)! + 1);
 }
 export function queueSkippedCount(site: QueueSite): number { return queueSkips.get(site)!; }
+// A background write refused before its BEGIN because another process held the SQLite write lock moments ago (#1293,
+// store/busy_backoff.ts): its caller retries it later.
+const queueDeferred = new Map<QueueSite, number>(QUEUE_SITES.map(s => [s, 0]));
+export function queueDeferredBody(site: QueueSite) { queueDeferred.set(site, queueDeferred.get(site)! + 1); }
+export function queueDeferredCount(site: QueueSite): number { return queueDeferred.get(site)!; }
+// A SQLite write's wait at BEGIN IMMEDIATE (#1293): the busy handler's, for another process's write lock; ~0 otherwise.
+const beginWait = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
+export function observeBeginWait(site: QueueSite, seconds: number) { bin(beginWait.get(site)!, QUEUE_BUCKETS, seconds); }
+export function beginWaitTotals(site: QueueSite): { count: number; sum: number } { const b = beginWait.get(site)!; return { count: b.count, sum: b.sum }; }
 // Bodies waiting now, across every queue in the process.
 export function queueWaitersNow(): number { return queueWaiters; }
 // A span in which an exclusive body waited or ran (store/queue.ts): every keyed body arriving meanwhile waits behind it,
@@ -380,6 +389,10 @@ export function render(gauges: Gauges = {}): string {
   for (const [site, b] of queueHold) out.push(`grayboard_write_queue_bodies_total${labelText({ site })} ${b.count}`);
   family("grayboard_write_queue_skipped_bodies_total", "counter", "Write-queue bodies skipped, never run, because the request that queued them aborted before they started, by calling site.");
   for (const [site, n] of queueSkips) out.push(`grayboard_write_queue_skipped_bodies_total${labelText({ site })} ${n}`);
+  family("grayboard_write_queue_deferred_bodies_total", "counter", "Background write-queue bodies refused before their BEGIN while another process held the SQLite write lock, by calling site; each is retried by its caller.");
+  for (const [site, n] of queueDeferred) out.push(`grayboard_write_queue_deferred_bodies_total${labelText({ site })} ${n}`);
+  family("grayboard_write_queue_begin_wait_seconds", "histogram", "SQLite write bodies' wait at BEGIN IMMEDIATE, by calling site: time in the busy handler while another process held the write lock.");
+  for (const [site, b] of beginWait) if (b.count) histogram(out, "grayboard_write_queue_begin_wait_seconds", { site }, QUEUE_BUCKETS, b);
   family("grayboard_write_queue_keyed_bodies_total", "counter", "Write-queue bodies released that ran keyed (overlapping other keyed bodies), by calling site; the rest ran exclusive.");
   for (const [site, n] of queueKeyed) out.push(`grayboard_write_queue_keyed_bodies_total${labelText({ site })} ${n}`);
   family("grayboard_hosted_gate_bodies_total", "counter", "Hosted gate and delivery requests by site, the call the gate (or, for prior, the reused selection verdict) served (method), and how the write body ran: keyed (the fast path), miss (a keyed attempt, then the exclusive body), skipped (exclusive without an attempt).");
