@@ -27,6 +27,8 @@ import { end, register } from "../../adapters/hosted-core/src/children.ts";
 import { row as sqlRow, rows as sqlRows } from "../support/repo_sql.ts";
 import { accessAudits } from "../support/audit.ts";
 import { memorySessions } from "../support/sessions.ts";
+import { MIN_CLIENT_RELEASE, RELEASE } from "../../src/shared/release.ts";
+import { outdatedMessage } from "../../src/server/client_gate.ts";
 
 const CLIENT = "grayboard-pi";
 const EMAIL = "alice@example.com";
@@ -51,18 +53,18 @@ afterEach(async () => {
 const storeLogin = () => sharedStore(srv, stateDir, CLIENT, "pi", "run /grayboard login");
 
 // One hosted session's client as pi builds it, logging what it would say.
-function client(logs: { message: string; level: Level }[], launcher = false) {
+function client(logs: { message: string; level: Level }[], launcher = false, version = RELEASE) {
   return new HostedClient({
-    harness: "pi", clientId: CLIENT, version: "1.0.0", login: storeLogin(), source: "grayboard", launcher,
+    harness: "pi", clientId: CLIENT, version, login: storeLogin(), source: "grayboard", launcher,
     loginAction: "run /grayboard login", resumeHint: "run /grayboard resume", retryHint: "call the tool again",
     log: (message, level) => { logs.push({ message, level }); },
   });
 }
 
 type Rig = { id: string; client: HostedClient; root: RootDelivery; logs: { message: string; level: Level }[]; admitted: Item[] };
-function rig(id: string, o: Partial<Pick<RootOptions, "carried" | "admit" | "configured" | "push">> = {}): Rig {
+function rig(id: string, o: Partial<Pick<RootOptions, "carried" | "admit" | "configured" | "push">> & { version?: string } = {}): Rig {
   const logs: Rig["logs"] = [], admitted: Item[] = [];
-  const c = client(logs);
+  const c = client(logs, false, o.version);
   const root = new RootDelivery(c, {
     sessionID: id, stateDir, place: () => "hosted-core-root test", push: o.push ?? true,
     ...(o.carried ? { carried: o.carried } : {}),
@@ -105,6 +107,20 @@ const rowOf = async (id: string): Promise<Row | null> => {
 // Another pi process on this state dir: a sign-in writes a new epoch and
 // grant to the shared store; a sign-out revokes and logs the store out.
 const loginElsewhere = (epoch: string) => seedGrant(srv, stateDir, CLIENT, EMAIL, undefined, epoch);
+
+// #1735: a pi below the server's client release floor gets the 426 client_outdated at its first request. Terminal: the
+// root stops with the server's own message (which names the remedy), and a tool call shows that message too.
+test("a root whose client is below the server's release floor stops on client_outdated and shows the server's message", async () => {
+  const message = outdatedMessage("0.0.1", MIN_CLIENT_RELEASE);
+  const r = rig("root-outdated", { version: "0.0.1" });
+  await r.root.start();
+  await until(() => record(r)?.code === "client_outdated", 10_000, "root stopped on client_outdated");
+  // Its enroll failed, so the root stays approved, not active: the record carries the server's message.
+  expect([record(r)?.state, record(r)?.message]).toEqual(["approved", message]);
+  const called = await r.root.call("whoami", {});
+  expect([called.isError, texts(called).join("\n")]).toEqual([true, expect.stringContaining(message)]);
+  expect(record(r)?.code).toBe("client_outdated");
+});
 
 test("a credential drift's pause is the sign-out's to say: one line, no pause notice in it or the next tool result; a sign-in elsewhere restarts the root once", async () => {
   const a = await live("drift-1", "drifter");

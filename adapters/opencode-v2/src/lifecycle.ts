@@ -57,7 +57,10 @@ export function staticMode(env: Record<string, string | undefined>, cwd: string)
   return { issuer, principal };
 }
 type Invocation = { tool: string; sessionID: string; id: string };
-const VERSION = "2.0.0";
+// The grayboard release this adapter is part of, sent as Grayboard-Release (#1735). It moves with the release, as this
+// package's package.json does (AGENTS.md §Releasing; tests/integration/opencode_version.test.ts): the build's rootDir
+// is src/, so it can't import that file.
+const VERSION = "4.0.1";
 // Sessions whose model is remembered: the most recently active ones.
 const FACTS_LIMIT = 256;
 // After a reconnect, how long a native call waits for OpenCode to list its tool again, and how often it looks.
@@ -89,7 +92,8 @@ export function portStorage(storage: Context["storage"]): HostPort["storage"] {
 function hostPort(ctx: Context, options: Options, binding: Binding, facts: Map<string, SessionFacts>): HostPort<OpenCodeEnrollment> {
   return {
     harness: "OpenCode", resumeHint: "explicitly enroll again", loginAction: options.static ? NEW_RUN : SIGN_IN,
-    client: { name: "grayboard-opencode", version: VERSION },
+    // Spec #1735: `grayboard update` doesn't move this plugin; its Git revision does.
+    client: { name: "grayboard-opencode", version: VERSION, update: "run `grayboard setup-opencode` again with --revision set to the server release's commit" },
     // Plugin option `launcher: true`, OpenCode's BUS_LAUNCHER=1 (#520): the Controller declares it by session_update.
     ...(options.launcher ? { launcher: true as const } : {}),
     storage: portStorage(ctx.storage),

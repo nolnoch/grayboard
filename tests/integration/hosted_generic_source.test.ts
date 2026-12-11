@@ -22,6 +22,8 @@ import { sha256Hex } from "../../src/shared/hash.ts";
 import { withMeta } from "../helpers/hosted.ts";
 import { Browser, consentForm, submitConsent } from "../support/oauth_browser.ts";
 import { stubProvider } from "../support/stub_provider.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const issuer = "https://grayboard.example.com:443/hosted";
 const resource = "https://grayboard.example.com/hosted/mcp";
@@ -89,7 +91,7 @@ async function grant(clientId: string): Promise<string> {
 }
 // `name`: the MCP client info name the client declares.
 async function connect(token: string, meta: [key: string, value: unknown][], opts: { role?: "subscriber"; version?: string; name?: string } = {}): Promise<Conn> {
-  const headers = new Headers({ Authorization: `Bearer ${token}` });
+  const headers = new Headers({ Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE });
   if (opts.role) headers.set("X-Grayboard-Client", opts.role);
   const version = opts.version ?? MCP_PROTOCOL_VERSIONS[0]!;
   const client = new Client({ name: opts.name ?? "brokered-client", version: "1" }, { supportedProtocolVersions: [version], versionNegotiation: { mode: version === "2026-07-28" ? { pin: version } : "legacy" } });

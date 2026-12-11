@@ -1,7 +1,7 @@
 {
   "client": {
     "name": "fixture-client",
-    "version": "0.0.0"
+    "version": "<release>"
   },
   "source": "fixture-source",
   "operations": {
@@ -11,6 +11,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "server/discover",
           "mcp-protocol-version": "2026-07-28"
         },
@@ -23,7 +24,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -37,6 +38,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "tools/call",
           "mcp-name": "bind",
           "mcp-protocol-version": "2026-07-28"
@@ -53,7 +55,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -69,6 +71,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "tools/list",
           "mcp-protocol-version": "2026-07-28"
         },
@@ -79,7 +82,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -95,6 +98,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "server/discover",
           "mcp-protocol-version": "2026-07-28",
           "x-grayboard-client": "subscriber"
@@ -108,7 +112,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -122,6 +126,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "tools/call",
           "mcp-name": "session_update",
           "mcp-protocol-version": "2026-07-28",
@@ -142,7 +147,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -158,6 +163,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "tools/call",
           "mcp-name": "delivery_open",
           "mcp-protocol-version": "2026-07-28",
@@ -174,7 +180,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -190,6 +196,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "tools/list",
           "mcp-protocol-version": "2026-07-28",
           "x-grayboard-client": "subscriber"
@@ -201,7 +208,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -217,6 +224,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "resources/read",
           "mcp-name": "grayboard://inbox",
           "mcp-protocol-version": "2026-07-28",
@@ -231,7 +239,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }
@@ -247,6 +255,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-method": "subscriptions/listen",
           "mcp-protocol-version": "2026-07-28",
           "x-grayboard-client": "subscriber",
@@ -261,7 +270,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             },
@@ -278,6 +287,7 @@
           "accept": "application/json, text/event-stream",
           "authorization": "Bearer <token>",
           "content-type": "application/json",
+          "grayboard-release": "<release>",
           "mcp-protocol-version": "2026-07-28",
           "x-grayboard-client": "subscriber",
           "x-grayboard-lease": "<lease>"
@@ -291,7 +301,7 @@
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
-                "version": "0.0.0"
+                "version": "<release>"
               },
               "io.modelcontextprotocol/clientCapabilities": {}
             }

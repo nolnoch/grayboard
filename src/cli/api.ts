@@ -2,7 +2,9 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { HTTP_TIMEOUT_MS, describeFetchError, transferTimeoutMs } from "../shared/http.ts";
+import { HTTP_TIMEOUT_MS, RELEASE_HEADER, SERVER_RELEASE_HEADER, describeFetchError, transferTimeoutMs } from "../shared/http.ts";
+import { RELEASE } from "../shared/release.ts";
+import { heardServerRelease } from "./update_notice.ts";
 
 export type Credentials = { session_token: string; server: string; user_email: string };
 
@@ -56,15 +58,17 @@ export class ApiClient {
     private readonly token: string | null = null,
   ) {}
 
-  // Every request has a deadline (ms), which covers reading the answer too.
+  // Every request has a deadline (ms), which covers reading the answer too, and names this client's release
+  // (Grayboard-Release, #1735): a server refuses a CLI session request without it.
   private async request(path: string, options: RequestInit, ms: number): Promise<Response> {
     const signal = AbortSignal.timeout(ms);
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}${path}`, { ...options, signal });
+      res = await fetch(`${this.baseUrl}${path}`, { ...options, headers: { ...(options.headers as Record<string, string> | undefined), [RELEASE_HEADER]: RELEASE }, signal });
     } catch (e) {
       throw new Error(`grayboard server at ${this.baseUrl}: ${describeFetchError(e, ms)}`);
     }
+    heardServerRelease(this.baseUrl, res.headers.get(SERVER_RELEASE_HEADER));
     if (!res.ok) throw await apiError(res);
     return res;
   }

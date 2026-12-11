@@ -23,6 +23,8 @@ import { cleanEnv } from "./env.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { type AppSession, type AppSessionOptions, signedIn } from "./app_session.ts";
 import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession, type HostedOptions } from "./hosted_session.ts";
+import { RELEASE } from "../../src/shared/release.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
 
 export const TEST_BACKEND: "sqlite" | "pg" = process.env.GRAYBOARD_TEST_BACKEND === "pg" ? "pg" : "sqlite";
 if (process.env.GRAYBOARD_TEST_BACKEND && !["sqlite", "pg"].includes(process.env.GRAYBOARD_TEST_BACKEND)) {
@@ -142,10 +144,11 @@ export class TestServer {
     return devLogin(this.base, email);
   }
 
-  async api(token: string, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+  // `release`: the Grayboard-Release it declares (#1735), default this tree's; null sends none, as a pre-floor CLI.
+  async api(token: string, method: string, path: string, body?: unknown, { release = RELEASE }: { release?: string | null } = {}): Promise<{ status: number; body: any }> {
     const r = await fetch(`${this.base}${path}`, {
       method,
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${token}`, ...(release === null ? {} : { [RELEASE_HEADER]: release }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     return { status: r.status, body: await r.json() };

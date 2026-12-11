@@ -5,14 +5,15 @@
 // verifies releases tests sign (#162). Without `keys` it carries the real list,
 // as `bun run build` and release.yml do. Compiled in a child
 // whose cwd is a temp dir that's removed after, because bun build --compile
-// leaves a runtime copy in its cwd (#169).
+// leaves a runtime copy in its cwd (#169). `root` compiles another tree instead, such as a release's own source
+// (`releaseSource`), so a test can run a released CLI that trusts test keys.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "./paths.ts";
 
 // `entry`: which binary; the server (src/server/main.ts) for a test that needs the compiled server process.
-export async function buildCli(outfile: string, opts: { version?: string; keys?: Record<string, string>; entry?: "cli" | "server" } = {}): Promise<string> {
+export async function buildCli(outfile: string, opts: { version?: string; keys?: Record<string, string>; entry?: "cli" | "server"; root?: string } = {}): Promise<string> {
   const cwd = mkdtempSync(join(tmpdir(), "grayboard-build-"));
   try {
     const p = Bun.spawn([process.execPath, import.meta.path, outfile, JSON.stringify(opts)], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -26,9 +27,9 @@ export async function buildCli(outfile: string, opts: { version?: string; keys?:
 
 if (import.meta.main) {
   const [outfile, raw] = process.argv.slice(2);
-  const { version, keys, entry = "cli" } = JSON.parse(raw!) as { version?: string; keys?: Record<string, string>; entry?: "cli" | "server" };
+  const { version, keys, entry = "cli", root = ROOT } = JSON.parse(raw!) as { version?: string; keys?: Record<string, string>; entry?: "cli" | "server"; root?: string };
   const r = await Bun.build({
-    entrypoints: [join(ROOT, "src", entry, "main.ts")],
+    entrypoints: [join(root, "src", entry, "main.ts")],
     compile: { outfile: outfile! },
     plugins: [{
       name: "overrides",

@@ -4,10 +4,11 @@
 // each, cached or fresh, must match the sha256 GitHub lists for the asset, so
 // a re-tagged release or a truncated file is fetched again, never trusted. A
 // download that fails fails the test (no stand-in binary).
-import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
-import { newer, REPO, TARGET } from "../../src/cli/update.ts";
+import { REPO, TARGET } from "../../src/cli/update.ts";
+import { newer } from "../../src/shared/semver.ts";
 import { ROOT } from "./paths.ts";
 import { sha256Hex } from "../../src/shared/hash.ts";
 
@@ -111,4 +112,32 @@ export async function releaseBinaries(tag: string): Promise<ReleaseBinaries> {
   };
   const [cli, server] = await Promise.all([get(`grayboard-${TARGET}`), get(`grayboard-server-${TARGET}`)]);
   return { tag, cli, server };
+}
+
+// A release's own source tree, limited to `paths` (`adapters/hosted-core` and the `src` it imports), for a test that
+// drives a released module no binary ships (#1735: a released hosted adapter's wire). Taken once from the tag's source
+// archive into .e2e-cache/source/<tag>/, under the repo so its imports resolve to this tree's node_modules; returns that
+// root. The tag names an immutable release; each path is extracted to a scratch directory and renamed in, so a failed
+// fetch never looks cached.
+export async function releaseSource(tag: string, paths: string[]): Promise<string> {
+  const root = join(CACHE, "source", tag);
+  const missing = paths.filter(path => !existsSync(join(root, path)));
+  if (missing.length === 0) return root;
+  const url = `https://codeload.github.com/${REPO}/tar.gz/refs/tags/${tag}`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+  if (!r.ok) throw new Error(`downloading ${url}: HTTP ${r.status}`);
+  const part = join(CACHE, "source", `.${tag}.${process.pid}.part`);
+  rmSync(part, { recursive: true, force: true });
+  mkdirSync(part, { recursive: true });
+  try {
+    const tar = Bun.spawn(["tar", "-xz", "-C", part, "--strip-components=1", "--wildcards", ...missing.map(path => `*/${path}`)], { stdin: new Uint8Array(await r.arrayBuffer()), stderr: "pipe" });
+    if (await tar.exited !== 0) throw new Error(`extracting ${missing.join(", ")} from ${url}: ${await new Response(tar.stderr).text()}`);
+    for (const path of missing) {
+      const want = join(root, path);
+      mkdirSync(dirname(want), { recursive: true });
+      // Another test file under --parallel may have renamed its copy in first: keep that one.
+      try { renameSync(join(part, path), want); } catch (error) { if (!existsSync(want)) throw error; }
+    }
+  } finally { rmSync(part, { recursive: true, force: true }); }
+  return root;
 }

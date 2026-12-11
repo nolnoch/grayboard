@@ -36,7 +36,7 @@ The subscriber connection outlives leases, so the task clears `X-Grayboard-Lease
 | Stream closed or unreachable: reopen from `whoami`, backoff `min(8 s, 250 ms * 2^n)`, no limit | `controller.ts` |
 | Lease lost (`not_found`/`unbound` on `delivery_open`, `delivery_*` or an inbox read): reopen; a fourth loss without a healthy renew stops (`lease_lost`) | `wire.ts`, `controller.ts` |
 | An item shown a ninth time (hand-overs and reconfirmations), or 8 other failures in a row: stop (`retry_exhausted`, naming the item) | `controller.ts` |
-| `alias_held`, `identity_unknown`, `AgentRevoked`, `ServerTooOld`, terminal credential (`Auth`) and scope errors: stop at once with that error; a transient credential failure is `Unreachable`, the row above (`sdk-rust-credentials.md`) | `controller.ts` |
+| `alias_held`, `identity_unknown`, `AgentRevoked`, `ServerTooOld`, `ClientOutdated` (426 below the server's client release floor, `server-client-releases.md`), terminal credential (`Auth`) and scope errors: stop at once with that error; a transient credential failure is `Unreachable`, the row above (`sdk-rust-credentials.md`) | `controller.ts` |
 | `receipt_capacity`: `delivery_release`, then reopen (server side: `src/server/mcp-resources.test.ts`) | `controller.ts` |
 | Admission-throttled reopen: wait `max(retry_after_ms, min(8 s, 500 ms * 2^n))`, 8 tries of the transport's own 8 attempts, then the transport's `RateLimited` | `controller.ts` |
 | `session_ended`/`session_unknown` on any stream call: the handle is dropped and the lease lost; reopen from `whoami` (a rebind mints a new session); counts with lease losses, a fourth without a healthy renew stops (`session_ended`) | `controller.ts` `recoverRoot` |

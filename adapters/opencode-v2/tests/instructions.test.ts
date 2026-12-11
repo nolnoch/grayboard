@@ -257,10 +257,10 @@ test("the native fetcher asks whoami under the root's handle on a sessionless na
     expect(seen).toEqual([]);
     const suggested = controller.port.suggested?.("R");
     expect(principalCalls).toEqual([{ name: "whoami", args: suggested ? { suggested } : {}, handle: undefined }]);
-    // A bind minted R's handle: whoami under it, on a native connection with no subscriber header.
+    // A bind minted R's handle: whoami under it, on a native connection with no subscriber header (only the release, #1735).
     await f.ctx.storage.set("root:R", HANDLE_R);
     expect(await fetch("R", new AbortController().signal)).toBe(bound);
-    expect(seen).toEqual([{ name: "whoami", args: {}, handle: HANDLE_R, headers: [] }]);
+    expect(seen).toEqual([{ name: "whoami", args: {}, handle: HANDLE_R, headers: ["grayboard-release"] }]);
     const changed: string[] = [];
     controller.bindingChanged = id => { changed.push(id); };
     for (const tool of ["grayboard_bind", "grayboard_unbind", "grayboard_whoami", "other_bind"]) await controller.after({ sessionID: "R", tool, id: "c", status: "error" });

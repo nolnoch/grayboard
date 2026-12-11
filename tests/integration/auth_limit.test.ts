@@ -15,6 +15,8 @@ import { issueOAuth } from "../helpers/oauth.ts";
 import { TestServer, type TestServerOverrides } from "../support/server.ts";
 import { REFUSED_TOKEN_TTL_MS } from "../../src/server/auth_gate.ts";
 import { stubAuthRead } from "../support/auth_stub.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com";
 const cleanup: (() => unknown)[] = [];
@@ -39,13 +41,13 @@ async function serve(o: TestServerOverrides = {}) {
 }
 
 const get = (srv: TestServer, path: string, token: string | null, from: string) =>
-  fetch(`${srv.base}${path}`, { headers: { "X-Forwarded-For": from, ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+  fetch(`${srv.base}${path}`, { headers: { "X-Forwarded-For": from, ...(token ? { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE } : {}) } });
 // A hosted MCP tools/list from `from` with an OAuth access token: the session transport after WSS (#282).
 const mcpList = (srv: TestServer, token: string, from: string) =>
   fetch(`${srv.base}/mcp`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${token}`, "X-Forwarded-For": from, "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list",
+      Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE, "X-Forwarded-For": from, "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list",
       "Content-Type": "application/json", Accept: "application/json, text/event-stream",
     },
     body: JSON.stringify({
@@ -93,7 +95,7 @@ test("valid traffic, hosted MCP included, 403s, 404s and requests with no token 
     expect((await get(srv, "/api/whoami", alice, X)).status).toBe(200);
     expect((await mcpList(srv, hosted, X)).status).toBe(200);
     // Not an admin, and no such route.
-    expect((await fetch(`${srv.base}/api/admin/users`, { method: "POST", headers: { Authorization: `Bearer ${alice}`, "X-Forwarded-For": X }, body: "{}" })).status).toBe(403);
+    expect((await fetch(`${srv.base}/api/admin/users`, { method: "POST", headers: { Authorization: `Bearer ${alice}`, [RELEASE_HEADER]: RELEASE, "X-Forwarded-For": X }, body: "{}" })).status).toBe(403);
     expect((await get(srv, "/api/nothing-here", alice, X)).status).toBe(404);
     // No token: an <img> on any page can make a browser send this.
     expect((await get(srv, "/api/whoami", null, X)).status).toBe(401);
@@ -249,7 +251,7 @@ test("a stale token sent in parallel stays one entry; the same token in another 
   expect(srv.app.authGate.refusedSize).toBe(1);
   expect((await get(srv, "/api/whoami", alice, X)).status).toBe(200);
   // A refusal of a mangled header or an extra query never shadows the token as sent correctly.
-  expect((await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer  ${alice}`, "X-Forwarded-For": Y } })).status).toBe(200);
+  expect((await fetch(`${srv.base}/api/whoami`, { headers: { Authorization: `Bearer  ${alice}`, [RELEASE_HEADER]: RELEASE, "X-Forwarded-For": Y } })).status).toBe(200);
   expect((await get(srv, "/api/whoami?x=1", "stale", X)).status).toBe(401);
   expect(srv.app.authGate.refusedSize).toBe(2);
   expect((await get(srv, "/api/whoami", alice, X)).status).toBe(200);

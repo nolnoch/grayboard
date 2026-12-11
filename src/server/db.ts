@@ -49,6 +49,8 @@ import type { CursorsStore } from "./store/cursors.ts";
 import type { AdminStore } from "./store/admin.ts";
 import { makeSqliteAdmin } from "./store/admin_sqlite.ts";
 import type { WriteReceipt, WriteReceiptsStore } from "./store/write_receipts.ts";
+import type { ClientReleasesStore } from "./store/client_releases.ts";
+import { clientReleaseSchema, makeSqliteClientReleases } from "./store/client_releases_sqlite.ts";
 import { AUDIT_WRITE_ON_READ, type AccessLogRow, type AuditStore } from "./store/audit.ts";
 import type { SlackLink, SlackProgress, SlackStore, SlackThread } from "./store/slack.ts";
 import { jsonTextSafe, textSafeOrNull } from "./store/json_safe.ts";
@@ -337,6 +339,8 @@ export interface Repo {
   audit: AuditStore;
   slack: SlackStore;
   writeReceipts: WriteReceiptsStore;
+  // The client releases seen per credential (store/client_releases.ts, #1735 S4).
+  clientReleases: ClientReleasesStore;
   // The database file's free pages (#137).
   storage: {
     // Returns up to `maxPages` (> 0) free pages to the filesystem with
@@ -410,6 +414,7 @@ export function openDatabase(path: string, opts: OpenOptions): { db: Database; r
     initCoreSchema(d);
     adminIndexes(d);
     actorTeamSchema(d);
+    clientReleaseSchema(d);
     migrateHostedHolds(d, (opts.now ?? Date.now)());
     recordChildRoots(d);
     sweepStaleLaunchers(d, (opts.now ?? Date.now)());
@@ -2368,6 +2373,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
     close: async () => { db.close(); },
 
     admin: makeSqliteAdmin(USER_SQL),
+    clientReleases: makeSqliteClientReleases(),
 
     cursors: {
       async get(r, address, streamType, streamRef) {

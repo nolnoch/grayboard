@@ -26,7 +26,20 @@ import { testPauseAsync } from "../shared/testpause.ts";
 import { settleAll } from "./settle.ts";
 import { atSite } from "./store/queue.ts";
 import { createTeamOps } from "./team_ops.ts";
+import { createClientGate } from "./client_gate.ts";
+import { createClientReleaseRecorder } from "./client_releases.ts";
+import { MIN_CLIENT_RELEASE, RELEASE } from "../shared/release.ts";
+import { SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import type { HeartbeatBounds } from "./events.ts";
+
+// A Response built here has mutable headers; one passed through from a fetch() or Response.redirect() doesn't, so it is
+// rebuilt around the same body.
+function withServerRelease(res: Response, release: string): Response {
+  try { res.headers.set(SERVER_RELEASE_HEADER, release); return res; } catch {
+    const headers = new Headers(res.headers); headers.set(SERVER_RELEASE_HEADER, release);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
+}
 
 export type StartOptions = ApplicationOptions & {
   hostname?: string;
@@ -42,6 +55,9 @@ export type StartOptions = ApplicationOptions & {
   stopDrainMs?: number;
   // Trusted test injection: an events stream's heartbeat bounds (docs/server-events.md §4), so a test needn't wait 5 s.
   eventsHeartbeat?: HeartbeatBounds;
+  // Trusted test injection: the release this server names and judges clients against (#1735), so a test can run a
+  // server ahead of its floor. Defaults to this build's.
+  release?: string;
 };
 
 // stop()'s default drain deadline: inside a supervisor's usual stop grace (systemd's 90 s, Kubernetes' 30 s).
@@ -103,7 +119,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     try { running = run(() => stopping); } catch (e) { running = Promise.reject(e); }
     pass(what, running.catch(e => console.error(`[grayboard] ${what} failed:`, e)));
   };
-  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
+  const application = createApplication(repo, { humanReach, slackRunning: () => slack?.running ?? false, updateNotify: (person, behind) => background("slack update notice", async () => slack?.notifyUpdate(person, behind)), ...startLimits(config, opts), runBackground: background, retentionDays: config.messageRetentionDays });
   const { revalidate, disconnectUser, accessChanged, stopExpiry, wake } = application;
   // The team operations (#1698), one instance for the HTTP routes and the hosted `team` tool, so a service's
   // creation and invitation buckets are one per server.
@@ -113,7 +129,12 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     trustedProxies: config.trustedProxies, limit: config.authFailLimit,
     ...(opts.now ? { now: opts.now } : {}),
   });
-  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); };
+  // The client release floor (#1735): judged at the three authenticated sites, handleHttp, mcp.fetch and attachments.
+  const release = opts.release ?? RELEASE;
+  // The connected releases the dashboard shows (#1735 S4), recorded from the gate's passing requests.
+  const clientReleases = createClientReleaseRecorder(repo);
+  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, onRelease: (caller, declared) => { void clientReleases.record(caller, declared); }, ...(opts.now ? { now: opts.now } : {}) });
+  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); clientGate.sweep(); clientReleases.sweep(); };
 
   // The deferred session-touch queue this server owns; stop() cancels it
   // before closing the db (a fired-after-close touch is an unhandled crash).
@@ -126,7 +147,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
     disconnectUser, userChanged: id => slack?.userChanged(id), background: (what, run) => background(what, () => run()),
   }, opts.oauth?.now ?? (() => repo.now()));
   const oauth = createOAuthServer(repo, config, { ...opts.oauth, providers, recheck });
-  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
+  const mcp = createHostedMcp(application, oauth, { trustedOrigin: new URL(config.publicUrl).origin, stopping: () => stopping, now: opts.now, limits: config.mcpLimits, caps: config.hostedCaps, teams, gate: clientGate, release, ...(config.hostedIdleSeconds ? { idleSeconds: config.hostedIdleSeconds } : {}), ...(config.eventsPollMs ? { eventsPollMs: config.eventsPollMs } : {}), ...(opts.eventsHeartbeat ? { heartbeat: opts.eventsHeartbeat } : {}) });
   const mcpPath = new URL(oauth.resource).pathname;
   const adminPrefix = new URL(oauth.issuer).pathname.replace(/\/$/, "");
 
@@ -145,7 +166,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
 
   // Room for four messages' worth of upload bodies at once, one per user.
   const uploads = new UploadGate(4 * repo.attachmentLimits.total, repo.attachmentLimits.total);
-  const attachments = createMcpAttachments(repo, oauth, uploads, { trustedOrigin: new URL(config.publicUrl).origin, sessions: mcp.sessions });
+  const attachments = createMcpAttachments(repo, oauth, uploads, { trustedOrigin: new URL(config.publicUrl).origin, sessions: mcp.sessions, gate: clientGate });
   // The startup writes, each through the write queue in the order queued (#807 P3 A4): the dev-session revocation,
   // the leftover sessions' ends, OAuth's built-in client cutovers, and hosted's downtime credit and first sweep. The listener serves nothing until
   // all have settled; a failure then rejects it, and every request fails, so the caller (main.ts) exits on it.
@@ -229,7 +250,7 @@ export function startServer(config: Config, opts: StartOptions = {}) {
       if (!isJsonRequest(req)) return Response.json({ code: "unsupported_media_type", message: "sign-in takes Content-Type: application/json" }, { status: 415 });
       authGate.charge(caller, req, path, "sign-in");
     }
-    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, teams, recheck, adminBearer: oauth.authenticateAdmin, adminOverview }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
+    return atSite("admin", () => handleHttp(req, repo, application.access, config, touches, wake, slack, { disconnectUser, accessChanged, teams, recheck, adminBearer: oauth.authenticateAdmin, adminOverview, clientGate }, caller.ip, url)).then((res) => authGate.chargeRefusedToken(caller, req, path, res));
   }
 
   // Every value an O(1) getter (vision P13): no row count, no walk over sessions.
@@ -274,7 +295,9 @@ export function startServer(config: Config, opts: StartOptions = {}) {
         // First, before anything reads the database (#240).
         const caller = authGate.caller(req, server.requestIP(req)?.address);
         // Every audit row this request writes carries where it came from (security audit F-19).
-        return inRequest({ ip: caller.ip, ua: userAgent(req) }, () => route(req, caller));
+        const res = await inRequest({ ip: caller.ip, ua: userAgent(req) }, () => route(req, caller));
+        // Every answer names this server's release (#1735), so a client learns it's behind without another call.
+        return withServerRelease(res, release);
       })());
     },
 

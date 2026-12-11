@@ -12,6 +12,7 @@ import { DEFAULT_DATABASE_WRITERS } from "./store/queue.ts";
 import { DEFAULT_AUTH_FAIL_LIMIT, DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, type RateLimit } from "./rate_limit.ts";
 import { DEFAULT_TRUSTED_PROXIES, parseCidr } from "./client_addr.ts";
 import { DEFAULT_ATTACHMENT_LIMITS, DEFAULT_ATTACHMENT_USER_QUOTA, type AttachmentLimits } from "../shared/attachments.ts";
+import { clientFloor } from "../shared/release.ts";
 import { DEFAULT_RETENTION_DAYS, parseRetentionDays } from "../core/boards.ts";
 import { DELEGATE_LIMIT, DELEGATE_OPEN_CAP } from "../core/delegation.ts";
 import { ALIAS_SCOPE_CAP } from "./alias_cap.ts";
@@ -125,6 +126,9 @@ export type Config = {
   // Who may create teams (GRAYBOARD_TEAM_CREATE, #1667): anyone signed in (the default), or org admins only. Boards stay
   // open to everyone either way.
   teamCreate?: "anyone" | "admins";
+  // The client release floor (#1735, src/shared/release.ts): GRAYBOARD_MIN_CLIENT_RELEASE, which may only raise
+  // MIN_CLIENT_RELEASE and never past this server's release. Absent, MIN_CLIENT_RELEASE.
+  minClientRelease?: string;
   oauthClients?: OAuthClient[];
   // Metadata-document (CIMD) client IDs the server resolves; default OpenCode's only (F-16).
   oauthCimdClients?: string[];
@@ -290,6 +294,7 @@ export function loadConfig(): Config {
     idpRecheck: parseRecheck(process.env),
     admins: parseList(process.env.GRAYBOARD_ADMINS),
     teamCreate: parseTeamCreate(process.env.GRAYBOARD_TEAM_CREATE),
+    minClientRelease: clientFloor(process.env.GRAYBOARD_MIN_CLIENT_RELEASE),
     oauthClients,
     oauthCimdClients,
     oauthCimdWriteClients: parseCimdWriteClients(process.env.GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS, oauthCimdClients, oauthClients),

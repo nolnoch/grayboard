@@ -36,6 +36,7 @@ test("shipped migrations keep their checksums", () => {
     ["0007_actors", "0b60e5ab84e9eb01393c8f0cdc980d08943135812c1d11c889ebe4854e0401e0"],
     ["0008_federation", "f12914d19f4f429cedf90358891c2c1e7261138036c059c06cb7578674f55dd9"],
     ["0009_actor_teams", "77476c3d0acbdecce8c32d9e0fc565a0065da0a913d0c11c5e91bf13d60aa7aa"],
+    ["0010_client_releases", "c347bd79143a970666c2e75ca6ef66497af9f87e9db48a481ac68bd4a58efb8a"],
   ]);
 });
 

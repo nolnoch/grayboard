@@ -11,6 +11,8 @@ import { DEFAULT_MCP_LIMITS } from "../../src/server/config.ts";
 import { TestServer } from "../support/server.ts";
 import { rows } from "../support/repo_sql.ts";
 import { until } from "../support/until.ts";
+import { RELEASE } from "../../src/shared/release.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
 
 const CLIENT = "grayboard-pi";
 let srv: TestServer;
@@ -20,7 +22,7 @@ afterEach(async () => {
   await Promise.all(wires.splice(0).map(w => w.close().catch(() => {})));
   await srv.stop();
 });
-const options = (): WireOptions => ({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: "1.0.0" } });
+const options = (): WireOptions => ({ url: `${srv.base}/mcp`, client: { name: "grayboard-pi", version: RELEASE } });
 const issue = async (scopes = ["grayboard:tools", "grayboard:delivery"]) => (await issueOAuth(srv.app.repo, srv.app.oauth.resource, "alice@example.com", scopes, Date.now(), CLIENT)).token;
 // A subscriber wire carrying `handle`; none until its first bind mints one, which the wire keeps.
 function subscriber(token: string, wireOptions = options(), handle?: string) {
@@ -225,9 +227,9 @@ test("a connect past the per-user request cap retries the server's rate_limited 
   // Hold the user's one POST slot: the server reserves it once the headers authenticate, and keeps it while the body is unread.
   const url = new URL(srv.base);
   const held = await Bun.connect({ hostname: url.hostname, port: Number(url.port), socket: { data() {} } });
-  held.write(`POST /mcp HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{`);
+  held.write(`POST /mcp HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\n${RELEASE_HEADER}: ${RELEASE}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{`);
   await until(() => srv.app.mcp.activePosts === 1, 5000, "the held POST takes the user's slot");
-  const refused = await fetch(`${srv.base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: "{}" });
+  const refused = await fetch(`${srv.base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json" }, body: "{}" });
   expect(refused.status).toBe(429);
   const body = await refused.json() as { jsonrpc: string; id: null; error: { data: { code: string; retry_after_ms: number } } };
   expect(body).toMatchObject({ jsonrpc: "2.0", id: null, error: { data: { code: "rate_limited" } } });
@@ -252,7 +254,7 @@ test("a connect the request cap refuses on every try fails as ServerBusy", async
   const url = new URL(srv.base);
   const held = await Bun.connect({ hostname: url.hostname, port: Number(url.port), socket: { data() {} } });
   try {
-    held.write(`POST /mcp HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{`);
+    held.write(`POST /mcp HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\n${RELEASE_HEADER}: ${RELEASE}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{`);
     await until(() => srv.app.mcp.activePosts === 1, 5000, "the held POST takes the user's slot");
     const error = await subscriber(token).connect().then(() => undefined, (e: unknown) => e);
     expect(error).toBeInstanceOf(ServerBusy);

@@ -11,6 +11,7 @@
 // (tests/integration/hosted_core_snapshot.test.ts) fails when a committed
 // file differs. Run: bun scripts/snapshot_native_tools.ts
 import { mkdirSync, writeFileSync } from "node:fs";
+import { RELEASE } from "../src/shared/release.ts";
 import { dirname, resolve } from "node:path";
 import type { Tool } from "@modelcontextprotocol/client";
 import { nativeTool, type NativeTool } from "../adapters/hosted-core/src/proxy.ts";
@@ -30,7 +31,7 @@ export async function liveToolLists(): Promise<ToolLists> {
   const signal = new AbortController();
   try {
     const { token } = await issueOAuth(server.app.repo, server.app.oauth.resource, "you@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), "grayboard-pi");
-    const options: WireOptions = { url: `${server.base}/mcp`, client: { name: "grayboard-snapshot", version: "1" } };
+    const options: WireOptions = { url: `${server.base}/mcp`, client: { name: "grayboard-snapshot", version: RELEASE } };
     const auth = { token: async () => token };
     const native = new NativeWire(options, auth, signal.signal);
     const subscriber = new Wire(options, auth, signal.signal, "snapshot");

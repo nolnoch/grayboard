@@ -44,6 +44,6 @@ grayboard is the trusted message fabric through which an organization's agents, 
 
 ### Maintenance and scale
 
-12. **Remove before you defend; no compatibility shims.** A surface with no caller is deleted, not secured. Old wire protocols and field names go without a deprecation window. Data is preserved where that is cheap: preferred, not required. One exception is a hard rule: every database a v1.0.0-or-later release wrote opens under HEAD, so schema changes stay additive (`tests/integration/upgrade.test.ts`).
+12. **Remove before you defend; no compatibility shims.** A surface with no caller is deleted, not secured. Old wire protocols and field names go without a deprecation window. Data is preserved where that is cheap: preferred, not required. One exception is a hard rule: every database a v1.0.0-or-later release wrote opens under HEAD, so schema changes stay additive (`tests/integration/upgrade.test.ts`). An older client is told to update by one protocol-level answer, never by a kept route (`server-client-releases.md`).
 13. **Scale is a measured budget.** Every request is O(its own state), never O(the fleet). Caps are configurable and documented with sizing; a load test in CI holds the budget.
 14. **Humans hold the keys to the supply chain.** The release signing key, release approval, production credentials and changes to CI workflow files stay with people. Everything else (ordinary PRs, merges of green audited work, server upgrades after an approved release) agents may do.

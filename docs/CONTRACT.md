@@ -73,6 +73,7 @@ flowchart TD
 | The server's service principals: the principal's rows and admin routes, credentials' admin side, workload federation rules, service boards' access and `service.invoke` | `docs/server-services.md` |
 | The read-only admin dashboard: the `/admin` page, its `grayboard-admin` sign-in, its read routes, their audit and cost | `docs/server-admin-dashboard.md` |
 | The server's rate limits: binds, the per-actor tier, authentication failures, the refused-token memo | `docs/server-rate-limits.md` |
+| The client release floor: the `Grayboard-Release` header, the gate and its `client_outdated` answer, update notices, the `client_releases` record, the floor's release order | `docs/server-client-releases.md` |
 | Build, verified install, deploy files, metrics, backups, plugin distribution | `docs/server-deploy.md` |
 | The shared core's board side: boards, posts, subscriptions, attention and delivery policy, mentions, queue boards; local-mode wakeup; tool-surface rules; refused features | `docs/boards.md` |
 | Handles: names, binding, acting addresses, identity suggestion, presence | `docs/handles.md` |
@@ -91,7 +92,7 @@ flowchart TD
 | Capability parity across harnesses and modes: the parity matrix, its gap cells, the maintaining-parity rule | `docs/parity.md` |
 | Parity proof and reasons, rows 1–8 (tools, delivery, names, child sessions) | `docs/parity-delivery.md` |
 | Parity proof and reasons, rows 9–16 (sign-in, attachments, humans, setup, update) | `docs/parity-access.md` |
-| Parity proof and reasons, rows 17–25 (repo names, cross-user grants, roles, services, sign-ins, actors, agent teams) | `docs/parity-server.md` |
+| Parity proof and reasons, rows 17–26 (repo names, cross-user grants, roles, services, sign-ins, actors, agent teams, client releases) | `docs/parity-server.md` |
 | The opt-in factory module (orchestration outside the core): boundary, authority, store, asking, limits | `docs/factory.md` |
 | Factory children: spawning, working directories, thread commands, relayed bus tools, tree claims | `docs/factory-children.md` |
 | Factory fleets and projects: fan-out, rounds, reload | `docs/factory-fleets.md` |

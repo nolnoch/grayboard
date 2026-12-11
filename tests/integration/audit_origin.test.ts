@@ -7,6 +7,8 @@ import { auditOrigins } from "../support/audit.ts";
 import { exec, row, rows as sqlRows } from "../support/repo_sql.ts";
 import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 let srv: TestServer;
 beforeEach(async () => { srv = await TestServer.open({ hostedRequestLimit: { burst: 10_000, perSec: 10_000 } }); });
@@ -20,7 +22,7 @@ test("a CLI route's row carries the forwarded client address and user agent", as
   const token = await srv.login("alice@example.com");
   const r = await fetch(`${srv.base}/api/teams`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.7", "User-Agent": "audit-origin-test/1" },
+    headers: { Authorization: `Bearer ${token}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.7", "User-Agent": "audit-origin-test/1" },
     body: JSON.stringify({ name: "eng" }),
   });
   expect(r.status).toBe(201);

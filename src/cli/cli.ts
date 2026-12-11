@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { join, basename, dirname, resolve } from "node:path";
 import { loginThroughServer } from "./oauth_flow.ts";
 import { UPGRADE_REFUSAL } from "../shared/protocol.ts";
+import { printUpdateNotice } from "./update_notice.ts";
 import { makeClient, makeUnauthClient, loadCredentials, busMode, credentialsPath, ApiClient, ApiError, signInHint, type Credentials } from "./api.ts";
 import { isValidIdentityName } from "../shared/addressing.ts";
 import pkg from "../../package.json" with { type: "json" };
@@ -1513,4 +1514,6 @@ federateCmd
     } catch (e) { handleApiError(e); }
   });
 
-program.parseAsync(protectGrantIds(process.argv));
+await program.parseAsync(protectGrantIds(process.argv));
+// After the command, never before its own output (#1735 S3).
+printUpdateNotice();

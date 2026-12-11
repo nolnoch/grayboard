@@ -3,13 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
+import { MIN_CLIENT_RELEASE, RELEASE } from "../shared/release.ts";
 import { checkIdpConfig, describeBlobs, describeReauth, describeStore, FILE_SECRETS, loadConfig } from "./config.ts";
 
 const KEYS = [
   "GRAYBOARD_MCP_LISTEN_PER_ACTOR", "GRAYBOARD_MCP_LEGACY_PER_ACTOR", "GRAYBOARD_MCP_POST_PER_ACTOR", "GRAYBOARD_HOSTED_SUBSCRIBER_SERVICE_BURST",
   ...["HOSTED_REQUEST", "HOSTED_SUBSCRIBER", "HOSTED_LEASE", "HELLO"].flatMap(k => [`GRAYBOARD_${k}_PER_ACTOR_BURST`, `GRAYBOARD_${k}_PER_ACTOR_PER_SEC`]),
   "GRAYBOARD_DEV_AUTH", "GRAYBOARD_DB_PATH", "GRAYBOARD_DATABASE_URL", "GRAYBOARD_PUBLIC_URL", "GRAYBOARD_ORG_DOMAIN",
-  "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GRAYBOARD_ADMINS", "GRAYBOARD_TEAM_CREATE",
+  "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET", "GRAYBOARD_ADMINS", "GRAYBOARD_TEAM_CREATE", "GRAYBOARD_MIN_CLIENT_RELEASE",
   "GRAYBOARD_MCP_GOOGLE_CLIENT_ID", "GRAYBOARD_MCP_GOOGLE_CLIENT_SECRET",
   "GRAYBOARD_IDPS", "GRAYBOARD_OKTA_ISSUER", "GRAYBOARD_OKTA_CLIENT_ID", "GRAYBOARD_OKTA_CLIENT_SECRET", "GRAYBOARD_OKTA_ALLOWED_DOMAINS",
   "GRAYBOARD_OIDC_ISSUER", "GRAYBOARD_OIDC_CLIENT_ID", "GRAYBOARD_OIDC_CLIENT_SECRET", "GRAYBOARD_OIDC_ALLOWED_DOMAINS", "GRAYBOARD_OIDC_LABEL",
@@ -51,6 +52,17 @@ describe("loadConfig", () => {
     for (const k of KEYS) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
+    }
+  });
+
+  test("GRAYBOARD_MIN_CLIENT_RELEASE sets the client floor, and an out-of-bounds or unparsable value fails startup (#1735)", () => {
+    process.env.GRAYBOARD_DEV_AUTH = "1";
+    expect(loadConfig().minClientRelease).toBe(MIN_CLIENT_RELEASE);
+    process.env.GRAYBOARD_MIN_CLIENT_RELEASE = RELEASE;
+    expect(loadConfig().minClientRelease).toBe(RELEASE);
+    for (const bad of ["0.0.1", "99.0.0", "soon"]) {
+      process.env.GRAYBOARD_MIN_CLIENT_RELEASE = bad;
+      expect(() => loadConfig()).toThrow(/GRAYBOARD_MIN_CLIENT_RELEASE/);
     }
   });
 

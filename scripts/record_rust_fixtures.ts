@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { NativeWire, Wire, type WireOptions } from "../adapters/hosted-core/src/wire.ts";
 import { issueOAuth } from "../tests/helpers/oauth.ts";
 import { TestServer } from "../tests/support/server.ts";
+import { RELEASE_HEADER } from "../src/shared/http.ts";
+import { RELEASE } from "../src/shared/release.ts";
 
 export const FIXTURE_PATH = join(import.meta.dir, "../sdk/rust/schema/wire/requests.json");
 
@@ -21,7 +23,12 @@ const TRANSPORT_HEADERS = new Set(["host", "content-length", "user-agent", "acce
 export type RecordedRequest = { headers: Record<string, string>; body: unknown };
 export type Fixture = { client: { name: string; version: string }; source: string; operations: Record<string, RecordedRequest[]> };
 
-const CLIENT = { name: "fixture-client", version: "0.0.0" };
+// The reference client declares this tree's release, which the server's client release floor admits (#1735). The
+// release moves with every version bump, so the fixture writes it as a placeholder wherever it appears (the release
+// header, clientInfo, the fixture's own client): the Rust test sends the placeholder as its clientInfo version and
+// normalizes its release header to it.
+const CLIENT = { name: "fixture-client", version: RELEASE };
+const RELEASE_PLACEHOLDER = "<release>";
 const SOURCE = "fixture-source";
 
 // Ids, the bearer, the lease and the session handle (#1690 §2, an argument) vary per run and per client; everything
@@ -30,11 +37,13 @@ function normalize(headers: Headers, body: any): RecordedRequest {
   const kept: Record<string, string> = {};
   for (const [name, value] of [...headers.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (TRANSPORT_HEADERS.has(name)) continue;
-    kept[name] = name === "authorization" ? "Bearer <token>" : name === "x-grayboard-lease" ? "<lease>" : value;
+    kept[name] = name === "authorization" ? "Bearer <token>" : name === "x-grayboard-lease" ? "<lease>" : name === RELEASE_HEADER.toLowerCase() ? RELEASE_PLACEHOLDER : value;
   }
   if (body && "id" in body) body.id = "<id>";
   if (body?.params?.requestId !== undefined) body.params.requestId = "<id>";
   if (typeof body?.params?.arguments?.session === "string") body.params.arguments.session = "<handle>";
+  const info = body?.params?._meta?.["io.modelcontextprotocol/clientInfo"];
+  if (info?.version === RELEASE) info.version = RELEASE_PLACEHOLDER;
   return { headers: kept, body };
 }
 
@@ -76,7 +85,7 @@ export async function recordWire(): Promise<Fixture> {
     subscriber.capability = lease!.capability;
     await op("read_resource", () => subscriber.read("grayboard://inbox"));
     await op("listen_and_close", async () => { const sub = await subscriber.listen(); await sub.close(); });
-    return { client: CLIENT, source: SOURCE, operations };
+    return { client: { ...CLIENT, version: RELEASE_PLACEHOLDER }, source: SOURCE, operations };
   } finally {
     globalThis.fetch = real;
     abort.abort();

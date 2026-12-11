@@ -36,6 +36,7 @@ import { openPg } from "./store/pg/sql.ts";
 import { makePgTransactions, probing, refuseKeyedNotice } from "./store/pg/tx.ts";
 import type { Tx } from "./store/tx.ts";
 import type { WriteQueue } from "./store/queue.ts";
+import { makePgClientReleases } from "./store/pg/client_releases.ts";
 import { makePgWriteReceipts } from "./store/pg/write_receipts.ts";
 import { DEFAULT_ATTACHMENT_LIMITS, DEFAULT_ATTACHMENT_USER_QUOTA, type AttachmentLimits } from "../shared/attachments.ts";
 
@@ -192,6 +193,7 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
     audit: makePgAudit(),
     slack: makePgSlack({ clock }),
     writeReceipts: makePgWriteReceipts(),
+    clientReleases: makePgClientReleases(),
     // Autovacuum returns Postgres's free space; logReclaimed stays silent on nothing reclaimed.
     storage: { async reclaimFreePages() { return { reclaimed: 0, remaining: 0, incremental: true }; } },
     blobs: blobStore(opts),

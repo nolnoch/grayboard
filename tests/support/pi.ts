@@ -9,6 +9,7 @@
 import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { RELEASE } from "../../src/shared/release.ts";
 import { delimiter, dirname, join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { hostTools, snapshotTools, ToolProxy } from "../../adapters/hosted-core/src/proxy.ts";
@@ -1220,7 +1221,7 @@ export async function hostedPeer(srv: HostedServer, dir: string): Promise<Peer> 
   const { token } = await issueOAuth(srv.app.repo, srv.resource, "bob@example.com", ["grayboard:delivery", "grayboard:tools"], Date.now(), "grayboard-omp");
   const reports: string[] = [];
   const proxy = new ToolProxy({
-    wire: { url: srv.resource, client: { name: "grayboard-omp", version: "1.0.0" } },
+    wire: { url: srv.resource, client: { name: "grayboard-omp", version: RELEASE } },
     sessions: memorySessions(),
     harness: "omp", loginAction: "log in", auth: { token: async () => token },
     roots: attachRoots({ BUS_ATTACH_ROOTS: home }, home), env: { GRAYBOARD_ATTACHMENTS_DIR: join(home, "saved") },
@@ -1252,7 +1253,7 @@ export async function tokenPeer(srv: HostedServer, dir: string, token: string, n
   mkdirSync(home, { recursive: true });
   const reports: string[] = [];
   const proxy = new ToolProxy({
-    wire: { url: srv.resource, client: { name: "grayboard-omp", version: "1.0.0" } },
+    wire: { url: srv.resource, client: { name: "grayboard-omp", version: RELEASE } },
     sessions: memorySessions(),
     harness: "omp", loginAction: "start a new run", auth: { token: async () => token },
     roots: attachRoots({ BUS_ATTACH_ROOTS: home }, home), env: { GRAYBOARD_ATTACHMENTS_DIR: join(home, "saved") },

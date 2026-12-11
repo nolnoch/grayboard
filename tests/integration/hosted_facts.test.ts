@@ -15,6 +15,8 @@ import { issueOAuth } from "../helpers/oauth.ts";
 import { PASS_SESSION } from "../../src/shared/session_meta.ts";
 import { hostedConnectInstruction } from "../../src/server/hosted.ts";
 import { scratchDbPath } from "../support/scratch_db.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const A = "alice@example.com";
 let app: ReturnType<typeof startServer>;
@@ -44,7 +46,7 @@ async function connect(tok: string, role: "native" | "subscriber", meta: Record<
   };
   const client = new Client({ name: "facts", version: "1" }, { supportedProtocolVersions: ["2026-07-28"], versionNegotiation: { mode: { pin: "2026-07-28" } } });
   clients.push(client);
-  const headers = { Authorization: `Bearer ${tok}`, ...(role === "subscriber" ? { "X-Grayboard-Client": "subscriber" } : {}) };
+  const headers = { Authorization: `Bearer ${tok}`, [RELEASE_HEADER]: RELEASE, ...(role === "subscriber" ? { "X-Grayboard-Client": "subscriber" } : {}) };
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers }, fetch: async (i, init) => fetch(await inject(new Request(i, init))) }));
   return client;
 }

@@ -24,6 +24,7 @@ import { accessAudits } from "../support/audit.ts";
 import { browse as browseConsent } from "../support/hosted_oauth.ts";
 import { until } from "../support/until.ts";
 import { stubProvider } from "../support/stub_provider.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const CLIENT = "grayboard-pi";
 const FIXTURE = join(import.meta.dir, "../../adapters/hosted-core/tests/fixtures/login-client.ts");
@@ -165,7 +166,7 @@ test("login round trip: PKCE through the real consent page, a 0600 store, and a 
   expect(s.loginRequired).toBeUndefined();
   expect((await Bun.file(l.path).stat()).mode & 0o777).toBe(0o600);
   expect(grants()).toBe(1);
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } }, { token: () => l.token() }, new AbortController().signal);
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } }, { token: () => l.token() }, new AbortController().signal);
   await wire.connect();
   expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
   await wire.close();
@@ -607,7 +608,7 @@ test("403 insufficient_scope needs a new login, never a refresh", async () => {
   const l = login();
   const credential = l.credential();
   const e = await credential.capture("raw-root");
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } },
     { token: () => credential.token(e), onUnauthorized: async () => credential.unauthorized(e, "") }, new AbortController().signal);
   const error = await wire.connect().then(() => wire.callTool("whoami", {}, undefined, undefined)).then(() => undefined, err => err);
   await wire.close();
@@ -619,7 +620,7 @@ test("a 401 runs one forced refresh, then the retried request succeeds", async (
   await seed({ access: "unknown-access-token-0123456789abcdefghijklmnopqr", expiresIn: 3_600_000 });
   const l = login();
   let current = "";
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } },
     { token: async () => (current = await l.token()), onUnauthorized: async () => l.unauthorized(current) }, new AbortController().signal);
   await wire.connect();
   expect((await wire.callTool("whoami", {}, undefined, undefined)).isError).toBeFalsy();
@@ -637,7 +638,7 @@ test("a 401's forced refresh fires rotated once, when the retried request is ser
   const e = await port.capture("raw-root");
   let heard = 0, current = "";
   const watching = port.rotated!(e, () => { heard++; });
-  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: "1.0.0" } },
+  const wire = new NativeWire({ url: resource, client: { name: CLIENT, version: RELEASE } },
     { token: async () => (current = await port.token(e)), onUnauthorized: async () => port.unauthorized(e, current) }, new AbortController().signal);
   try {
     await wire.connect();

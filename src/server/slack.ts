@@ -20,13 +20,14 @@ import { writeAudit } from "./audit.ts";
 import type { AuthedUser } from "./auth.ts";
 import type { Repo, SlackLink, SlackThread } from "./db.ts";
 import { onAliasCreated } from "./teams.ts";
-import { ApplicationError, type Application, type ApplicationSession, type DeliverySink, type RefusalRow } from "./application.ts";
+import { ApplicationError, UPDATE_NOTIFIED, updateNotified, type Application, type ApplicationSession, type DeliverySink, type RefusalRow } from "./application.ts";
 import { CoreError } from "../core/errors.ts";
 import { failureDiagnostic } from "./diagnostics.ts";
 import { detached } from "./request_context.ts";
 import { jsonSafe } from "./store/json_safe.ts";
 import type { Tx } from "./store/tx.ts";
 import { atSite } from "./store/queue.ts";
+import type { ClientBehind } from "./client_gate.ts";
 
 /** users.info errors that mean Slack won't give this account's email, as opposed to Slack being unreachable. */
 const NO_EMAIL = new Set(["missing_scope", "user_not_found", "user_not_visible"]);
@@ -78,6 +79,8 @@ export class SlackBridge implements SlackLinker {
   private readonly tries = new Map<string, { n: number; until: number }>();
   private readonly log: (msg: string) => void;
   private stopped = false;
+  // Update notices being posted (notifyUpdate), by person and server release.
+  private readonly updating = new Set<string>();
 
   constructor(private readonly o: SlackBridgeOptions) {
     this.web = new SlackWeb(o.botToken, o.apiUrl);
@@ -566,6 +569,32 @@ export class SlackBridge implements SlackLinker {
     const l = link && this.linked.get(link.user_id);
     if (l) return l.relay.onEvent(payload);
     return this.say(channel, threaded ? String(e.thread_ts) : ts, link ? "Your link is offline; the server log says why." : NOT_LINKED);
+  }
+
+  /**
+   * Tell a person in their Slack DM that a client of theirs is behind the server's release (#1735 S3), once per
+   * (person, server release): nothing when the bridge is down or they're unlinked, and no row then. One post in flight
+   * per (person, server release) in this process, and the row re-read before posting, so a bind that read "owed"
+   * while another's post was in flight sends nothing. The client.update_notified row is written only after the post
+   * succeeds, re-checked under a lock so a concurrent send writes one row; two server processes can each post once.
+   */
+  async notifyUpdate(person: { id: number; email: string }, behind: ClientBehind): Promise<void> {
+    const key = `${person.id}:${behind.server}`;
+    if (!this.running || this.updating.has(key)) return;
+    this.updating.add(key);
+    try {
+      const { repo } = this.o;
+      const link = await repo.slack.linkFor(repo.read, person.id);
+      if (!link || updateNotified(await repo.audit.last(repo.read, UPDATE_NOTIFIED, person.email), behind.server)) return;
+      await this.web.call("chat.postMessage", { channel: link.dm_channel, markdown_text: `Your grayboard client ${behind.mine} is behind the server's ${behind.server}: update it` });
+      await atSite("slack", () => repo.write(async (tx: Tx) => {
+        await repo.audit.lock(tx, UPDATE_NOTIFIED, person.email);
+        if (updateNotified(await repo.audit.last(tx, UPDATE_NOTIFIED, person.email), behind.server)) return;
+        writeAudit(repo, tx, UPDATE_NOTIFIED, person.email, person.email, { release: behind.mine, server_release: behind.server });
+      }));
+    } catch (e) {
+      this.log(`couldn't send ${person.email} the update notice: ${(e as Error).message}`);
+    } finally { this.updating.delete(key); }
   }
 
   private async say(channel: string, threadTs: string | undefined, text: string): Promise<void> {

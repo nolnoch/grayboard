@@ -4,12 +4,15 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
+import { MIN_CLIENT_RELEASE } from "../../src/shared/release.ts";
 import type { Config } from "../../src/server/config.ts";
 import { ROOT } from "../support/paths.ts";
 import { TestServer } from "../support/server.ts";
 import { drained, exec, row, rows } from "../support/repo_sql.ts";
 import { seed } from "../support/seed.ts";
 import { GOOGLE_ISSUER } from "../../src/server/idp_google.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 const SERVER = join(ROOT, "src/server/main.ts");
 
@@ -142,7 +145,7 @@ test("an owner demoted while their add's body streams in is refused", async () =
   const stream = new ReadableStream<Uint8Array>({ start: (c) => { push = c; } });
   const pending = fetch(`${srv.base}/api/teams/eng/add`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${bob}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${bob}`, [RELEASE_HEADER]: RELEASE, "Content-Type": "application/json" },
     body: stream,
   });
   push.enqueue(new TextEncoder().encode(body.slice(0, 5)));
@@ -311,4 +314,10 @@ test("the server reports its version: /healthz and --version", async () => {
   const p = Bun.spawnSync([process.execPath, SERVER, "--version"], { env: { PATH: process.env.PATH ?? "" } });
   expect(p.exitCode).toBe(0);
   expect(p.stdout.toString().trim()).toBe(pkg.version);
+});
+
+test("--min-client-release prints the compiled client release floor before the config loads (#1735)", () => {
+  const p = Bun.spawnSync([process.execPath, SERVER, "--min-client-release"], { env: { PATH: process.env.PATH ?? "" } });
+  expect(p.exitCode).toBe(0);
+  expect(p.stdout.toString()).toBe(`${MIN_CLIENT_RELEASE}\n`);
 });

@@ -36,6 +36,8 @@ import pkg from "../../package.json" with { type: "json" };
 import { countActorRefusal, countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
+import { behindRelease, updateNotice, type ClientGate } from "./client_gate.ts";
+import { RELEASE } from "../shared/release.ts";
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 // A POST body the SDK's isLegacyRequest can only answer false for, decided without its zod parses (#940): a
@@ -103,7 +105,7 @@ type EventsParams = z.infer<typeof EVENTS_PARAMS> & { arguments?: unknown; curso
 type StreamResult = { resultType: "complete"; _meta: Record<string, unknown> };
 const EVENT_REFUSAL_NAMES = new Map<number, (typeof EVENT_REFUSALS)[number]>(Object.entries(EVENT_ERRORS).map(([name, code]) => [code, name as (typeof EVENT_REFUSALS)[number]]));
 
-export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds; teams: TeamOps }) {
+export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds; teams: TeamOps; gate?: ClientGate; release?: string }) {
   const now = opts.now ?? Date.now;
   const trustedOrigin = new URL(opts.trustedOrigin).origin;
   let closed = false, posts = 0, busListeners = 0;
@@ -1018,7 +1020,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       server.server.setRequestHandler("resources/subscribe", (req, ctx) => serialized(req.params.uri, ctx, true));
       server.server.setRequestHandler("resources/unsubscribe", (req, ctx) => serialized(req.params.uri, ctx, false));
     }
-    if (role !== "subscriber") registerNativeTools(server, application, hosted, opts.teams, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
+    if (role !== "subscriber") registerNativeTools(server, application, hosted, opts.teams, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); }, opts.release ?? RELEASE);
     // The team gate first (#1698 §5): a session it excludes gets its refusal, never the read-only one.
     const gates: ToolGate[] = [];
     // A service's connection lists it with or without an actor: hosted-core's shared connection lists tools naming
@@ -1358,6 +1360,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         if (authenticated instanceof Response) return authenticated;
         principal = authenticated;
         boundary.principal = principal.authed.user_id;
+        // The client release floor (#1735), before any capacity is held: a refused client holds none. Its refusal row
+        // names the client and actor, as every later row of this request does.
+        setRequestClient(principal.clientId, principal.actor?.id ?? null);
+        const outdated = opts.gate?.check(original, { kind: "grant", id: principal.grantId, clientId: principal.clientId, email: principal.authed.user_email }, "mcp");
+        if (outdated) return outdated;
         postReservation = post ? reserve("post", principal) : undefined;
       } catch (error) { report(error, "hosted-fetch", boundary); return Response.json({ code: "internal", message: "internal error" }, { status: 500 }); }
       if (post && !postReservation) return capacityRefused("MCP request capacity reached"); // counted in reserve()
@@ -1727,7 +1734,7 @@ type ToolInternals = {
   };
 }
 
-function registerNativeTools(server: McpServer, application: Application, hosted: HostedSessions, teams: TeamOps, current: (ctx: ServerContext) => Promise<Context>, report: (error: unknown, tool: string) => void, refuse: (code: string) => void) {
+function registerNativeTools(server: McpServer, application: Application, hosted: HostedSessions, teams: TeamOps, current: (ctx: ServerContext) => Promise<Context>, report: (error: unknown, tool: string) => void, refuse: (code: string) => void, release: string) {
   // A pending alias_lost notice (#453) rides after the result, success or refusal, as the plugin's do; `_meta`
   // marks it, so a host caching this session's instructions fetches them again.
   const said = (result: CallToolResult, notice: string | undefined): CallToolResult => notice
@@ -1752,7 +1759,10 @@ function registerNativeTools(server: McpServer, application: Application, hosted
   server.registerTool("whoami", { description: "whoami(): your session ID, the names you hold (held; you send as primary) and, while unbound, names you can bind.", inputSchema: WHOAMI_INPUT }, async (_, ctx) => {
     let notice: string | undefined;
     try {
-      return said(text(await timeTool("whoami", async () => { const context = await current(ctx); return hosted.whoami(context.principal, context.sessionContext, n => { notice = n; }); })), notice);
+      let behind: ReturnType<typeof behindRelease>;
+      const result = text(await timeTool("whoami", async () => { const context = await current(ctx); behind = behindRelease(context.request, release); return hosted.whoami(context.principal, context.sessionContext, n => { notice = n; }); }));
+      // A client behind the server's release is told so here and in bind's answer, never in standing text (#1735 S3).
+      return said(behind ? withNotices(result, [updateNotice(behind)]) : result, notice);
     } catch (e) { report(e, "whoami"); return said(refusal(e), notice); }
   });
   // The JSON text names the same code as structuredContent (#843): `internal_error` for a fault, `refused` for a core refusal.
@@ -1765,7 +1775,7 @@ function registerNativeTools(server: McpServer, application: Application, hosted
   // The shared bind/unbind definitions (BIND_TOOL, UNBIND_TOOL), with the hosted input both roles take.
   server.registerTool(BIND_TOOL.name, { description: `${BIND_TOOL.description} Until you hold a name, you can read boards, peers and claims, but not send or receive.`, _meta: BIND_TOOL._meta,
     inputSchema: HOSTED_BIND_INPUT }, async (args, ctx) => {
-    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.request.signal, context.verdict); }); }
+    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.request.signal, context.verdict, behindRelease(context.request, release)); }); }
     catch (e) { return bindRefusal(e, "bind"); }
   });
   server.registerTool(UNBIND_TOOL.name, { description: UNBIND_TOOL.description, inputSchema: HOSTED_UNBIND_INPUT }, async (args, ctx) => {

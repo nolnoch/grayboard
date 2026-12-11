@@ -74,6 +74,8 @@ grayboard admin service delete-alias <service> <name>
 
 > Admin commands work for the emails in the server's `GRAYBOARD_ADMINS` and for anyone granted `org_admin` ([Admins and roles](server.md#admins-and-roles)). Admins can also add, remove, and list members of any team, e.g. one whose last member left. Every admin action writes an audit row. Services and their credentials: [Admins and roles](server.md#admins-and-roles). `setup-opencode`: [OpenCode V2](harnesses.md#opencode-v2-native-hosted-mcp-and-packaged-delivery).
 
+> **Keeping up with the server.** In server mode, when the server runs a newer release than this CLI, a command run in a terminal ends with one stderr line: `grayboard <release> is on this server (you have <yours>): run `grayboard update``. It shows at most once a day per server, stamped in `update-notice.json` beside the credentials file (`~/.grayboard/`, or the directory of `GRAYBOARD_CREDENTIALS`); without a TTY (scripts, hooks, agents) it never prints. A CLI older than the server's floor gets every server command refused with `client_outdated` and the same remedy. Agents see the notice in `bind` and `whoami` instead. Design: [`docs/server-client-releases.md`](../server-client-releases.md).
+
 A service's owners, and admins, manage its credentials (anyone else is told the service doesn't exist):
 
 ```bash

@@ -24,6 +24,7 @@ import { countGate, countHostedRefusal, countIdleRebind, countRefusal, observeCa
 import { rowBudget } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
 import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
+import { updateNotice, type ClientBehind } from "./client_gate.ts";
 
 // The model and effort a session reports (#364, session_update): display facts that grant nothing. An absent field keeps
 // the stored value; an empty string clears it (#558).
@@ -1335,7 +1336,9 @@ export function createHostedSessions(application: Application, options: { now?: 
       }, true, true, false, undefined, "whoami");
     },
     // The root's stored delivery (session_update) words the text. `prior`: the request's exchange's verdict (owning).
-    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, signal?: AbortSignal, prior?: Verdict) {
+    // `behind`: the client's release when it is behind this server's (#1735 S3): its notice rides the answer as a
+    // consumed notice does, and the person's Slack is told once per server release.
+    async bind(p: OAuthPrincipal, context: SessionContext, args: { name: string; create?: boolean; meta?: Record<string, unknown>; where?: string }, signal?: AbortSignal, prior?: Verdict, behind?: ClientBehind) {
       const normalized = normalizeAliasName(args.name);
       if (!normalized.ok) throw new ApplicationError("bad_request", normalized.error);
       const bindIn = async (row: HostedSession, defer: (write: RefusalRow) => void, tx: Tx) => {
@@ -1368,7 +1371,7 @@ export function createHostedSessions(application: Application, options: { now?: 
         selected.session.afterRollback = defer;
         selected.session.actorId = p.actor?.id ?? null;
         try {
-          const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) });
+          const ok = await application.bindNow(tx, selected.session, { alias: normalized.name, create: args.create === true, ...(args.meta === undefined ? {} : { meta: args.meta }) }, false, behind);
           const added = ok.held.length !== before.length;
           // `where` restates the place even when the name was already held (a re-bind), as on the other surfaces.
           // Only the columns it changes (#807 P3 C8 decision 2), on attach's locked read of the row.
@@ -1406,7 +1409,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       // poll session gets no channel lines, as in its `initialize` text.
       const short = shortOf(p.authed.user_email), held = result.ok.held.map(short), name = short(result.ok.alias);
       // A notice the bind consumed (the bridge's death, once) rides the answer, even one for a hold already held.
-      const notices = result.ok.notices ?? [];
+      const notices = [...result.ok.notices ?? [], ...behind ? [updateNotice(behind)] : []];
       // `id` (the root) always, and `actor` under one (#1691 §4): an actor's bind is get-or-create, so the caller learns
       // which root its name went to.
       const root = { id: result.id, ...(p.actor ? { actor: p.actor.id } : {}) };
