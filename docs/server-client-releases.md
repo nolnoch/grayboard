@@ -48,7 +48,7 @@ Principle 12 deletes old routes and field names with no deprecation window. With
 
 - **CLI:** one stderr line after the command, only on a TTY, at most once a day per server, stamped in `update-notice.json` beside the credentials file (`src/cli/update_notice.ts`). Agent and hook runs get the hosted notice; scripts see nothing.
 - **Hosted sessions:** `bind` and `whoami` gain a notice (`updateNotice`) through the existing notices path, never in instructions or any standing text. No header or not behind: nothing.
-- **Slack (org bridge):** after the bind that saw it commits, `notifyUpdate` DMs the person's linked Slack user once per (person, server release). The `client.update_notified` row is written only after the post succeeds, re-checked under the audit lock so concurrent processes write one. Bridge down or unlinked: no post, no row.
+- **Slack (org bridge):** after the bind that saw it commits, `notifyUpdate` DMs the person's linked Slack user once per (person, server release). The bind calls the bridge only while it runs, after an unlocked read of the row; the bridge keeps one post in flight per (person, server release) and re-reads the row before posting, so a bind that raced another's post sends nothing. The `client.update_notified` row is written only after the post succeeds, re-checked under the audit lock so concurrent processes write one; two server processes can each post once. Bridge down or unlinked: no post, no row. A refused post leaves the notice owed, and the person's next behind bind tries again.
 
 ## 7. Which releases are connected
 

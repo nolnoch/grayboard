@@ -573,9 +573,10 @@ export class SlackBridge implements SlackLinker {
 
   /**
    * Tell a person in their Slack DM that a client of theirs is behind the server's release (#1735 S3), once per
-   * (person, server release): nothing when the bridge is down or they're unlinked, and no row then; the
-   * client.update_notified row only after the post succeeds, re-checked in its write so a concurrent send (another
-   * server process) writes one row. One post in flight per (person, server release) in this process.
+   * (person, server release): nothing when the bridge is down or they're unlinked, and no row then. One post in flight
+   * per (person, server release) in this process, and the row re-read before posting, so a bind that read "owed"
+   * while another's post was in flight sends nothing. The client.update_notified row is written only after the post
+   * succeeds, re-checked under a lock so a concurrent send writes one row; two server processes can each post once.
    */
   async notifyUpdate(person: { id: number; email: string }, behind: ClientBehind): Promise<void> {
     const key = `${person.id}:${behind.server}`;
@@ -584,7 +585,7 @@ export class SlackBridge implements SlackLinker {
     try {
       const { repo } = this.o;
       const link = await repo.slack.linkFor(repo.read, person.id);
-      if (!link) return;
+      if (!link || updateNotified(await repo.audit.last(repo.read, UPDATE_NOTIFIED, person.email), behind.server)) return;
       await this.web.call("chat.postMessage", { channel: link.dm_channel, markdown_text: `Your grayboard client ${behind.mine} is behind the server's ${behind.server}: update it` });
       await atSite("slack", () => repo.write(async (tx: Tx) => {
         await repo.audit.lock(tx, UPDATE_NOTIFIED, person.email);

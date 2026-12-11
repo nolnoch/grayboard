@@ -77,7 +77,7 @@ pub struct Discovery {
 /// The header naming the agent a request acts for (#1691 §7).
 pub(crate) const ACTOR_HEADER: &str = "x-grayboard-actor";
 // The grayboard release this SDK is part of (#1735): a server judges it against its client release floor and answers
-// 426 client_outdated (Error::ConnectRefused) below it. The crate version moves with the release.
+// 426 client_outdated (Error::ClientOutdated) below it. The crate version moves with the release.
 pub(crate) const RELEASE_HEADER: &str = "grayboard-release";
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
 /// The first server version that resolves `X-Grayboard-Actor` (#1691 §10).

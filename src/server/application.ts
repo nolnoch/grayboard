@@ -509,14 +509,11 @@ export async function owedBridgeNotice(repo: Repo, tx: Tx, email: string): Promi
 }
 
 // Whether a person is owed the Slack update notice for this server release (#1735 S3): once per (person, server
-// release), so a second stale machine of theirs isn't told twice (its agent notice covers it). An unlocked read
-// first, so an ordinary bind locks nothing; the lock only when that read finds no row. The row itself is written by
-// the bridge once its post succeeds (notifiedUpdate), so a failed post leaves it owed.
+// release), so a second stale machine of theirs isn't told twice (its agent notice covers it). An unlocked read: the
+// row is written by the bridge once its post succeeds (notifyUpdate), which re-checks it before posting and under a
+// lock before writing, so a failed post leaves it owed and a bind never waits on another's notice.
 export async function owedUpdateNotice(repo: Repo, tx: Tx, email: string, server: string): Promise<boolean> {
-  const notified = async () => updateNotified(await repo.audit.last(tx, UPDATE_NOTIFIED, email), server);
-  if (await notified()) return false;
-  await repo.audit.lock(tx, UPDATE_NOTIFIED, email);
-  return !await notified();
+  return !updateNotified(await repo.audit.last(tx, UPDATE_NOTIFIED, email), server);
 }
 export const UPDATE_NOTIFIED = "client.update_notified";
 // A client.update_notified row for this server release.
@@ -1313,8 +1310,9 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     setHolds(hub, session, held);
     // The first bind of a user's session after the bridge died carries the death notice, once.
     const owed = await owedBridgeNotice(repo, tx, authed.user_email);
-    // A person's client behind the server's release: their Slack is told once per server release, after the commit.
-    if (behind && authed.kind === "user" && await owedUpdateNotice(repo, tx, authed.user_email, behind.server)) {
+    // A person's client behind the server's release: their Slack is told once per server release, after the commit;
+    // with no bridge running there is no one to tell, so nothing is read.
+    if (behind && authed.kind === "user" && hub.slackRunning() && await owedUpdateNotice(repo, tx, authed.user_email, behind.server)) {
       const person = { id: authed.user_id, email: authed.user_email };
       tx.afterCommit(() => hub.updateNotify(person, behind));
     }
