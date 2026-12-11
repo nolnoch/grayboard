@@ -2,7 +2,7 @@
 
 ```doc-meta
 owns: building binaries, verified release install, deploy files, the inspector, version checks, metrics, backups, the Claude Code plugin's distribution
-invariants: a backup is the DB snapshot plus the blob directory; a binary or deploy file is installed or replaced only after a compiled-in or script-embedded key verifies the release's SHA256SUMS, its tag line equals the tag fetched, and the file matches both that file and the API digest, and a refusal before the commit leaves every destination untouched; the trusted key list has no runtime override
+invariants: a backup is the DB snapshot plus the blob directory; a binary or deploy file is installed or replaced only after a compiled-in or script-embedded key verifies the release's SHA256SUMS, its tag line equals the tag fetched, and the file matches both that file and the API digest, and a refusal before the commit leaves every destination untouched; the trusted key list has no runtime override; a SQLite server starts only on a file on a local filesystem that runs in WAL (so a backup or the inspector reading it never blocks its writes), holding an exclusive flock on `<realpath of the database>.lock` for its lifetime, which no deploy file or backup removes
 code-pointers: deploy/, install.sh (server restart, release verification), src/cli/update.ts, src/shared/release_verify.ts, src/shared/release_keys.ts, scripts/release_keys.ts, scripts/build_scratch.sh, scripts/build_claude_plugin.ts, scripts/pin_claude_plugin.ts, scripts/inspect.ts, src/server/metrics.ts, src/server/sqlite_guards.ts
 companions: ../AGENTS.md (release runbook), guide/server.md (operator steps)
 ```

@@ -406,6 +406,9 @@ export const ACCESS_LOG_LAST_SQL = `SELECT at, actor, action, target, detail FRO
 // `db` is the raw writer, returned for tests only (#807 P1c-15c-2): server code reaches the database through `repo`, and
 // a core helper through `repo.coreOn(handle)`, so nothing outside this file writes without a live `Tx`.
 export function openDatabase(path: string, opts: OpenOptions): { db: Database; repo: Repo } {
+  // A server's database is a file: its reads run on a second, read-only connection, which SQLite refuses on an
+  // in-memory database, and the #1752 guards below have no file to check.
+  if (path === "" || path === ":memory:") throw new Error("a server's SQLite database must be a file path, not an in-memory database");
   mkdirSync(dirname(path), { recursive: true });
   // Before the open, so a refused server never runs the schema step (#1752).
   refuseNetworkFilesystem(path);

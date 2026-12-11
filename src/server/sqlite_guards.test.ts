@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
-import { InstanceLockHeld, lockPath, networkFilesystem, refuseNetworkFilesystem, takeInstanceLock } from "./sqlite_guards.ts";
+import { InstanceLockHeld, lockPath, networkFilesystem, refuseNetworkFilesystem, resolveDatabasePath, takeInstanceLock } from "./sqlite_guards.ts";
 import { openDatabase } from "./db.ts";
 
 let dir = "";
@@ -84,7 +84,47 @@ test("networkFilesystem names network filesystems and passes local ones", () => 
 
 test("refuseNetworkFilesystem reads this host's filesystem through statfs and passes a local scratch dir", () => {
   refuseNetworkFilesystem(join(scratch(), "bus.db"));
-  expect(() => refuseNetworkFilesystem(join(dir, "missing", "bus.db"))).toThrow(`statfs on ${join(dir, "missing")} failed with errno 2`);
+  expect(() => refuseNetworkFilesystem(join(dir, "missing", "bus.db"))).toThrow("ENOENT");
+});
+
+test("the filesystem check and the lock see the file a symlinked database names; a dangling one is refused", () => {
+  const real = join(scratch(), "real");
+  mkdirSync(real);
+  writeFileSync(join(real, "bus.db"), "");
+  mkdirSync(join(dir, "conf"));
+  symlinkSync(join(real, "bus.db"), join(dir, "conf", "bus.db"));
+  // statfs then runs on the target's directory, not the link's: a link into a network mount can't pass as local.
+  expect(resolveDatabasePath(join(dir, "conf", "bus.db"))).toBe(join(real, "bus.db"));
+  expect(lockPath(join(dir, "conf", "bus.db"))).toBe(join(real, "bus.db.lock"));
+  symlinkSync(join(real, "later.db"), join(dir, "conf", "later.db"));
+  expect(() => refuseNetworkFilesystem(join(dir, "conf", "later.db"))).toThrow("is a symlink to a missing file");
+  expect(() => takeInstanceLock(join(dir, "conf", "later.db"))).toThrow("is a symlink to a missing file");
+});
+
+test("a lock file that is a symlink is refused, and its target left untouched", () => {
+  const db = join(scratch(), "bus.db");
+  writeFileSync(join(dir, "victim"), "keep");
+  symlinkSync(join(dir, "victim"), `${db}.lock`);
+  expect(() => takeInstanceLock(db)).toThrow(`the instance lock ${db}.lock is a symlink`);
+  expect(readFileSync(join(dir, "victim"), "utf8")).toBe("keep");
+});
+
+test("a holder record missing a field reads as an unknown holder", async () => {
+  const db = join(scratch(), "bus.db");
+  const child = await holder(db);
+  try {
+    writeFileSync(`${db}.lock`, JSON.stringify({ pid: 1, host: "h" }));
+    expect(() => takeInstanceLock(db)).toThrow("(holder unknown)");
+  } finally { child.kill("SIGKILL"); await child.exited; }
+});
+
+test("an in-memory database is refused before any guard, leaving no lock file", () => {
+  const cwd = process.cwd();
+  process.chdir(scratch());
+  try {
+    expect(() => openDatabase(":memory:", { blobDir: join(dir, "blobs"), instanceLock: true })).toThrow("must be a file path, not an in-memory database");
+    expect(existsSync(join(dir, ":memory:.lock"))).toBe(false);
+  } finally { process.chdir(cwd); }
 });
 
 test("openDatabase with instanceLock holds it until repo.close(), and a refused open never reaches SQLite", async () => {

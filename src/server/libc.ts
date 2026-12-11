@@ -32,11 +32,18 @@ export function libc(): Libc {
   if (loaded) return loaded;
   const cstr = (s: string) => Buffer.from(`${s}\0`);
   if (process.platform === "linux") {
-    const lib = dlopen("libc.so.6", {
-      flock: { args: ["i32", "i32"], returns: "i32" },
-      statfs: { args: ["ptr", "ptr"], returns: "i32" },
-      __errno_location: { args: [], returns: "ptr" },
-    });
+    const lib = (() => {
+      try {
+        return dlopen("libc.so.6", {
+          flock: { args: ["i32", "i32"], returns: "i32" },
+          statfs: { args: ["ptr", "ptr"], returns: "i32" },
+          __errno_location: { args: [], returns: "ptr" },
+        });
+      } catch (e) {
+        // A Linux without glibc (musl, as on Alpine) isn't a server target; say so rather than a bare dlopen error.
+        throw new Error(`grayboard-server's SQLite guards need glibc's libc.so.6, which this Linux system can't load`, { cause: e });
+      }
+    })();
     const errno = () => read.i32(lib.symbols.__errno_location() as Pointer, 0);
     loaded = {
       flock: (fd, op) => lib.symbols.flock(fd, op) === 0 ? 0 : failed(errno()),

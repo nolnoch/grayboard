@@ -6,7 +6,7 @@
 //   is refused naming the first. The kernel drops the lock with the holder's file description, so a killed server
 //   leaves nothing to clean up; the file stays, and only the flock means held. A server before this release takes no
 //   lock, so the guard holds between servers from #1752 on.
-import { closeSync, fsyncSync, ftruncateSync, openSync, readFileSync, realpathSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
@@ -24,9 +24,20 @@ export function networkFilesystem(kind: FsKind): string | undefined {
   return kind.local ? undefined : kind.name || "non-local";
 }
 
+// The file the database path names, through any symlink, so the filesystem check and the lock see the file SQLite
+// opens: a symlinked database or directory, or a relative path. Its directory must exist. A symlink to a missing file is
+// refused: SQLite would create its target, and a later server would lock the target's path, a different lock file.
+export function resolveDatabasePath(dbPath: string): string {
+  try { return realpathSync(dbPath); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (lstatSync(dbPath, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${dbPath} is a symlink to a missing file: point GRAYBOARD_DB_PATH at the database file itself, or create the target first`);
+  return join(realpathSync(dirname(dbPath)), basename(dbPath));
+}
+
 // Throws when the database at `dbPath` (its directory must exist) is on a network filesystem.
 export function refuseNetworkFilesystem(dbPath: string): void {
-  const dir = dirname(dbPath);
+  const dir = dirname(resolveDatabasePath(dbPath));
   const kind = libc().statfs(dir);
   if ("errno" in kind) throw new Error(`statfs on ${dir} failed with errno ${kind.errno}: can't tell whether the database is on a local filesystem`);
   const network = networkFilesystem(kind);
@@ -47,9 +58,7 @@ export type InstanceLock = { path: string; release(): void };
 
 // `<db>.lock` for the file the path names: a symlinked database or directory, or a relative path, locks the same file.
 export function lockPath(dbPath: string): string {
-  let real: string;
-  try { real = realpathSync(dbPath); } catch { real = join(realpathSync(dirname(dbPath)), basename(dbPath)); }
-  return `${real}.lock`;
+  return `${resolveDatabasePath(dbPath)}.lock`;
 }
 
 // The lock beside `dbPath`. Throws InstanceLockHeld when another file description holds it (another process, or another
@@ -59,13 +68,16 @@ export function takeInstanceLock(dbPath: string): InstanceLock {
   const { flock, wouldBlock } = libc();
   let fd: number;
   try {
-    fd = openSync(path, "a+", 0o600);
+    // Never through a symlink: a server run as root would otherwise truncate and write whatever file one placed there names.
+    fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
   } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ELOOP") throw new Error(`the instance lock ${path} is a symlink: remove it while no server runs`, { cause: e });
     if ((e as NodeJS.ErrnoException).code !== "EACCES") throw e;
     const owner = (() => { try { return ` (owned by uid ${statSync(path).uid}, this server runs as uid ${process.getuid?.()})`; } catch { return ""; } })();
     throw new Error(`can't open the instance lock ${path}${owner}: give it to the server's user, or remove it while no server runs`, { cause: e });
   }
   try {
+    if (!fstatSync(fd).isFile()) throw new Error(`the instance lock ${path} isn't a regular file: remove it while no server runs`);
     const code = flock(fd, LOCK_EX | LOCK_NB);
     if (code === wouldBlock) throw new InstanceLockHeld(path, readHolder(path));
     if (code !== 0) throw new Error(`flock on ${path} failed with errno ${code} (${describeHolder(readHolder(path))}): the database's filesystem must support file locks (local or block storage)`);
@@ -88,7 +100,8 @@ function describeHolder(holder: LockHolder | undefined): string {
 function readHolder(path: string): LockHolder | undefined {
   try {
     const h = JSON.parse(readFileSync(path, "utf8")) as Partial<LockHolder>;
-    return typeof h.pid === "number" && typeof h.host === "string" ? { pid: h.pid, host: h.host, started_at: String(h.started_at), release: String(h.release) } : undefined;
+    return typeof h.pid === "number" && typeof h.host === "string" && typeof h.started_at === "string" && typeof h.release === "string"
+      ? { pid: h.pid, host: h.host, started_at: h.started_at, release: h.release } : undefined;
   } catch {
     return undefined;
   }
