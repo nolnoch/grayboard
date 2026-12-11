@@ -51,6 +51,16 @@ export function currentSite(): QueueSite | undefined { return sites.getStore(); 
 const abandon = new AsyncLocalStorage<AbortSignal>();
 export function abandonable<T>(signal: AbortSignal | undefined, fn: () => T): T { return signal ? abandon.run(signal, fn) : fn(); }
 
+// Background writes (#1293): a write queued inside `background(fn)` is housekeeping that no request's answer depends on
+// and a later trigger retries (a timer's sweep, a touch). On SQLite it waits only briefly for another process's write
+// lock and backs off after one (db.ts, store/busy_backoff.ts); on Postgres the mark is inert. It wraps exactly the
+// write call, as `atSite` does, never a timer callback or a function whose listeners write: a write a task fn starts
+// is marked too. Every body runs with the mark cleared, so a write a body, its afterCommit or its committed queues is
+// unmarked unless it opts in itself.
+const backgroundMark = new AsyncLocalStorage<true>();
+export function background<T>(fn: () => T): T { return backgroundMark.run(true, fn); }
+export function isBackground(): boolean { return backgroundMark.getStore() === true; }
+
 // What a skipped body's caller sees: its request aborted while the body waited, so nothing ran and nothing was written.
 export class RequestAbortedError extends Error {
   override name = "RequestAbortedError";
@@ -363,12 +373,12 @@ export class WriteQueue {
     w.began = w.enter ? performance.now() : w.at;
     queueStarted();
     let held: Promise<unknown> | undefined, out: unknown;
-    // The abandon mark cleared: a write the body queues is unmarked unless it opts in itself.
-    const body = () => holder.run(token, () => abandon.exit(() => {
+    // The abandon and background marks cleared: a write the body queues is unmarked unless it opts in itself.
+    const body = () => holder.run(token, () => abandon.exit(() => backgroundMark.exit(() => {
       out = w.fn();
       const then = out !== null && (typeof out === "object" || typeof out === "function") ? (out as { then?: unknown }).then : undefined;
       if (typeof then === "function") held = new Promise((resolve, reject) => then.call(out, resolve, reject));
-    }));
+    })));
     try {
       if (w.enter) w.enter(body); else body();
     } catch (error) { this.release(w, token); w.reject(error); return; }

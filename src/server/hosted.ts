@@ -23,7 +23,9 @@ import { decidePure, recordDecision, type PureRequest } from "./policy.ts";
 import { countGate, countHostedRefusal, countIdleRebind, countRefusal, observeCallGap, type GateMethod, TOOL_METHODS } from "./metrics.ts";
 import { rowBudget } from "./rate_limit.ts";
 import { isTx, ProbeWrite, type Read, type Tx } from "./store/tx.ts";
-import { abandonable, atSite, RequestAbortedError } from "./store/queue.ts";
+import { abandonable, atSite, background, RequestAbortedError } from "./store/queue.ts";
+import { isDeferred } from "./store/busy_backoff.ts";
+import { isBusy } from "../core/sqlite.ts";
 import { updateNotice, type ClientBehind } from "./client_gate.ts";
 
 // The model and effort a session reports (#364, session_update): display facts that grant nothing. An absent field keeps
@@ -384,13 +386,14 @@ export function createHostedSessions(application: Application, options: { now?: 
   // trigger, and an UPDATE that leaves the grant column alone runs no foreign-key check.
   async function touchAfter(row: HostedSession, seen: number) {
     if (stopped || now() - seen < touchEvery) return;
-    try { await atSite("touch", () => store.writeKeyed([`root:${row.root_session_id ?? row.session_id}`], async tx => {
+    // Background (#1293): the next call's touch writes it, and a lapsed lease is the sweep's.
+    try { await atSite("touch", () => background(() => store.writeKeyed([`root:${row.root_session_id ?? row.session_id}`], async tx => {
       const current = await store.get(tx, row.session_id), root = row.root_session_id ? await store.get(tx, row.root_session_id) : current;
       if (!current || !root || current.ownership_id !== row.ownership_id || current.root_session_id !== row.root_session_id || current.parked_at !== null || root.ownership_id !== row.ownership_id) return;
       const t = now();
       await touchRow(tx, root, t);
       if (current !== root) await touchRow(tx, current, t);
-    })); } catch (failure) { console.error(`hosted ${row.session_id}: end-of-call touch not written: ${failure instanceof Error ? failure.message : String(failure)}`); }
+    }))); } catch (failure) { if (!isDeferred(failure)) console.error(`hosted ${row.session_id}: end-of-call touch not written: ${failure instanceof Error ? failure.message : String(failure)}`); }
   }
   // A parked child acts again (#566): admitted against its root's child capacity and the user's and global rows,
   // as a registration is (a refusal leaves it parked), under the root's grant, which `attach` moved past it.
@@ -454,18 +457,22 @@ export function createHostedSessions(application: Application, options: { now?: 
   // before the queue's next body, so no commit lands between the read and the apply. Coalesced: a request while one
   // is queued and not yet started shares it; one that arrives once it has started (its read may be stale) queues
   // another.
-  let fullQueued: { promise?: Promise<void> } | undefined;
-  function requestFull(): Promise<void> {
+  // `bg`: a background pass (#1293), every one but startup's: deferred, or failing fast, while another process holds a
+  // SQLite write lock; the 30 s backstop retries it. A foreground request never shares a background pass, whose
+  // deferral would fail it.
+  let fullQueued: { promise?: Promise<void>; bg: boolean } | undefined;
+  function requestFull(bg = true): Promise<void> {
     if (stopped) return Promise.resolve();
-    if (fullQueued?.promise) return fullQueued.promise;
-    const mine: { promise?: Promise<void> } = {};
+    if (fullQueued?.promise && (bg || !fullQueued.bg)) return fullQueued.promise;
+    const mine: { promise?: Promise<void>; bg: boolean } = { bg };
     fullQueued = mine;
     // Cleared again when it settles: a write refused before its body starts (a failed BEGIN) must not leave every
     // later request sharing its rejection.
-    mine.promise = tracked(atSite("reconcile", () => store.write(async tx => {
+    const write = () => store.write(async tx => {
       if (fullQueued === mine) fullQueued = undefined;
       return readAll(tx);
-    }, applyAll)).finally(() => { if (fullQueued === mine) fullQueued = undefined; }));
+    }, applyAll);
+    mine.promise = tracked(atSite("reconcile", () => bg ? background(write) : write()).finally(() => { if (fullQueued === mine) fullQueued = undefined; }));
     return mine.promise;
   }
   async function readAll(tx: Tx) {
@@ -524,8 +531,9 @@ export function createHostedSessions(application: Application, options: { now?: 
   // it directly. The commits tell reconcile which rows changed, and their facts are read on the committing transaction.
   // Through the write queue (startup's first sweep too, which the server's `ready` waits for before anything serves,
   // #807 P3 A4). `nested`: inside the caller's transaction (a capacity refusal's re-sweep), on `outer`, that
-  // transaction's Tx. Its callers name its queue site (the timer's and startup's: "sweep").
-  function sweep(full = true, mode: "queued" | "nested" = "queued", outer?: Tx): Promise<void> {
+  // transaction's Tx. Its callers name its queue site (the timer's and startup's: "sweep"). `bg`: the timer's, a
+  // background write (#1293); the next tick retries it.
+  function sweep(full = true, mode: "queued" | "nested" = "queued", outer?: Tx, bg = false): Promise<void> {
     if (stopped) return Promise.resolve();
     if (full) sweptAt = now();
     const body = async (tx: Tx) => {
@@ -543,7 +551,7 @@ export function createHostedSessions(application: Application, options: { now?: 
       for (const row of await store.idle(tx, t - idle)) if (row.root_session_id && !busy(row.session_id)) await park(tx, row, parkedUnder);
       await evictParked(tx, parkedUnder);
     };
-    if (mode === "queued") return store.write(body);
+    if (mode === "queued") return bg ? background(() => store.write(body)) : store.write(body);
     if (!outer) throw new Error("a nested sweep runs in its caller's transaction: pass its Tx");
     // No savepoint of its own (#807 P3 A1b): its caller (`full`, under admission) runs inside withGate's rowFor
     // savepoint or register's write body, and neither catches, so a throw here rolls that back whole, as a refusal
@@ -554,9 +562,9 @@ export function createHostedSessions(application: Application, options: { now?: 
   // body would find a row, and queues nothing when it wouldn't: an exclusive body drains every keyed one, and the timer
   // queues one each tick. A full pass skipped this way counts as one run now (`sweptAt`): it found nothing to end then.
   function timerSweep(full: boolean): Promise<void> {
-    if (repo.readsOnly === undefined) return sweep(full);
+    if (repo.readsOnly === undefined) return sweep(full, "queued", undefined, true);
     if (full) sweptAt = now();
-    return sweepDue(full).then(due => due ? sweep(full) : undefined);
+    return sweepDue(full).then(due => due ? sweep(full, "queued", undefined, true) : undefined);
   }
   // Whether a queued sweep's body would find a row to judge, read on the pool with the body's queries: a lease lapsed,
   // and for a full pass a disabled user's root or an idle row (busy or not; the body judges that). Each query takes the
@@ -1573,13 +1581,15 @@ export function createHostedSessions(application: Application, options: { now?: 
   const ready = creditDowntime().then(() => {
     if (stopped) return;
     unsubscribe = store.subscribe<HolderFacts>((changed, facts) => { void reconcile(changed, facts).catch(e => hostedFailure("hosted.reconcile", e)); }, readHolder);
-    return atSite("sweep", () => sweep(true)).then(() => requestFull());
+    return atSite("sweep", () => sweep(true)).then(() => requestFull(false));
   });
   // The liveness stamp (#423), keyed on its one row (#1537 PR 6, D4): it writes server_state's alive_at and nothing
   // else, no notice, hook or effect. Its only readers are creditDowntime's exclusive body and the next start's. Stamps
   // share the key, so they commit in the order the timer (and close) queued them, as they did exclusive.
-  function heartbeat(t: number): Promise<void> {
-    return tracked(atSite("heartbeat", () => store.writeKeyed([HEARTBEAT_KEY], tx => store.heartbeat(tx, t))));
+  // `bg`: the timer's stamp, a background write (#1293); a failure retries next tick. Close's isn't.
+  function heartbeat(t: number, bg = false): Promise<void> {
+    const write = () => store.writeKeyed([HEARTBEAT_KEY], tx => store.heartbeat(tx, t));
+    return tracked(atSite("heartbeat", () => bg ? background(write) : write()));
   }
   let beat = now(), tick = 0, sweeping = false, fullDue = false;
   const timer = setInterval(() => {
@@ -1590,7 +1600,9 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (!sweeping) {
       const full = fullDue;
       sweeping = true; fullDue = false;
-      tracked(atSite("sweep", () => timerSweep(full))).catch(e => hostedFailure("hosted.sweep", e)).finally(() => { sweeping = false; });
+      // A full pass deferred or refused busy by another process's lock is due again next tick, not at the next
+      // IDLE_EVERY; any other failure waits for IDLE_EVERY, so a persistent one doesn't rerun the pass every tick.
+      tracked(atSite("sweep", () => timerSweep(full))).catch(e => { if (full && (isDeferred(e) || isBusy(e))) fullDue = true; hostedFailure("hosted.sweep", e); }).finally(() => { sweeping = false; });
     }
     // The backstop: holds can change outside the hosted store's commits (#399).
     if (tick % RECONCILE_EVERY === 0) try { reconcile().catch(e => hostedFailure("hosted.reconcile", e)); } catch (e) { hostedFailure("hosted.reconcile", e); }
@@ -1598,7 +1610,7 @@ export function createHostedSessions(application: Application, options: { now?: 
     if (t - beat >= HEARTBEAT_MS || t < beat) {
       const last = beat;
       beat = t; // set now, so a write still queued at the next tick isn't queued again; a failure retries next tick
-      heartbeat(t).catch(e => { beat = last; hostedFailure("hosted.heartbeat", e); });
+      heartbeat(t, true).catch(e => { beat = last; hostedFailure("hosted.heartbeat", e); });
     }
   }, TICK_MS);
   timer.unref();

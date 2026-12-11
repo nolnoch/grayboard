@@ -4,7 +4,8 @@ import { grantExpiredDue, type HostedPatch, type HostedStore } from "./store/hos
 import { testPause } from "../shared/testpause.ts";
 import { refuseNetworkFilesystem, takeInstanceLock } from "./sqlite_guards.ts";
 import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
-import { queueFor } from "./store/queue.ts";
+import { currentSite, isBackground, queueFor } from "./store/queue.ts";
+import { observeBeginWait, type QueueSite } from "./metrics.ts";
 import { isThenable } from "./store/tx_base.ts";
 import { makeNotices } from "./store/notices.ts";
 import { appended, ownAppended } from "../core/appended.ts";
@@ -25,7 +26,8 @@ import { addressUser, countOpenDelegations, everConnected, isLauncher, launchers
 import { delegationFacts, type DelegationStore } from "./store/delegation.ts";
 import type { EndAuditSink, SessionEndPort, SessionEndStore } from "./store/session_end.ts";
 import { undeliverableId } from "../core/session_end.ts";
-import { afterCommit, type Boundary, onCommit, openBoundary, openReader, openSqlite, ownsTx, ownWriter, reclaimFreePages, routeReads } from "../core/sqlite.ts";
+import { afterCommit, type Boundary, isBusy, onCommit, openBoundary, openReader, openSqlite, ownsTx, ownWriter, reclaimFreePages, routeReads, withBusyTimeout } from "../core/sqlite.ts";
+import { BACKGROUND_BUSY_MS, createBusyBackoff, isDeferred, slowBegin, type BusyBackoff } from "./store/busy_backoff.ts";
 import type { WriteTx } from "../core/write_tx.ts";
 import { isTx, type Read, type Tx, sqliteOf, sqliteRead, sqliteTx } from "./store/tx.ts";
 import { DEFAULT_ATTACHMENT_LIMITS, DEFAULT_ATTACHMENT_USER_QUOTA, type AttachmentLimits } from "../shared/attachments.ts";
@@ -124,6 +126,33 @@ export type RepoHosted = HostedStore & {
 // Repo.authPeek's answer (store/auth_cache.ts), re-exported for its callers.
 export type { AuthPeek };
 
+// Each writer connection's busy backoff for background writes (store/busy_backoff.ts, #1293).
+const backoffs = new WeakMap<Database, BusyBackoff>();
+function backoffFor(db: Database): BusyBackoff {
+  let b = backoffs.get(db);
+  if (!b) backoffs.set(db, b = createBusyBackoff());
+  return b;
+}
+
+// A top-level transaction's BEGIN (`open`): a background one's with the short busy wait. Any BEGIN that succeeds closes
+// the backoff's window; a background one that fails busy opens or widens it. Its wait goes to the BEGIN-wait histogram,
+// and a long one to the log, a request's included (#1759).
+function begin<B>(db: Database, bg: boolean, site: QueueSite, open: () => B): B {
+  const backoff = backoffFor(db), start = performance.now();
+  try {
+    const opened = bg ? withBusyTimeout(db, BACKGROUND_BUSY_MS, open) : open();
+    backoff.succeeded(site);
+    return opened;
+  } catch (error) {
+    if (bg) backoff.failed(site, error);
+    throw error;
+  } finally {
+    const ms = performance.now() - start;
+    observeBeginWait(site, ms / 1000);
+    slowBegin(site, ms);
+  }
+}
+
 // A top-level write transaction, through db's write queue. `committed` runs after the commit and before the queue's
 // next body (D4: in-memory state a transaction reads changes only inside one or right after its commit, never in
 // the gap before its caller resumes). Its result is boxed, so a promise it returns doesn't hold the queue.
@@ -136,15 +165,22 @@ export type { AuthPeek };
 // body that waited in its enqueuer's async context (queue.ts), so its audit rows carry that request's origin (F-19).
 // `thrown` sees a failure the body throws synchronously (BEGIN, fn, COMMIT, committed), before the promise rejects
 // with it: posted's idle queue throws it to its caller.
+// A background write (store/queue.ts `background`, #1293) is refused before it queues while the connection's busy
+// backoff is open, and again at its start for one that queued before the window opened; its BEGIN waits
+// BACKGROUND_BUSY_MS, not the busy timeout. The mark and the site are read here, at the call: the body runs with the
+// marks cleared.
 function queued<T, R>(db: Database, fn: (tx: Tx) => T | PromiseLike<T>, committed?: (value: T) => R, thrown?: (error: unknown) => void): Promise<Awaited<R>> {
   const queue = queueFor(db);
   if (queue.mine && db.inTransaction) return Promise.reject(new Error("write() inside an open transaction: nested code calls its Tx's savepoint"));
+  const bg = isBackground(), site = currentSite() ?? "other", backoff = backoffFor(db);
+  if (bg && backoff.open()) return Promise.reject(backoff.defer(site));
   const run = () => {
     try { return body(); } catch (error) { thrown?.(error); throw error; }
   };
   return queue.run(run).then(box => box.out) as Promise<Awaited<R>>;
   function body(): { out: R } | Promise<{ out: R }> {
-    const b = openBoundary(db);
+    if (bg && backoff.open()) throw backoff.defer(site);
+    const b = begin(db, bg, site, () => openBoundary(db));
     const tx = sqliteTx(db);
     const settle = (value: T) => { tx.close(); b.commit(); return { out: committed ? committed(value) : value as unknown as R }; };
     const fail = (error: unknown): never => { tx.close(); b.rollback(); throw error; };
@@ -203,13 +239,24 @@ function posted<T>(db: Database, fn: (tx: Tx) => T | PromiseLike<T>, given: ((va
     if (isThenable(r)) Promise.resolve(r).catch(error => console.error(`[grayboard] ${what} failed:`, error));
   });
   if (queue.mine && db.inTransaction) throw new Error(`post inside an open transaction (${what}): a body's write goes on its Tx`);
+  // A background post (#1293) deferred by the busy backoff, or whose own short BEGIN failed busy, returns false: not
+  // run, nothing thrown or logged (the backoff's window lines and counter report it); its caller's next trigger retries.
+  const bg = isBackground(), site = currentSite() ?? "other", backoff = backoffFor(db);
+  const quiet = (error: unknown) => bg && (isDeferred(error) || isBusy(error));
+  if (bg && backoff.open()) { backoff.defer(site); return false; }
   if (queue.mine) {
-    const value = db.transaction(() => {
+    let b: Boundary;
+    try { b = begin(db, bg, site, () => openBoundary(db)); } catch (error) { if (quiet(error)) return false; throw error; }
+    let value: T;
+    try {
       const out = withTx(db, fn)();
-      if (!isThenable(out)) return out;
-      Promise.resolve(out).catch(() => {});
-      throw new Error(`async post from the write queue's holder (${what}): the holder would run while it awaits`);
-    }).immediate() as T;
+      if (isThenable(out)) {
+        Promise.resolve(out).catch(() => {});
+        throw new Error(`async post from the write queue's holder (${what}): the holder would run while it awaits`);
+      }
+      value = out;
+    } catch (error) { b.rollback(); throw error; }
+    b.commit();
     committed?.(value);
     return true;
   }
@@ -217,8 +264,12 @@ function posted<T>(db: Database, fn: (tx: Tx) => T | PromiseLike<T>, given: ((va
   let now = true, ran = false, failed: { error: unknown } | undefined;
   const done = queued(db, fn, (value: T) => { committed?.(value); ran = true; }, error => { if (now) failed = { error }; });
   now = false;
-  if (failed) { done.catch(() => {}); throw failed.error; }
-  done.catch(error => console.error(`[grayboard] ${what} failed:`, error));
+  if (failed) {
+    done.catch(() => {});
+    if (quiet(failed.error)) return false;
+    throw failed.error;
+  }
+  done.catch(error => { if (!quiet(error)) console.error(`[grayboard] ${what} failed:`, error); });
   return ran;
 }
 

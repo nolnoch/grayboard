@@ -7,7 +7,7 @@ import type { Repo } from "./db.ts";
 import type { GateCaller } from "./client_gate.ts";
 import { CLIENT_RELEASE_GROUPS_MAX, type ClientReleaseGroup } from "./store/client_releases.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
-import { atSite } from "./store/queue.ts";
+import { atSite, background } from "./store/queue.ts";
 import { versionOrder } from "../shared/semver.ts";
 
 export const CLIENT_RELEASE_TOUCH_MS = 3_600_000;
@@ -44,8 +44,10 @@ export function createClientReleaseRecorder(repo: Repo, now: () => number = () =
       const credential = `${caller.kind}:${caller.id}`;
       if (!due(credential, release, t)) return undefined;
       const seen = { kind: caller.kind, id: String(caller.id), release, clientId: caller.kind === "grant" ? caller.clientId : null, at: t };
-      return atSite("touch", () => repo.write(tx => repo.clientReleases.touch(tx, seen))).then(() => {}, (e) => {
-        // Owed again: the next request retries it.
+      // Background (#1293): under another process's SQLite write lock it waits briefly, then is deferred, rather than
+      // blocking the request it rides on for the busy timeout.
+      return atSite("touch", () => background(() => repo.write(tx => repo.clientReleases.touch(tx, seen)))).then(() => {}, (e) => {
+        // Owed again: the next request retries it (at most one attempt per backoff window while a lock is held).
         written.get(credential)?.delete(release);
         hostedFailure("client.release_touch", e);
       });

@@ -296,7 +296,17 @@ export function openReader(path: string): Database {
 
 // SQLITE_BUSY and its extended codes (_RECOVERY, _SNAPSHOT, _TIMEOUT): Bun's
 // `code` names the extended code, the primary code is errno's low byte.
-const isBusy = (e: unknown) => e instanceof SQLiteError && (e.errno & 0xff) === 5;
+export const isBusy = (e: unknown) => e instanceof SQLiteError && (e.errno & 0xff) === 5;
+
+// Runs fn with the connection's busy wait set to `ms`, and restores the wait it read however fn ends (#1293: a server's
+// background write waits briefly for another process's write lock, not the full timeout; local mode's reap waits none). Set, fn and restore are synchronous on the one connection, so no other statement runs under
+// it; in WAL a BEGIN IMMEDIATE takes the write lock up front, so the transaction's later statements don't wait on
+// another writer either.
+export function withBusyTimeout<T>(db: Database, ms: number, fn: () => T): T {
+  const was = (db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
+  db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(ms))};`);
+  try { return fn(); } finally { db.exec(`PRAGMA busy_timeout = ${was};`); }
+}
 
 // `PRAGMA journal_mode = WAL` doesn't throw when it can't switch: it returns
 // the mode the file stayed in (#178). Rollback-journal mode still works, but
