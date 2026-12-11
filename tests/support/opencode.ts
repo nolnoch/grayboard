@@ -38,6 +38,11 @@ export async function localOpenCode(dir: string, modelPort: number, options: { i
   if (!existsSync(plugin)) symlinkSync(join(ROOT, "node_modules/@opencode-ai/plugin"), plugin, "dir");
   copyFileSync(join(ROOT, "adapters/opencode/grayboard.ts"), join(oc, "plugin/grayboard.ts"));
   writeFileSync(join(oc, "package.json"), JSON.stringify({ dependencies: { "@opencode-ai/plugin": VERSION } }));
+  // OpenCode's config loader reinstalls a config dir's dependencies with npm
+  // whenever its package-lock.json's root doesn't list each one, even with
+  // node_modules present: about a minute of fetching and CPU per start, which
+  // ran the real-OpenCode tests to their timeouts on a loaded runner (#1746).
+  writeFileSync(join(oc, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies: { "@opencode-ai/plugin": VERSION } } } }));
   writeFileSync(join(oc, "opencode.json"), JSON.stringify({
     model: "fake/fake-1", small_model: "fake/fake-1", autoupdate: false,
     provider: { fake: { npm: "@ai-sdk/openai-compatible", name: "fake", options: { baseURL: `http://127.0.0.1:${modelPort}/v1`, apiKey: "x" }, models: { "fake-1": { name: "fake-1", limit: { context: 128000, output: 4096 } } } } },
