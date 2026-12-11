@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { credentialsPath } from "./api.ts";
 import { writeJsonFile } from "./json_file.ts";
 import { RELEASE } from "../shared/release.ts";
-import { behind, VERSION } from "../shared/semver.ts";
+import { behind, isRelease } from "../shared/semver.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // The last server this process heard a release from, and that release.
@@ -15,7 +15,7 @@ let heard: { server: string; release: string } | null = null;
 
 /** Records the release a server answered with (ApiClient's every response). */
 export function heardServerRelease(server: string, release: string | null): void {
-  if (release !== null && VERSION.test(release)) heard = { server, release: release.replace(/^v/, "") };
+  if (release !== null && isRelease(release)) heard = { server, release: release.replace(/^v/, "") };
 }
 
 /** The stamp file, beside the credentials file. */

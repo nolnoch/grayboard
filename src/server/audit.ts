@@ -157,6 +157,7 @@ export type AuditAction =
   | "handle.launcher_set"
   | "client.refused"
   | "client.refusal_ended"
+  | "client.refusal_full"
   | "client.update_notified";
 
 /** A request's user agent as audit rows and sessions carry it: at most 120 characters. */

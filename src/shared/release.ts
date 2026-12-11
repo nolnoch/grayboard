@@ -1,5 +1,5 @@
 import pkg from "../../package.json" with { type: "json" };
-import { VERSION, versionOrder } from "./semver.ts";
+import { isRelease, versionOrder } from "./semver.ts";
 
 // The client release floor (#1735): the oldest first-party client release this release's server serves. Only a release
 // that breaks the wire (principle 12 deletes a route or field outright) raises it; it never exceeds the package version
@@ -19,7 +19,7 @@ export const RELEASE: string = pkg.version;
  */
 export function clientFloor(raw: string | undefined, server = RELEASE): string {
   if (raw === undefined || raw === "") return MIN_CLIENT_RELEASE;
-  if (!VERSION.test(raw)) throw new Error(`GRAYBOARD_MIN_CLIENT_RELEASE must be a release version (X.Y.Z), not "${raw}"`);
+  if (!isRelease(raw)) throw new Error(`GRAYBOARD_MIN_CLIENT_RELEASE must be a release version (X.Y.Z), not "${raw}"`);
   const floor = raw.replace(/^v/, "");
   if (versionOrder(floor, MIN_CLIENT_RELEASE) < 0) throw new Error(`GRAYBOARD_MIN_CLIENT_RELEASE can't be below this release's floor ${MIN_CLIENT_RELEASE}`);
   if (versionOrder(floor, server) > 0) throw new Error(`GRAYBOARD_MIN_CLIENT_RELEASE can't be above this server's release ${server}`);

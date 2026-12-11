@@ -5,9 +5,9 @@ import { writeAudit } from "./audit.ts";
 import type { Repo } from "./db.ts";
 import { RELEASE } from "../shared/release.ts";
 import { RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../shared/http.ts";
-import { behind, VERSION, versionOrder } from "../shared/semver.ts";
+import { behind, isRelease, versionOrder } from "../shared/semver.ts";
 
-// The client release floor (#1735, docs/architecture.md): one answer for a first-party client too old for this server,
+// The client release floor (#1735, docs/server-client-releases.md): one answer for a first-party client too old for this server,
 // at the three points a request is authenticated (handleHttp after requireAuth, mcp.fetch and the attachment route
 // after oauth.authenticate), so OAuth, discovery, sign-in, /healthz and the admin page never meet it and a bad token
 // gets its 401 first. The floor is a UX mechanism, not an authorization control: the header is self-asserted.
@@ -28,7 +28,7 @@ const STREAK_KEYS = 4096;
 export function declaredRelease(req: Request): string | null {
   const raw = req.headers.get(RELEASE_HEADER);
   if (raw === null) return null;
-  return raw.length <= MAX_HEADER && VERSION.test(raw) ? raw.replace(/^v/, "") : "unparsable";
+  return raw.length <= MAX_HEADER && isRelease(raw) ? raw.replace(/^v/, "") : "unparsable";
 }
 
 // The first release that sends Grayboard-Release: a first-party client without it is older.
@@ -60,14 +60,18 @@ function streakRelease(key: string): string | null {
 
 export type ClientGate = ReturnType<typeof createClientGate>;
 
-export function createClientGate(repo: Repo, opts: { floor: string; release?: string; now?: () => number; onRelease?: (caller: GateCaller, release: string) => void }) {
+export function createClientGate(repo: Repo, opts: { floor: string; release?: string; now?: () => number; onRelease?: (caller: GateCaller, release: string) => void; streakKeys?: number }) {
   const server = opts.release ?? RELEASE;
   // One streak per (credential, declared release): its first refusal writes client.refused, its end client.refusal_ended
   // with the count. Past STREAK_KEYS live streaks a refusal is still answered and counted, but writes no row.
   const streaks = new RateLimiter({ burst: 1, perSec: 1 / STREAK_IDLE_SECONDS }, {
     start: (key, { email, ...detail }) => writeAudit(repo, repo.read, "client.refused", typeof email === "string" ? email : null, key, detail),
     end: (key, refused) => writeAudit(repo, repo.read, "client.refusal_ended", null, key, { release: streakRelease(key), refused }),
-  }, opts.now, STREAK_KEYS);
+    full: (size, uncharged) => {
+      console.error(`[grayboard] client release floor is tracking ${size} refusal streaks, its cap; ${uncharged} refusals of new streaks wrote no row`);
+      writeAudit(repo, repo.read, "client.refusal_full", null, null, { tracked: size, uncharged });
+    },
+  }, opts.now, opts.streakKeys ?? STREAK_KEYS);
 
   function refuse(req: Request, caller: GateCaller, surface: GateSurface, declared: string | null): Response {
     countRefusal("client_outdated");

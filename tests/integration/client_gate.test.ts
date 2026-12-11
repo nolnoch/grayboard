@@ -3,7 +3,7 @@
 // names the server's release.
 import { afterEach, expect, test } from "bun:test";
 import { TestServer } from "../support/server.ts";
-import { accessAudits } from "../support/audit.ts";
+import { accessAudits, auditOrigins } from "../support/audit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { HOSTED_CLIENT, HOSTED_SCOPES } from "../support/hosted_session.ts";
 import { RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../../src/shared/http.ts";
@@ -70,6 +70,8 @@ test("/mcp answers a first-party client with no header in the JSON-RPC form, bef
   expect(text.length).toBeLessThan(512);
   expect(JSON.parse(text)).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32600, message: outdatedMessage(null, MIN_CLIENT_RELEASE), data: { code: "client_outdated", min_release: MIN_CLIENT_RELEASE, server_release: RELEASE } } });
   expect((await mcp(firstParty, BELOW)).status).toBe(426);
+  // The refusal row names the client it came from, as every later row of an admitted request does.
+  expect((await auditOrigins(srv, "client.refused")).map(o => o.client_id)).toEqual([HOSTED_CLIENT, HOSTED_CLIENT]);
   // Past the gate, the same client at the current release meets the capacity refusal (429): the gate ran first.
   expect((await mcp(firstParty, RELEASE)).status).toBe(429);
   await srv.stop();

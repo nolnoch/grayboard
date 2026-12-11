@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { newer, prerelease, versionOrder } from "./semver.ts";
+import { isRelease, newer, prerelease, versionOrder } from "./semver.ts";
 
 test("newer compares release versions in semver order", () => {
   expect(newer("v1.0.1", "1.0.0")).toBe(true);
@@ -20,4 +20,13 @@ test("prerelease: only a version with a pre-release part", () => {
   expect(prerelease("4.1.0-rc1")).toBe(true);
   expect(prerelease("v4.1.0")).toBe(false);
   expect(prerelease("not-a-version")).toBe(false);
+});
+
+test("isRelease: the release shape that Bun's semver also parses", () => {
+  expect(isRelease("4.1.0")).toBe(true);
+  expect(isRelease("v4.1.0-rc1")).toBe(true);
+  expect(isRelease("18446744073709551615.0.0")).toBe(true);
+  expect(isRelease("99999999999999999999.0.0")).toBe(false);
+  expect(isRelease("latest")).toBe(false);
+  expect(() => versionOrder("99999999999999999999.0.0", "1.0.0")).toThrow("isn't a release version");
 });

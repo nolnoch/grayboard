@@ -18,7 +18,7 @@ import { canonicalEndpoint } from "../shared/endpoint.ts";
 import { claudeSettingsPath, installClaudeHooks, removeClaudeHooks } from "./claude_hooks.ts";
 import { RELEASE_TAG } from "../shared/release_verify.ts";
 import { REPO } from "./update.ts";
-import { VERSION, versionOrder } from "../shared/semver.ts";
+import { isRelease, versionOrder } from "../shared/semver.ts";
 
 const [PLUGIN_NAME, MARKETPLACE] = CLAUDE_PLUGIN.split("@") as [string, string];
 const BUN_HINT = "the grayboard Claude Code plugin runs on Bun; install it (https://bun.sh: curl -fsSL https://bun.sh/install | bash), then run `grayboard setup` again";
@@ -159,7 +159,7 @@ function installedPlugin(run: ClaudeCli): string {
   const args = ["plugin", "list", "--json"];
   const list = claudeJson(run, args);
   const version = Array.isArray(list) ? list.find((p) => p?.id === CLAUDE_PLUGIN && p?.scope === "user")?.version : undefined;
-  if (typeof version !== "string" || !VERSION.test(version)) throw new Error(`\`${shown(args)}\` lists no user-scope ${CLAUDE_PLUGIN} with a release version`);
+  if (typeof version !== "string" || !isRelease(version)) throw new Error(`\`${shown(args)}\` lists no user-scope ${CLAUDE_PLUGIN} with a release version`);
   return version;
 }
 

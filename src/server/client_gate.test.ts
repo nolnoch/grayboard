@@ -10,11 +10,11 @@ import { RELEASE_HEADER, SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 
 const FLOOR = "4.1.0";
-function gate(floor = FLOOR) {
+function gate(floor = FLOOR, streakKeys?: number) {
   const { db, repo } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
   const clock = { t: 1_000_000 };
   const seen: [GateCaller, string][] = [];
-  const g = createClientGate(repo, { floor, release: "4.2.0", now: () => clock.t, onRelease: (caller, release) => seen.push([caller, release]) });
+  const g = createClientGate(repo, { floor, release: "4.2.0", now: () => clock.t, onRelease: (caller, release) => seen.push([caller, release]), streakKeys });
   const audit = (action: string) => (db.query(`SELECT actor, target, detail FROM access_log WHERE action = ? ORDER BY id`).all(action) as { actor: string | null; target: string; detail: string }[])
     .map(r => ({ ...r, detail: JSON.parse(r.detail) as Record<string, unknown> }));
   return { g, audit, clock, seen };
@@ -45,6 +45,9 @@ test("an unparsable or over-long header is refused as below the floor, and its t
   const { g, audit } = gate();
   expect(declaredRelease(req("latest"))).toBe("unparsable");
   expect(declaredRelease(req("4.1.0" + "0".repeat(60)))).toBe("unparsable");
+  // The release shape, but past Bun's 64-bit part range: refused as unreadable, not a throw (a 500) in the order.
+  expect(declaredRelease(req("99999999999999999999.0.0"))).toBe("unparsable");
+  expect(g.check(req("99999999999999999999.0.0"), cli, "api")?.status).toBe(426);
   const r = g.check(req("not a version"), thirdParty, "api")!;
   expect(r.status).toBe(426);
   expect((await r.json() as { message: string }).message).toContain("(an unreadable release)");
@@ -94,4 +97,11 @@ test("refusals are audited in streaks per credential and release: one client.ref
   // A later refusal starts a new streak.
   g.check(req("4.0.1"), cli, "api");
   expect(audit("client.refused")).toHaveLength(3);
+});
+
+test("past the streak cap a refusal is still answered but writes no streak row, and client.refusal_full records the drop", () => {
+  const { g, audit } = gate(FLOOR, 2);
+  for (const r of ["4.0.1", "4.0.2", "4.0.3"]) expect(g.check(req(r), cli, "api")?.status).toBe(426);
+  expect(audit("client.refused").map(r => r.detail.release)).toEqual(["4.0.1", "4.0.2"]);
+  expect(audit("client.refusal_full").map(r => r.detail)).toEqual([{ tracked: 2, uncharged: 1 }]);
 });
