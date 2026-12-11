@@ -80,8 +80,8 @@ describe("background writes under another process's write lock (SQLite)", () => 
     dir = mkdtempSync(join(tmpdir(), "gb-busy-"));
     opened = openDatabase(join(dir, "bus.db"), { blobDir: join(dir, "blobs") });
   });
-  afterEach(() => {
-    opened.repo.close();
+  afterEach(async () => {
+    await opened.repo.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -292,7 +292,7 @@ describe("background writes under another process's write lock (SQLite)", () => 
     } finally {
       errors.mockRestore();
       w.restore();
-      clean.repo.close();
+      await clean.repo.close();
     }
   });
 });
