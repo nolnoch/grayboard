@@ -616,6 +616,15 @@ export class Login implements SignIn {
     const check = async (e: Enrollment) => {
       if (await hash() !== e.configuration.configHash) throw new Refusal("binding", `Grayboard sign-in changed in ${this.config.harness}`);
     };
+    // `f` reads the store again: a login or logout another process lands between the reads is the binding refusal
+    // (the drift every root pauses on), never a sign-out of `e` or the new sign-in's token (#1753). Epochs are minted
+    // per login and logout, so an unchanged hash after `f` means it read `e`'s own sign-in (a refresh keeps the epoch).
+    // The after-check's refusal replaces f's result or error outright: chained as a cause, the controller's
+    // accessExpiry would unwrap an AccessExpired from it and pause with the sign-out again.
+    const checked = async <T>(e: Enrollment, f: () => Promise<T>): Promise<T> => {
+      await check(e);
+      try { return await f(); } finally { await check(e); }
+    };
     return {
       capture: async sessionID => {
         const s = await this.live();
@@ -627,8 +636,8 @@ export class Login implements SignIn {
         const watcher = this.watch(() => { void hash().then(h => { if (!disposed && h !== e.configuration.configHash) drift(); }, () => { if (!disposed) drift(); }); });
         return { dispose: async () => { disposed = true; watcher.dispose(); } };
       },
-      token: async e => { await check(e); return this.token(); },
-      unauthorized: async (e, token) => { await check(e); await this.unauthorized(token); },
+      token: e => checked(e, () => this.token()),
+      unauthorized: (e, token) => checked(e, () => this.unauthorized(token)),
       rotated: (_e, changed) => {
         const listener = () => changed();
         this.rotations.add(listener);

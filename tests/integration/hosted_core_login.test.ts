@@ -677,6 +677,69 @@ test("credential port: capture, check, token; logout revokes the grant, drifts e
   expect(refreshes).toBe(0);
 });
 
+// #1753: another process's sign-in change that lands between the port's store reads is the binding refusal every
+// root drifts on, never a sign-out of this enrollment (a pause with the wrong message) or the new sign-in's token.
+// `between` runs once, after the port's first read (its check) and before any later one.
+function interleave(l: Login, between: () => Promise<void>) {
+  const read = l.read.bind(l);
+  let first = true;
+  l.read = async () => {
+    const s = await read();
+    if (first) { first = false; await between(); }
+    return s;
+  };
+}
+const binding = (error: unknown) => {
+  expect(error).toBeInstanceOf(Refusal);
+  expect(error).not.toBeInstanceOf(AccessExpired);
+  expect((error as Refusal).code).toBe("binding");
+  // A cause would let the controller's accessExpiry unwrap the sign-out again.
+  expect((error as Error).cause).toBeUndefined();
+};
+
+test("credential port: a logout between the check and the token read is the binding refusal, not a sign-out", async () => {
+  await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  interleave(l, () => login().logout());
+  binding(await credential.token(e).then(() => undefined, error => error));
+});
+
+test("credential port: a new login between the check and the token read is the binding refusal, never the new sign-in's token", async () => {
+  const { store } = await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  const other = await issueOAuth(app.repo, resource, "alice@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), CLIENT);
+  interleave(l, () => writeJsonAtomic(l.path, { ...store, epoch: "signed-in-again", access: other.token, refresh: other.refreshToken }));
+  const outcome = await credential.token(e).then(token => token, error => error);
+  expect(outcome).not.toBe(other.token);
+  binding(outcome);
+});
+
+test("credential port: a logout between a 401's check and its refresh is the binding refusal", async () => {
+  const { store } = await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  interleave(l, () => login().logout());
+  binding(await credential.unauthorized(e, store.access!).then(() => undefined, error => error));
+});
+
+test("credential port: with no sign-in change, token serves, and a refresh within the epoch serves the refreshed token", async () => {
+  await seed({ expiresIn: 3_600_000 });
+  const l = login();
+  const credential = l.credential();
+  const e = await credential.capture("raw-root");
+  expect(await credential.token(e)).toBe((await l.read())!.access!);
+  await writeJsonAtomic(l.path, { ...(await l.read())!, accessExpiresAt: Date.now() - 1_000 });
+  const refreshed = await credential.token(e);
+  expect(refreshes).toBe(1);
+  expect(refreshed).toBe((await l.read())!.access!);
+  await credential.check(e);
+});
+
 test("a revoke the server doesn't confirm stays queued and says why: on an unknown refresh outcome and on logout", async () => {
   await seed();
   const l = login();

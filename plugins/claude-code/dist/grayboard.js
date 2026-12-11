@@ -32988,6 +32988,14 @@ ${config.clientId}`)}.json`);
       if (await hash() !== e.configuration.configHash)
         throw new Refusal("binding", `Grayboard sign-in changed in ${this.config.harness}`);
     };
+    const checked = async (e, f) => {
+      await check(e);
+      try {
+        return await f();
+      } finally {
+        await check(e);
+      }
+    };
     return {
       capture: async (sessionID) => {
         const s = await this.live();
@@ -33010,14 +33018,8 @@ ${config.clientId}`)}.json`);
           watcher.dispose();
         } };
       },
-      token: async (e) => {
-        await check(e);
-        return this.token();
-      },
-      unauthorized: async (e, token) => {
-        await check(e);
-        await this.unauthorized(token);
-      },
+      token: (e) => checked(e, () => this.token()),
+      unauthorized: (e, token) => checked(e, () => this.unauthorized(token)),
       rotated: (_e, changed) => {
         const listener = () => changed();
         this.rotations.add(listener);
