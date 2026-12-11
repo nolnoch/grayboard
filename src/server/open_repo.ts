@@ -41,7 +41,7 @@ export async function openRepo(config: Config, opts: { now?: () => number; pool?
   const blobs = await openBlobs(config);
   const limits = { attachmentLimits: config.attachmentLimits, attachmentUserQuota: config.attachmentUserQuota, ...(opts.now ? { now: opts.now } : {}) };
   try {
-    if (config.store.kind === "sqlite") return openDatabase(config.store.path, { ...blobs, sessionEnd: sessionEndPort(humanReach), ...limits }).repo;
+    if (config.store.kind === "sqlite") return openDatabase(config.store.path, { ...blobs, sessionEnd: sessionEndPort(humanReach), ...limits, instanceLock: true }).repo;
     // A managed database may still be resuming or failing over (#1418): wait for it before migrating.
     await waitForPg(config.store.url, { seconds: config.databaseConnectSeconds ?? DEFAULT_CONNECT_SECONDS });
     return await makePgRepo(config.store.url, { ...blobs, humanReach, writers: config.databaseWriters ?? DEFAULT_DATABASE_WRITERS, ...limits, ...opts.pool });

@@ -6,7 +6,7 @@
 // default run (the .e2e.ts suffix); run it with
 //   bun test ./tests/e2e/binaries.e2e.ts
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/server/db.ts";
@@ -162,3 +162,18 @@ test("server: the compiled server, started from an env file, relays a DM and its
     await inspector.exited;
   }
 }, 60_000);
+
+// #1752: the compiled server reaches libc through bun:ffi for its SQLite guards (statfs, flock). This runs that path in
+// the shipped binary: a second server on the same file exits 1 naming the first, which keeps serving.
+test("server: a second compiled server on the same SQLite file is refused, naming the first", async () => {
+  label = "server-instance-lock";
+  const started = await serverFromEnvFile();
+  server = started.server;
+  const { GRAYBOARD_DB_PATH: _db, ...env } = readEnvFile(join(dir, "env"));
+  let refused = "";
+  try { await ServerProcess.start(SERVER, { dbPath: started.dbPath }, env); } catch (e) { refused = (e as Error).message; }
+  expect(refused).toContain("exited before listening (code 1)");
+  // The lock is named by its real path (macOS's tmpdir is under a symlinked /var).
+  expect(refused).toContain(`another grayboard-server holds ${realpathSync(started.dbPath)}.lock (pid ${server.proc.pid} on `);
+  expect((await fetch(`${server.base}/healthz`)).status).toBe(200);
+});

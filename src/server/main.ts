@@ -3,6 +3,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { describeBlobs, describeReauth, describeStore, loadConfig } from "./config.ts";
 import { pgTlsMode } from "./store/pg/sql.ts";
 import { startServer } from "./app.ts";
+import { lockPath } from "./sqlite_guards.ts";
 import { DatabaseOpenError, openRepo } from "./open_repo.ts";
 import { BUILTIN_CLIENT_IDS } from "./oauth-config.ts";
 import { MIN_CLIENT_RELEASE } from "../shared/release.ts";
@@ -61,6 +62,8 @@ try {
 }
 console.log(`grayboard server ${pkg.version} listening on port ${server.port}`);
 console.log(`grayboard server: store ${describeStore(config.store, { writers: config.databaseWriters, ...(config.store.kind === "postgres" ? { tls: pgTlsMode(config.store.url) } : {}) })}`);
+// One server per SQLite file (#1752): the lock openRepo took and holds until shutdown.
+if (config.store.kind === "sqlite") console.log(`grayboard server: instance lock ${lockPath(config.store.path)}`);
 console.log(`grayboard server: attachments ${describeBlobs(config)}`);
 // An unauthenticated listener: say where it bound, every start.
 console.log(`grayboard server: metrics ${metrics ? `on ${metrics.hostname}:${metrics.port}` : "off"}`);
