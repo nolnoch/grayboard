@@ -75,6 +75,7 @@ export async function measure(o: MeasureOptions): Promise<Results> {
   const { url } = await app.call<{ url: string }>("apps.connections.open");
   const ws = new WebSocket(url);
   const queue: Envelope[] = [];
+  let envelopes = 0;
   let wake: (() => void) | null = null;
   const send = (frame: Record<string, unknown>) => (log("out", frame), ws.send(JSON.stringify(frame)));
   const strays = new Map<Envelope, ReturnType<typeof setTimeout>>();
@@ -95,6 +96,7 @@ export async function measure(o: MeasureOptions): Promise<Results> {
       if (frame.type === "hello") return resolve();
       if (!frame.envelope_id) return;
       // An event is acked at once, as the bridge does; a command or an interaction waits for the step that wants it.
+      envelopes++;
       if (frame.type === "events_api") send({ envelope_id: frame.envelope_id });
       const e: Envelope = { ...frame, received: performance.now() };
       queue.push(e);
@@ -142,7 +144,9 @@ export async function measure(o: MeasureOptions): Promise<Results> {
       if (e) return e;
       const ac = new AbortController();
       const late = next(want, Infinity, ac.signal);
-      const answer = o.ask(`Nothing arrived in ${Math.round(waitMs / 1000)} s. Enter to keep waiting, or type what Slack showed:`, ac.signal).catch(() => null);
+      // No envelope at all since connecting: Slack is likely sending the command to another installed app with the same one.
+      const collision = envelopes ? "" : ` No envelope has arrived since connecting: if another installed app also has ${o.command}, Slack may be sending it there; pick this app in the autocomplete, or rerun with --command set to a command only this app has.`;
+      const answer = o.ask(`Nothing arrived in ${Math.round(waitMs / 1000)} s.${collision} Enter to keep waiting, or type what Slack showed:`, ac.signal).catch(() => null);
       const first = await Promise.race([late.then(() => null), answer]);
       ac.abort();
       // The envelope wins even if the operator answered in the same moment.
@@ -186,7 +190,7 @@ export async function measure(o: MeasureOptions): Promise<Results> {
     if (step === "m1") {
       results.m1 = [];
       for (const where of ["the app's Messages tab (its DM)", "a private channel the app's bot is a member of"]) {
-        const e = await waitFor(`M1: run \`${o.command} m1\` in ${where}.`, cmd("m1"));
+        const e = await waitFor(`M1: run \`${o.command} m1\` in ${where}. Slack's hint shows the real usage (dm <handle> <text> | …); type m1 anyway.`, cmd("m1"));
         if ("seen" in e) {
           results.m1.push({ where, received: false, seen: e.seen });
         } else {

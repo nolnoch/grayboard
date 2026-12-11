@@ -145,7 +145,12 @@ test("a wait that runs out asks the operator: Enter repeats the instruction, and
     });
     expect(results.m1!.map((m) => [m.received, m.channel_id])).toEqual([[true, "D0DMCHANNEL1"], [true, "G0PRIVATE12"]]);
     expect(dmTries).toBe(2);
-    expect(said.filter((s) => s.startsWith("? Nothing arrived in"))).toHaveLength(2);
+    const asked = said.filter((s) => s.startsWith("? Nothing arrived in"));
+    expect(asked).toHaveLength(2);
+    // Only a wait with no envelope at all since connecting points at another app holding the command.
+    expect(asked[0]).toContain("if another installed app also has /grayboard");
+    expect(asked[1]).not.toContain("another installed app");
+    expect(said.find((s) => s.startsWith("M1:"))).toContain("type m1 anyway");
   } finally {
     slack.stop();
   }
