@@ -10,7 +10,7 @@ import { ACTOR_TOUCH_MS, DEFAULT_ACTOR_CAPS, newActorId, type ActorCaps } from "
 import { DEFAULT_HANDLE_RETENTION_SECONDS } from "./retention.ts";
 import { callerKey, rateLimitedResponse, RateLimiter, rowBudget } from "./rate_limit.ts";
 import { writeAudit } from "./audit.ts";
-import { atSite } from "./store/queue.ts";
+import { atSite, background } from "./store/queue.ts";
 import type { AuthedUser } from "./auth.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { countActorRefusal } from "./metrics.ts";
@@ -44,7 +44,8 @@ export function createActorResolver({ repo, caps = DEFAULT_ACTOR_CAPS, handleRet
   function touch(id: string): Promise<void> {
     let p = touching.get(id);
     if (!p) {
-      p = atSite("oauth", () => repo.write(tx => repo.oauth.touchActor(tx, id, now())))
+      // Background (#1293): under another process's SQLite write lock it is deferred, not waited for.
+      p = atSite("oauth", () => background(() => repo.write(tx => repo.oauth.touchActor(tx, id, now()))))
         .then(() => {}, e => hostedFailure("oauth.actor_touch", e))
         .finally(() => touching.delete(id));
       touching.set(id, p);
