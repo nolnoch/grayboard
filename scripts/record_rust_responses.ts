@@ -56,7 +56,7 @@ function normalizer() {
       return lines.filter((v, i) => !(v === "<instruction>" && lines[i - 1] === "<instruction>"));
     }
     // `team` `members` lists actors by their random IDs (`ORDER BY tam.actor_id`), so their order varies per run: sorted by stand-in instead.
-    if (Array.isArray(value) && key === "actors") return value.map((v) => walk(v)).sort((x, y) => String((x as { actor?: string }).actor).localeCompare(String((y as { actor?: string }).actor)));
+    if (Array.isArray(value) && key === "actors" && value.every((v) => typeof (v as { actor?: unknown })?.actor === "string")) return value.map((v) => walk(v)).sort((x, y) => String((x as { actor?: string }).actor).localeCompare(String((y as { actor?: string }).actor)));
     if (Array.isArray(value)) return value.map((v) => walk(v));
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, k)]));
     return value;
@@ -69,7 +69,7 @@ function normalizer() {
     return Object.fromEntries(Object.entries(result).map(([k, v]) => [k, k === "content" && Array.isArray(v) ? v.map(block) : walk(v, k)]));
   };
   // A call's arguments name what varies too (an actor's ID as a team member). `number` fixes stand-ins' order up front, for IDs a result would otherwise first show in an order that varies per run.
-  return { result, args: (args: Record<string, unknown>) => walk(args), number: (...raw: string[]) => raw.forEach((r) => r.replace(ACTOR_ID, actor)) };
+  return { result, args: (args: Record<string, unknown>) => walk(args), number: (...raw: string[]) => raw.forEach((r) => actor(r.match(ACTOR_ID)![0])) };
 }
 
 // A text block that is a JSON value (the server's JSON.stringify(_, null, 2)) is normalized as a value and written back the same way.

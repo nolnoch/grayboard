@@ -635,7 +635,7 @@ pub struct WhoAmI {
     /// The principal's kind, `user` or `service` (a service credential's run token); absent from an older server.
     #[serde(default)]
     pub principal_kind: Option<String>,
-    /// The agent the session acts for (`act_…`), under a service's `X-Grayboard-Actor`.
+    /// The agent the session acts for (`act_…`), whenever its requests name one (`X-Grayboard-Actor`, under a service's or a person's grant).
     #[serde(default)]
     pub actor: Option<String>,
     /// That agent's label, as `Client::with_actor` named it.
@@ -1090,6 +1090,8 @@ pub struct TeamMembers {
     pub actors: Vec<TeamActor>,
     #[serde(default)]
     pub invitations: Vec<TeamInvitation>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// A person on a team.
@@ -1124,7 +1126,7 @@ pub struct TeamInvitation {
     pub email: String,
     #[serde(default)]
     pub role: Option<TeamRole>,
-    /// The inviting service, and its agent's label.
+    /// Who invited: a service and its agent's label, or a person's email (no label).
     #[serde(default)]
     pub invited_by: Option<String>,
     #[serde(default)]
@@ -1173,6 +1175,8 @@ pub struct TeamPolicyChanged {
     pub policy: TeamPolicy,
     #[serde(default)]
     pub previous: Option<TeamPolicy>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// `team_archive`'s result: the team keeps its name, history and people, and loses its agents; its boards are archived.
@@ -1183,6 +1187,8 @@ pub struct TeamArchived {
     pub boards: Vec<String>,
     #[serde(default)]
     pub actors_removed: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// `team_create_alias`'s result: the scoped name created.
@@ -1191,12 +1197,16 @@ pub struct TeamAliasCreated {
     pub created: String,
     #[serde(default)]
     pub created_at: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// `team_delete_alias`'s result: the scoped name deleted.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TeamAliasDeleted {
     pub deleted: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 // ---- Readers ----
@@ -1325,9 +1335,9 @@ team_typed! {
 }
 
 impl Session {
-    /// Every `team` method's one call: `args.op` is `O::OP`, and the result reads through `O::read`.
+    /// Every `team` method's one call: the op sent is `O::OP`, whatever `args` carried, so it can't disagree with the reader.
     async fn team<O: TeamTyped>(&self, args: TeamArgs) -> Result<Reply<O::Output>, Error> {
-        debug_assert_eq!(args.op, O::OP);
+        let args = TeamArgs { op: O::OP, ..args };
         O::read(&self.call_raw(TeamArgs::TOOL, to_arguments(&args)).await?)
     }
 
@@ -1356,7 +1366,7 @@ impl Session {
         self.team::<TeamAdd>(args).await
     }
 
-    /// `team` `invite`: as `team_add`, but a person always gets an invitation; inviting someone already on the team is `TeamAdded::Added`.
+    /// `team` `invite` a person by email: they always get an invitation (an agent is refused `bad_request`; add it with `team_add`); inviting someone already on the team is `TeamAdded::Added`.
     pub async fn team_invite(
         &self,
         team: impl Into<String>,

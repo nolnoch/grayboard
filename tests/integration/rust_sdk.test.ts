@@ -17,7 +17,9 @@
 // methods (#1727): it creates one, reads its members and its whoami teams, is
 // refused leaving as the last owner (`conflict`), and a session of the same
 // credential with no actor is refused `team` (`not_service_actor`).
-// Asserted on server state, not the example's output. Cargo isn't on dev boxes or
+// Asserted on server state, not the example's output, except what the example read
+// through the typed team methods (members, whoami teams, the refusal codes), which
+// is the SDK's side; the team's member row and the refusal's audit are server state. Cargo isn't on dev boxes or
 // in the pre-push hook, so this runs only when GRAYBOARD_RUST_EXAMPLE names the
 // built example; `scripts/e2e.sh rust-sdk` builds it and sets it.
 import { afterEach, expect, test } from "bun:test";

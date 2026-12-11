@@ -608,7 +608,7 @@ fn the_validator_refuses_a_renamed_field_and_an_unknown_keyword() {
     );
 }
 
-/// Reads a recorded result through the reader its typed method uses. `stem` is the file's: `<tool>`, or `<tool>.<variant>` for a second recording of one tool (`whoami.actor`) or a `team` op (`team.<op>`).
+/// Reads a recorded result through the reader its typed method uses; a `team.<op>` recording's stem names the op its marker sends (`O::OP`), so a `team_typed!` row mapped to the wrong op fails here even where two ops share a result type. `stem` is the file's: `<tool>`, or `<tool>.<variant>` for a second recording of one tool (`whoami.actor`) or a `team` op (`team.<op>`).
 fn read_recorded(stem: &str, result: &CallToolResult) -> Result<String, Error> {
     fn read<A: Typed>(result: &CallToolResult) -> Result<String, Error>
     where
@@ -616,24 +616,32 @@ fn read_recorded(stem: &str, result: &CallToolResult) -> Result<String, Error> {
     {
         A::read(result).map(|r| format!("{:?}", r.value))
     }
-    fn team<O: TeamTyped>(result: &CallToolResult) -> Result<String, Error>
+    fn team<O: TeamTyped>(stem: &str, result: &CallToolResult) -> Result<String, Error>
     where
         O::Output: std::fmt::Debug,
     {
+        assert_eq!(
+            format!(
+                "team.{}",
+                serde_json::to_value(O::OP).unwrap().as_str().unwrap()
+            ),
+            stem,
+            "the marker read for {stem} sends another op"
+        );
         O::read(result).map(|r| format!("{:?}", r.value))
     }
     match stem {
-        "team.create" => team::<TeamCreate>(result),
-        "team.add" => team::<TeamAdd>(result),
-        "team.remove" => team::<TeamRemove>(result),
-        "team.leave" => team::<TeamLeave>(result),
-        "team.policy" => team::<TeamPolicyOp>(result),
-        "team.members" => team::<TeamMembersOp>(result),
-        "team.invite" => team::<TeamInvite>(result),
-        "team.withdraw" => team::<TeamWithdraw>(result),
-        "team.archive" => team::<TeamArchive>(result),
-        "team.create_alias" => team::<TeamCreateAlias>(result),
-        "team.delete_alias" => team::<TeamDeleteAlias>(result),
+        "team.create" => team::<TeamCreate>(stem, result),
+        "team.add" => team::<TeamAdd>(stem, result),
+        "team.remove" => team::<TeamRemove>(stem, result),
+        "team.leave" => team::<TeamLeave>(stem, result),
+        "team.policy" => team::<TeamPolicyOp>(stem, result),
+        "team.members" => team::<TeamMembersOp>(stem, result),
+        "team.invite" => team::<TeamInvite>(stem, result),
+        "team.withdraw" => team::<TeamWithdraw>(stem, result),
+        "team.archive" => team::<TeamArchive>(stem, result),
+        "team.create_alias" => team::<TeamCreateAlias>(stem, result),
+        "team.delete_alias" => team::<TeamDeleteAlias>(stem, result),
         "bind" => read::<BindArgs>(result),
         "unbind" => read::<UnbindArgs>(result),
         "whoami" | "whoami.actor" => read::<WhoamiArgs>(result),
@@ -792,17 +800,21 @@ async fn a_typed_method_sends_its_arguments_and_keeps_notices() {
     );
 }
 
-// #1727: each `team` method sends `team` with its own op and only the fields it was given.
+// #1727: each `team` method sends `team` with its own op and only the fields it was given, and reads its op's result.
 #[tokio::test]
 async fn team_methods_send_their_op() {
     let fake = Fake::start(false, |req, _| {
         let text = match req.body["params"]["arguments"]["op"].as_str().unwrap() {
             "create" => json!({"name": "core", "created_at": 5}).to_string(),
             "add" => json!({"invited": true, "expires_at": 9}).to_string(),
+            "invite" | "remove" | "leave" | "withdraw" => json!({"ok": true}).to_string(),
             "policy" => {
                 json!({"team": "core", "policy": "delegating", "previous": "open"}).to_string()
             }
-            "leave" => "ok".to_owned(),
+            "members" => json!({"members": [], "actors": [{"actor": "actor:act_1", "owner": true}], "invitations": []}).to_string(),
+            "archive" => json!({"team": "core", "boards": ["core/b"], "actors_removed": 1}).to_string(),
+            "create_alias" => json!({"created": "core/lead", "created_at": 6}).to_string(),
+            "delete_alias" => json!({"deleted": "core/lead"}).to_string(),
             other => panic!("unexpected op {other}"),
         };
         HttpReply::result(req, json!({"content": [{"type": "text", "text": text}]}))
@@ -819,9 +831,28 @@ async fn team_methods_send_their_op() {
             expires_at: Some(9)
         }
     );
+    assert_eq!(
+        s.team_invite("core", "you@example.com", None)
+            .await
+            .unwrap()
+            .value,
+        TeamAdded::Added
+    );
+    s.team_remove("core", "actor:act_2").await.unwrap();
+    s.team_leave("core").await.unwrap();
     let changed = s.team_policy("core", TeamPolicy::Delegating).await.unwrap();
     assert_eq!(changed.previous, Some(TeamPolicy::Open));
-    s.team_leave("core").await.unwrap();
+    assert!(s.team_members("core").await.unwrap().actors[0].owner);
+    s.team_withdraw("core", "you@example.com").await.unwrap();
+    assert_eq!(s.team_archive("core").await.unwrap().boards, ["core/b"]);
+    assert_eq!(
+        s.team_create_alias("core", "lead").await.unwrap().created,
+        "core/lead"
+    );
+    assert_eq!(
+        s.team_delete_alias("core", "lead").await.unwrap().deleted,
+        "core/lead"
+    );
     let sent: Vec<Value> = fake
         .calls("tools/call")
         .iter()
@@ -835,8 +866,15 @@ async fn team_methods_send_their_op() {
         [
             json!({"op": "create", "team": "core"}),
             json!({"op": "add", "team": "core", "member": "you@example.com", "role": "owner"}),
-            json!({"op": "policy", "team": "core", "policy": "delegating"}),
+            json!({"op": "invite", "team": "core", "member": "you@example.com"}),
+            json!({"op": "remove", "team": "core", "member": "actor:act_2"}),
             json!({"op": "leave", "team": "core"}),
+            json!({"op": "policy", "team": "core", "policy": "delegating"}),
+            json!({"op": "members", "team": "core"}),
+            json!({"op": "withdraw", "team": "core", "member": "you@example.com"}),
+            json!({"op": "archive", "team": "core"}),
+            json!({"op": "create_alias", "team": "core", "name": "lead"}),
+            json!({"op": "delete_alias", "team": "core", "name": "lead"}),
         ]
     );
 }
