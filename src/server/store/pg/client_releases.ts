@@ -24,7 +24,7 @@ export function makePgClientReleases(): ClientReleasesStore {
           UNION ALL
           SELECT c.client_id, c.release FROM client_releases c JOIN oauth_grants g ON g.id = c.credential_id
           WHERE c.seen_at >= ${since} AND c.credential_kind = 'grant' AND g.revoked_at IS NULL AND g.expires_at > ${now}
-        ) w GROUP BY client_id, release ORDER BY credentials DESC, client_id, release LIMIT ${limit}`;
+        ) w GROUP BY client_id, release ORDER BY credentials DESC, client_id NULLS FIRST, release LIMIT ${limit}`;
       return rows.map((x): ClientReleaseGroup => ({ client_id: x.client_id as string | null, release: x.release as string, credentials: int8(x.credentials) }));
     },
     async prune(tx, before) {

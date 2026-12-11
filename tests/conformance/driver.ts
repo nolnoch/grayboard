@@ -10,6 +10,8 @@ import { closeSessions, localSession } from "../support/mcp.ts";
 import { PG_URL, pgDatabase, type PgDatabase } from "../support/pg.ts";
 import { pgServers } from "../support/pg_server.ts";
 import { ServerProcess, TEST_BACKEND, TestServer } from "../support/server.ts";
+import { RELEASE_HEADER } from "../../src/shared/http.ts";
+import { RELEASE } from "../../src/shared/release.ts";
 
 export type Mode = "local" | "hosted";
 
@@ -177,7 +179,7 @@ export function rustDriver(bin: string): Driver {
         });
         const admin = await server.login(RUST_ADMIN);
         const post = async (path: string, body: unknown) => {
-          const r = await fetch(`${server!.base}${path}`, { method: "POST", headers: { Authorization: `Bearer ${admin}` }, body: JSON.stringify(body) });
+          const r = await fetch(`${server!.base}${path}`, { method: "POST", headers: { Authorization: `Bearer ${admin}`, [RELEASE_HEADER]: RELEASE }, body: JSON.stringify(body) });
           const text = await r.text();
           if (r.status !== 201) throw new Error(`${path} answered ${r.status}: ${text}`);
           return JSON.parse(text);

@@ -25,7 +25,7 @@ export const CLIENT_RELEASES_SUMMARY = `SELECT client_id, release, COUNT(*) AS c
     UNION ALL
     SELECT c.client_id, c.release FROM client_releases c JOIN oauth_grants g ON g.id = c.credential_id
     WHERE c.seen_at >= ? AND c.credential_kind = 'grant' AND g.revoked_at IS NULL AND g.expires_at > ?
-  ) GROUP BY client_id, release ORDER BY credentials DESC, client_id, release LIMIT ?`;
+  ) GROUP BY client_id, release ORDER BY credentials DESC, client_id NULLS FIRST, release LIMIT ?`;
 
 export function makeSqliteClientReleases(): ClientReleasesStore {
   return {
