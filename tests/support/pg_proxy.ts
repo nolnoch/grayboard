@@ -44,3 +44,43 @@ export function commitCutProxy(dbUrl: string, mode: CommitCut): CommitCutProxy {
     stop() { for (const sock of sockets) sock.end(); proxy.stop(true); },
   };
 }
+
+// A proxy that forwards both ways until `blackhole()`, then drops every byte while keeping each socket open: a network
+// partition, as the client sees it. Its upstream backends stay alive and keep their locks (#1754).
+export type BlackholeProxy = { url: string; blackhole(): void; stop(): void };
+
+export function blackholeProxy(dbUrl: string): BlackholeProxy {
+  const target = new URL(dbUrl);
+  const sockets = new Set<{ end(): void }>();
+  let dropping = false;
+  type Link = { up?: { write(d: Uint8Array): number; end(): void }; pending: Uint8Array[] };
+  const proxy = Bun.listen<Link>({
+    hostname: "127.0.0.1", port: 0,
+    socket: {
+      open(client) {
+        client.data = { pending: [] };
+        sockets.add(client);
+        void Bun.connect({ hostname: target.hostname, port: Number(target.port), socket: {
+          open(up) { sockets.add(up); client.data.up = up; for (const b of client.data.pending) up.write(b); client.data.pending = []; },
+          data(_up, d) { if (!dropping) client.write(d); },
+          close() { client.end(); },
+          error() { client.end(); },
+        } }).catch(() => client.end());
+      },
+      data(client, d) {
+        if (dropping) return;
+        const buf = Buffer.from(d);
+        if (client.data.up) client.data.up.write(buf); else client.data.pending.push(buf);
+      },
+      close(client) { client.data.up?.end(); },
+    },
+  });
+  const url = new URL(dbUrl);
+  url.hostname = "127.0.0.1";
+  url.port = String(proxy.port);
+  return {
+    url: url.toString(),
+    blackhole() { dropping = true; },
+    stop() { for (const sock of sockets) sock.end(); proxy.stop(true); },
+  };
+}

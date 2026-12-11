@@ -385,6 +385,9 @@ export interface Repo {
   // Async for Postgres (#807 P3 C11a), whose pool and LISTEN connection close over the network: every caller awaits
   // it, or a process exiting first leaves them open.
   close(): Promise<void>;
+  // A Postgres server's instance lock (#1754, store/pg/instance_lock.ts): "unverified" while writes are fenced, which
+  // /healthz reports; verifiedAgeMs, the metrics gauge. Absent on SQLite, whose flock can't be lost while the process lives, and on a Repo opened without one.
+  instanceLock?: { state(): "held" | "unverified"; verifiedAgeMs(): number };
   cursors: CursorsStore;
   // The admin dashboard's paginated reads (store/admin.ts, #1651).
   admin: AdminStore;

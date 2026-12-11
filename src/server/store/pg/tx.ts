@@ -488,10 +488,14 @@ export type PgTransactions = {
 // body; also when such a COMMIT's outcome is unknown, since a bump is always safe. Set, it costs each write one round
 // trip before COMMIT to read the mark.
 //
+// `fence` (#1754): called after the body, its beforeCommit hooks and the auth mark's read, immediately before COMMIT.
+// It throws while the instance lock (instance_lock.ts) is unverified, so the transaction rolls back: a server that
+// can't show it's alone commits nothing.
+//
 // `writers` (W, default DEFAULT_DATABASE_WRITERS, production's): the write pool's size and the scheduler's cap. With
 // every body exclusive, any W runs them one at a time, as the single queue did; W bounds only how many keyed bodies
 // overlap. 1 is the single queue, the A/B control.
-export function makePgTransactions(url: string, { ownAuthCommit, writers = DEFAULT_DATABASE_WRITERS, ...opts }: Omit<PgOptions, "connection"> & { ownAuthCommit?: () => void; writers?: number } = {}): PgTransactions {
+export function makePgTransactions(url: string, { ownAuthCommit, fence, writers = DEFAULT_DATABASE_WRITERS, ...opts }: Omit<PgOptions, "connection"> & { ownAuthCommit?: () => void; fence?: () => void; writers?: number } = {}): PgTransactions {
   const connection = { default_transaction_read_only: "on", lock_timeout: "5000" };
   const queue = new WriteQueue(writers);
   const sql = openPg(url, { ...opts, connection });
@@ -533,6 +537,7 @@ export function makePgTransactions(url: string, { ownAuthCommit, writers = DEFAU
               if (marked && held) throw new Error(`a keyed write body (keys ${[...held].join(", ")}) wrote an auth table (gb.auth_touched): auth-table writers run in an exclusive body (write); rolled back (docs/future/postgres-server.md D4, D5)`);
               touched = marked;
             }
+            fence?.();
             fulfilled = true;
             // Boxed: Bun's handling of a callback's array result can't touch the body's value.
             return { v };

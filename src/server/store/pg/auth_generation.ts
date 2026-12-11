@@ -32,6 +32,7 @@ import { makeAuthCache, type AuthCache, type AuthGenerationSource } from "../aut
 import type { OAuthStore } from "../../oauth-types.ts";
 import type { UsersStore } from "../identity.ts";
 import { pgOf, type PgTransactions } from "./tx.ts";
+import { realTimers, type PgTimers } from "./timers.ts";
 
 export const AUTH_CHANNEL = "gb_auth";
 export const HEARTBEAT_PREFIX = "hb:";
@@ -42,16 +43,6 @@ export type PgListener = Pick<SQL, "listen" | "close">;
 // Opens a listener instance; `onclose` runs whenever its connection closes.
 export type OpenListener = (onclose: (error: Error | null) => void) => PgListener;
 
-// The source's clocks: the heartbeat's interval and the retry's delay, each returning its cancel. A test drives them
-// by hand; the real ones don't keep the process alive.
-export type AuthTimers = {
-  every(ms: number, fn: () => void): () => void;
-  after(ms: number, fn: () => void): () => void;
-};
-export const realTimers: AuthTimers = {
-  every(ms, fn) { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); },
-  after(ms, fn) { const t = setTimeout(fn, ms); t.unref(); return () => clearTimeout(t); },
-};
 
 // The production listener: one connection, labelled in pg_stat_activity.
 export function openPgListener(url: string, applicationName = "grayboard-auth-listen"): OpenListener {
@@ -76,7 +67,7 @@ export function makePgAuthGeneration({ url, transactions, heartbeatMs = 5000, st
   heartbeatMs?: number;
   startTimeoutMs?: number;
   openListener?: OpenListener;
-  timers?: AuthTimers;
+  timers?: PgTimers;
 }): PgAuthGeneration {
   let n = 0, on = false, closed = false, started = false;
   // The current instance: a callback from any other is stale and changes nothing.

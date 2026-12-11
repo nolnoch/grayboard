@@ -103,7 +103,7 @@ async function openStore(path: string | undefined): Promise<Store> {
   const pg = await pgDatabase({ max: 1 });
   const config = fixtureConfig({ kind: "postgres", url: pg.url });
   let repo: Repo;
-  try { repo = await openRepo(config, { pool: { applicationName: "gb-test", max: 4 } }); }
+  try { repo = await openRepo(config, { pool: { applicationName: "gb-test", max: 4 }, instanceLock: null }); }
   catch (error) { await pg[Symbol.asyncDispose](); throw error; }
   return {
     repo, config,

@@ -71,7 +71,7 @@ async function parseBody<T>(req: Request): Promise<T | null> {
 // store read on the read handle (#807 P3 C10d2-a); requests that arrive while one is in flight share it. It probes the
 // reader connection only: a writer that can no longer write passes it.
 export const HEALTH_TTL_MS = 1000;
-const health = new WeakMap<Repo, { at: number; ok: boolean; lagging?: boolean }>();
+const health = new WeakMap<Repo, { at: number; ok: boolean; lagging?: boolean; fenced?: boolean }>();
 const probing = new WeakMap<Repo, Promise<boolean>>();
 function probe(repo: Repo): Promise<boolean> {
   let p = probing.get(repo);
@@ -90,9 +90,18 @@ export async function healthz(repo: Repo, now = performance.now(), gate: LagGate
   if (!cached || now - cached.at >= HEALTH_TTL_MS) {
     const ok = await probe(repo);
     // The lag verdict outlives the probe's window, so its state-change log line fires once, not every second.
-    health.set(repo, cached = { at: now, ok, lagging: health.get(repo)?.lagging });
+    const prev = health.get(repo);
+    health.set(repo, cached = { at: now, ok, lagging: prev?.lagging, fenced: prev?.fenced });
   }
   if (!cached.ok) return jsonErr("internal", "db not reachable", 503);
+  // A Postgres server whose instance lock is unverified refuses writes (#1754): a readiness probe or deploy check sees
+  // it. Read live, not cached: the fence moves at its own pace. The journal gets one line per change of state.
+  const fenced = repo.instanceLock?.state() === "unverified";
+  if (fenced !== !!cached.fenced) {
+    cached.fenced = fenced;
+    console.error(fenced ? "[grayboard] healthz: failing while the instance lock is unverified (writes are refused)" : "[grayboard] healthz: instance lock verified again");
+  }
+  if (fenced) return json({ ok: false, version: pkg.version, code: "instance_lock_unverified", message: "instance lock unverified; writes are refused" }, 503);
   // Sustained event-loop lag fails the check (#805), with the version kept so a deploy check still
   // tells a restarted server from a stale one. The journal gets one line per change of state.
   const lag = lagVerdict(windows, gate, sampler);

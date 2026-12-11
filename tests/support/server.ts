@@ -120,7 +120,7 @@ export class TestServer {
         owned = { store: { kind: "postgres", url: db.url }, drop: () => db[Symbol.asyncDispose]() };
       }
       const config = serverConfig(dir, { store: owned.store, ...rest });
-      repo ??= config.store.kind === "postgres" ? await openRepo(config, { ...(start.now ? { now: start.now } : {}), pool: { applicationName: "gb-test", max: 4 } }) : undefined;
+      repo ??= config.store.kind === "postgres" ? await openRepo(config, { ...(start.now ? { now: start.now } : {}), pool: { applicationName: "gb-test", max: 4 }, instanceLock: null }) : undefined;
       try {
         return new TestServer(startServer(config, { background: false, ...start, ...(repo ? { repo } : {}) }), config, dir, owned);
       } catch (error) {
