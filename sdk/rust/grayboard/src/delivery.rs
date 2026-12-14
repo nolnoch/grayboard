@@ -3,10 +3,10 @@
 //! Deliberate differences from the controller, each a consequence of handing items to a caller instead of admitting them inline: one item is out at a time (the server receipts direct items only as an in-order prefix of unread), so the in-process dedup state is that one item rather than a 100-key set; the lease is renewed in the background while an item is out (the controller has no renew between admission and receipt, #845, because its admission is inline and fast); a `Delivery` dropped without `receipt()` is a failed admission.
 
 use crate::error::Error;
-use crate::session::{read_resource, subscriber_call};
+use crate::session::{declare, read_resource, session_gone, subscriber_call};
 use crate::tools::{
     BindArgs, DeliveryOpenArgs, DeliveryReceiptArgs, DeliveryReleaseArgs, DeliveryRenewArgs,
-    WhoamiArgs,
+    SubscriberWhoamiArgs,
 };
 use crate::transport::{Connection, Subscription, Timeouts};
 use futures_util::Stream;
@@ -532,6 +532,21 @@ impl Task {
             Error::Refusal { code, .. } if code == "alias_held" || code == "identity_unknown" => {
                 Err(e)
             }
+            // The session ended under the stream (#1690 §9): the refused call dropped its handle, so the next round's whoami finds nothing held and rebinds the remembered holds with create: false, minting a new session. Counted as a lease loss.
+            Error::Refusal { code, .. } if session_gone(code) => {
+                self.lose_lease();
+                self.recoveries += 1;
+                if self.recoveries > RECOVERY_LIMIT {
+                    return Err(Error::DeliveryStopped {
+                        code: "session_ended",
+                        item: self.pending_item(),
+                        message: format!(
+                            "the session ended four times without a healthy renew, the last: {e}"
+                        ),
+                    });
+                }
+                Ok(self.backoff(self.recoveries, self.t.backoff_unit))
+            }
             Error::Unauthorized(_)
             | Error::InsufficientScope
             | Error::Incompatible { .. }
@@ -593,7 +608,14 @@ impl Task {
     async fn release(&mut self) {
         if let Some(lease) = self.lease.take() {
             self.sub.set_lease(Some(lease.capability));
-            let _ = subscriber_call(&self.sub, &DeliveryReleaseArgs {}).await;
+            let sent = self.sub.identity.handle();
+            if subscriber_call(&self.sub, &DeliveryReleaseArgs {})
+                .await
+                .is_ok()
+                && let Some(h) = sent
+            {
+                self.sub.identity.ended(&h);
+            }
         }
         self.lose_lease();
     }
@@ -638,7 +660,7 @@ impl Task {
         sub.set_lease(None);
         let current = call!(
             &mut self.ctl,
-            subscriber_call(&sub, &WhoamiArgs {}),
+            subscriber_call(&sub, &SubscriberWhoamiArgs::default()),
             Fail::Err
         );
         // An invalid whoami (a child session, a malformed hold) stops at once, as `model.ts` `bindingOf` does: retrying can't fix the server's answer.
@@ -705,6 +727,8 @@ impl Task {
                 ),
             });
         }
+        // A session minted by this round's bind (or the caller's) declares its delivery before the lease opens (#1690 §3).
+        call!(&mut self.ctl, declare(&sub), Fail::Err);
         let opened = call!(
             &mut self.ctl,
             subscriber_call(&sub, &DeliveryOpenArgs::default()),

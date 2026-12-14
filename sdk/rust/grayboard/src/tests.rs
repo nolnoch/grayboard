@@ -281,10 +281,14 @@ async fn envelope_headers_and_meta() {
             meta["io.modelcontextprotocol/clientCapabilities"],
             json!({})
         );
-        assert_eq!(meta["io.github.nolnoch.grayboard/sessionID"], "s-1");
+        // The session travels as the `session` argument (#1690 §2), never in `_meta`.
         assert_eq!(
-            meta["io.github.nolnoch.grayboard/delivery"],
-            json!({"mode": "push", "source": "rust-sdk-test"})
+            meta.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "io.modelcontextprotocol/clientCapabilities",
+                "io.modelcontextprotocol/clientInfo",
+                "io.modelcontextprotocol/protocolVersion"
+            ]
         );
         assert_eq!(req.body["jsonrpc"], "2.0");
     }
@@ -813,12 +817,15 @@ async fn ending_a_session_cancels_an_in_flight_request() {
     let fake = Fake::start(false, |req, _| {
         if req.method() == "subscriptions/listen" {
             listen_reply(req, &["grayboard://inbox"], vec![], Duration::from_secs(5))
+        } else if req.body["params"]["name"] == "bind" {
+            Reply::result(req, json!({"content": [{"type": "text", "text": "{}"}], "structuredContent": {"session": HANDLE, "held": ["w-1"]}}))
         } else {
             Reply::result(req, json!({"content": [{"type": "text", "text": "{}"}]}))
         }
     })
     .await;
     let s = session(&fake);
+    s.native_call("bind", json!({"name": "w-1"})).await.unwrap();
     let mut sub = s.listen(&["grayboard://inbox"]).await.unwrap();
     let waiting = tokio::spawn(async move { sub.next().await });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -826,6 +833,10 @@ async fn ending_a_session_cancels_an_in_flight_request() {
     assert!(matches!(waiting.await.unwrap(), Err(Error::Cancelled)));
     let end = fake.calls("tools/call");
     assert_eq!(end.last().unwrap().body["params"]["name"], "session_end");
+    assert_eq!(
+        end.last().unwrap().body["params"]["arguments"]["session"],
+        HANDLE
+    );
 }
 
 #[test]
@@ -926,6 +937,9 @@ impl Credential for Rotating {
     }
 }
 
+/// A session handle as the server mints it (`gbs_` and 43 url-safe base64 characters).
+pub(crate) const HANDLE: &str = "gbs_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 /// The headers and body fields `scripts/record_rust_fixtures.ts` keeps, normalized the same way.
 fn normalized(req: &Req) -> Value {
     // The HTTP stack's own headers; every other header is compared, as the recorder keeps it.
@@ -956,6 +970,9 @@ fn normalized(req: &Req) -> Value {
     if body["params"].get("requestId").is_some() {
         body["params"]["requestId"] = json!("<id>");
     }
+    if body["params"]["arguments"].get("session").is_some() {
+        body["params"]["arguments"]["session"] = json!("<handle>");
+    }
     json!({"headers": headers, "body": body})
 }
 
@@ -965,6 +982,14 @@ async fn requests_match_the_reference_clients_recording() {
     let fixture: Value =
         serde_json::from_str(include_str!("../../schema/wire/requests.json")).unwrap();
     let fake = Fake::start(false, |req, _| match req.method() {
+        "tools/call" if req.body["params"]["name"] == "bind" => Reply::result(
+            req,
+            json!({"content": [{"type": "text", "text": "ok"}], "structuredContent": {"session": HANDLE, "held": ["fixture-w1"]}}),
+        ),
+        "tools/call" if req.body["params"]["name"] == "session_update" => Reply::result(
+            req,
+            json!({"content": [{"type": "text", "text": "{}"}]}),
+        ),
         "tools/call" if req.body["params"]["name"] == "delivery_open" => Reply::result(
             req,
             json!({"content": [{"type": "text", "text": "{\"capability\": \"cap-1\"}"}]}),
@@ -998,7 +1023,7 @@ async fn requests_match_the_reference_clients_recording() {
     .unwrap()
     .with_timeouts(fast());
     let s = client.session(
-        fixture["session"].as_str().unwrap(),
+        "fixture-session",
         DeliveryMode::push(fixture["source"].as_str().unwrap()).unwrap(),
     );
     let mut seen = 0;
@@ -1023,6 +1048,10 @@ async fn requests_match_the_reference_clients_recording() {
     took("native_list_tools");
     s.subscriber_connection().discover().await.unwrap();
     took("subscriber_discover");
+    crate::session::declare(s.subscriber_connection())
+        .await
+        .unwrap();
+    took("declare_delivery");
     let lease = s.call_subscriber("delivery_open", json!({})).await.unwrap();
     took("subscriber_call");
     s.list_subscriber_tools().await.unwrap();

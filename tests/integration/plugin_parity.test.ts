@@ -221,20 +221,6 @@ test("a repeat of a dm_send with `as`, holds unchanged, replays the first result
   expect(retry).toMatchObject({ message_id: first.message_id, replayed: { ref: { kind: "message", id: first.message_id } } });
 });
 
-// hosted twin: #451 (tools-only writes_as). hub.test.ts's tools-only test
-// covers its pushes; this is its reads of the name's mail.
-test("a tools-only session beside the owner reads the name's mail, and isn't pushed it", async () => {
-  const alice = await srv.login(A);
-  const owner = srv.appSession(alice, "be");
-  const tools = srv.appSession(alice, "be", { push: false });
-  await Promise.all([owner.connect(), tools.connect()]);
-  const fe = await srv.hosted(B, "fe");
-  expect(await fe.call<SendResult>("dm_send", { to: `${A}/be`, body: "hi" })).toMatchObject({ delivered_now: true });
-  expect((await tools.inbox()).unanswered.map((m) => m.body)).toEqual(["hi"]);
-  expect((await owner.next(direct())).message.body).toBe("hi");
-  await tools.none(direct());
-});
-
 // A refused write's files are released by the client (the plugin, and
 // hosted-core's proxy: hosted_core_proxy.test.ts); the server's half is that
 // a refused dm_send or board_post binds none of them, and the release

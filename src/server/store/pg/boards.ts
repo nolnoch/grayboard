@@ -68,7 +68,7 @@ import { bindLocked, dropAttachments, lockUnsent, withAttachments } from "./atta
 import { foreignKeyViolation } from "./errors.ts";
 import { int8, int8OrNull } from "./sql.ts";
 import { insertClaimEvent, queueBoardKey } from "./claims.ts";
-import { memoized, pgOf, refuseKeyed, type PgFragment, type PgSql } from "./tx.ts";
+import { appendedOn, memoized, pgOf, refuseKeyed, type PgFragment, type PgSql } from "./tx.ts";
 
 type Row = Record<string, unknown>;
 
@@ -311,6 +311,15 @@ export function makePgBoards({ clock }: { clock: () => number }): BoardsStore {
       const posts = rows.slice(0, limit).reverse().map(r => toPost(r));
       return { posts: await withAttachments(sql, "post", posts), next_before_id: more ? posts[0]!.id : null };
     },
+    async postsAfter(r, board, afterId, limit) {
+      const sql = pgOf(r);
+      const rows: Row[] = await sql`SELECT ${postCols(sql)} FROM posts p WHERE p.board = ${board} AND p.id > ${afterId} ORDER BY p.id ASC LIMIT ${limit}`;
+      return withAttachments(sql, "post", rows.map(r => toPost(r)));
+    },
+    async lastPostId(r, board) {
+      const [row] = await pgOf(r)`SELECT COALESCE(MAX(id), 0) AS id FROM posts WHERE board = ${board}`;
+      return int8(row!.id);
+    },
     async pendingPushes(r, handle) {
       const sql = pgOf(r);
       // The post's queue claim key when `handle` holds it (core pendingPushes, #1640).
@@ -542,6 +551,7 @@ export function makePgBoards({ clock }: { clock: () => number }): BoardsStore {
           VALUES (${p.board}, ${p.author}, ${p.body}, ${p.parentId}::int8, ${p.now}, ${p.expiresAt}::int8, ${p.authorId}::text, ${p.via}::text,
             ${p.authorUser}::text, ${p.human === true},
             COALESCE((SELECT ri.root_id FROM ids ri WHERE ri.id = ${p.authorId}::text), ${p.authorId}::text)) RETURNING ${postCols(sql)}`;
+        appendedOn(tx, { kind: "post", board: p.board });
         return toPost(row);
       } catch (e) {
         if (p.parentId !== null && foreignKeyViolation(e) === POST_PARENT_CONSTRAINT) throw new MissingPost(p.parentId, p.board);

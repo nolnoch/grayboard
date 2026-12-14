@@ -12,13 +12,14 @@ const checked = <T>(result: OAuthResult<T>): T => {
 };
 
 // Trusted test-only issuance through the same atomic consent/code lifecycle as the AS, in one queued body (#807 P1b-4f).
-// `grantId` seeds the grant's id (a '-'-leading one, #1583); random by default.
-export function issueOAuth(repo: Repo, resource: string, email = "alice@example.com", scopes = ["grayboard:tools"], now = Date.now(), clientId = "test-native", grantId = random()) {
-  return seed(repo, tx => issueNow(repo, tx, resource, email, scopes, now, clientId, grantId));
+// `grantId` seeds the grant's id (a '-'-leading one, #1583); random by default. `writeCapable` is the consent-time bit
+// (#1683 B): false stands for a grant consented while its client wasn't write-trusted.
+export function issueOAuth(repo: Repo, resource: string, email = "alice@example.com", scopes = ["grayboard:tools"], now = Date.now(), clientId = "test-native", grantId = random(), writeCapable = true) {
+  return seed(repo, tx => issueNow(repo, tx, resource, email, scopes, now, clientId, grantId, writeCapable));
 }
 export type IssuedOAuth = Awaited<ReturnType<typeof issueOAuth>>;
 
-async function issueNow(repo: Repo, tx: Tx, resource: string, email: string, scopes: string[], now: number, clientId: string, grantId: string) {
+async function issueNow(repo: Repo, tx: Tx, resource: string, email: string, scopes: string[], now: number, clientId: string, grantId: string, writeCapable: boolean) {
   // A service principal (#270) has no sign-in, so upsertByEmail refuses its name: issue to the existing row, an
   // in-process shortcut for tests that don't exercise the client-credentials grant at /oauth/token itself.
   const existing = await repo.users.findByEmail(tx, email);
@@ -29,7 +30,7 @@ async function issueNow(repo: Repo, tx: Tx, resource: string, email: string, sco
   checked(await repo.oauth.createBrowserSession(tx, { sessionHash, userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.browser }, now));
   checked(await repo.oauth.createRequest(tx, request, now));
   checked(await repo.oauth.bindRequestSession(tx, request.requestHash, request.browserHash, sessionHash, now));
-  const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code };
+  const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code, writeCapable };
   checked(await repo.oauth.decideRequest(tx, { requestHash: request.requestHash, browserHash: request.browserHash, csrfHash: request.csrfHash, sessionHash, approve: true, code }, now));
   const token = random(), refreshToken = random();
   const tokens = { ...binding, accessHash: hashToken(token), refreshHash: hashToken(refreshToken), accessExpiresAt: now + OAUTH_TTL.access, refreshExpiresAt: now + OAUTH_TTL.refresh };

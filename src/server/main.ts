@@ -64,4 +64,6 @@ console.log(`grayboard server: built-in clients: ${BUILTIN_CLIENT_IDS.join(", ")
 console.log(`grayboard server: IdP re-auth: ${describeReauth(config)}`);
 const cimdClients = config.oauthCimdClients ?? [];
 console.log(`grayboard server: metadata-document clients: ${cimdClients.length ? cimdClients.join(", ") : "none"}`);
+const cimdWrite = config.oauthCimdWriteClients ?? [];
+console.log(`grayboard server: metadata-document clients trusted to write: ${cimdWrite.length ? cimdWrite.join(", ") : "none"}`);
 

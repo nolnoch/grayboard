@@ -7,7 +7,7 @@ import { Controller as CoreController } from "../src/core/controller.js";
 import { Diagnostics, failureCode, failureMessage as failureMessageWith } from "../src/core/diagnostics.js";
 const failureMessage = (error: unknown) => failureMessageWith(error, "explicitly enroll again");
 import { observeEvents } from "../src/core/events.js";
-import { Wire, LAUNCHER_META, SUGGESTED_META, LeaseUnavailable, ServerBusy, ServerUnreachable, SubscriberError } from "../src/core/wire.js";
+import { Wire, LeaseUnavailable, ServerBusy, ServerUnreachable, SessionEnded, SubscriberError } from "../src/core/wire.js";
 import { Approval, METADATA, enrollmentHash, type OpenCodeEnrollment as Enrollment } from "../src/approval.js";
 import { AccessExpired, Refusal, type Item } from "../src/core/model.js";
 import { NEW_RUN, SIGN_IN, type StaticMode } from "../src/binding.js";
@@ -18,6 +18,17 @@ import { FailedContinuation } from "./failed-continuation.js";
 import { observeRuns } from "./subscriber-work.js";
 import { barrier, bounded } from "./reload-state.js";
 import { afterProducers } from "./causal.js";
+const HANDLE_R = "gbs_" + "R".repeat(43);
+// The fake names a session by its OpenCode ID: a handle carries it (`fakeHandle`); a wire naming none learns it from its
+// token, which `tagged` suffixes with the enrollment's session (OpenCode's credential is one for every session).
+const fakeHandle = (sessionID: string, n: number) => `gbs_${`${Buffer.from(sessionID).toString("hex")}_${n}_`.padEnd(43, "-")}`;
+const fakeSession = (handle: string) => Buffer.from(handle.slice(4).split("_")[0]!, "hex").toString();
+const TAG = "\u0000session:";
+function tagged(controller: Controller): Controller {
+  const binding = controller.binding, token = binding.token.bind(binding);
+  binding.token = async (e: Parameters<typeof token>[0]) => `${await token(e)}${TAG}${e.sessionID}`;
+  return controller;
+}
 
 type Row = { held: string[]; ownership: number; generation: number; capability?: string };
 function runtime(options: { name?: string; create?: boolean; static?: StaticMode } = {}, wait?: (ms: number, signal: AbortSignal) => Promise<void>) {
@@ -31,26 +42,53 @@ function runtime(options: { name?: string; create?: boolean; static?: StaticMode
   let subscription: (() => Promise<void> | undefined) | undefined;
   const node = (id: string, parentID?: string) => { nodes.set(id, { id, parentID, time: {}, metadata: {} }); };
   node("R"); node("B"); node("C", "R"); node("G", "C");
-  const bind = (id: string, name: string) => { const old = rows.get(id), address = name.includes("/") ? name : `you@example.com/${name}`, held = old?.held ?? []; rows.set(id, { held: held.includes(address) ? held : [...held, address], ownership: old?.ownership ?? ++ownership, generation: (old?.generation ?? 0) + 1 }); };
+  const hold = (id: string, name: string) => { const old = rows.get(id), address = name.includes("/") ? name : `you@example.com/${name}`, held = old?.held ?? []; rows.set(id, { held: held.includes(address) ? held : [...held, address], ownership: old?.ownership ?? ++ownership, generation: (old?.generation ?? 0) + 1 }); };
+  // Every handle the fake minted, with the root handle a child's was registered under; the handles it ended (#1690 §2):
+  // a call naming one is refused session_ended. A root's end ends its children's handles with it (§4).
+  const handles = new Map<string, { id: string; root?: string }>(), endedHandles = new Set<string>();
+  let minted = 0;
+  const mint = (id: string, root?: string) => { const h = fakeHandle(id, ++minted); handles.set(h, { id, ...(root ? { root } : {}) }); return h; };
+  const endHandle = (handle: string) => { endedHandles.add(handle); for (const [h, m] of handles) if (m.root === handle) endedHandles.add(h); };
+  // A session the server already holds bound: its row, and the handle its earlier bind left in the plugin's storage.
+  const bind = (id: string, name: string) => {
+    hold(id, name);
+    const stored = storage.get(`handle:${id}`) as string | undefined;
+    if (!stored || endedHandles.has(stored)) storage.set(`handle:${id}`, mint(id));
+  };
   class FakeWire {
     capability?: string;
     admissionRetryAfterMs?: number;
     client = { setNotificationHandler: () => {} };
-    constructor(_config: unknown, _auth: unknown, readonly signal: AbortSignal, readonly sessionID: string) {}
-    async connect() { await observation?.("connect", this.signal); }
+    sessionID = "";
+    constructor(_config: unknown, readonly auth: { token(): Promise<string> }, readonly signal: AbortSignal, public handle?: string) {
+      if (handle) this.sessionID = fakeSession(handle);
+    }
+    async connect() {
+      if (!this.handle) { const token = await this.auth.token(); this.sessionID = token.slice(token.indexOf(TAG) + TAG.length); }
+      await observation?.("connect", this.signal);
+    }
     async close() {}
     async call(name: string, args: Record<string, unknown> = {}) {
       calls.push({ sessionID: this.sessionID, name, args });
+      if (this.handle && endedHandles.has(this.handle)) throw new SessionEnded("session_ended");
       let row = rows.get(this.sessionID);
       if (name === "whoami") { await observation?.("whoami"); return { held: row?.held ?? [], primary: row?.held[0] ?? null, ownership: row?.ownership ?? null, ...(!row?.held.length ? { unbound: true, candidates: ["be", "fe"] } : {}) }; }
       if (name === "bind") {
         if (refuseBind) throw new SubscriberError("alias_held", undefined, "the hosted session ses_other, in /work/app, last seen 3s ago");
-        bind(this.sessionID, args.name as string); row = rows.get(this.sessionID)!;
+        hold(this.sessionID, args.name as string); row = rows.get(this.sessionID)!;
         await observation?.("bind");
-        return { name: row.held[0]!.split("/")[1], ownership: row.ownership, instructions: ["bound"] };
+        if (!this.handle) this.handle = mint(this.sessionID);
+        return { name: row.held[0]!.split("/")[1], ownership: row.ownership, instructions: ["bound"], session: this.handle };
       }
-      if (name === "session_register") { await holdRegister?.(); return { registered: true }; }
-      if (name === "session_end" || name === "delivery_release") { rows.delete(this.sessionID); return { ok: true }; }
+      if (name === "session_register") { await holdRegister?.(); return { child: args.child, session: mint(args.child as string, this.handle!), instructions: "registered" }; }
+      if (name === "session_end") {
+        const child = args.child as string | undefined;
+        if (child) { for (const [h, m] of handles) if (m.id === child && m.root === this.handle) endHandle(h); }
+        else if (this.handle) endHandle(this.handle);
+        rows.delete(child ?? this.sessionID);
+        return { ok: true };
+      }
+      if (name === "delivery_release") { rows.delete(this.sessionID); return { ok: true }; }
       if (name === "delivery_open") {
         if (!row?.held.length) throw new Error("unbound");
         row.capability = (String(row.ownership) + String(row.generation)).padEnd(43, "a");
@@ -87,10 +125,11 @@ function runtime(options: { name?: string; create?: boolean; static?: StaticMode
     },
     tool: { list: async () => ["bind", "dm_send", "whoami"].map(name => ({ id: `grayboard_${name}`, options: { namespace: "grayboard" } })) },
   } as unknown as Context;
-  const controller = new Controller(ctx, { mcpName: "grayboard", ...options }, FakeWire as unknown as typeof Wire, wait);
+  const controller = tagged(new Controller(ctx, { mcpName: "grayboard", ...options }, FakeWire as unknown as typeof Wire, wait));
   const before = (sessionID: string, tool = "grayboard_dm_send") => controller.before({ sessionID, tool, id: "call" });
+  const native = (sessionID: string, tool = "grayboard_dm_send") => nativeCall(controller, sessionID, tool);
   const after = (sessionID: string, name: string) => controller.after({ sessionID, tool: "grayboard_bind", id: "call", status: "completed", result: { output: { name, ownership: rows.get(sessionID)?.ownership, instructions: ["bound"] } } });
-  return { ctx, controller, observe: (call: (operation: string, signal: AbortSignal) => Promise<void>) => { observation = call; }, subscriptions: (call: () => Promise<void> | undefined) => { subscription = call; }, readFailure: (call: () => void) => { readFailure = call; }, restart: (restartWait?: (ms: number, signal: AbortSignal) => Promise<void>) => new Controller(ctx, { mcpName: "grayboard", ...options }, FakeWire as unknown as typeof Wire, restartWait), rows, storage, nodes, calls, admissions, batches, bind, before, after, f, throttle: (count: number) => { throttledReads = count; }, holdRegistration: (call: () => Promise<void>) => { holdRegister = call; }, admission: (call: () => Promise<void>) => { admit = call; }, rejectReceipt: () => { holdReceipt = true; }, refuse: () => { refuseBind = true; } };
+  return { ctx, controller, observe: (call: (operation: string, signal: AbortSignal) => Promise<void>) => { observation = call; }, subscriptions: (call: () => Promise<void> | undefined) => { subscription = call; }, readFailure: (call: () => void) => { readFailure = call; }, restart: (restartWait?: (ms: number, signal: AbortSignal) => Promise<void>) => tagged(new Controller(ctx, { mcpName: "grayboard", ...options }, FakeWire as unknown as typeof Wire, restartWait)), rows, storage, nodes, calls, admissions, batches, bind, before, native, after, f, throttle: (count: number) => { throttledReads = count; }, holdRegistration: (call: () => Promise<void>) => { holdRegister = call; }, admission: (call: () => Promise<void>) => { admit = call; }, rejectReceipt: () => { holdReceipt = true; }, refuse: () => { refuseBind = true; } };
 }
 test("diagnostic failures never inspect hostile error properties and retain cleanup classification", async () => {
   let reads = 0; const error = new Error();
@@ -329,13 +368,22 @@ test("one event failure cannot lose later credential latching; stream retries ar
   } finally { abort.abort(); await r.controller.close(); }
 });
 
+// A native tool call as OpenCode runs it (#1690 §9): its before hook, then the execute's handle (a child registers
+// there), then its after hook, an error status when the handle was refused.
+async function nativeCall(controller: Controller, sessionID: string, tool = "grayboard_dm_send", id = "call") {
+  await controller.before({ sessionID, tool, id });
+  try { await controller.handle(sessionID, tool.replace(/^grayboard_/, "")); }
+  catch (error) { await controller.after({ sessionID, tool, id, status: "error" }); throw error; }
+  await controller.after({ sessionID, tool, id, status: "completed", result: { output: {} } });
+}
 test("expired capture deleting an unenrolled child does not terminate later credential events", async () => {
   const r = runtime(), abort = new AbortController(), failures: string[] = [];
   try {
-    r.bind("B", "fe"); await r.controller.enroll("B");
-    await r.before("G"); r.f.expire();
+    // R holds a handle without enrolling, so G registers under it, and its end needs, a capture.
+    r.bind("B", "fe"); await r.controller.enroll("B"); r.bind("R", "be");
+    await r.native("G"); r.f.expire();
     await observeEvents(async function* () {
-      yield { type: "session.deleted", data: { sessionID: "C" } };
+      yield { type: "session.deleted", data: { sessionID: "G" } };
       yield { type: "credential.switched", data: { integrationID: "native-integration" } };
       abort.abort();
     }, event => r.controller.observe(event.type, event.data), kind => failures.push(kind), abort.signal);
@@ -646,11 +694,11 @@ test("a native refresh that never lands within the rotation grace pauses, asks O
     expect(o.r.calls.some(c => ["delivery_release", "session_end"].includes(c.name))).toBe(false);
   } finally { await o.controller.close(); await o.r.controller.close(); }
 });
-test("a native call refused before dispatch never holds the reconnect (#661)", async () => {
+test("a native call refused at its handle never holds the reconnect (#661)", async () => {
   const o = await outage();
   try {
     o.r.holdRegistration(async () => { throw new Error("child_bound: end the child first"); });
-    await expect(o.controller.before({ sessionID: "G", tool: "grayboard_dm_send", id: "refused" })).rejects.toThrow("child_bound");
+    await expect(nativeCall(o.controller, "G", "grayboard_dm_send", "refused")).rejects.toThrow("child_bound");
     o.r.f.expire();
     o.stop();
     await until(() => o.r.f.reloads === 1, 1000);
@@ -673,7 +721,7 @@ test("a native call released by a reconnect waits for its tool to be listed agai
     listed = false;
     o.r.holdRegistration(async () => { throw new Error("child_bound: end the child first"); });
     let settled = false;
-    const native = o.controller.before({ sessionID: "G", tool: "grayboard_dm_send", id: "mid" }).finally(() => { settled = true; });
+    const native = nativeCall(o.controller, "G", "grayboard_dm_send", "mid").finally(() => { settled = true; });
     native.catch(() => {});
     const other = o.controller.before({ sessionID: "G", tool: "bash", id: "other" });
     for (let i = 0; i < 100; i++) await Promise.resolve();
@@ -890,7 +938,8 @@ test("approval without name does not bind, lease, admit or receipt; native compl
   const r = runtime();
   try {
     expect((await r.controller.enroll("R")).state).toBe("unbound");
-    expect(r.calls.map(c => c.name)).toEqual(["whoami"]);
+    // No handle yet: nothing is bound, so nothing is asked (#1690 §2).
+    expect(r.calls).toEqual([]);
     await r.before("R", "grayboard_bind"); r.bind("R", "be"); await r.after("R", "be");
     await until(() => r.controller.status().state === "active", 1000);
     expect(r.calls.filter(c => c.name === "delivery_open")).toHaveLength(1);
@@ -909,30 +958,34 @@ test("two approved roots on shared native config keep independent names, leases 
     expect(r.calls.filter(c => c.name === "delivery_open").map(c => c.sessionID)).toEqual(["R", "B"]);
   } finally { await r.controller.close(); }
 });
-test("before awaits G registration directly under R via C, rejects missing ancestry", async () => {
+test("a child's native call awaits G registration directly under R via C, rejects missing ancestry", async () => {
   const r = runtime(); let done!: () => void;
   try {
+    r.bind("R", "be"); await r.controller.enroll("R");
     r.holdRegistration(() => new Promise(resolve => { done = resolve; }));
-    let allowed = false; const pending = r.before("G").then(() => { allowed = true; });
+    let allowed = false; const pending = r.native("G").then(() => { allowed = true; });
     await until(() => !!done, 1000); expect(allowed).toBe(false);
-    expect(r.calls.at(-1)).toEqual({ sessionID: "R", name: "session_register", args: { child: "G", via: ["C"] } });
+    expect(r.calls.filter(c => c.name === "session_register")).toEqual([{ sessionID: "R", name: "session_register", args: { child: "G", via: ["C"] } }]);
     done(); await pending; expect(allowed).toBe(true);
-    r.nodes.delete("C"); await expect(r.before("G")).rejects.toThrow("missing C");
+    r.nodes.delete("C"); await expect(r.native("G")).rejects.toThrow("missing C");
   } finally { await r.controller.close(); }
 });
+// A descendant registers when it first calls (#1690 §9); its end is session_end {child} over the root's handle. A
+// root's end ends its children's handles with it (§4), so a child deleted after its root sends nothing.
 test("retained routes close children independently, child-first and root-first lifecycle are idempotent", async () => {
   const r = runtime();
+  const childEnds = (child: string) => r.calls.filter(c => c.name === "session_end" && c.args.child === child);
   try {
-    r.bind("R", "be"); await r.controller.enroll("R"); await r.before("G");
+    r.bind("R", "be"); await r.controller.enroll("R"); await r.native("C"); await r.native("G");
     r.nodes.delete("C"); await r.controller.observe("session.deleted", { sessionID: "C" });
     expect(r.rows.get("R")?.held).toEqual(["you@example.com/be"]);
     await r.controller.observe("session.deleted", { sessionID: "C" });
-    expect(r.calls.filter(c => c.name === "session_end" && c.sessionID === "C")).toHaveLength(1);
+    expect(childEnds("C")).toEqual([{ sessionID: "R", name: "session_end", args: { child: "C" } }]);
     r.nodes.delete("R"); await r.controller.observe("session.archived", { sessionID: "R" });
     await r.controller.observe("session.deleted", { sessionID: "G" });
-    expect(r.calls.filter(c => c.name === "session_end" && c.sessionID === "R")).toHaveLength(1);
-    expect(r.calls.filter(c => c.name === "session_end" && c.sessionID === "G")).toHaveLength(1);
-    await expect(r.before("G")).rejects.toThrow();
+    expect(r.calls.filter(c => c.name === "session_end" && c.args.child === undefined)).toHaveLength(1);
+    expect(childEnds("G")).toEqual([]);
+    await expect(r.native("G")).rejects.toThrow();
   } finally { await r.controller.close(); }
 });
 test("FOUR native rebinds preserve approval and reopen exactly once each without release", async () => {
@@ -1089,8 +1142,8 @@ test("ordinary native unbound result rebinds the durable name once with create:f
     await r.controller.after({ sessionID: "R", tool: "grayboard_whoami", id: "call", status: "completed", result: { output: { unbound: true, name: null, ownership: null } } });
     await until(() => r.calls.filter(c => c.name === "delivery_open").length === 2, 1000);
     expect(r.calls.filter(c => c.name === "bind").map(c => c.args)).toEqual([{ name: "you@example.com/be", create: false, where: "/worktree" }]);
-    await r.before("G");
-    expect(r.calls.at(-1)?.args).toEqual({ child: "G", via: ["C"] });
+    await r.native("G");
+    expect(r.calls.filter(c => c.name === "session_register").map(c => c.args)).toEqual([{ child: "G", via: ["C"] }]);
   } finally { await r.controller.close(); }
 });
 test("pause during awaited admission suppresses receipt without pretending host write was recalled", async () => {
@@ -1173,7 +1226,7 @@ test.each([true, false, undefined, "true", "false", 1, {}, null])("Promise lifec
   const connect = spyOn(Client.prototype, "connect").mockResolvedValue(undefined);
   const close = spyOn(Client.prototype, "close").mockResolvedValue(undefined);
   const call = spyOn(Wire.prototype, "call").mockImplementation(async function(this: Wire, name, args = {}) {
-    r.calls.push({ sessionID: this.sessionID, name, args });
+    r.calls.push({ sessionID: this.handle ?? "", name, args });
     complete();
     return {};
   });
@@ -1188,7 +1241,8 @@ test.each([true, false, undefined, "true", "false", 1, {}, null])("Promise lifec
       } },
     } as unknown as Context, () => {});
     await bound;
-    expect(r.calls).toEqual([{ sessionID: "R", name: "bind", args: { name: "fe", create: create === true, where: "/worktree" } }]);
+    // On a wire naming no session: the bind mints R's (#1690 §2).
+    expect(r.calls).toEqual([{ sessionID: "", name: "bind", args: { name: "fe", create: create === true, where: "/worktree" } }]);
     expect(savedRoots(r.storage)).toEqual([]);
     expect(r.nodes.get("R")!.metadata).toEqual({});
   } finally {
@@ -1196,18 +1250,23 @@ test.each([true, false, undefined, "true", "false", 1, {}, null])("Promise lifec
     call.mockRestore(); connect.mockRestore(); close.mockRestore();
   }
 });
-test.each([[true, true], ["true", false], [1, false], [undefined, false]])("plugin option launcher %j: the Controller's wires declare the launcher only for literal true (#520)", async (launcher, declared) => {
+test.each([[true, true], ["true", false], [1, false], [undefined, false]])("plugin option launcher %j: the Controller's session_update declares the launcher only for literal true (#520, #1690 §3)", async (launcher, declared) => {
   const { setup } = await import("../src/lifecycle.js");
   const r = runtime();
   let complete!: () => void;
   const bound = new Promise<void>(resolve => { complete = resolve; });
   const seen: unknown[] = [];
   const connect = spyOn(Client.prototype, "connect").mockResolvedValue(undefined);
-  const close = spyOn(Client.prototype, "close").mockResolvedValue(undefined);
-  const call = spyOn(Wire.prototype, "call").mockImplementation(async function(this: Wire) {
-    seen.push((this as unknown as { meta(): Record<string, unknown> }).meta());
-    complete();
-    return {};
+  // The bind mints the root's handle (no whoami before it: an unminted root has nothing bound); its session_update,
+  // on the same wire, the facts. That wire's close ends the configured bind.
+  let minted = false;
+  const close = spyOn(Client.prototype, "close").mockImplementation(async () => { if (minted) complete(); });
+  const call = spyOn(Wire.prototype, "call").mockImplementation(async function(this: Wire, name: string, args: Record<string, unknown> = {}) {
+    if (name === "whoami" || name === "session_update") seen.push({ name, args, handle: this.handle });
+    if (name !== "bind") return {};
+    minted = true;
+    this.handle = HANDLE_R;
+    return { session: HANDLE_R, id: "id-r", name: "fe", aliases: ["fe"] };
   });
   let cleanup: (() => void | Promise<void>) | void = undefined;
   try {
@@ -1220,7 +1279,8 @@ test.each([[true, true], ["true", false], [1, false], [undefined, false]])("plug
       } },
     } as unknown as Context, () => {});
     await bound;
-    expect(seen).toEqual([{ "ai.opencode/sessionID": "R", ...(declared ? { [LAUNCHER_META]: true } : {}), [SUGGESTED_META]: "worktree" }]);
+    // OpenCode declares no delivery (its port omits it), so with no launcher and no model there is nothing to send.
+    expect(seen).toEqual(declared ? [{ name: "session_update", args: { launcher: true }, handle: HANDLE_R }] : []);
   } finally {
     await cleanup?.(); await r.controller.close();
     call.mockRestore(); connect.mockRestore(); close.mockRestore();
@@ -1256,8 +1316,9 @@ test("registration refusal rejects the child's native call before dispatch", asy
   const r = runtime();
   try {
     r.holdRegistration(async () => { throw new Error("child_bound: end the child first"); });
-    await expect(r.before("G")).rejects.toThrow("child_bound");
-    expect(r.calls).toHaveLength(1);
+    r.bind("R", "be"); await r.controller.enroll("R");
+    await expect(r.native("G")).rejects.toThrow("child_bound");
+    expect(r.calls.filter(c => c.name === "session_register")).toHaveLength(1);
   } finally { await r.controller.close(); }
 });
 test("issued stamp mismatch never admits or receipts", async () => {

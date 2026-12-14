@@ -2,7 +2,7 @@
 // holds names by bind and unbind, a rebind leaves claims behind, and what the
 // server records. A session with no name only reads (#229, #282). Each
 // numbered title is the #182 acceptance criterion the test shows.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,8 +16,13 @@ import { board, direct } from "../support/events.ts";
 import { TestServer } from "../support/server.ts";
 import { until } from "../support/until.ts";
 import { seed } from "../support/seed.ts";
-import { drained, exec, rows as sqlRows } from "../support/repo_sql.ts";
+import { drained, everyRowIn, exec, rows as sqlRows } from "../support/repo_sql.ts";
 import { endId } from "../support/end_id.ts";
+import { accessAudits } from "../support/audit.ts";
+import { issueOAuth } from "../helpers/oauth.ts";
+import { HOSTED_CLIENT, HOSTED_SCOPES, HostedSession, HostedToolError } from "../support/hosted_session.ts";
+import { OPENCODE_CLIENT } from "../../src/server/oauth-config.ts";
+import { handleHash } from "../../src/server/hosted.ts";
 
 let srv: TestServer;
 let alice: string;
@@ -79,9 +84,13 @@ test("1, 3, 14: an unbound session only reads, is listed for its user only, and 
   await be.call("board_create", { name: "e2e", purpose: "fixtures" });
   await be.call("board_post", { board: "e2e", body: "hello" });
 
-  // An unbound hosted session reads, and receives nothing until it binds: it
-  // holds no lease.
+  // A hosted client with no session reads as its principal (#1690 §2); a session
+  // that binds a name and unbinds it is an unbound root, which reads and receives
+  // nothing until it binds again: it holds no lease.
   const s = await srv.hosted(A, null);
+  expect((await s.call<{ posts: { body: string }[] }>("board_read", { board: "e2e" })).posts.map((p) => p.body)).toEqual(["hello"]);
+  await s.bind("tmp");
+  await s.call("unbind", { name: "tmp" });
   expect((await s.call<{ posts: { body: string }[] }>("board_read", { board: "e2e" })).posts.map((p) => p.body)).toEqual(["hello"]);
 
   // An unbound application session is hosted's read-only kind: it no longer
@@ -94,6 +103,7 @@ test("1, 3, 14: an unbound session only reads, is listed for its user only, and 
   // durable store (#475); another user's don't. (u is an application session, no hosted
   // root, so nothing lists it.)
   const sId = (await s.call<{ unbound_sessions: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions.find((x) => x.self)!.session_id;
+  expect(sId).toBe(s.id!);
   const seen = (await be.call<{ unbound_sessions?: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions;
   expect(seen).toEqual([expect.objectContaining({ session_id: sId, unbound: true, online: true })]);
   expect(seen![0]!.self).toBeUndefined();
@@ -118,20 +128,18 @@ test("1, 3, 14: an unbound session only reads, is listed for its user only, and 
 test("#475 3: peer_list reads the user's unbound hosted roots from the durable store, not only those with a request in flight", async () => {
   const be = await srv.hosted(A, "be");
   const unbound = async () => ((await be.call<{ unbound_sessions?: { session_id: string }[] }>("peer_list", {})).unbound_sessions ?? []).map((u) => u.session_id);
-  // An unbound root that made its call and has nothing in flight: its client closed, its row lives on.
-  const quiet = await srv.hosted(A, null);
-  const id = ((await quiet.call<{ unbound_sessions: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions).find((u) => u.self)!.session_id;
+  // An unbound root (it bound a name and unbound it) with nothing in flight: its client closed, its row lives on.
+  const quiet = await srv.hosted(A, "tmp");
+  await quiet.call("unbind", { name: "tmp" });
+  const id = quiet.id!;
+  expect(((await quiet.call<{ unbound_sessions: { session_id: string; self?: true }[] }>("peer_list", {})).unbound_sessions).find((u) => u.self)!.session_id).toBe(id);
   await quiet.close();
   expect(await srv.app.repo.hosted.get(srv.app.repo.read, id)).toMatchObject({ root_session_id: null });
   expect(await unbound()).toEqual([id]);
-  // A tools-only root writes as its writes_as: it isn't an unbound session. (The bound root, be, isn't either.)
-  const row = (await srv.app.repo.hosted.get(srv.app.repo.read, id))!;
-  const tools = "id:toolsonly0001";
-  await seed(srv.app.repo, async tx => srv.app.repo.hosted.insert(tx, { ...row, session_id: tools, source_session_id: tools, ownership_id: await srv.app.repo.hosted.start(tx, tools, row.user_id, row.client_id, Date.now()), writes_as: `${A}/ci` }));
-  expect(await unbound()).toEqual([id]);
+  // The bound root, be, isn't an unbound session.
   // Another user's unbound root is never listed.
-  const bob = await srv.hosted("bob@example.com", null);
-  await bob.call("board_list", {});
+  const bob = await srv.hosted("bob@example.com", "tmp");
+  await bob.call("unbind", { name: "tmp" });
   await bob.close();
   expect(await unbound()).toEqual([id]);
   // Ended, its row is gone and so is its entry.
@@ -158,6 +166,99 @@ test("2, 13: a second session on a held explicit name starts unbound and names t
   expect(ev[1]!.session_id).not.toBe(firstId);
 }, 20_000);
 
+test("#1690 test 9: a lost bind answer: an unpresented, unlapsed root's name is taken at once by a bind from its authContext (unconfirmed); a presented one's is not, nor another client's", async () => {
+  // A bind whose answer the client never kept: the session is minted, its handle never presented.
+  const s = await srv.hosted(A, null, { delivery: false });
+  const lost = await s.callRaw("bind", { name: "fe", create: true });
+  const orphan = (lost.structuredContent as { id: string; session: string });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/fe`)).toBe(orphan.id);
+  // The retry, from the same user and client, mints a new session and takes the name at once.
+  await s.bind("fe");
+  expect(s.id).not.toBe(orphan.id);
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/fe`)).toBe(s.id!);
+  await drained(srv);
+  expect((await accessAudits(srv, "hosted.name_taken")).map(a => [a.target, a.detail])).toEqual([[s.id!, { name: `${A}/fe`, from: orphan.id, to: s.id, reason: "unconfirmed", client_id: HOSTED_CLIENT }]]);
+  expect((await accessAudits(srv, "hosted.session_ended")).filter(a => a.target === orphan.id).map(a => a.detail.reason)).toEqual(["unconfirmed"]);
+  // The orphan's handle, presented now, is ended: its holder rebinds.
+  const late = await s.callRaw("whoami", { session: orphan.session });
+  expect(new HostedToolError("whoami", late)).toMatchObject({ code: "session_ended" });
+  // Once s presents its handle (any valid call carrying it), a bind from the same authContext is alias_held.
+  expect((await srv.app.repo.hosted.handle(srv.app.repo.read, handleHash(s.handle!)))!.handle.presented_at).toBeNull();
+  await s.call("whoami");
+  expect((await srv.app.repo.hosted.handle(srv.app.repo.read, handleHash(s.handle!)))!.handle.presented_at).toEqual(expect.any(Number));
+  const again = await srv.hosted(A, null, { delivery: false });
+  await expect(again.bind("fe")).rejects.toMatchObject({ code: "alias_held" });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/fe`)).toBe(s.id!);
+  // Another client's unpresented root is not this authContext's: its name stays held.
+  const { token } = await issueOAuth(srv.app.repo, srv.app.oauth.resource, A, HOSTED_SCOPES, Date.now(), OPENCODE_CLIENT);
+  const pi = new HostedSession(`${srv.base}/mcp`, token, null, { delivery: false });
+  await pi.connect();
+  const piLost = (await pi.callRaw("bind", { name: "pi-only", create: true })).structuredContent as { id: string };
+  await expect(again.bind("pi-only")).rejects.toMatchObject({ code: "alias_held" });
+  expect(await srv.app.repo.bindings.holderOf(srv.app.repo.read, `${A}/pi-only`)).toBe(piLost.id);
+  await pi.close();
+  expect((await accessAudits(srv, "hosted.name_taken"))).toHaveLength(1);
+}, 20_000);
+
+test("#1690 test 5 (server): a session's handle appears only in the bind or session_register that minted it, never in another result, refusal, table, audit or the server's output", async () => {
+  // Everything the server prints while the script runs, through console and straight to stderr.
+  const printed: string[] = [];
+  const spies = (["log", "info", "warn", "error", "debug"] as const).map(level => spyOn(console, level).mockImplementation((...a: unknown[]) => { printed.push(a.map(String).join(" ")); }));
+  const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => { printed.push(String(chunk)); return true; }) as typeof process.stderr.write);
+  // Every answer the script reads, refusals included, whole: content, structuredContent and the error's message.
+  const seen: string[] = [];
+  const keep = async <T>(p: Promise<T>): Promise<T | undefined> => {
+    try { const r = await p; seen.push(JSON.stringify(r)); return r; } catch (e) { seen.push(e instanceof HostedToolError ? `${e.message} ${JSON.stringify(e.result)}` : String(e)); return undefined; }
+  };
+  try {
+    const root = await srv.hosted(A, null, { delivery: false });
+    const bound = (await root.callRaw("bind", { name: "fe", create: true })).structuredContent as { session: string; id: string };
+    await root.minted(bound);
+    const H = root.handle!;
+    expect(bound.session).toBe(H);
+    const registered = await root.subscriberCall("session_register", { child: "reviewer" }) as { session: string };
+    const C = registered.session;
+    expect(C).toMatch(/^gbs_[A-Za-z0-9_-]{43}$/);
+    const kid = await srv.hosted(A, null, { delivery: false });
+    kid.handle = C;
+    const peer = await srv.hosted(A, "be", { delivery: false });
+    for (const s of [root, kid]) {
+      await keep(s.callRaw("whoami"));
+      await keep(s.callRaw("peer_list"));
+      await keep(s.callRaw("board_post", { board: "e2e", body: `from ${s === root ? "root" : "kid"}` }));
+      await keep(s.callRaw("claim_take", { key: `ticket:ENG-${s === root ? 142 : 143}`, ttl_minutes: 60 }));
+      await keep(s.callRaw("dm_send", { to: "be", body: "hello" }));
+    }
+    await keep(peer.callRaw("peer_list"));
+    await keep(peer.callRaw("dm_inbox"));
+    await keep(peer.callRaw("whoami"));
+    // Refusals: a name the root holds; a well-formed handle no session has; the child's handle once it ended.
+    await keep(peer.call("bind", { name: "fe", create: false }));
+    await keep(root.call("whoami", { session: `gbs_${"A".repeat(43)}` }));
+    await keep(root.subscriberCall("session_end", { child: (await kid.call<{ id: string }>("whoami")).id }));
+    await keep(kid.call("whoami"));
+    await keep(kid.call("dm_send", { to: "be", body: "after the end" }));
+    expect(seen.some(r => r.includes("alias_held"))).toBe(true);
+    expect(seen.some(r => r.includes("session_unknown"))).toBe(true);
+    expect(seen.some(r => r.includes("session_ended"))).toBe(true);
+    for (const handle of [H, C]) {
+      expect(seen.filter(r => r.includes(handle))).toEqual([]);
+      expect(printed.filter(l => l.includes(handle))).toEqual([]);
+      expect((await everyRowIn(srv)).includes(handle)).toBe(false);
+    }
+    // Only the hash is stored, and only in hosted_handles.
+    const dump = await everyRowIn(srv);
+    for (const handle of [H, C]) {
+      expect(await rows(`SELECT 1 FROM hosted_handles WHERE handle_hash = ?`, handleHash(handle))).toHaveLength(1);
+      expect(dump.split(handleHash(handle)).length - 1).toBe(1);
+    }
+    expect(printed.length).toBeGreaterThan(0);
+  } finally {
+    stderr.mockRestore();
+    for (const spy of spies) spy.mockRestore();
+  }
+}, 30_000);
+
 test("4, 13: a never-seen name needs create; the refusal lists the closest names", async () => {
   const dead = await srv.hosted(A, "fe");
   await dead.close();
@@ -167,10 +268,18 @@ test("4, 13: a never-seen name needs create; the refusal lists the closest names
   expect(await rows(`SELECT 1 FROM aliases WHERE name = 'fee'`)).toEqual([]);
   await s.bind("fee");
   expect((await s.call<{ held: string[] }>("whoami", {})).held).toEqual([`${A}/fee`]);
-  // The refusal is logged against the session that later bound the name.
+  // The refused bind minted nothing (#1690 §2): the bind that took the name minted the session, and the refusal's
+  // row names an ID no session ever had.
   const [refused, bound] = (await events("fee"));
-  expect(refused).toEqual({ session_id: bound!.session_id, event: "refused", detail: expect.stringContaining("closest: fe") });
-  expect(bound!.event).toBe("bound");
+  expect(refused).toEqual({ session_id: expect.any(String), event: "refused", detail: expect.stringContaining("closest: fe") });
+  expect(bound).toEqual({ session_id: s.id!, event: "bound", detail: null });
+  expect(refused!.session_id).not.toBe(s.id!);
+  expect(await rows(`SELECT 1 FROM ids WHERE id = ?`, refused!.session_id)).toEqual([]);
+  // hosted.bind_refused ties that ID to the principal that tried the bind (D-0019 attribution).
+  await drained(srv.app.repo);
+  expect(await accessAudits(srv.app.repo, "hosted.bind_refused")).toEqual([
+    { at: expect.any(Number), actor: A, target: refused!.session_id, detail: expect.objectContaining({ id: refused!.session_id, name: "fee", code: "identity_unknown", grant: expect.any(String) }) },
+  ]);
 }, 20_000);
 
 // hosted twin: #451 (unbind, multi-alias holds)
@@ -239,17 +348,6 @@ test("#284 S1: the primary is the oldest hold; a ninth hold is refused", async (
   expect(await rows(`SELECT 1 FROM alias_holds WHERE address = ?`, `${A}/i`)).toEqual([]);
 }, 40_000);
 
-// hosted twin: #451 (writes_as/tools-only, unbind)
-test("#284 S2, S6: unbind is refused for a tools-only process, whose whoami names what it writes as", async () => {
-  const s = await connect("fe");
-  const tools = await connect("fe", { push: false });
-  await expect(tools.unbind("fe")).rejects.toMatchObject({ code: "bad_request", message: expect.stringContaining("tools-only") });
-  expect(tools.session.holds).toEqual([]);
-  expect(tools.session.writerId).toBeDefined();
-  expect(await rows<{ writes_as: string }>(`SELECT writes_as FROM ids WHERE id = ?`, tools.id)).toEqual([{ writes_as: `${A}/fe` }]);
-  expect(s.session.holds).toEqual([`${A}/fe`]);
-}, 30_000);
-
 // hosted twin: #451 (unbind, push-ack semantics)
 test("#284 S2: a DM pushed for an alias and unacked at its unbind reaches its next holder; a board item pushed before is pushed again on a re-bind", async () => {
   const s = await connect("fe");
@@ -278,10 +376,10 @@ test("#284 S2: a DM pushed for an alias and unacked at its unbind reaches its ne
 // hosted twin: #451 (hold-only session, unbind).
 // a hold-only connection (no push) is what a channels-off process is.
 test("audit 2 (server): a hold-only session holds its names: never online, and an unbind leaves its claims", async () => {
-  const s = await connect("fe", { push: false, hold: true });
+  const s = await connect("fe", { push: false });
   const be = await connect("be");
   await s.call("claim_take", { key: "ticket:ENG-142", ttl_minutes: 60 });
-  for (const opts of [{ push: false, hold: true } as AppSessionOptions, {}]) {
+  for (const opts of [{ push: false } as AppSessionOptions, {}]) {
     const t = await connect(null, opts);
     expect((await refusal(t.bind("fe"))).code).toBe("alias_held");
   }
@@ -351,22 +449,6 @@ test("a restart ends the application sessions it finds, and their names are free
   expect(s.id).toBe(holder);
 }, 30_000);
 
-// hosted twin: #451 (writes_as/tools-only rekey).
-// the new session's hello writes as its name, with no bind and no
-// binding events.
-test("a tools-only session that ended comes back on a new ID still writing as its name (server)", async () => {
-  const s = await connect("be", { push: false });
-  await s.send(`${A}/be`, "before");
-  const old = (await rows<{ id: string }>(`SELECT id FROM ids WHERE writes_as = ?`, `${A}/be`))[0]!.id;
-  await endIt(s);
-  const back = await connect("be", { push: false });
-  const now = back.id;
-  expect(now).not.toBe(old);
-  await back.send(`${A}/be`, "after");
-  expect(await rows(`SELECT sender, sender_id FROM messages WHERE body = 'after'`)).toEqual([{ sender: `${A}/be`, sender_id: now }]);
-  expect(await rows(`SELECT COUNT(*) AS n FROM binding_events`)).toEqual([{ n: 0 }]);
-  expect(back.session.holds).toEqual([]);
-}, 30_000);
 
 // The hello's needs-a-session_key refusal is deleted with the hello (#282): a
 // hosted session's ID is the raw session ID its request names.
@@ -469,28 +551,6 @@ test("#367: after an unbind, the next member who binds a team alias can't send i
   expect(await rows(`SELECT message_id, post_id FROM attachments WHERE id = ?`, up.body.id)).toEqual([{ message_id: null, post_id: null }]);
 });
 
-// #284: a session's ID is one principal's. Another user presenting the same
-// key is refused, never attached to the session's row; the owner's own
-// further binds are the same session.
-// hosted twin: #451 (keyed hello)
-test("#284: a key whose ID is another principal's session is refused with id_collision, and audited", async () => {
-  const key = "c4".repeat(32);
-  const mine = await connect("api", { key });
-  expect(await rows(`SELECT id, principal FROM ids`)).toEqual([{ id: idAddress(key), principal: A }]);
-  expect(await rows(`SELECT address, id FROM alias_holds`)).toEqual([{ address: `${A}/api`, id: idAddress(key) }]);
-  expect(await refusal(app("api", { key, token: bob }).connect())).toMatchObject({ code: "id_collision", message: expect.stringContaining(idAddress(key)) });
-  expect(await rows(`SELECT address FROM alias_holds`)).toEqual([{ address: `${A}/api` }]);
-  expect(await rows(`SELECT action, target FROM access_log WHERE action IN ('id.registered', 'id.collision') ORDER BY id`)).toEqual([
-    { action: "id.registered", target: idAddress(key) }, { action: "id.collision", target: idAddress(key) },
-  ]);
-  // The owner's next bind is the same session: one ids row, a second hold.
-  expect(await mine.bind("web")).toMatchObject({ alias: `${A}/web` });
-  expect(await rows(`SELECT id FROM ids`)).toEqual([{ id: idAddress(key) }]);
-  expect(await rows(`SELECT address, id FROM alias_holds ORDER BY address`)).toEqual([{ address: `${A}/api`, id: idAddress(key) }, { address: `${A}/web`, id: idAddress(key) }]);
-  await endIt(mine);
-  expect(await rows(`SELECT 1 FROM alias_holds`)).toEqual([]);
-});
-
 // #284 decision 5: teams and service principals share one namespace.
 test("#284: creating a team refuses a name another principal holds", async () => {
   await exec(srv, `INSERT INTO principals (kind, name, created_at) VALUES ('service', 'ingest', 0)`);
@@ -506,38 +566,14 @@ test("13 (server): a hosted bind's result carries its name and instructions", as
   expect(bound.instructions[0]).toStartWith(`You are identity "api"`);
 }, 20_000);
 
-test("audit 19: a bind or writes_as refused for an invalid or reserved name is refused, and a reserved one logged", async () => {
+test("audit 19: a bind refused for an invalid or reserved name is refused, and a reserved one logged", async () => {
   const long = `x${"y".repeat(40)}!`;
   expect(await refusal(app(long).connect())).toMatchObject({ code: "bad_request" });
   expect(await refusal(app("human").connect())).toMatchObject({ code: "forbidden" });
-  // A tools-only connection can't write as it either.
-  expect(await refusal(app("human", { push: false }).connect())).toMatchObject({ code: "forbidden" });
-  // Each refusal is logged under its session's ID: the bind's and the writes_as's.
+  // The refusal is logged under its session's ID.
   const refused = { session_id: expect.stringMatching(/^id:[0-9a-z]{13}$/), event: "refused", detail: expect.stringContaining("human") };
-  expect(await events("human")).toEqual([refused, refused]);
+  expect(await events("human")).toEqual([refused]);
 });
-
-// #284 S7: every agent connection is a session, so a write carries the
-// writing session's ID: a tools-only connection's is its own, not the owner's.
-// hosted twin: #451 (writes_as/tools-only)
-test("#284: messages and posts carry the writing session's ID, a tools-only connection's included", async () => {
-  const owner = await connect("be");
-  await owner.call("board_create", { name: "e2e", purpose: "test" });
-  const tools = await connect("be", { push: false });
-  for (const [s, tag] of [[owner, "owner"], [tools, "tools"]] as const) {
-    await s.send(`${A}/be`, `dm ${tag}`);
-    await s.call("board_post", { board: "e2e", body: `post ${tag}` });
-  }
-  const id = (await rows<{ id: string }>(`SELECT id FROM alias_holds WHERE address = ?`, `${A}/be`))[0]!.id;
-  const toolsId = (await rows<{ id: string }>(`SELECT id FROM ids WHERE writes_as = ?`, `${A}/be`))[0]!.id;
-  expect(id).toMatch(/^id:[0-9a-z]{13}$/);
-  expect(toolsId).toMatch(/^id:[0-9a-z]{13}$/);
-  expect(toolsId).not.toBe(id);
-  expect(await rows(`SELECT body, sender, sender_id FROM messages ORDER BY id`)).toEqual([{ body: "dm owner", sender: `${A}/be`, sender_id: id }, { body: "dm tools", sender: `${A}/be`, sender_id: toolsId }]);
-  expect(await rows(`SELECT body, author, author_id FROM posts ORDER BY id`)).toEqual([{ body: "post owner", author: `${A}/be`, author_id: id }, { body: "post tools", author: `${A}/be`, author_id: toolsId }]);
-  // Mail it could never read is refused with its code.
-  await expect(owner.send(toolsId, "hi")).rejects.toMatchObject({ code: "no_delivery", message: `${toolsId} is a tools-only session and receives nothing; send to ${A}/be` });
-}, 20_000);
 
 // #284 audit B12: the lazy alias.created row names the session that created
 // it. (The hello's launcher flag and its handle.launcher_set row are gone
@@ -941,3 +977,19 @@ test("audit F8: a raw call's as is honoured only by the tools whose schema takes
   await s.call("board_post", { board: "eng", body: "hi", as: "fe2" });
   expect(await rows(`SELECT author FROM posts`)).toEqual([{ author: `${A}/fe2` }]);
 }, 20_000);
+
+// #1690 §14 test 14, the subscriber half: a bind that adds a name closes the session's delivery lease as `rebound`,
+// audited under the session's public ID (never its handle), and the old lease's capability opens nothing more.
+test("a bind adding a name closes the delivery lease rebound, audited by public ID; the old capability is refused", async () => {
+  const s = await srv.hosted(A, "be");
+  const old = s.subscriber.capability!;
+  const watch = await s.watch();
+  await s.call("bind", { name: "be-2", create: true });
+  await drained(srv);
+  const closed = await accessAudits(srv, "hosted.lease_closed");
+  expect(closed.map(a => [a.target, a.detail])).toEqual([[s.id!, { reason: "rebound", client_id: HOSTED_CLIENT }]]);
+  expect(JSON.stringify(closed)).not.toContain(s.handle!);
+  s.subscriber.capability = old;
+  await expect(s.subscriber.read("grayboard://inbox")).rejects.toThrow("not_found");
+  await watch.close().catch(() => {});
+});

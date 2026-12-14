@@ -1,6 +1,8 @@
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { accessExpiry, Refusal } from "./core/model.js";
 import { InsufficientScope } from "./core/wire.js";
+import { BIND_SENTENCE } from "./core/handles.js";
+import { PASS_SESSION } from "./core/session-meta.js";
 
 // OpenCode's native MCP client sends `initialize` without a session ID and keeps
 // its instructions for the process, so every session's system prompt carries
@@ -181,6 +183,23 @@ export class RootInstructions {
     r.fetching = fetching;
     return fetching;
   }
+}
+
+// An unenrolled root's request goes as OpenCode built it but for one sentence: the connect text's PASS_SESSION
+// becomes BIND_SENTENCE, since the plugin's tools inject the handle and the model never sees `session` (#1690 §3).
+// In place, with no fetch: the agent prompt (`system[0]`) is never touched. Never throws.
+export function unenrolled(request: Pick<SessionContext, "system" | "messages">, mcpName: string): boolean {
+  try {
+    let changed = false;
+    const apply = (part: { text: string }) => { if (part.text.includes(PASS_SESSION)) { part.text = part.text.replaceAll(PASS_SESSION, BIND_SENTENCE); changed = true; } };
+    for (const part of request.system.slice(1)) apply(part as { text: string });
+    const open = `  <server name="${mcpName}">`;
+    for (const message of request.messages) {
+      if (message.role !== "system") continue;
+      for (const part of message.content) if (part.type === "text" && part.text.includes(open)) apply(part as { text: string });
+    }
+    return changed;
+  } catch { return false; }
 }
 
 // The `context` hook's work on one request: grayboard's entry in the system

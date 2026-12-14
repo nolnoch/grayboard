@@ -156,6 +156,7 @@ export async function makePgRepo(url: string, opts: PgRepoOptions): Promise<PgRe
     writeKeyedPost,
     writeQueue: t.queue,
     read: t.read,
+    onAppended: t.onAppended,
     authRead: auth.authRead,
     authPeek: auth.authPeek,
     authGeneration: auth.authGeneration,

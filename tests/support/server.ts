@@ -212,6 +212,12 @@ export class TestServer {
     // The startup writes first, as the listener waits for them (#807 P3 A4): the grant is written straight to the Repo.
     await this.app.ready;
     const { token } = await issueOAuth(this.app.repo, this.app.oauth.resource, email, HOSTED_SCOPES, Date.now(), HOSTED_CLIENT);
+    return this.hostedOn(token, identity, opts);
+  }
+
+  // A hosted session on an existing grant's token: a child driven on its root's, as a harness drives its children. A
+  // second grant's first call would move the ownership to it and close the root's lease (#1690 §2).
+  async hostedOn(token: string, identity: string | null, opts: HostedOptions = {}): Promise<HostedSession> {
     const s = new HostedSession(`${this.base}/mcp`, token, identity, opts);
     this.hostedSessions.push(s);
     await s.connect();

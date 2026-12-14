@@ -52,7 +52,7 @@ test("login, login link, logout, refresh and tool-proxy records keep their opera
 
 // #1349: a session_register refusal keeps its own code through failureCode and the record validator (logFields runs the same projection a restore does).
 test("session_register's refusal codes are diagnostic codes a record keeps", () => {
-  for (const code of ["child_bound", "child_registered_elsewhere", "has_children", "root_is_child", "invalid_registration"]) {
+  for (const code of ["root_is_child", "invalid_registration"]) {
     const error = subscriberError({ code }, false);
     expect([code, failureCode(error), failureMessage(error, "run /grayboard resume")]).toEqual([code, code, `Operation refused (${code})`]);
     expect(logFields({ state: "degraded", message: "child_register failed", operation: "child_register", time: Date.now(), code })).toMatchObject({ code });
@@ -70,14 +70,14 @@ test("a restored record with an unknown code-shaped code is kept as operation_fa
   const stored = [
     { state: "degraded", message: "x", operation: "child_register", time, sessionID: "newer", code: "some_future_code", failure: { operation: "child_register", code: "some_future_code", time } },
     { state: "degraded", message: "x", operation: "child_register", time, sessionID: "malformed", code: "Not a code!" },
-    { state: "degraded", message: "x", operation: "child_register", time, sessionID: "known", code: "child_bound" },
+    { state: "degraded", message: "x", operation: "child_register", time, sessionID: "known", code: "root_is_child" },
   ];
   const saved = new Map<string, unknown>([["diagnostics:v1", stored]]);
   const d = new Diagnostics({ get: async key => saved.get(key), set: async (key, value) => { saved.set(key, value); } }, undefined, { knownRoot: /^[a-z]+$/ });
   await d.restore();
   expect(d.status().roots.map(r => [r.sessionID, r.code, r.failure?.code, r.message])).toEqual([
     ["newer", "operation_failed", "operation_failed", "Saved degraded status (operation_failed); approval is unchanged"],
-    ["known", "child_bound", undefined, "Saved degraded status (child_bound); approval is unchanged"],
+    ["known", "root_is_child", undefined, "Saved degraded status (root_is_child); approval is unchanged"],
   ]);
   // A fresh record's code isn't mapped: an unknown one makes the record unavailable, as before.
   d.record({ state: "degraded", message: "y", operation: "child_register", sessionID: "fresh", code: "some_future_code" });

@@ -9,6 +9,8 @@ import type { AliasMetaDiff, AliasMetaSet, IdFacts, IdSessionFacts, ReusedId, Un
 import type { Read, Tx } from "./tx_base.ts";
 
 export type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingEvent, IdFacts, IdRow, IdSessionFacts, ReusedId, UnboundFacts };
+// A binding_events row as the events view reads it (docs/server-events.md): no session id and no detail text.
+export type BindingEventRecord = { id: number; name: string; event: Exclude<BindingEvent, "refused">; at: number };
 
 // Every read returns a promise on the caller's handle (#807 P3 B1a), and every write runs on the caller's Tx (B1c); a
 // settled Tx is refused. A Read sees committed state; a body's Tx sees its own writes.
@@ -62,6 +64,12 @@ export interface BindingsStore {
   // session's last row for the name (same detail, within REFUSED_COALESCE_MS of its last stamp) is one row with a
   // count and last_at, not a new row.
   log(tx: Tx, id: string, name: string, event: BindingEvent, detail?: string | null, at?: number): Promise<void>;
+  // The events view's stream (docs/server-events.md §1): binding events past `afterId`, oldest first, at most `limit`,
+  // less the refusals (rewritten in place, and written after a rollback). Its ids commit in allocation order: only an
+  // exclusive body writes one (the Postgres inserts refuse a keyed body).
+  eventsAfter(r: Read, afterId: number, limit: number): Promise<BindingEventRecord[]>;
+  // The id of that stream's newest event, 0 with none.
+  lastEventId(r: Read): Promise<number>;
   // Moves the alias's last_seen (to the wall clock when now is absent); an address that isn't an alias is left alone.
   touchAlias(tx: Tx, address: string, now?: number): Promise<void>;
   // Moves the session's last_seen (to the wall clock when now is absent).

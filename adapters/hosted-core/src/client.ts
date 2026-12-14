@@ -16,9 +16,9 @@ import { failureMessage } from "./diagnostics.js";
 import type { SignIn } from "./login.js";
 import { accessExpiry } from "./model.js";
 import { CallAborted, failure, ToolProxy, type CallHooks, type NativeTool } from "./proxy.js";
+import type { SessionSource } from "./handles.js";
 import type { SessionFacts } from "./port.js";
 import { SubscriberError, Wire, type WireOptions } from "./wire.js";
-import { GRAYBOARD_SESSION_META } from "../../../src/shared/session_meta.ts";
 
 export type Level = "info" | "warning" | "error";
 export type Disposable = { dispose(): void };
@@ -34,9 +34,9 @@ export type HostedClientOptions = {
   retryHint: string;        // a failed tool call's remedy: pi/omp "call the tool again"; Claude Code its resume hint
   roots?: string[];         // ToolProxy attachment roots
   env?: Record<string, string | undefined>;
-  launcher?: boolean;       // the harness can spawn subagents (BUS_LAUNCHER=1): every request declares it (#473)
-  facts?: (sessionID: string) => SessionFacts | undefined; // the session's current model and effort, sent on every request (#364)
-  suggested?: (sessionID: string) => string | undefined;    // the name the harness suggests for the session, sent on every request (#522)
+  launcher?: boolean;       // the harness can spawn subagents (BUS_LAUNCHER=1): its root declares it by session_update (#473)
+  facts?: (sessionID: string) => SessionFacts | undefined; // the session's current model and effort, sent by session_update when they change (#364)
+  suggested?: (sessionID: string) => string | undefined;    // the name the harness suggests for the session, sent on the subscriber whoami (#522)
   log(message: string, level: Level): void;
 };
 
@@ -76,38 +76,39 @@ export class HostedClient {
 
   get login(): SignIn { return this.options.login; }
 
-  wireOptions(mode: "push" | "poll"): WireOptions {
-    return { url: this.login.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: this.options.clientId, version: this.options.version }, delivery: { mode, source: this.options.source }, ...(this.options.launcher ? { launcher: true as const } : {}), ...(this.options.facts ? { facts: this.facts } : {}), ...(this.options.suggested ? { suggested: this.options.suggested } : {}) };
+  wireOptions(): WireOptions {
+    return { url: this.login.resource, client: { name: this.options.clientId, version: this.options.version } };
   }
-  // The host's facts provider; a failure is said once per session and sends none.
+  // The host's facts provider, for session_update; a failure is said once per session and sends none.
   private readonly factsFailed = new Set<string>();
-  private readonly facts = (sessionID: string): SessionFacts | undefined => {
-    try { return this.options.facts!(sessionID); }
+  readonly facts = (sessionID: string): SessionFacts | undefined => {
+    if (!this.options.facts) return undefined;
+    try { return this.options.facts(sessionID); }
     catch (error) {
       if (!this.factsFailed.has(sessionID)) { this.factsFailed.add(sessionID); this.options.log(`couldn't read session ${sessionID}'s model and effort; the server gets none: ${message(error)}`, "warning"); }
       return undefined;
     }
   };
 
-  // One short-lived poll wire under `sessionID` (a child's register and end, a session's end).
-  temporary: Temporary = async (sessionID, run, ending) => {
-    const wire = new Wire({ ...this.wireOptions("poll"), ...(ending ? { ending: true as const } : {}) }, this.auth, AbortSignal.timeout(10_000), sessionID);
+  // One short-lived subscriber wire carrying `handle` (a child's register and end, a session's end).
+  temporary: Temporary = async (handle, run) => {
+    const wire = new Wire(this.wireOptions(), this.auth, AbortSignal.timeout(10_000), handle);
     try { await wire.connect(); return await run(wire); }
     finally { await wire.close().catch(() => {}); }
   };
 
-  // session_end for a session no lease ends (an unattributed child, a
-  // tools-only root whose calls bound it): frees what it bound now, not at
-  // the server's idle sweep. Every failure is said, a sign-out included: the
-  // session then stays bound until that sweep.
-  async endSession(id: string): Promise<void> {
-    try { await this.temporary(id, wire => wire.call("session_end"), true); }
-    catch (error) { this.options.log(endFailedText(id, error), "warning"); }
+  // session_end for a session no lease ends (an unattributed child, a tools-only root whose calls bound it): frees
+  // what it bound now, not at the server's idle sweep. No handle: nothing was minted, so nothing to end. Every
+  // failure is said, a sign-out included: the session then stays bound until that sweep.
+  async endSession(handle: string | undefined, label: string): Promise<void> {
+    if (handle === undefined) return;
+    try { await this.temporary(handle, wire => wire.call("session_end")); }
+    catch (error) { this.options.log(endFailedText(label, error), "warning"); }
   }
 
-  proxy(mode: "push" | "poll", o: { hooks?: CallHooks; onTools(tools: NativeTool[]): void; onAfterFailure?(): void }): ToolProxy {
+  proxy(mode: "push" | "poll", o: { sessions: SessionSource; hooks?: CallHooks; onTools(tools: NativeTool[]): void; onAfterFailure?(): void }): ToolProxy {
     const proxy = new ToolProxy({
-      wire: this.wireOptions(mode), harness: this.options.harness, loginAction: this.options.loginAction, auth: this.auth,
+      wire: this.wireOptions(), sessions: o.sessions, ...(this.options.suggested ? { suggested: this.options.suggested } : {}), harness: this.options.harness, loginAction: this.options.loginAction, auth: this.auth,
       ...(this.options.roots ? { roots: this.options.roots } : {}),
       ...(this.options.env ? { env: this.options.env } : {}),
       ...(o.hooks ? { hooks: o.hooks } : {}),

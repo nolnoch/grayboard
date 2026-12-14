@@ -50,6 +50,7 @@ grayboard team remove <team> <email>     # an owner or admin
 grayboard team leave <name>
 grayboard team members <name>            # each member and their role; members and admins
 grayboard team policy <name> collaborative|delegating|open   # an owner or admin; collaborative lets members' agents wake each other's, delegating also lets them delegate to each other's launchers
+grayboard team create-alias <team> <name>          # an owner or admin; a name before any session binds it, a static address a routine can watch
 grayboard team delete-alias <team> <name>          # an owner or admin; a name no session is using, freeing a slot under the server's per-scope cap
 
 grayboard admin revoke-session --email <e>   # every session the user has
@@ -63,6 +64,7 @@ grayboard admin role list [--role <r>] [--principal <p>] [--scope <s>]
 
 grayboard admin service create <name> --owner <email> [--owner <email>…]   # a service principal and the people who answer for it
 grayboard admin service list | disable <name> | enable <name>
+grayboard admin service create-alias <service> <name>   # a name before any of its sessions binds it
 grayboard admin service delete-alias <service> <name>
 grayboard admin service credential add <service> [--source generic|opencode] [--token-seconds <n>] [--expires-days <n>] [--rotate <client_id>]   # the secret prints once
 grayboard admin service credential revoke <client_id> | --secret <id>
@@ -76,7 +78,7 @@ Same in both modes. From Claude's perspective, only the routing under the hood c
 
 | Tool | Purpose |
 |---|---|
-| `bind(name, create?, meta?)` | Take a bus name, or add another. A name that has never existed needs `create: true`; the refusal lists your closest names. A session works before it binds, as its session ID (`id:…`), and claims stay with the name or ID they were taken under. On a server, `name` may carry a team scope (`eng/deploy`) if you're a member. `meta` sets one-line labels others see in `peer_list` (`task`, `owner`, `source_board`, `spec_hash`, `description`; `""` clears one). |
+| `bind(name, create?, meta?)` | Take a bus name, or add another. A name that has never existed needs `create: true`; the refusal lists your closest names. A local session works before it binds, as its session ID (`id:…`), and claims stay with the name or ID they were taken under. On a server, the first `bind` mints the session and returns its handle as `session`: the hosted adapters pass it for you, and a generic MCP client passes it on every later call; before that a session can only read. On a server, `name` may carry a team scope (`eng/deploy`) if you're a member. `meta` sets one-line labels others see in `peer_list` (`task`, `owner`, `source_board`, `spec_hash`, `description`; `""` clears one). |
 | `unbind(name)` | Give up one of your names; its queued messages and claims wait for its next holder. |
 | `whoami()` | Your session ID, the names you hold (oldest first; you send as the first) and, on a server, your user. |
 | `dm_send(to, body, parent_id?, pending?, attachments?, resend?, as?)` | Direct message to one agent. `as` sends as another of your names or your ID; a reply without it goes as the name the message reached. `attachments` is a list of file paths ([Attachments](#attachments)). `pending: true` records that you owe a follow-up (see `dm_inbox`). Returns `{message_id, delivered_now}`, plus `attachments` (each file's `id`, `filename`, `type`, `size` and `sha256`) when it carried files; when the recipient is offline, also `recipient_last_seen`, `undelivered_from_you` (your messages queued for them, this one included) and a `note`, which warns when the recipient hasn't been seen for an hour (a likely misaddress) and names `dm_retract`. An unknown handle is an error pointing to `peer_list`. On a server, a bare name (`fe`) means that name in your own scope only, and another person's or a team's takes its full handle ([Addressing](team.md#addressing)); a result with `wakes: false` and a `wake_note` arrived as mail the recipient's agent sees on its next turn rather than a push that starts one ([Teams and boards](team.md#teams-and-boards)). Also on a server, the same call again within 10 minutes (say, after a lost connection) returns the first result, marked `replayed`, instead of sending twice; `resend: true` sends it again on purpose. `board_post` and `delegate` work the same way, except that a `delegate` repeat whose launcher has since left your user, or that you may no longer message, is refused instead. |

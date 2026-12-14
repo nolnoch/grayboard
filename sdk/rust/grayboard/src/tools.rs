@@ -71,6 +71,14 @@ args! {
 }
 
 args! {
+    /// The subscriber's `whoami`: `suggested` is a name for an unbound session to offer (#522), which the native tool lacks. The crate sends none, as `SessionUpdateArgs` carries fields it never sets: the struct mirrors the wire schema.
+    pub(crate) struct SubscriberWhoamiArgs = "whoami" {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub suggested: Option<String>,
+    }
+}
+
+args! {
     /// `board_archive` (or, with `archived: Some(false)`, unarchive) a board.
     pub struct BoardArchiveArgs = "board_archive" {
         pub board: String,
@@ -297,9 +305,24 @@ args! {
 }
 
 args! {
+    /// `session_end`: the session's own end; `child` names one of its children by public ID instead.
     pub(crate) struct SessionEndArgs = "session_end" {
         #[serde(skip_serializing_if = "Option::is_none")]
-        pub session: Option<String>,
+        pub child: Option<String>,
+    }
+}
+
+args! {
+    /// `session_update` (#1690 §3): what a session declares; an omitted field never clears. The crate sends only `delivery`, once a bind minted the session.
+    pub(crate) struct SessionUpdateArgs = "session_update" {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub effort: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub launcher: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub delivery: Option<crate::envelope::DeliveryMode>,
     }
 }
 

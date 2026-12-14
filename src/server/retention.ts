@@ -10,6 +10,10 @@ import { atSite } from "./store/queue.ts";
 
 export { RECLAIM_PAGES_PER_RUN };
 
+// How long an ended session's handle is kept (#1690 §2): a handle presented after its session ended answers
+// session_ended until then, session_unknown after. GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS overrides it.
+export const DEFAULT_HANDLE_RETENTION_SECONDS = 86_400;
+
 export function pruneMessages(repo: Repo, tx: Tx, cutoffMs: number): Promise<void> {
   return repo.messages.prune(tx, cutoffMs);
 }
@@ -33,7 +37,7 @@ export async function reclaimFreePages(repo: Repo, maxPages = RECLAIM_PAGES_PER_
   logReclaimed(await repo.storage.reclaimFreePages(maxPages), "docs/guide/server.md §Reclaiming disk space");
 }
 
-// The nightly job: messages, posts, ended sessions and audit rows past retention, uploads
+// The nightly job: messages, posts, ended sessions, ended sessions' handles and audit rows past retention, uploads
 // left unbound, write receipts past the dedup window (each write prunes its
 // own session's; this is the backstop for sessions that stopped writing),
 // then the bytes nothing names any more, then the free pages that left. `stopped`: the server's stop has begun, so
@@ -64,6 +68,7 @@ export async function runRetention(repo: Repo, config: Config, now = Date.now(),
   // Ended sessions' rows share it too (#328): a keyed one leaves a
   // tombstone, so its key coming back is audited as reused.
   await step("ended sessions", () => atSite("retention", () => repo.write(tx => repo.sessionEnd.pruneEnded(tx, cutoff, now))));
+  await step("session handles", () => atSite("retention", () => repo.write(tx => repo.hosted.pruneHandles(tx, now - (config.hostedHandleRetentionSeconds ?? DEFAULT_HANDLE_RETENTION_SECONDS) * 1000))));
   await step("audit", () => atSite("retention", () => repo.write((tx) => pruneAudit(repo, tx, now - config.auditRetentionDays * 86_400_000))));
   await step("unbound uploads", () => atSite("retention", () => repo.write(tx => repo.attachments.pruneUnbound(tx, now - UNBOUND_TTL_MS))));
   await step("write receipts", () => atSite("retention", () => repo.write(tx => repo.writeReceipts.prune(tx, now - WRITE_DEDUP_WINDOW_MS))));

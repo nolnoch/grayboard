@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { pruneMessages, pruneAudit, reclaimFreePages, runRetention } from "./retention.ts";
+import { DEFAULT_HANDLE_RETENTION_SECONDS, pruneMessages, pruneAudit, reclaimFreePages, runRetention } from "./retention.ts";
 import { openDatabase, queuedTx, type Repo } from "./db.ts";
 import type { Config } from "./config.ts";
 import { storeAttachment } from "../core/attachments.ts";
@@ -142,6 +142,28 @@ describe("retention pruning", () => {
       expect(errors.filter(e => e.includes("retention failed"))).toEqual([`[grayboard] retention failed (${failing}): Error: deadlock detected`]);
     });
   }
+
+  // #1690 §2: an ended session's handle is kept DEFAULT_HANDLE_RETENTION_SECONDS (or the configured window), so a late
+  // presentation answers session_ended; past it the nightly run deletes it. A live session's handle is never pruned.
+  test("runRetention deletes ended sessions' handles past the handle window, default or configured, and no live one", async () => {
+    const { db, repo: r } = open();
+    const now = 10 * 86_400_000;
+    await seed(r, async tx => {
+      const u = await r.users.upsertByEmail(tx, "a@example.com", null);
+      const handle = (session: string, ended: number | null) => db.run(
+        "INSERT INTO hosted_handles (handle_hash, session_id, user_id, client_id, created_at, ended_at, end_reason) VALUES (?, ?, ?, 'c', 0, ?, ?)",
+        [`h-${session}`, session, u.id, ended, ended === null ? null : "closed"]);
+      handle("old", now - DEFAULT_HANDLE_RETENTION_SECONDS * 1000 - 1);
+      handle("recent", now - 3_600_000);
+      handle("live", null);
+    });
+    const left = () => (db.query("SELECT session_id FROM hosted_handles ORDER BY session_id").all() as { session_id: string }[]).map(x => x.session_id);
+    const config = { messageRetentionDays: 90, auditRetentionDays: 90 } as Config;
+    await runRetention(r, config, now);
+    expect(left()).toEqual(["live", "recent"]);
+    await runRetention(r, { ...config, hostedHandleRetentionSeconds: 600 }, now);
+    expect(left()).toEqual(["live"]);
+  });
 
   test("pruneAudit does not throw", async () => {
     await seed(repo, (tx) => repo.audit.write(tx, { at: Date.now() - 1000, actor: "system", action: "auth.login", target: null, detail: null }));

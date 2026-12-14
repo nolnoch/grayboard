@@ -12,6 +12,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "n
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createFixtureHost } from "./effect-host.js";
+import { handleOwners } from "./handle-owners.ts";
 import { fromPromise } from "@opencode/plugin/promise/adapter";
 import { instrument, type NativeInput } from "./effect-instrument.js";
 import { Plugin, Provider, Model } from "@opencode/plugin";
@@ -66,7 +67,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   assert.equal(url.origin, new URL(issuer).origin, "only the fixture model and the issuer's origin are reachable: " + url.origin);
   const b = req.method === "POST" && url.pathname.endsWith("/mcp") ? await req.clone().json() as any : undefined;
-  const entry: Seen = { path: url.pathname, method: req.method, auth: digest(req.headers.get("Authorization")), client: req.headers.get("X-Grayboard-Client"), ...(b ? { mcp: b.method, tool: b.params?.name, session: b.params?._meta?.["ai.opencode/sessionID"] } : {}) };
+  const entry: Seen = { path: url.pathname, method: req.method, auth: digest(req.headers.get("Authorization")), client: req.headers.get("X-Grayboard-Client"), ...(b ? { mcp: b.method, tool: b.params?.name, session: b.params?.arguments?.session } : {}) };
   seen.push(entry);
   const res = await fetch0(new Request(local + url.pathname + url.search, req));
   entry.status = res.status;
@@ -129,10 +130,13 @@ try {
   await invoke(sender.id, "bind", { name: "w-1", create: true });
   await invoke(receiver.id, "bind", { name: "w-2", create: true });
   for (const r of [sender, receiver]) await wait(() => rootOf(r.id), x => x?.state === "active", "active " + r.id);
-  // R1, on the real path: every native tool call carried the run token and the session's `ai.opencode/sessionID`.
+  // R1, on the real path: every native tool call carried the run token; each root's first bind minted its session
+  // handle (#1690 §2) and every later call named it by the handle the plugin holds for that root.
   const native = seen.filter(s => s.mcp === "tools/call" && s.client === null && s.tool !== "whoami");
-  assert(native.length >= 2);
-  for (const call of native) { assert.equal(call.auth, digest(`Bearer ${runToken}`)); assert([sender.id, receiver.id].some(id => id === call.session), JSON.stringify(call)); }
+  const handles = await Promise.all([sender, receiver].map(r => handleOwners(join(root, "host.sqlite")).handle(r.id)));
+  assert(handles.every(h => typeof h === "string"), JSON.stringify(handles));
+  assert.deepEqual(native.filter(s => s.session === undefined).map(s => s.tool), ["bind", "bind"], JSON.stringify(native));
+  for (const call of native) { assert.equal(call.auth, digest(`Bearer ${runToken}`)); assert(call.session === undefined || handles.includes(call.session as string), JSON.stringify(call)); }
   const harness = app.db.query("SELECT DISTINCT harness FROM ids WHERE principal = ?").all(SERVICE) as { harness: string }[];
   assert.deepEqual(harness, [{ harness: "opencode" }]);
 

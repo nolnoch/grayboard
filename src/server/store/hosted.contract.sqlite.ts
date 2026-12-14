@@ -28,13 +28,13 @@ export const sqliteHostedBackend: HostedBackend = {
         await run("INSERT INTO oauth_grants (id, user_id, expires_at, revoked_at, data) VALUES (?, ?, ?, ?, '{}')", [id, user, expiresAt, revokedAt]);
       },
       seedIds: async (id, f = {}) => {
-        await run("INSERT INTO ids (id, started_at, last_seen, root_id, ended_at, held_aliases_json, writes_as, launcher) VALUES (?, 0, 0, ?, ?, ?, ?, ?)",
-          [id, f.rootId ?? null, f.endedAt ?? null, f.heldAliasesJson ?? null, f.writesAs ?? null, f.launcher === null ? null : f.launcher ? 1 : 0]);
+        await run("INSERT INTO ids (id, started_at, last_seen, root_id, ended_at, held_aliases_json, launcher) VALUES (?, 0, 0, ?, ?, ?, ?)",
+          [id, f.rootId ?? null, f.endedAt ?? null, f.heldAliasesJson ?? null, f.launcher === null ? null : f.launcher ? 1 : 0]);
       },
       seedHold: async (address, id, boundAt) => { await run("INSERT INTO alias_holds (address, id, bound_at) VALUES (?, ?, ?)", [address, id, boundAt]); },
       ids: async id => {
-        const row = all<{ root_id: string | null; ended_at: number | null; held_aliases_json: string | null; writes_as: string | null; launcher: number | null }>(
-          "SELECT root_id, ended_at, held_aliases_json, writes_as, launcher FROM ids WHERE id = ?", [id])[0];
+        const row = all<{ root_id: string | null; ended_at: number | null; held_aliases_json: string | null; launcher: number | null }>(
+          "SELECT root_id, ended_at, held_aliases_json, launcher FROM ids WHERE id = ?", [id])[0];
         return row && { ...row, launcher: row.launcher === 1 };
       },
       ownership: async id => all<{ session_id: string; ended_at: number | null; end_reason: string | null }>(

@@ -10,7 +10,7 @@ import pkg from "../../package.json" with { type: "json" };
 // One per capacity refusal site; `count` the refusal where the request is turned away.
 export const REFUSAL_KINDS = [
   "mcp_post", "mcp_listen", "mcp_legacy", "mcp_dormant", "mcp_exchange",
-  "hosted_session", "hosted_child", "delivery_lease", "delivery_receipts", "resource_watch", "board_observer",
+  "hosted_session", "hosted_child", "delivery_lease", "delivery_receipts", "resource_watch", "source_observer",
   "attachment_requests",
 ] as const;
 export type RefusalKind = typeof REFUSAL_KINDS[number];
@@ -26,6 +26,33 @@ const tools = new Map<string, Histogram>();
 
 export function countRefusal(kind: RefusalKind) { refusals.set(kind, refusals.get(kind)! + 1); }
 export function refusalCount(kind: RefusalKind): number { return refusals.get(kind)!; }
+
+// A grant whose record lacks a field the server requires (#1683 B: writeCapable, which an older binary still writing
+// during a rolling deploy, or after a rollback, leaves out): its requests answer 401, and each one counts here.
+export const GRANT_INVALID_REASONS = ["no_write_capable"] as const;
+const grantsInvalid = new Map<typeof GRANT_INVALID_REASONS[number], number>(GRANT_INVALID_REASONS.map(r => [r, 0]));
+export function countGrantInvalid(reason: typeof GRANT_INVALID_REASONS[number]) { grantsInvalid.set(reason, grantsInvalid.get(reason)! + 1); }
+export function grantInvalidCount(reason: typeof GRANT_INVALID_REASONS[number]): number { return grantsInvalid.get(reason)!; }
+
+// Hosted MCP tool calls refused by the grant, not the call (#1683 B): `read_only`, a write tool called under a grant
+// that isn't writable; `session_unknown`, a `session` handle that is malformed, unknown or another authContext's
+// (#1690 §7). Every refusal counts here, past the audit-row budget too.
+export const HOSTED_REFUSALS = ["read_only", "session_unknown"] as const;
+const hostedRefusals = new Map<typeof HOSTED_REFUSALS[number], number>(HOSTED_REFUSALS.map(k => [k, 0]));
+export function countHostedRefusal(kind: typeof HOSTED_REFUSALS[number]) { hostedRefusals.set(kind, hostedRefusals.get(kind)! + 1); }
+export function hostedRefusalCount(kind: typeof HOSTED_REFUSALS[number]): number { return hostedRefusals.get(kind)!; }
+
+// The Events view (#1683, docs/server-events.md §6): requests by method, events sent by delivery, refusals by the
+// extension's error name; streams refused at the listen cap count as `mcp_listen` refusals above.
+export const EVENT_METHODS = ["list", "poll", "stream"] as const;
+export const EVENT_DELIVERIES = ["poll", "push"] as const;
+export const EVENT_REFUSALS = ["HeaderMismatch", "InvalidParams", "NotFound", "Forbidden", "ResourceExhausted", "Unsupported", "Terminated"] as const;
+const eventRequests = new Map<typeof EVENT_METHODS[number], number>(EVENT_METHODS.map(k => [k, 0]));
+const eventsSent = new Map<typeof EVENT_DELIVERIES[number], number>(EVENT_DELIVERIES.map(k => [k, 0]));
+const eventRefusals = new Map<typeof EVENT_REFUSALS[number], number>(EVENT_REFUSALS.map(k => [k, 0]));
+export function countEventRequest(method: typeof EVENT_METHODS[number]) { eventRequests.set(method, eventRequests.get(method)! + 1); }
+export function countEventsSent(delivery: typeof EVENT_DELIVERIES[number], n: number) { eventsSent.set(delivery, eventsSent.get(delivery)! + n); }
+export function countEventRefusal(code: typeof EVENT_REFUSALS[number]) { eventRefusals.set(code, eventRefusals.get(code)! + 1); }
 
 export function observeTool(tool: string, seconds: number) {
   if (!tools.has(tool) && tools.size >= MAX_TOOL_SERIES) tool = "other";
@@ -56,9 +83,9 @@ export const QUEUE_DEPTH_BUCKETS = [0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
 // reconcile and heartbeat; a refusal's rows written after its rollback; mcp.ts's lapsed-lease settle; owning bodies
 // (bind, unbind, delivery open); register; session ends and releases; a tool's lost-hold take; the claim expiry
 // sweep; a lost-visibility push ack; alias rechecks and ends; the Slack bridge's human; startup and shutdown;
-// retention; uploads; the HTTP API (`admin`); OAuth; Slack; the IdP recheck; the CLI session touch; limiter rows. A
+// retention; uploads; a handle's first presentation (#1690 §2); the HTTP API (`admin`); OAuth; Slack; the IdP recheck; the CLI session touch; limiter rows. A
 // body queued with none (core's queuedTx, tests) is `other`.
-export const QUEUE_SITES = ["gate", "prior", "tool", "renew", "receipt", "touch", "audit", "sweep", "reconcile", "heartbeat", "refusal", "settle", "owning", "register", "end", "lost",
+export const QUEUE_SITES = ["gate", "prior", "tool", "renew", "receipt", "touch", "audit", "sweep", "reconcile", "heartbeat", "refusal", "settle", "owning", "register", "update", "end", "lost", "present",
   "claims", "boards", "alias", "human", "startup", "retention", "attachments", "admin", "oauth", "slack", "idp", "session", "limiter", "other"] as const;
 export type QueueSite = typeof QUEUE_SITES[number];
 
@@ -70,6 +97,20 @@ function bin(b: Bins, edges: readonly number[], v: number) {
   while (i < edges.length && v > edges[i]!) i++;
   b.counts[i]!++; b.sum += v; b.count++;
 }
+// Idle-window sizing (#1690 §7, docs/guide/server.md): the gap since a root's last_seen_at at each touch that writes
+// it (a coalesced touch, under min(5 s, idle/10), isn't seen; a gap past the window ended the root and is never seen,
+// so the histogram is right-censored), and binds of a name an idle end released within one more window from the same
+// authContext (the censored side: agents the window ended that were still working), by principal kind. No user,
+// client or session labels: cardinality, and privacy in a public deployment. Counted per name bound, not per root.
+export const CALL_GAP_BUCKETS = [5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600];
+const callGap = bins(CALL_GAP_BUCKETS);
+export const PRINCIPAL_KINDS = ["user", "service"] as const;
+const idleRebinds = new Map<typeof PRINCIPAL_KINDS[number], number>(PRINCIPAL_KINDS.map(k => [k, 0]));
+export function observeCallGap(seconds: number) { bin(callGap, CALL_GAP_BUCKETS, seconds); }
+export function callGapTotals(): { count: number; sum: number } { return { count: callGap.count, sum: callGap.sum }; }
+export function countIdleRebind(kind: typeof PRINCIPAL_KINDS[number]) { idleRebinds.set(kind, idleRebinds.get(kind)! + 1); }
+export function idleRebindCount(kind: typeof PRINCIPAL_KINDS[number]): number { return idleRebinds.get(kind)!; }
+
 const queueWait = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 const queueHold = new Map<QueueSite, Bins>(QUEUE_SITES.map(s => [s, bins(QUEUE_BUCKETS)]));
 const queueDepth = bins(QUEUE_DEPTH_BUCKETS);
@@ -136,7 +177,7 @@ export function statementTotals(site: QueueSite): { bodies: number; statements: 
 // tool body runs exclusive uncounted and a loadtest names which tools still take the world lock.
 export const GATE_SITES = ["gate", "prior", "renew", "receipt", "tool"] as const;
 export const GATE_OUTCOMES = ["keyed", "miss", "skipped"] as const;
-export const GATE_METHODS = ["selection", "tool", "transfer", "whoami", "end", "open", "bind", "unbind", "owning", "renew", "receipt", "pending", "release", "control", "dm_send", "board_post", "peer_list", "board_list", "claim_list", "dm_history", "board_create", "board_archive", "board_read", "board_subscribe", "peer_status", "claim_take", "claim_release", "claim_watch", "delegate", "dm_thread", "dm_inbox", "dm_ack", "dm_retract", "other"] as const;
+export const GATE_METHODS = ["selection", "tool", "transfer", "whoami", "end", "open", "bind", "unbind", "register", "update", "owning", "renew", "receipt", "pending", "release", "control", "dm_send", "board_post", "peer_list", "board_list", "claim_list", "dm_history", "board_create", "board_archive", "board_read", "board_subscribe", "peer_status", "claim_take", "claim_release", "claim_watch", "delegate", "dm_thread", "dm_inbox", "dm_ack", "dm_retract", "other"] as const;
 export type GateSite = typeof GATE_SITES[number];
 export type GateOutcome = typeof GATE_OUTCOMES[number];
 export type GateMethod = typeof GATE_METHODS[number];
@@ -275,6 +316,24 @@ export function render(gauges: Gauges = {}): string {
 
   family("grayboard_capacity_refusals_total", "counter", "Requests refused at a capacity limit, by limit.");
   for (const [kind, n] of refusals) out.push(`grayboard_capacity_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_oauth_grants_invalid_total", "counter", "Access-token lookups refused because the grant's record lacks a required field, by reason; each is a 401.");
+  for (const [reason, n] of grantsInvalid) out.push(`grayboard_oauth_grants_invalid_total${labelText({ reason })} ${n}`);
+
+  family("grayboard_hosted_refusals_total", "counter", "Hosted MCP tool calls refused by the caller's grant, by kind; read_only is a write tool under a grant that isn't writable.");
+  for (const [kind, n] of hostedRefusals) out.push(`grayboard_hosted_refusals_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_hosted_call_gap_seconds", "histogram", "Seconds since a hosted root was last seen, at each call that renews it; gaps under the touch interval aren't seen, and one past the idle window ended the root instead.");
+  histogram(out, "grayboard_hosted_call_gap_seconds", {}, CALL_GAP_BUCKETS, callGap);
+  family("grayboard_hosted_idle_rebind_total", "counter", "Binds of a name an idle end released within one more idle window, from the same user and client, by principal kind: agents the idle window ended that were still working.");
+  for (const [kind, n] of idleRebinds) out.push(`grayboard_hosted_idle_rebind_total${labelText({ kind })} ${n}`);
+
+  family("grayboard_events_requests_total", "counter", "Events view requests (events/list, events/poll, events/stream), by method, refusals included.");
+  for (const [method, n] of eventRequests) out.push(`grayboard_events_requests_total${labelText({ method })} ${n}`);
+  family("grayboard_events_sent_total", "counter", "Events view events sent, by delivery: a poll's result or a stream's event frames.");
+  for (const [delivery, n] of eventsSent) out.push(`grayboard_events_sent_total${labelText({ delivery })} ${n}`);
+  family("grayboard_events_refusals_total", "counter", "Events view refusals, by the extension's error name; Terminated is a stream the server ended with notifications/events/terminated.");
+  for (const [code, n] of eventRefusals) out.push(`grayboard_events_refusals_total${labelText({ code })} ${n}`);
 
   family("grayboard_tool_call_duration_seconds", "histogram", "Native hosted MCP tool-call latency, by tool, authorization and refusals included.");
   for (const [tool, h] of tools) {

@@ -6,11 +6,10 @@
 // hosted store's lease, not a connection's grace.
 import type { BindRequest, DelegateRequest, DelegateResult, ErrorCode, Replayed, SendResult as WireSendResult, WriteRef } from "../shared/protocol.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_SERVICE_LIMITS, type ServiceLimits } from "./config.ts";
-import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, RateLimiter, retrySecs, type RateLimit, type Take } from "./rate_limit.ts";
+import { DEFAULT_HELLO_LIMIT, DEFAULT_HOSTED_REQUEST_LIMIT, DEFAULT_HOSTED_SUBSCRIBER_LIMIT, callerKey, callerOf, clientDetail, RateLimiter, retrySecs, type RateLimit, type Take } from "./rate_limit.ts";
 import { dedupWrite, type DedupOutcome, type DedupTool, type Written } from "./write_dedup.ts";
 import { testPause, testPauseAsync, testPaused } from "../shared/testpause.ts";
 import { ALIAS_SCOPE_CAP, aliasCapRefusal } from "./alias_cap.ts";
-import { lockedUserOf } from "./alias_use.ts";
 import { DELEGATE_LIMIT, DELEGATE_OPEN_CAP, crossUserRefusal, delegateOkFields, delegateThrottled, neverConnected, resolveDelegationWith, type DelegateReach } from "../core/delegation.ts";
 import {
   MAX_CANDIDATES, MAX_HOLDS, TOUCH_EVERY_MS, actingAs, aliasHeldText, childStateRefusal, closestNames,
@@ -24,13 +23,14 @@ import { atSite } from "./store/queue.ts";
 import { MissingParent } from "./store/errors.ts";
 import { HUMAN_NAME, HUMAN_RESERVED, formatTeamAddress } from "../shared/addressing.ts";
 import { describeLocation } from "../shared/identity.ts";
+import { INBOX_URI, appendedSources, boardUri, inboxAddressUri } from "../shared/source_uri.ts";
 import { authorize, recordDecision, type Actor, type AuthzRequest, type Decision, type HumanReach, type WakePost } from "./policy.ts";
 import { writeAudit } from "./audit.ts";
 import { endSessionServer } from "./session_end.ts";
 import { principalOfAuthed, type AuthedUser } from "./auth.ts";
 import {
-  age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
-  cleanFact, idCollisionText, normalizeBoard, getBoard, mentionTokens, postBranch,
+  DEFAULT_RETENTION_DAYS, age, checkBody, parseAliasMeta, pendingKey, postPreChecks, refOf,
+  normalizeBoard, getBoard, mentionTokens, postBranch,
   type AliasMetaSet, type Board, type CoreDb, type PendingRef, type ReadResult, type SnapshotOptions, type UnboundPeer,
 } from "../core/boards.ts";
 import { addressParts, aliasScope, type AliasScope, type ParsedAddress } from "../core/addresses.ts";
@@ -53,12 +53,13 @@ import { callBoardTool, claimsSeen, serverBoardActor } from "./boards.ts";
 import { lastSeen as lastSeenOf } from "./presence.ts";
 import { PROMISE_DAYS, STALE_UNDELIVERED_MS, alreadyRetracted, historyLimit, inboxDays, promised, queuedNote, retractRefusal, showMessage, unanswered, undeliveredInstruction, type InboxItem, type PromiseItem } from "../shared/inbox.ts";
 import type { Pending } from "../shared/notifications.ts";
+import { EventsRefusal, authorizeSource, parseSource, type EventDeps, type EventReader } from "./events.ts";
 
 // Every code an operation refuses with is a wire code (src/shared/protocol.ts).
 export type ApplicationCode = ErrorCode;
 
 export class ApplicationError extends Error {
-  constructor(readonly code: ApplicationCode, message: string, readonly extra: { known?: string[]; holder?: string; retry_after_ms?: number } = {}) {
+  constructor(readonly code: ApplicationCode, message: string, readonly extra: { known?: string[]; holder?: string; retry_after_ms?: number; session?: { id: string; reason: string | null; ended_at: number } } = {}) {
     super(message);
   }
 }
@@ -108,7 +109,7 @@ export type ApplicationOptions = {
   delegateOpenCap?: number;
   // Names per scope (#347, alias_cap.ts).
   aliasScopeCap?: number;
-  // Board observers server-wide: hosted resource watches are observers, so it is their global cap (#805).
+  // Source observers server-wide: hosted resource watches are observers, so it is their global cap (#805).
   observerCap?: number;
   // The hub's clock: the rate limiters' and the write-dedup window's
   // (src/server/write_dedup.ts). Tests move it instead of sleeping.
@@ -117,6 +118,9 @@ export type ApplicationOptions = {
   // blob sweep after ends), so a server's stop() can wait for it or, once stopping, skip it (#1493). `run` never
   // rejects (it logs its own failure); `stopped` says the stop has begun. Absent, it runs at once, untracked.
   runBackground?: (what: string, run: (stopped: () => boolean) => Promise<unknown>) => void;
+  // How long posts, messages and their event rows are kept (config messageRetentionDays): the events view's cursor
+  // older than this may have lost rows, and says so (docs/server-events.md §3).
+  retentionDays?: number;
 };
 // What a session's user facts are: the bridge's human attach answers them.
 export type HelloResult = { id: string } & SessionFacts;
@@ -124,9 +128,9 @@ export type BindResult = { alias: string; held: string[]; notices?: string[] };
 export type UnbindResult = { alias: string; released: boolean; held: string[]; left?: string[] };
 
 /**
- * The reads a hosted session with no name may make (master's read-only
- * model, kept for hosted MCP). It doesn't act as its ID: the hosted session
- * ID is routing, not a capability (#229).
+ * The reads a hosted call with no name may make (master's read-only model,
+ * kept for hosted MCP): one naming no session handle, or a session holding no
+ * name. It acts as no ID, so it writes nothing (#229, #1690 §2).
  */
 export const UNBOUND_READS = new Set(["board_list", "board_read", "peer_list", "claim_list"]);
 // The board tools that change nothing (#1604): board_read is not one (it advances the reader's cursor and outbox).
@@ -170,17 +174,16 @@ export class ApplicationSession {
   // dm_ack are refused (childInbox).
   via?: string;
   transport: "bridge" | "hosted" = "bridge";
+  // A hosted session's OAuth client: with its user, the authContext its binds are limited under (#1690 §2).
+  clientId: string | null = null;
   // The address the session writes as by default (#284 S1, S8): its oldest
-  // hold, else its ID; a tools-only session's writes_as.
+  // hold, else its ID.
   primary = "";
   // Every address it reads as: its holds, oldest first, then its ID (a
-  // hosted child's: its root's ID, never its own); a tools-only session's
-  // [writes_as]. Primary first.
+  // hosted child's: its root's ID, never its own). Primary first.
   addresses: string[] = [];
   // The aliases the session holds, oldest first (PR 4 S1); set by setHolds.
   holds: string[] = [];
-  // A tools-only session (S7): writes as writes_as, binds nothing.
-  toolsOnly = false;
   // Why it closed, when the server closed it: what a later call is told.
   closedBy?: ApplicationError;
   // Set by a caller that runs the call inside an outer transaction (hosted's
@@ -220,7 +223,7 @@ function coreRefusal(e: CoreError): ApplicationError {
   return new ApplicationError(coreRefusalCode(e), e instanceof Undeliverable ? e.detail : e.message);
 }
 
-export type BoardObserver = {
+export type SourceObserver = {
   changed(): void | Promise<void>;
   closed?(): void | Promise<void>;
 };
@@ -253,6 +256,8 @@ type Hub = {
   // `on`: when its effect runs: a request's `trackedCommit(hub, handle, what)` (after that handle's commit, or now for
   // `repo.read`), or a background pass's `backgroundCommit(what)` (now).
   boardChanged: (on: Commit, board: string) => void;
+  // The session's address set changed (setHolds): its `grayboard://inbox` observers move to the new addresses.
+  addressesChanged: (session: ApplicationSession) => void;
   // ApplicationOptions.runBackground, or a stand-in that runs the work at once, untracked.
   background: Background;
 };
@@ -287,9 +292,9 @@ const lostAck = (hub: Hub, h: Read, handle: string, receiver: string | undefined
 // The session a receipt or read by `s` credits, and must still hold the address it marks (#1466): the one whose ID
 // ends its addresses and whose holds the rest are (a hosted child's root). Its in-memory addresses can trail a hold
 // that moved in a transaction committed first; the store judges the hold with the mark. None for a session whose
-// addresses aren't holds (a tools-only session's writes_as, the Slack bridge's humans): the address's holder is credited.
+// addresses aren't holds (the Slack bridge's humans): the address's holder is credited.
 const receiverOf = (s: ApplicationSession): string | undefined =>
-  s.human || s.toolsOnly || !s.sessionId ? undefined : s.addresses[s.addresses.length - 1];
+  s.human || !s.sessionId ? undefined : s.addresses[s.addresses.length - 1];
 
 // A pending item's identity down to the post a digest names: a receipt for it means the drain that read it must not
 // send it again; a newer digest of the same board is another item.
@@ -454,6 +459,7 @@ function setHolds(hub: Hub, session: ApplicationSession, holds: string[]): void 
   session.primary = primaryOf(holds, id);
   session.addresses = [...holds, id];
   if (session.push) for (const a of session.addresses) hub.registry.set(a, session);
+  hub.addressesChanged(session);
 }
 
 // What `as` may name (#284 S3): any of the session's addresses; the Slack
@@ -531,7 +537,7 @@ async function noticesFor(hub: Hub, r: Read, addresses: string[], first: string[
   ];
 }
 
-// What a bind or a tools-only declaration's writes_as names (#284 S9): a bare name
+// What a bind names (#284 S9): a bare name
 // in the caller's own person scope, or scope/name in a scope the caller may
 // act in (policy.ts, alias.bind). Never `human`: msg.send treats any */human as a human.
 // A refusal carries the address when the input parsed as one, so the
@@ -579,7 +585,7 @@ async function bindTarget(hub: Hub, r: Read, authed: AuthedUser, input: string):
   return { address, scope: t };
 }
 
-// An alias a bind or a writes_as names is created on first use (S9), by
+// An alias a bind names is created on first use (S9), by
 // the user who named it. Callers are inside a transaction, whose Tx is `tx`.
 async function createLazily(hub: Hub, tx: Tx, authed: AuthedUser, { address, scope }: Exclude<Target, { error: string }>, session: string): Promise<void> {
   const { repo } = hub;
@@ -650,13 +656,15 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     write(streakAt.tx); streakAt.afterRollback?.(write);
   };
   const bindLimiter = (limit: RateLimit) => new RateLimiter(limit, {
-    start: (email, ctx, retryAfterMs) => {
-      console.error(`[grayboard] rate-limiting hellos from ${email}`);
-      streakRow(w => writeAudit(repo, w, "bind.rate_limited", email, null, { ...ctx, retry_after_ms: retryAfterMs }));
+    start: (key, ctx, retryAfterMs) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] rate-limiting hellos from ${email}${client === null ? "" : ` (client ${client})`}`);
+      streakRow(w => writeAudit(repo, w, "bind.rate_limited", email, null, { ...ctx, ...clientDetail(client), retry_after_ms: retryAfterMs }));
     },
-    end: (email, refused) => {
-      console.error(`[grayboard] hellos from ${email} no longer rate-limited; ${refused} refused`);
-      streakRow(w => writeAudit(repo, w, "bind.rate_limit_ended", email, null, { refused }));
+    end: (key, refused) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] hellos from ${email}${client === null ? "" : ` (client ${client})`} no longer rate-limited; ${refused} refused`);
+      streakRow(w => writeAudit(repo, w, "bind.rate_limit_ended", email, null, { ...clientDetail(client), refused }));
     },
   }, opts.now);
   const delegateRow = (write: SyncRow) => { if (hub.delegateRows) hub.delegateRows.push(write); else atSite("limiter", () => repo.post(write, undefined, "delegation throttle row")); };
@@ -670,7 +678,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     now,
     background,
     // Logged and audited once per run of refusals, so a loop floods neither.
-    // Keyed by email, which is unique per user. A bind spends from the same
+    // Keyed by callerKey: a hosted session's authContext (#1690 §2), else the
+    // user's email, which is unique per user. A bind spends from the same
     // bucket (S2).
     helloLimiter: bindLimiter(opts.helloLimit ?? DEFAULT_HELLO_LIMIT),
     serviceHelloLimiter: bindLimiter(opts.serviceLimits?.bind ?? DEFAULT_SERVICE_LIMITS.bind),
@@ -685,26 +694,30 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     delegateRows: undefined,
     delegateOpenCap: opts.delegateOpenCap ?? DELEGATE_OPEN_CAP,
     aliasScopeCap: opts.aliasScopeCap ?? ALIAS_SCOPE_CAP,
+    // A board's state changed by anything but an append (its purpose, an archive, a prune, an admin edit): its
+    // observers are told as an append's are (sourceChanged).
+    addressesChanged(session) {
+      for (const o of observersBySession.get(session) ?? []) if (o.uri === INBOX_URI) { indexInbox(o, false); indexInbox(o, true); }
+    },
     boardChanged(on, board) {
       on(async () => {
-        // A copy: liveObservers removes a dead observer from the set mid-walk.
-        const live = await liveObservers(board, [...observersByBoard.get(board) ?? []]);
         if (testPaused("board-change:observers-read")) await testPauseAsync("board-change:observers-read");
-        // Still observing after the await: a close meanwhile isn't notified.
-        for (const observer of live) if (observers.has(observer)) notify(() => observer.hooks.changed());
+        sourceChanged(boardUri(board));
       });
     },
   };
-  // One per-user bucket per role: tool calls (native) and delivery upkeep (subscriber), so one user's
-  // delivery fan-out can't throttle that user's tool calls (#845). Each keeps its own refusal streak.
+  // One per-authContext bucket per role (#1690 §2): tool calls (native) and delivery upkeep (subscriber), so one
+  // caller's delivery fan-out can't throttle its tool calls (#845). Each keeps its own refusal streak.
   const hostedLimiter = (bucket: "native" | "subscriber", limit: RateLimit) => new RateLimiter(limit, {
-    start: (email, _ctx, retryAfterMs) => {
-      console.error(`[grayboard] rate-limiting hosted ${bucket} requests from ${email}`);
-      writeAudit(repo, repo.read, "hosted.rate_limited", email, null, { bucket, retry_after_ms: retryAfterMs });
+    start: (key, _ctx, retryAfterMs) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] rate-limiting hosted ${bucket} requests from ${email} (client ${client})`);
+      writeAudit(repo, repo.read, "hosted.rate_limited", email, null, { bucket, ...clientDetail(client), retry_after_ms: retryAfterMs });
     },
-    end: (email, refused) => {
-      console.error(`[grayboard] hosted ${bucket} requests from ${email} no longer rate-limited; ${refused} refused`);
-      writeAudit(repo, repo.read, "hosted.rate_limit_ended", email, null, { bucket, refused });
+    end: (key, refused) => {
+      const { email, client } = callerOf(key);
+      console.error(`[grayboard] hosted ${bucket} requests from ${email} (client ${client}) no longer rate-limited; ${refused} refused`);
+      writeAudit(repo, repo.read, "hosted.rate_limit_ended", email, null, { bucket, ...clientDetail(client), refused });
     },
   }, opts.now);
   const hostedRequestLimiter = hostedLimiter("native", opts.hostedRequestLimit ?? DEFAULT_HOSTED_REQUEST_LIMIT);
@@ -712,50 +725,57 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   // The service tier's (#270 D4), picked by the principal's kind, which the access read already carries.
   const serviceRequestLimiter = hostedLimiter("native", opts.serviceLimits?.hostedRequest ?? DEFAULT_SERVICE_LIMITS.hostedRequest);
   const serviceSubscriberLimiter = hostedLimiter("subscriber", opts.serviceLimits?.hostedSubscriber ?? DEFAULT_SERVICE_LIMITS.hostedSubscriber);
-  type Observer = { session: ApplicationSession; board: string; hooks: BoardObserver };
-  // Every observer, and the same ones indexed by board and by session, so a post's fan-out walks only its board's
-  // observers and a close only its session's (#831, vision P13): neither grows with the server-wide watch cap.
+  // `inboxKeys`: the addresses a `grayboard://inbox` observer is indexed under, its session's when last indexed.
+  type Observer = { session: ApplicationSession; uri: string; hooks: SourceObserver; inboxKeys?: string[] };
+  // Every observer, and the same ones indexed by source URI, by session and (an inbox's) by each address its session
+  // holds, so a change's fan-out walks only its source's observers, a DM's only its recipient's, and a close only its
+  // session's (#831, vision P13): none grows with the server-wide watch cap.
   const observers = new Set<Observer>();
-  const observersByBoard = new Map<string, Set<Observer>>();
+  const observersByUri = new Map<string, Set<Observer>>();
   const observersBySession = new Map<ApplicationSession, Set<Observer>>();
+  const inboxObserversByAddress = new Map<string, Set<Observer>>();
   function index<K>(map: Map<K, Set<Observer>>, key: K, observer: Observer, add: boolean) {
     let set = map.get(key);
     if (add) { if (!set) map.set(key, set = new Set()); set.add(observer); return; }
     if (set?.delete(observer) && set.size === 0) map.delete(key);
   }
+  function indexInbox(observer: Observer, add: boolean) {
+    if (add) observer.inboxKeys = [...observer.session.addresses];
+    for (const a of observer.inboxKeys ?? []) index(inboxObserversByAddress, a, observer, add);
+    if (!add) observer.inboxKeys = undefined;
+  }
   function addObserver(observer: Observer) {
     observers.add(observer);
-    index(observersByBoard, observer.board, observer, true);
+    index(observersByUri, observer.uri, observer, true);
     index(observersBySession, observer.session, observer, true);
+    if (observer.uri === INBOX_URI) indexInbox(observer, true);
   }
   function removeObserver(observer: Observer) {
     if (!observers.delete(observer)) return;
-    index(observersByBoard, observer.board, observer, false);
+    index(observersByUri, observer.uri, observer, false);
     index(observersBySession, observer.session, observer, false);
+    if (observer.uri === INBOX_URI) indexInbox(observer, false);
     notify(observer.hooks.closed);
   }
-  // Of one board's observers, those still live: the session valid and one of its addresses (as they stood before the
-  // read) able to see the board, read once for them all (#807 P3 B5a1, H3). The rest are removed; a failed read
-  // removes them all, as a refused check would.
-  async function liveObservers(board: string, list: Observer[]): Promise<Observer[]> {
-    const checked = list.flatMap((o) => {
-      if (!observers.has(o)) return [];
-      try { validNow(o.session); return [{ o, addresses: [...o.session.addresses] }]; }
-      catch { removeObserver(o); return []; }
-    });
-    if (!checked.length) return [];
-    let seeing = new Set<string>();
-    try {
-      const b = await repo.boards.get(repo.read, board);
-      if (b) seeing = await hub.access.canSeeMany(repo.read, [...new Set(checked.flatMap((c) => c.addresses))], b);
-    } catch (error) { console.error("[grayboard] observer check failed:", error); }
-    const live: Observer[] = [];
-    for (const { o, addresses } of checked) {
-      if (addresses.some((a) => seeing.has(a))) live.push(o);
-      else removeObserver(o);
+  // Tells `uri`'s observers whose session is still valid that it changed; the rest are removed. Synchronous: it runs
+  // in a commit's flush (the appended signal) and reads nothing. Whether the source is still the observer's to see is
+  // its own `changed` hook's check (resources.ts `live`), which reads. `recipient`: a DM's, which also reaches
+  // `grayboard://inbox` observers whose session holds it.
+  function sourceChanged(uri: string, recipient?: string) {
+    const list = [...observersByUri.get(uri) ?? []];
+    if (recipient !== undefined) list.push(...inboxObserversByAddress.get(recipient) ?? []);
+    for (const o of list) {
+      if (!observers.has(o)) continue;
+      try { validNow(o.session, true); } catch { removeObserver(o); continue; }
+      notify(() => o.hooks.changed());
     }
-    return live;
   }
+  // The appended signal (docs/server-events.md §5): every row appended to a source's stream tells its observers, the
+  // one path a listen's hint and an events stream's read both take.
+  const unsubscribeAppended = repo.onAppended(a => {
+    const { uris, recipient } = appendedSources(a);
+    for (const uri of uris) sourceChanged(uri, recipient);
+  });
   function boardsChanged(on: Commit, boards: string[]) {
     for (const board of new Set(boards)) hub.boardChanged(on, board);
   }
@@ -770,7 +790,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     next: () => repo.claims.nextExpiry(repo.read),
     sweep: () => atSite("claims", () => repo.write(tx => sweepClaims(repo, hub.access, tx, repo.now()))),
     now: () => repo.now(),
-  }, handles => wake(hub, backgroundCommit("claim expiry wake"), handles), boards => boardsChanged(backgroundCommit("claim expiry board change"), boards));
+  }, handles => wake(hub, backgroundCommit("claim expiry wake"), handles));
   const expiry = { arm: () => detached(() => claimTimer.arm()), stop: () => claimTimer.stop() };
   // The session leaves the hub's registry: superseded, revoked or closed.
   function detach(session: ApplicationSession): void {
@@ -849,6 +869,23 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   }
   // `valid`'s checks that read nothing (#807 P3 A7u1), for a sync caller downstream of a token check that refused a
   // disabled user with no await since, or of one that rechecks (the board observers' `changed` hook).
+  // eventReader for a caller that has just checked the session's user and token itself (mcp's authorize, a resource
+  // watch's check): only the session's own state, no read, so a live's tick adds none (#899).
+  const eventDeps: EventDeps = { repo, access: hub.access, now, retentionMs: (opts.retentionDays ?? DEFAULT_RETENTION_DAYS) * 86_400_000 };
+  function eventReaderNow(session: ApplicationSession): EventReader {
+    validNow(session, true);
+    const principal = userOf(session);
+    return {
+      principal: session.authed.user_email,
+      userId: session.authed.user_id,
+      kind: session.authed.kind,
+      addresses: session.readOnly ? [] : [...session.addresses],
+      boardViewer: session.readOnly ? principal : [...session.addresses],
+      claimViewer: session.readOnly ? principal : session.primary,
+      seer: session.writerId ?? session.primary,
+      marks: (h, messageIds, postIds) => writerMarks(repo, h, session, messageIds, postIds),
+    };
+  }
   function validNow(session: ApplicationSession, allowUnbound = false) {
     stillOpen(session);
     if (session.readOnly && !allowUnbound) fail("unbound", UNBOUND_ERROR);
@@ -867,11 +904,12 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     }
     if (session.readOnly && !allowUnbound) fail("unbound", UNBOUND_ERROR);
   }
-  function admitHosted(authed: AuthedUser, sessionId: string | null, role: "native" | "subscriber") {
+  // `clientId`: the request's OAuth client; with the user it is the authContext the bucket is keyed on (#1690 §2).
+  function admitHosted(authed: AuthedUser, clientId: string, sessionId: string | null, role: "native" | "subscriber") {
     const service = authed.kind === "service";
     const limiter = role === "subscriber" ? (service ? serviceSubscriberLimiter : hostedSubscriberLimiter) : (service ? serviceRequestLimiter : hostedRequestLimiter);
-    const t = limiter.take(authed.user_email, { session_id: sessionId, read_only: true, place: null });
-    if (!t.ok) fail("rate_limited", `too many connections for this user; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
+    const t = limiter.take(callerKey(authed.user_email, clientId), { session_id: sessionId, read_only: true, place: null });
+    if (!t.ok) fail("rate_limited", `too many connections for this client; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
   }
 
   // Ends sessions in one write, each end its own savepoint inside it (bounces, claim releases, holds released; #807
@@ -994,8 +1032,8 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   }
   // Takes aliases from sessions whose principals may no longer act in their
   // scopes (S9). A holder keeps its ID and its other holds: only the revoked
-  // hold is released. A tools-only session writes only as its writes_as, so
-  // it has nothing left to be: its ownership ends. A hosted root's hold is
+  // hold is released (no server session writes as a name it doesn't hold: the 4.0.0 cutover cleared writes_as, #1690
+  // §10). A hosted root's hold is
   // released in the database (#408) and its generation bumped (#451): the live
   // holder is rebuilt and its lease closed. HTTP has no frame to tell it, so the
   // loss is kept (#453): the root's next native whoami or tool result takes it
@@ -1019,15 +1057,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   async function revokeUse(tx: Tx, u: AliasUse & { reason: string }, by: string | null, ended: string[], resync: string[]): Promise<void> {
     const { reason } = u;
     const hosted = await repo.hosted.owned(tx, u.id);
-    if (!u.held) {
-      // A hosted tools-only root ends its ownership, not an ID (hosted IDs are the store's).
-      await tx.savepoint(async sp => {
-        writeAudit(repo, sp, "alias.revoked", by, u.address, { session: u.id, principal: u.principal, writes_as: true, reason });
-        if (hosted) await repo.hosted.end(sp, u.id, "revoked", now());
-      });
-      if (!hosted) ended.push(u.id);
-      return;
-    }
     // A hosted root's change goes through the hosted store's writes, whose commit tells the hosted
     // service and delivery to close the lease now, not at its next renewal. Its row is locked on the caller's Tx, outside
     // the savepoint whose rollback would free it on Postgres, and read again inside (#807 P3 C8 R2).
@@ -1104,15 +1133,14 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     await valid(session, true, tx);
     const { authed } = session;
     if (session.human) fail("bad_request", `the Slack bridge's connection is its user's "${HUMAN_NAME}"; it binds nothing`);
-    if (session.toolsOnly) fail("bad_request", "a tools-only connection writes as its writes_as; it binds nothing");
     const id = session.sessionId;
     // Lazy creation is here, after the bind limit: an unlimited create loop
     // would mint aliases without bound. Taken before the held check, so a
     // re-bind loop spends it too.
     streakAt = { tx, afterRollback: session.afterRollback };
     let t: Take;
-    try { t = (authed.kind === "service" ? hub.serviceHelloLimiter : hub.helloLimiter).take(authed.user_email, { session_id: id, bind: m.alias }); } finally { streakAt = undefined; }
-    if (!t.ok) fail("rate_limited", `too many binds for this user; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
+    try { t = (authed.kind === "service" ? hub.serviceHelloLimiter : hub.helloLimiter).take(callerKey(authed.user_email, session.clientId), { session_id: id, bind: m.alias }); } finally { streakAt = undefined; }
+    if (!t.ok) fail("rate_limited", `too many binds for this ${session.clientId === null ? "user" : "client"}; retry in ${retrySecs(t.retryAfterMs)}s`, { retry_after_ms: t.retryAfterMs });
     const target = await bindTarget(hub, tx, authed, m.alias);
     await testPauseAsync("bind:target:decided");
     if ("error" in target) {
@@ -1218,7 +1246,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
   async function unbind(tx: Tx, session: ApplicationSession, alias: string): Promise<UnbindResult> {
     await valid(session, true, tx);
     if (session.human) fail("bad_request", `the Slack bridge's connection is its user's "${HUMAN_NAME}"; it unbinds nothing`);
-    if (session.toolsOnly) fail("bad_request", "a tools-only connection writes as its writes_as; it unbinds nothing");
     const id = session.sessionId;
     const p = addressParts(alias);
     if (!p || p.kind === "id" || p.kind === "team") fail("bad_request", `"${alias}" isn't an alias: a name, or scope/name`);
@@ -1246,38 +1273,32 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     hostedCandidates(r: Read, authed: AuthedUser, suggested: string | null): Promise<Candidate[]> { return candidates(hub, r, authed, suggested); },
     // The aliases a hosted root holds, oldest first: alias_holds is their only truth (#451).
     hostedHolds(r: Read, id: string): Promise<string[]> { return repo.bindings.holdsOf(r, id); },
-    // `writesAs`: a tools-only root's alias; it holds nothing and binds nothing.
-    // Otherwise the session holds `holds`, reads as them and its
+    // The session holds `holds`, reads as them and its
     // ID, and writes as the oldest; none held reads and nothing else (readOnly). `row`: the hosted root's
-    // place and suggested name (#443), null with no row. `root`: set for a child session (#523),
+    // place, null with no row. `root`: set for a child session (#523),
     // which acts under its root's addresses, never its own ID (not an address), and whose writes
     // carry its ID as `via`.
     // A hosted session is read, then built (#807 P3 A7g): `hostedBuildFacts` reads on `r` (the body's Tx inside one, else the
     // pool), and `hostedBuild` builds and registers synchronously from what it read, reading nothing, so a holder's
     // facts can be read on the committing Tx before COMMIT and its build run in the after-commit notice. `shape` is the
     // build's: the facts carry candidates only for the read-only session that shows them.
-    async hostedBuildFacts(r: Read, authed: AuthedUser, id: string, shape: { holds: string[]; writesAs: string | null; suggested: string | null; root: string | null }): Promise<BuildFacts> {
+    async hostedBuildFacts(r: Read, authed: AuthedUser, id: string, shape: { holds: string[]; root: string | null }): Promise<BuildFacts> {
       const own = (await repo.bindings.idRow(r, id))?.principal === authed.user_email;
       const hello = await helloFacts(hub, authed, r);
-      const readOnly = shape.holds.length === 0 && shape.writesAs === null;
-      return { own, hello, ...(readOnly && !(shape.root !== null && own) ? { candidates: await candidates(hub, r, authed, shape.suggested) } : {}) };
+      const readOnly = shape.holds.length === 0;
+      return { own, hello, ...(readOnly && !(shape.root !== null && own) ? { candidates: await candidates(hub, r, authed, null) } : {}) };
     },
-    hostedBuild(authed: AuthedUser, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
+    hostedBuild(authed: AuthedUser, id: string, holds: string[], row: { place: string | null; client_id?: string } | null, sink: DeliverySink, facts: BuildFacts, push = false, root: string | null = null) {
       const session = new ApplicationSession(authed, sink, false, push);
       session.transport = "hosted";
+      session.clientId = row?.client_id ?? null;
       session.sessionId = id;
       session.hostedRoot = root ?? id;
       session.place = row?.place ?? null;
-      session.readOnly = holds.length === 0 && writesAs === null;
-      session.toolsOnly = writesAs !== null;
-      if (writesAs !== null) {
-        session.primary = writesAs;
-        session.addresses = [writesAs];
-      } else {
-        session.holds = holds;
-        session.primary = primaryOf(holds, root ?? id);
-        session.addresses = [...holds, root ?? id];
-      }
+      session.readOnly = holds.length === 0;
+      session.holds = holds;
+      session.primary = primaryOf(holds, root ?? id);
+      session.addresses = [...holds, root ?? id];
       // A child is one whether or not its root holds a name yet: its text and refusals are a child's.
       if (!session.readOnly && facts.own) session.writerId = id;
       if (root !== null && facts.own) session.via = id;
@@ -1294,48 +1315,20 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       return { session, info };
     },
     // Both, on `r`: a build that may await between its reads and its registration.
-    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], writesAs: string | null, row: { place: string | null; suggested: string | null } | null, sink: DeliverySink, push = false, root: string | null = null) {
-      const facts = await application.hostedBuildFacts(r, authed, id, { holds, writesAs, suggested: row?.suggested ?? null, root });
-      return application.hostedBuild(authed, id, holds, writesAs, row, sink, facts, push, root);
+    async hostedSession(r: Read, authed: AuthedUser, id: string, holds: string[], row: { place: string | null; client_id?: string } | null, sink: DeliverySink, push = false, root: string | null = null) {
+      const facts = await application.hostedBuildFacts(r, authed, id, { holds, root });
+      return application.hostedBuild(authed, id, holds, row, sink, facts, push, root);
     },
     // The root a hosted child acts under (#523), recorded on the child's ids row, where it outlives the
     // child's source row (deleted at the child's end) so a send or mention to the child's ID keeps
-    // being refused child_session; null when the ID starts as a root, which makes it an address again.
-    async hostedRoot(tx: Tx, id: string, root: string | null) { await repo.hosted.setRoot(tx, id, root); },
+    // being refused child_session. A minted ID never changes kind (#1690 §2), so it is set once, at registration.
+    async hostedRoot(tx: Tx, id: string, root: string) { await repo.hosted.setRoot(tx, id, root); },
     // `harness` comes from the principal's source mapping (#414): peer_list shows it and match:{harness} filters on it.
-    // `collided` takes the id.collision audit row: the refusal rolls back `tx`, so a row written on it would be lost
-    // (#1077). Production callers defer it (`hostedCollided`, written after the rollback).
-    async hostedRegister(tx: Tx, authed: AuthedUser, id: string, harness: string, writesAs: string | null, collided: (why: string) => void, facts?: { model?: string; effort?: string }) {
-      const prior = await repo.bindings.idRow(tx, id);
-      if (prior && prior.principal !== authed.user_email) {
-        const why = "is another principal's session";
-        collided(why);
-        fail("id_collision", idCollisionText(id, why));
-      }
-      // A tools-only root's writes_as is registered here (A4): aliasUser, aliasUses and
-      // undeliverableId read ids.writes_as, so a send to its ID is pointed at the alias.
-      if (!prior) {
-        // No savepoint (#807 P3 A1), here or at a reopen: a throw fails the registration, and its caller's
-        // transaction (or rowFor's savepoint) rolls back with it.
-        const model = cleanFact(facts?.model), effort = cleanFact(facts?.effort);
-        await repo.bindings.registerId(tx, { id, principal: authed.user_email, harness, launcher: false, ...(writesAs === null ? {} : { writesAs }), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
-        writeAudit(repo, tx, "id.registered", authed.user_email, id, { harness, ...(writesAs === null ? {} : { writes_as: writesAs }), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
-      }
-      else {
-        // An ID whose row ended (a released child, or a row a restart ended) is live again (#475 item 7a): revocation
-        // (aliasUses), identity deletion (aliasUser) and retention only see unended rows, so a holder must have one.
-        if (prior.ended_at !== null) {
-          const endedAt = prior.ended_at;
-          await repo.hosted.reopenId(tx, id);
-          writeAudit(repo, tx, "id.reopened", authed.user_email, id, { ended_at: endedAt, harness });
-        }
-        await repo.bindings.touchId(tx, id);
-        // A new ownership of the same ID reports its own model and effort: what the last one reported is stale.
-        const changed = await repo.bindings.setIdFacts(tx, id, { model: facts?.model ?? null, effort: facts?.effort ?? null });
-        if (changed) writeAudit(repo, tx, "id.facts_changed", authed.user_email, id, { before: changed.before, after: changed.after, why: "ownership" });
-        // An ownership's end clears the row's writes_as (the store's end), so a new ownership of the same ID restates it.
-        if (writesAs !== null) await repo.hosted.restateWritesAs(tx, id, writesAs);
-      }
+    // A minted ID is random and new (#1690 §2), so registration is its first row: no prior, collision or reopen.
+    // No savepoint (#807 P3 A1): a throw fails the registration, and its caller's transaction rolls back with it.
+    async hostedRegister(tx: Tx, authed: AuthedUser, id: string, harness: string) {
+      await repo.bindings.registerId(tx, { id, principal: authed.user_email, harness, launcher: false });
+      writeAudit(repo, tx, "id.registered", authed.user_email, id, { harness });
     },
     // A root's request declared a launcher (#473, #520): the flag is the ownership's (`ids.launcher`; its end clears
     // it), turned on by whichever of its requests declares first and audited as a local session's is, once.
@@ -1343,49 +1336,11 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     async hostedDeclareLauncher(tx: Tx, authed: AuthedUser, id: string, detail: { ownership: number; client_id: string }) {
       if (await repo.hosted.declareLauncher(tx, id)) writeAudit(repo, tx, "handle.launcher_set", authed.user_email, id, { on: true, ...detail });
     },
-    // The latest model and effort a hosted session's request reports (#364): written, and audited with the
+    // The latest model and effort a hosted session reports through session_update (#364, #1690 §3): written, and audited with the
     // before and after, only when one changed. Absent fields keep the stored value; an empty one clears it (#558).
     async hostedFacts(tx: Tx, authed: AuthedUser, id: string, facts: { model?: string; effort?: string }) {
       const changed = await repo.bindings.setIdFacts(tx, id, facts);
-      if (changed) writeAudit(repo, tx, "id.facts_changed", authed.user_email, id, { before: changed.before, after: changed.after, why: "request" });
-    },
-    // A tools-only declaration's alias, resolved and checked: a name the
-    // principal may act in, never one another user's session uses (S7, S8); it may share the
-    // alias with a holder. create: the first request makes the alias lazily.
-    // `refused`: as `collided` above, for the refused binding row (`hostedRefused`).
-    // `later`: where a policy refusal's decision row goes, for the same reason (hosted's `later`).
-    // `tx`: the body the request's row is written in.
-    async hostedWritesAs(tx: Tx, authed: AuthedUser, id: string, raw: string, create = false, refused?: (address: string, detail: string) => void, later?: (write: RefusalRow) => void): Promise<string> {
-      const note = async (address: string, detail: string) => { if (refused) refused(address, detail); else await repo.bindings.log(tx, id, address, "refused", detail); };
-      const target = await bindTarget(hub, tx, authed, raw);
-      if ("error" in target) {
-        if (target.address) await note(target.address, target.error);
-        if (target.authz) {
-          const { req, d } = target.authz;
-          const row: SyncRow = w => recordDecision(repo, w, { user: authed.user_email, address: target.address, session: id }, req, d);
-          if (later) later(row); else row(tx);
-        }
-        return fail(target.code, target.error);
-      }
-      if (create) {
-        const capped = (await repo.aliases.find(tx, target.address)) ? null : await aliasCapRefusal(repo.aliases, tx, target.scope, hub.aliasScopeCap);
-        if (capped) {
-          await note(target.address, capped);
-          return fail("bad_request", capped);
-        }
-        await createLazily(hub, tx, authed, target, id);
-      }
-      // A registration judges the alias under its "use" lock, as a bind's take does (#807 P3 C10a Q4), so the two
-      // serialize on Postgres; the create=false call re-checks a row this ID already registered.
-      const other = create ? await lockedUserOf(repo, tx, target.address, authed.user_email) : await repo.bindings.userOf(tx, target.address, authed.user_email);
-      // A delete committed between the create and the lock (Postgres only: SQLite's single writer runs the body whole).
-      if (other === undefined) return fail("not_found", `"${target.address}" was deleted while this session declared it; retry`);
-      if (other) {
-        const why = `another user's session ${other}`;
-        await note(target.address, why);
-        return fail("alias_held", aliasHeldText(target.address, why, "write as another name"));
-      }
-      return target.address;
+      if (changed) writeAudit(repo, tx, "id.facts_changed", authed.user_email, id, { before: changed.before, after: changed.after, why: "update" });
     },
     // The address a bind of `alias` would take, or undefined when bind will refuse it
     // (bindNow says why): the hosted service clears a stale contender for it first.
@@ -1410,8 +1365,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // Trusted in-process bridge capability; never expose this through client arguments.
     attachHuman,
     bindNow,
-    hostedRefused(tx: Tx, id: string, address: string, detail: string): Promise<void> { return repo.bindings.log(tx, id, address, "refused", detail); },
-    hostedCollided(h: Read, authed: AuthedUser, id: string, why: string) { writeAudit(repo, h, "id.collision", authed.user_email, id, { why }); },
     unbind,
     close,
     revalidateSession: valid,
@@ -1528,8 +1481,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     },
     // A board_read's plan for a keyed body (#1604 step 2b, D4), read on the pool, or undefined when it runs exclusive:
     // the sessions postPlan leaves exclusive (a principal's read writes nothing, so it gains nothing here), a session
-    // whose addresses aren't its own holds (no `receiverOf`: a tools-only session's writes_as is another root's hold,
-    // whose receipt marks the same outbox and subscription rows under that root's key alone), and a read the pool
+    // whose addresses aren't its own holds (no `receiverOf`), and a read the pool
     // refuses (the exclusive body gives the refusal and writes its row). The board is the one the body's read point
     // and outbox writes are on; pg/boards.ts read refuses them without `board:<name>`.
     async readPlan(session: ApplicationSession, args: Record<string, unknown>): Promise<PostPlan | undefined> {
@@ -1570,7 +1522,16 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     async inbox(r: Read, session: ApplicationSession, days?: number) {
       await valid(session, false, r);
       childState(session, "dm_inbox");
-      return handleInbox(hub, r, session, days);
+      return handleInbox(hub, r, session, [...session.addresses], session.primary, days);
+    },
+    // The `grayboard://inbox/<address>` resource (docs/server-events.md §1): dm_inbox's answer for that one address,
+    // read by any session of a principal whose scope it's in, its own or a team's it belongs to (the events view's rule).
+    async addressInbox(r: Read, session: ApplicationSession, address: string): Promise<InboxResult> {
+      await valid(session, true, r);
+      // Refused as missing, as a hidden board's snapshot is, so an address's existence doesn't leak.
+      try { await authorizeSource(eventDeps, r, eventReaderNow(session), parseSource(inboxAddressUri(address))); }
+      catch (e) { if (e instanceof EventsRefusal) fail("not_found", "resource not found"); throw e; }
+      return handleInbox(hub, r, session, [address], address, undefined);
     },
     // Reads retain durable cursors; pendingOf still cleans inaccessible outbox rows.
     async pending(r: Read, session: ApplicationSession, limit = 100): Promise<DeliveryEvent[]> {
@@ -1609,28 +1570,34 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
       const marks = await writerMarks(repo, r, session, [], snap.posts.map((p) => p.id));
       return { ...snap, posts: snap.posts.map((p) => ({ ...p, ...marks.post(p.id) })) };
     },
+    // The events view's reader (docs/server-events.md §1): the read rule of board_read, claim_list and peer_list for this
+    // session, unbound or bound, and the writer marks every read carries. Checked like a read tool, unbound allowed.
+    async eventReader(r: Read, session: ApplicationSession): Promise<EventReader> {
+      await valid(session, true, r);
+      return eventReaderNow(session);
+    },
+    eventReaderNow,
+    eventDeps,
     // O(1), for the metrics scrape (#805).
     get observerCount() { return observers.size; },
     // Keys in the observer indexes: a board or session with no observers left has none (#831).
-    get observerIndexKeys() { return { boards: observersByBoard.size, sessions: observersBySession.size }; },
-    // The caller has judged the board visible to the session, with no await since (resources.watch, #807 P3 B5a2):
-    // this registers, and each later change's `liveObservers` judges it again.
-    observeBoard(session: ApplicationSession, boardInput: string, hooks: BoardObserver): () => void {
-      validNow(session);
-      const board = normalizeBoard(boardInput);
-      if (observers.size >= (opts.observerCap ?? DEFAULT_HOSTED_CAPS.watches.global)) { countRefusal("board_observer"); fail("bad_request", "board observer capacity reached"); }
-      const observer = { session, board, hooks };
+    get observerIndexKeys() { return { uris: observersByUri.size, sessions: observersBySession.size, inboxAddresses: inboxObserversByAddress.size }; },
+    // The caller has judged the source visible to the session, with no await since (resources.watch, #807 P3 B5a2),
+    // and passes its canonical URI: this registers, and each later change's `changed` hook judges it again.
+    observe(session: ApplicationSession, uri: string, hooks: SourceObserver): () => void {
+      validNow(session, true);
+      if (observers.size >= (opts.observerCap ?? DEFAULT_HOSTED_CAPS.watches.global)) { countRefusal("source_observer"); fail("bad_request", "source observer capacity reached"); }
+      const observer = { session, uri, hooks };
       addObserver(observer);
       return () => removeObserver(observer);
     },
     // Of `boards`, which the session may receive: one of its addresses, as they stand at the call, may see the board;
     // a missing board is false (#807 P3 B5a2). Read on `r`, so inside a body it sees the body's writes. A sync caller
-    // judges the answer later (mcp's `Checked.boards`, read before the hosted row, the check's last await).
+    // judges the answer later (mcp's `Checked.sources`, read before the hosted row, the check's last await).
     async boardsVisible(r: Read, session: ApplicationSession, boards: Iterable<string>): Promise<Map<string, boolean>> {
       validNow(session);
       return boardsVisibleTo(r, [...session.addresses], boards);
     },
-    boardsVisibleTo,
     // handed: false is a give-up (Slack refused the message): the cursor
     // moves so it isn't retried, but nothing reached the harness to stamp.
     async receiptDirect(tx: Tx, session: ApplicationSession, ids: number[], opts: { handed: boolean } = { handed: true }) {
@@ -1711,7 +1678,6 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     // rejected). The users reads await, on the auth cache (#807 P3 A7u2): disconnectUser walks the sessions as they
     // stand after them; one user's failed read skips that user only, and the next tick retries it.
     async revalidate(): Promise<void> {
-      await Promise.all([...observersByBoard].map(([board, set]) => liveObservers(board, [...set])));
       const ids = [...new Set([...hub.sessions].filter(s => !s.human).map(s => s.authed.user_id))];
       const disabled = await Promise.all(ids.map(id => repo.users.isDisabled(repo.read, id).catch(error => {
         console.error("[grayboard] revalidate: user read failed:", error);
@@ -1733,6 +1699,7 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     stopExpiry(): Promise<void> {
       const running = expiry.stop();
       unsubscribeEnds();
+      unsubscribeAppended();
       for (const observer of [...observers]) removeObserver(observer);
       return running;
     },
@@ -1788,9 +1755,8 @@ async function candidates(hub: Hub, r: Read, authed: AuthedUser, suggestedInput:
 
 // The user's unbound hosted roots, for peer_list: never another user's
 // (`where` describes their machine). Read from the durable store (#475), so a
-// root with no request in flight is listed too. A root that holds an alias, a
-// tools-only root (it writes as its writes_as) and a child (it acts as its
-// root) aren't listed; nor is a root whose only live connections are idle
+// root with no request in flight is listed too. A root that holds an alias and a
+// child (it acts as its root) aren't listed; nor is a root whose only live connections are idle
 // legacy GETs, which receive nothing (#431). A hosted session with no name is
 // listed as master listed it (#402). One row per session ID.
 async function unboundPeers(hub: Hub, r: Read, session: ApplicationSession): Promise<UnboundPeer[]> {
@@ -1808,7 +1774,7 @@ async function unboundPeers(hub: Hub, r: Read, session: ApplicationSession): Pro
     live.set(c.sessionId, (live.get(c.sessionId) ?? false) || c.listed);
   }
   const roots = own.filter((row) =>
-    row.writes_as === null && live.get(row.session_id) !== false && holds.get(row.session_id)!.length === 0);
+    live.get(row.session_id) !== false && holds.get(row.session_id)!.length === 0);
   const now = hub.now();
   return roots.map((r) => {
     const s = statuses.get(r.session_id);
@@ -2466,7 +2432,6 @@ async function handleBoardPost(hub: Hub, tx: Tx, session: ApplicationSession, me
   }
   const r = out.fresh.payload;
   tx.afterCommit(() => testPause("write:after-commit"));
-  hub.boardChanged(trackedCommit(hub, tx, "post board change"), r.board);
   if (publish) tx.afterCommit(() => publish(r));
   wake(hub, trackedCommit(hub, tx, "post wake"), out.fresh.wake);
   return r;
@@ -2558,9 +2523,9 @@ async function handleHistory(hub: Hub, r: Read, session: ApplicationSession, pee
   return messages.map((m) => ({ ...showMessage(m), ...marks.message(m.id) }));
 }
 
-async function handleInbox(hub: Hub, r: Read, session: ApplicationSession, days: number | undefined): Promise<InboxResult> {
+// `mine`: the addresses read, the session's own for dm_inbox; `primary` the one it answers as.
+async function handleInbox(hub: Hub, r: Read, session: ApplicationSession, mine: string[], primary: string, days: number | undefined): Promise<InboxResult> {
   const { repo } = hub;
-  const mine = session.addresses;
   let since: number;
   try {
     since = hub.now() - inboxDays(days) * 86_400_000;
@@ -2568,7 +2533,7 @@ async function handleInbox(hub: Hub, r: Read, session: ApplicationSession, days:
     return fail("bad_request", (e as Error).message);
   }
   const received = await repo.messages.receivedUnacked(r, mine, since);
-  const owed = unanswered(mine, received, await threadsOf(repo, r, received), session.primary);
+  const owed = unanswered(mine, received, await threadsOf(repo, r, received), primary);
   const sentPending = await repo.messages.sentPending(r, mine, hub.now() - PROMISE_DAYS * 86_400_000);
   const promises = promised(mine, sentPending, await threadsOf(repo, r, sentPending));
   const undelivered = await repo.messages.undeliveredFrom(r, mine);

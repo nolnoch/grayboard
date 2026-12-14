@@ -99,14 +99,16 @@ test.each([{ operation: "subscriber", code: "operation_failed" }, { operation: "
   expect(rootRetrying({ roots: [{ sessionID: "A", state: "retrying", ...phase }] }, "A")).toBe(false);
 });
 
-const admissionBody = (root = "A", id = 7) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "delivery_renew", _meta: { "ai.opencode/sessionID": root } } });
+const admissionBody = (root = "A", id = 7) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "delivery_renew", arguments: { session: root } } });
+// The unit bodies name each root by a handle equal to its ID.
+const ownerOf = async (handle: string | undefined) => handle ?? null;
 const admissionRequest = (role = "subscriber", signal?: AbortSignal) => new Request("https://fixture.example.com/mcp", { method: "POST", headers: role ? { "X-Grayboard-Client": role } : {}, signal });
 // Protocol-only unit stand-in; actual server refusal is checked separately by the bounded loopback control.
 const unitRefusal = () => Response.json({ jsonrpc: "2.0", id: 7, error: { code: -32000, data: { code: "rate_limited", retry_after_ms: 50 } } }, { status: 429, headers: { "Retry-After": "1" } });
 
 test("admission setup holds the exact subscriber, observes its refusal, then releases its original retry", async () => {
   let now = 100, forwarded = 0;
-  const gate = new SubscriberAdmission("A", () => now);
+  const gate = new SubscriberAdmission("A", () => now, ownerOf);
   const first = gate.forward(admissionRequest(), admissionBody(), async () => { forwarded++; return unitRefusal(); });
   let retry: Promise<Response> | undefined;
   try {
@@ -125,7 +127,7 @@ test("admission setup holds the exact subscriber, observes its refusal, then rel
 });
 
 test.each(["unrelated", "wrong-root", "headerless"])("%s HTTP429 cannot establish the selected subscriber precondition", async kind => {
-  const gate = new SubscriberAdmission("A", () => 100);
+  const gate = new SubscriberAdmission("A", () => 100, ownerOf);
   try {
     const response = await gate.forward(admissionRequest(kind === "headerless" ? "" : kind === "unrelated" ? "native" : "subscriber"), admissionBody(kind === "wrong-root" ? "B" : "A"), async () => unitRefusal());
     expect(response.status).toBe(429);
@@ -139,7 +141,7 @@ test.each(["unrelated", "wrong-root", "headerless"])("%s HTTP429 cannot establis
 
 test("refill before release fails causal setup rather than passing as throttle recovery", async () => {
   let now = 100, forwarded = 0;
-  const gate = new SubscriberAdmission("A", () => now);
+  const gate = new SubscriberAdmission("A", () => now, ownerOf);
   const pending = gate.forward(admissionRequest(), admissionBody(), async () => { forwarded++; return new Response(); });
   const rejected = assert.rejects(pending, /refill moved before/);
   try {
@@ -149,7 +151,7 @@ test("refill before release fails causal setup rather than passing as throttle r
 });
 
 test("account-transition abort retires the held original retry without forwarding or delivery", async () => {
-  const gate = new SubscriberAdmission("A", () => 100), account = new AbortController();
+  const gate = new SubscriberAdmission("A", () => 100, ownerOf), account = new AbortController();
   let forwarded = 0, admissions = 0, cursor = 0;
   const first = gate.forward(admissionRequest(), admissionBody(), async () => { forwarded++; return unitRefusal(); });
   let retry: Promise<Response> | undefined;
@@ -166,7 +168,7 @@ test("account-transition abort retires the held original retry without forwardin
 });
 
 test("cleanup rejects a held initial request without forwarding it", async () => {
-  const gate = new SubscriberAdmission("A", () => 100);
+  const gate = new SubscriberAdmission("A", () => 100, ownerOf);
   let forwarded = false;
   const pending = gate.forward(admissionRequest(), admissionBody(), async () => { forwarded = true; return unitRefusal(); });
   const rejected = assert.rejects(pending, /barrier closed/);

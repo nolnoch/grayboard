@@ -5,6 +5,8 @@ import { holderUserRule } from "./claim_holder.ts";
 import { idRow } from "./bindings.ts";
 import { CoreError } from "./errors.ts";
 import { immediateTx } from "./write_tx.ts";
+import { appended } from "./appended.ts";
+import { claimEventSignals } from "../shared/appended.ts";
 
 export type Claim = {
   key: string;
@@ -73,7 +75,7 @@ function holderHidden(db: Database, seer: string, holder: string): boolean {
   return seenHandles(db, seer, [holder]).length === 0;
 }
 
-export type ClaimChanges = { wake: string[]; boards: string[] };
+export type ClaimChanges = { wake: string[] };
 export type ClaimResult = ClaimChanges & (
   | { ok: true; claim: Claim; renewed: boolean }
   | { ok: false; held_by: string | null; note: string | null; expires_at: number }
@@ -115,6 +117,8 @@ function validNote(note: string | undefined): void {
 
 export type ClaimEvent = "take" | "renew" | "refused" | "release" | "expire";
 export type ClaimEventRow = { handle: string; event: ClaimEvent; note: string | null; at: number };
+// A claim_events row as the events view reads it (docs/server-events.md): every column but the session id.
+export type ClaimEventRecord = { id: number; key: string; handle: string; event: ClaimEvent; note: string | null; board: string | null; expires_at: number | null; held_by: string | null; at: number };
 
 // One claim_events row; callers are inside the claim's transaction. session_id (#1351) is the session holding `handle`
 // now: the alias's holder, else `handle` itself when it is a session ID (live or ended), else null (an alias no
@@ -124,6 +128,7 @@ export function logEvent(db: Database, event: ClaimEvent, handle: string, c: Par
     `INSERT INTO claim_events (key, handle, event, note, board, expires_at, held_by, at, session_id)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ${holdingSessionSql("?2")})`,
   ).run(c.key, handle, event, c.note ?? null, c.board ?? null, c.expires_at ?? null, heldBy ?? null, at);
+  if (claimEventSignals(event, c.key)) appended(db, { kind: "claim" });
 }
 
 // The calling session (#284): `addresses` is its address set, the primary
@@ -327,9 +332,9 @@ export function expireClaims(db: Database, now: number): ClaimRow[] {
 // or expiry, ending what's already there, can (`ending`).
 // `seenBy` passes the gate for a claimant's user whose holder lost the board (endReach, #1286).
 function announce(db: Database, handle: string, board: string | null, text: string, ctx: ClaimCtx = {}, ending = true, seenBy?: BoardPredicate): ClaimChanges {
-  if (!board) return { wake: [], boards: [] };
+  if (!board) return { wake: [] };
   const result = post(db, handle, board, systemBody(text), null, { author_id: ctx.session, via: ctx.via, author_user: ctx.user, allowArchived: ending, seenBy, system: true });
-  return { wake: result.wake, boards: [result.post.board] };
+  return { wake: result.wake };
 }
 
 // Acquire, or renew if you already hold it. Expired claims are free. A
@@ -371,11 +376,10 @@ export function claim(
       ? announce(db, d.as, row.board, claimText(key, row.note), opts, false)
       : renewAnnounces(opts.note, cur) && row.board && canSeeBoard(db, d.as, row.board)
         ? announce(db, d.as, row.board, updateText(key, opts.note!, claimWatchers(db, key)), opts)
-        : { wake: [], boards: [] };
+        : { wake: [] };
     return {
       ok: true, claim: row, renewed: d.renewed,
       wake: [...new Set([...lapsed.wake, ...changed.wake])],
-      boards: [...new Set([...lapsed.boards, ...changed.boards])],
     };
   }).immediate();
 }
@@ -394,10 +398,10 @@ export function claim(
 function requeue(db: Database, c: ClaimRow, now: number, ctx: ClaimCtx = {}): ClaimChanges {
   const cc = takeClaimWatchers(db, c.key);
   const r = redeliverQueuePost(db, c.key, c.holder, now);
-  if (!r) return { wake: [], boards: [] };
-  if ("lane" in r) return { wake: [r.lane], boards: [] };
+  if (!r) return { wake: [] };
+  if ("lane" in r) return { wake: [r.lane] };
   const text = systemBody(unclaimedText(c.key, r.held, cc));
-  const changes = (res: PostResult): ClaimChanges => ({ wake: res.wake, boards: [res.post.board] });
+  const changes = (res: PostResult): ClaimChanges => ({ wake: res.wake });
   // Judged on the post's board, the key's, which claimQueuePost also recorded as the claim's. A human holder (a
   // claim from before humans left the lanes) never writes it: system text never bears the human mark (#1175).
   const end = isHuman(db, c.holder) ? null : endReach(db, { ...c, board: r.board });
@@ -414,11 +418,11 @@ function requeue(db: Database, c: ClaimRow, now: number, ctx: ClaimCtx = {}): Cl
   // set (authorAddresses) out of the fan-out: it never wakes itself; the claim's watchers are told as before. Only while the author sees the board (the post's
   // gate judges it), and never a declared human's: system text never bears the human mark (principle 10,
   // docs/slack-bridge.md §3), so a human's post ends quietly.
-  if (isHuman(db, r.author.handle)) return { wake: [], boards: [] };
+  if (isHuman(db, r.author.handle)) return { wake: [] };
   const res = refusedAsNull(() => post(db, r.author.handle, r.board, text, r.postId, {
     author_id: r.author.id ?? undefined, author_user: r.author.user ?? undefined, allowArchived: true,
   }));
-  return res ? changes(res) : { wake: [], boards: [] };
+  return res ? changes(res) : { wake: [] };
 }
 
 /** `f`'s result, or null when it's refused (a CoreError): a system post that can't land writes nothing. */
@@ -448,7 +452,7 @@ export function release(
     const now = Date.now();
     const refuse = (cur: ClaimRow | undefined) => {
       const releasedAt = releasedByRule(recentClaimEvents(db, key), key, addresses);
-      if (releasedAt !== undefined) return { wake: [], boards: [], releasedAt };
+      if (releasedAt !== undefined) return { wake: [], releasedAt };
       if (cur && hiddenQueue(cur, (b) => canSeeBoard(db, handle, b))) throw releaseRefusal(key, undefined, now, false);
       throw releaseRefusal(key, cur, now, !!cur && cur.expires_at > now && holderHidden(db, ctx.session ?? handle, cur.holder));
     };
@@ -468,7 +472,7 @@ export function release(
     // A holder who lost the board releases for its user, without the note, or quietly (endReach, #1286); watchers
     // are consumed either way, since they're told through the board.
     const end = endReach(db, gone);
-    if (!end) return { wake: [], boards: [] };
+    if (!end) return { wake: [] };
     // The system's post for the claimant's user: no caller's session, note or name set reaches it.
     if (end.user) return announce(db, as, end.board, releaseText(key, undefined, cc), { user: end.user.name }, true, end.user.sees);
     // A release with no signed-in caller is the system's (a session end's): it posts as the claimant's user (#855).
@@ -551,10 +555,13 @@ export function hiddenQueue(c: { key: string; board: string | null }, sees: (boa
   return isQueueKey(c.key) && !(c.board && sees(c.board));
 }
 
-/** A claim as a reader sees it: its board named only when `boardSeen`, its holder and note only when `holderSeen`. */
-export function claimView(c: Claim, boardSeen: boolean, holderSeen: boolean): ClaimView {
+/**
+ * A claim as a reader sees it: its board named only when `boardSeen`, its holder and note only when `holderSeen`. A
+ * live claim or one of its events (the server's events view, docs/server-events.md §2): one redaction for both.
+ */
+export function claimView<C extends { holder: string; note: string | null; board: string | null }>(c: C, boardSeen: boolean, holderSeen: boolean): Omit<C, "holder"> & { holder: string | null } {
   // A claim on a board the viewer can't see shows neither the board nor its note, written for that room (#1257).
-  const v: ClaimView = boardSeen ? c : { ...c, board: null, note: null };
+  const v: Omit<C, "holder"> & { holder: string | null } = boardSeen ? c : { ...c, board: null, note: null };
   return holderSeen ? v : { ...v, holder: null, note: null };
 }
 
@@ -564,7 +571,6 @@ export function claimView(c: Claim, boardSeen: boolean, holderSeen: boolean): Cl
 // many sessions sweep.
 export function sweepChanges(db: Database, now: number): ClaimChanges {
   const wake = new Set<string>();
-  const boards = new Set<string>();
   for (const c of queuePostOrder(expireClaims(db, now), (c) => c.key)) {
     logEvent(db, "expire", c.holder, c, now);
     if (c.key.startsWith("queue:")) {
@@ -573,7 +579,6 @@ export function sweepChanges(db: Database, now: number): ClaimChanges {
       // itself rotate as a new work item (#192 review).
       const changed = requeue(db, c, now);
       for (const h of changed.wake) wake.add(h);
-      for (const board of changed.boards) boards.add(board);
       continue;
     }
     const cc = takeClaimWatchers(db, c.key);
@@ -582,9 +587,8 @@ export function sweepChanges(db: Database, now: number): ClaimChanges {
     if (!end) continue;
     const changed = announce(db, c.holder, end.board, expiredText(c.key, c.holder, cc), { user: end.user?.name ?? holderUser(db, c) }, true, end.user?.sees);
     for (const h of changed.wake) wake.add(h);
-    for (const board of changed.boards) boards.add(board);
   }
-  return { wake: [...wake], boards: [...boards] };
+  return { wake: [...wake] };
 }
 
 export function sweepIn(db: Database, now: number): string[] {
@@ -610,12 +614,11 @@ export type ExpirySource = {
 export function claimExpiryTimer(
   db: Database,
   onWake: (handles: string[]) => void,
-  onBoardsChanged?: (boards: string[]) => void | Promise<void>,
 ): { arm(): void; stop(): void } {
   return expiryTimer({
     next: () => (db.prepare(`SELECT MIN(expires_at) AS next FROM claims WHERE board IS NOT NULL`).get() as { next: number | null }).next,
     sweep: () => immediateTx(db)((w) => sweepChanges(w, Date.now())),
-  }, onWake, onBoardsChanged);
+  }, onWake);
 }
 
 // claimExpiryTimer over any source. An asynchronous next() resolves after the arm that asked: a read that started
@@ -626,7 +629,6 @@ export function claimExpiryTimer(
 export function expiryTimer(
   source: ExpirySource,
   onWake: (handles: string[]) => void,
-  onBoardsChanged?: (boards: string[]) => void | Promise<void>,
   retryMs = 5_000,
 ): { arm(): void; stop(): Promise<void> } {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -651,11 +653,7 @@ export function expiryTimer(
     at = Infinity;
     try {
       // A stop while the sweep waited still stops what follows.
-      const { wake, boards } = await source.sweep();
-      if (stopped) return;
-      if (boards.length) {
-        try { void Promise.resolve(onBoardsChanged?.(boards)).catch(() => {}); } catch {}
-      }
+      const { wake } = await source.sweep();
       if (!stopped && wake.length) onWake(wake);
     } catch (e) {
       console.error("[grayboard] claim expiry sweep failed:", e);

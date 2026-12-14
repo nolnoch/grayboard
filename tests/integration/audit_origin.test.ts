@@ -73,9 +73,10 @@ test("a claim expiry armed by a request writes outside it", async () => {
 test("an OAuth route's row carries the caller's address", async () => {
   const r = await fetch(`${srv.base}/oauth/authorize?client_id=nope&response_type=code`, { headers: { "User-Agent": "audit-origin-test/2" }, redirect: "manual" });
   await r.body?.cancel();
-  // The refusal's row is a post: on Postgres it commits after the response (a post is always queued there).
+  // The refusal's row is a post: on Postgres it commits after the response (a post is always queued there). The
+  // startup cutover's row (#1683 B) has no caller.
   const rows = await until(async () => {
-    const got = await sqlRows<{ action: string; ip: string | null; ua: string | null }>(srv, "SELECT action, ip, ua FROM access_log WHERE action LIKE 'oauth.%'");
+    const got = await sqlRows<{ action: string; ip: string | null; ua: string | null }>(srv, "SELECT action, ip, ua FROM access_log WHERE action LIKE 'oauth.%' AND action <> 'oauth.grant_capability_migrated'");
     return got.length > 0 && got;
   }, 5000, "an oauth.* audit row");
   for (const row of rows) expect(row).toMatchObject({ ip: expect.stringMatching(LOOPBACK), ua: "audit-origin-test/2" });

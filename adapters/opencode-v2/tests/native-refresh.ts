@@ -42,7 +42,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.origin === callbackOrigin) return fetch0(req);
   if (url.origin === "https://model.example.com") {
     await req.json(); const done = modelIssued; modelIssued = true;
-    const args = tool === "grayboard_bind" ? { name: target } : {};
+    // The model's whoami marks itself, so the hold tells it from the plugin's instructions fetch (#1690).
+    const args = tool === "grayboard_bind" ? { name: target } : { suggested: "model" };
     const delta = done ? { content: "done" } : { role: "assistant", tool_calls: [{ index: 0, id: "call_" + Math.random().toString(36).slice(2), type: "function", function: { name: tool, arguments: JSON.stringify(args) } }] };
     return new Response("data: " + JSON.stringify({ id: "local", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: null }] }) + "\n\ndata: " + JSON.stringify({ id: "local", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: done ? "stop" : "tool_calls" }], usage: { prompt_tokens: 1, completion_tokens: 1 } }) + "\n\ndata: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
   }
@@ -70,10 +71,14 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (b.id === undefined) return new Response(null, { status: 202 });
   if (b.method === "server/discover") return json(b.id, { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, resources: {} }, ttlMs: 0, cacheScope: "private" });
   if (b.method === "initialize") return json(b.id, { protocolVersion: b.params.protocolVersion, capabilities: { tools: {}, resources: { subscribe: true } }, serverInfo: { name: "grayboard-fixture", version: "0" } });
-  if (b.method === "tools/list") return json(b.id, { tools: [{ name: "bind", description: "Bind a task name", inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false } }, { name: "whoami", description: "Read session binding", inputSchema: { type: "object", properties: {}, additionalProperties: false } }] });
+  if (b.method === "tools/list") return json(b.id, { tools: [{ name: "bind", description: "Bind a task name", inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false } }, { name: "whoami", description: "Read session binding", inputSchema: { type: "object", properties: { suggested: { type: "string" } }, additionalProperties: false } }] });
   if (b.method === "resources/list") return json(b.id, { resources: [] });
-  const session = b.params?._meta?.["ai.opencode/sessionID"];
-  if (typeof session !== "string") return json(b.id, {});
+  // Like the real server (#1690 §2), sessions are keyed by the handle a bind mints: a tool call names it in its
+  // `session` argument, a lease's read and listen by the lease alone. A call naming none is a minting bind or unbound.
+  const named = b.method === "tools/call" ? b.params?.arguments?.session : [...sessions].find(([, v]) => v.capability && v.capability === req.headers.get("X-Grayboard-Lease"))?.[0];
+  const minting = b.method === "tools/call" && b.params?.name === "bind" && named === undefined;
+  const session: string | undefined = minting ? "gbs_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url").slice(0, 43) : typeof named === "string" ? named : undefined;
+  if (session === undefined) return b.method === "tools/call" && b.params?.name === "whoami" ? json(b.id, result({ kind: "principal", held: [], primary: null, ownership: null, candidates: [] })) : json(b.id, {});
   const s = state(session);
   if (b.method === "subscriptions/listen") {
     const stream = new ReadableStream({ start(c) {
@@ -89,10 +94,12 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (b.method !== "tools/call") return json(b.id, {});
   const name = b.params.name, args = b.params.arguments ?? {};
   if (name === "whoami") {
-    if (hold && !subscriber) { const h = hold; h.entered.resolve(); await h.release.promise; log("WHOAMI_RELEASED", { session, aborted: req.signal.aborted }); }
+    // Only the model's call is held: the plugin's instructions fetch is a whoami naming the same handle (#1690),
+    // and the plugin carries both on its own wire.
+    if (hold && !subscriber && args.suggested === "model") { const h = hold; h.entered.resolve(); await h.release.promise; log("WHOAMI_RELEASED", { session, aborted: req.signal.aborted }); }
     return json(b.id, result({ kind: "root", held: s.held.map(h => "you@example.com/" + h), primary: s.held[0] ? "you@example.com/" + s.held[0] : null, ownership: s.ownership, candidates: [] }));
   }
-  if (name === "bind") { if (!s.held.includes(args.name)) s.held.push(args.name); s.ownership ??= ++nextOwnership; s.gen++; return json(b.id, result({ name: s.held[0]!, ownership: s.ownership, instructions: ["Bound fixture"] })); }
+  if (name === "bind") { if (!s.held.includes(args.name)) s.held.push(args.name); s.ownership ??= ++nextOwnership; s.gen++; return json(b.id, result({ name: s.held[0]!, ownership: s.ownership, instructions: ["Bound fixture"], ...(minting ? { session } : {}) })); }
   if (name === "session_register" || name === "session_end") return json(b.id, result({ ok: true }));
   if (name === "delivery_open") { s.capability = String(s.ownership).padStart(40, "a") + String(s.gen).padStart(3, "0"); return json(b.id, result({ capability: s.capability, ownership: s.ownership, bind_gen: s.gen, expiresAt: Date.now() + 60_000, identity: { user_email: "you@example.com", identity_full: "you@example.com/" + s.held[0] } })); }
   if (name.startsWith("delivery_")) return json(b.id, result({ ok: true }));

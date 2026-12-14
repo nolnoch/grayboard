@@ -11,8 +11,8 @@ import { Database } from "bun:sqlite";
 import { until } from "../../tests/support/until.ts";
 
 import { issueOAuth } from "../../tests/helpers/oauth.ts";
-import { sessionContext } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
+import { child, mint } from "../../tests/support/hosted_mint.ts";
 import { scratchDbPath } from "../../tests/support/scratch_db.ts";
 import { seed } from "../../tests/support/seed.ts";
 
@@ -54,9 +54,8 @@ async function leasedRoot(app: ReturnType<typeof startServer>) {
   const issued = await issueOAuth(app.repo, app.oauth.resource, "you@example.com", ["grayboard:tools", "grayboard:delivery"], Date.now(), OPENCODE_CLIENT);
   const principal = await app.oauth.authenticate(new Request("http://localhost/mcp", { headers: { Authorization: `Bearer ${issued.token}` } }));
   if (principal instanceof Response) throw new Error("fixture unauthorized");
-  const context = sessionContext(principal, { [OPENCODE_SESSION_META]: "root" });
-  await app.mcp.sessions.bind(principal, context, { name: "be", create: true });
-  await app.mcp.sessions.register(principal, context, "child");
+  const context = await mint(app.mcp.sessions, principal, "be");
+  await child(app.mcp.sessions, principal, context, "child");
   const lease = await app.mcp.delivery.open(principal, context);
   return { principal, context, lease };
 }
@@ -251,7 +250,7 @@ test("a start option overrides the config's limit, and an explicit undefined one
 });
 
 test("startLimits hands the configured global watch cap to the application's board observers (#805 F-06)", () => {
-  const hostedCaps = { sessions: { global: 4096, perUser: 256 }, leases: { global: 256, perUser: 32 }, watches: { global: 5000, perSession: 64 } };
+  const hostedCaps = { sessions: { global: 4096, perContext: 256 }, leases: { global: 256, perContext: 32 }, watches: { global: 5000, perSession: 64 } };
   expect(startLimits({ helloLimit: { burst: 3, perSec: 1 }, hostedRequestLimit: { burst: 7, perSec: 2 }, hostedCaps }, {})).toMatchObject({ observerCap: 5000 });
 });
 
@@ -259,9 +258,9 @@ test("a started server's hosted MCP surface takes its session caps from the conf
   const dir = mkdtempSync(join(tmpdir(), "gb-caps-"));
   let app: ReturnType<typeof startServer> | undefined;
   try {
-    const hostedCaps = { sessions: { global: 5000, perUser: 300 }, leases: { global: 256, perUser: 32 }, watches: { global: 1024, perSession: 32 } };
+    const hostedCaps = { sessions: { global: 5000, perContext: 300 }, leases: { global: 256, perContext: 32 }, watches: { global: 1024, perSession: 32 } };
     app = startServer({ ...restartConfig(dir), hostedCaps }, { hostname, background: false }); await app.ready;
-    expect(app.mcp.sessions.limits).toMatchObject({ user: 300, global: 5000 });
+    expect(app.mcp.sessions.limits).toMatchObject({ context: 300, global: 5000 });
   } finally {
     await app?.stop();
     app?.db.close();
@@ -270,7 +269,7 @@ test("a started server's hosted MCP surface takes its session caps from the conf
 });
 
 test("an explicit observerCap start option overrides the configured watch cap (#805 F-06)", () => {
-  const hostedCaps = { sessions: { global: 4096, perUser: 256 }, leases: { global: 256, perUser: 32 }, watches: { global: 5000, perSession: 64 } };
+  const hostedCaps = { sessions: { global: 4096, perContext: 256 }, leases: { global: 256, perContext: 32 }, watches: { global: 5000, perSession: 64 } };
   expect(startLimits({ helloLimit: { burst: 3, perSec: 1 }, hostedRequestLimit: { burst: 7, perSec: 2 }, hostedCaps }, { observerCap: 5 })).toMatchObject({ observerCap: 5 });
 });
 

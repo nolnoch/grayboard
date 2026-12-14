@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isLoopback, parseOAuthClients, type OAuthClient } from "./oauth-config.ts";
+import { isLoopback, parseCimdWriteClients, parseOAuthClients, type OAuthClient } from "./oauth-config.ts";
 import { parseCimdClients } from "./oauth-cimd.ts";
 import { DEFAULT_SERVICE_TOKEN_LIMITS, SERVICE_TOKEN_MIN_SECONDS, type ServiceTokenLimits } from "./oauth-types.ts";
 
@@ -21,13 +21,15 @@ import { oktaOrgUrl, parseOktaDirectoryKey, type OktaDirectoryConfig } from "./i
 import { describeCredentials, type AwsCredentialSpec } from "./aws_credentials.ts";
 import type { RecheckConfig } from "./idp_recheck.ts";
 
-export type McpLimits = Record<"listen" | "legacy" | "post", { global: number; perUser: number }>;
-export const DEFAULT_MCP_LIMITS: McpLimits = { listen: { global: 128, perUser: 32 }, legacy: { global: 256, perUser: 32 }, post: { global: 256, perUser: 64 } };
+// perContext (#1690 §2): one authContext's share, a user's client; a user's ceiling is that times its write-capable clients.
+export type McpLimits = Record<"listen" | "legacy" | "post", { global: number; perContext: number }>;
+export const DEFAULT_MCP_LIMITS: McpLimits = { listen: { global: 128, perContext: 32 }, legacy: { global: 256, perContext: 32 }, post: { global: 256, perContext: 64 } };
 // Hosted session rows, delivery leases and resource watches (#805, F-06); docs/guide/server.md §Sizing the caps.
-// perService (#270 D4): the tier a service principal's sessions and leases count against in place of perUser, clamped
-// under global like it; absent (a caller's own caps), a service gets perUser.
-export type HostedCaps = { sessions: { global: number; perUser: number; perService?: number }; leases: { global: number; perUser: number; perService?: number }; watches: { global: number; perSession: number } };
-export const DEFAULT_HOSTED_CAPS: HostedCaps = { sessions: { global: 4096, perUser: 256, perService: 1024 }, leases: { global: 256, perUser: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } };
+// perContext (#1690 §2): one authContext's (a person's client's) sessions and leases. perService (#270 D4): the tier a
+// service principal's authContext counts against in place of perContext, clamped under global like it; absent (a
+// caller's own caps), a service gets perContext.
+export type HostedCaps = { sessions: { global: number; perContext: number; perService?: number }; leases: { global: number; perContext: number; perService?: number }; watches: { global: number; perSession: number } };
+export const DEFAULT_HOSTED_CAPS: HostedCaps = { sessions: { global: 4096, perContext: 256, perService: 1024 }, leases: { global: 256, perContext: 32, perService: 64 }, watches: { global: 1024, perSession: 32 } };
 // A service principal's buckets (#270 D4), in place of the per-user ones: hosted tool calls and delivery upkeep, and
 // binds. Keyed by the service's name as the user buckets are by email.
 export type ServiceLimits = { hostedRequest: RateLimit; hostedSubscriber: RateLimit; bind: RateLimit };
@@ -102,6 +104,8 @@ export type Config = {
   oauthClients?: OAuthClient[];
   // Metadata-document (CIMD) client IDs the server resolves; default OpenCode's only (F-16).
   oauthCimdClients?: string[];
+  // CIMD client IDs whose new grants are write-capable (#1683 B); each also in oauthCimdClients. Default none.
+  oauthCimdWriteClients?: string[];
   // Who can reach another user's human; default "team".
   humanReach?: HumanReach;
   // Attachment size caps per file and per message; default local mode's.
@@ -133,6 +137,11 @@ export type Config = {
   serviceTokens?: ServiceTokenLimits;
   // How long an unbound, or bound but never-delivering, hosted session may idle (src/server/hosted.ts); default 900.
   hostedIdleSeconds?: number;
+  // GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS (#1690 §2): how long an ended session's handle row is kept, so a late
+  // presentation answers session_ended rather than session_unknown; default DEFAULT_HANDLE_RETENTION_SECONDS (retention.ts).
+  hostedHandleRetentionSeconds?: number;
+  // GRAYBOARD_EVENTS_POLL_MS (#1683): events/poll's `nextPollMs` hint (docs/server-events.md §4); default 5000.
+  eventsPollMs?: number;
   // GRAYBOARD_METRICS_ADDR (#805): where the metrics listener binds; unset, there is none.
   metricsAddr?: { hostname: string; port: number };
   trustedProxies: readonly string[];
@@ -206,6 +215,8 @@ export function loadConfig(): Config {
   const orgDomain          = !google ? "" : devAuth ? (process.env.GRAYBOARD_ORG_DOMAIN ?? "example.com") : requireEnv("GRAYBOARD_ORG_DOMAIN");
   const identity = { idps, ...(okta ? { okta } : {}), ...(oidc ? { oidc } : {}), devAuth, googleClientSecret, ...mcpGoogle };
   checkIdpConfig(identity);
+  const oauthClients = parseOAuthClients(process.env.GRAYBOARD_OAUTH_CLIENTS);
+  const oauthCimdClients = parseCimdClients(process.env.GRAYBOARD_OAUTH_CIMD_CLIENTS);
 
   return {
     store,
@@ -232,8 +243,9 @@ export function loadConfig(): Config {
     idpRecheck: parseRecheck(process.env),
     admins: parseList(process.env.GRAYBOARD_ADMINS),
     teamCreate: parseTeamCreate(process.env.GRAYBOARD_TEAM_CREATE),
-    oauthClients: parseOAuthClients(process.env.GRAYBOARD_OAUTH_CLIENTS),
-    oauthCimdClients: parseCimdClients(process.env.GRAYBOARD_OAUTH_CIMD_CLIENTS),
+    oauthClients,
+    oauthCimdClients,
+    oauthCimdWriteClients: parseCimdWriteClients(process.env.GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS, oauthCimdClients, oauthClients),
     humanReach: parseReach(process.env.GRAYBOARD_SLACK_REACH),
     ...parseAttachmentLimits(process.env),
     helloLimit: parseRateLimit(process.env, "GRAYBOARD_HELLO", DEFAULT_HELLO_LIMIT, "hellos"),
@@ -258,6 +270,8 @@ export function loadConfig(): Config {
       unexpired: positiveInt(process.env, "GRAYBOARD_SERVICE_TOKENS_UNEXPIRED", DEFAULT_SERVICE_TOKEN_LIMITS.unexpired, CAP_CEILING, "tokens"),
     },
     ...(process.env.GRAYBOARD_HOSTED_IDLE_SECONDS ? { hostedIdleSeconds: positiveInt(process.env, "GRAYBOARD_HOSTED_IDLE_SECONDS", 0, Math.floor(Number.MAX_SAFE_INTEGER / 1000), "seconds") } : {}),
+    ...(process.env.GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS ? { hostedHandleRetentionSeconds: positiveInt(process.env, "GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS", 0, 366 * 24 * 60 * 60, "seconds") } : {}),
+    ...(process.env.GRAYBOARD_EVENTS_POLL_MS ? { eventsPollMs: positiveInt(process.env, "GRAYBOARD_EVENTS_POLL_MS", 0, 3_600_000, "milliseconds") } : {}),
     trustedProxies: parseTrustedProxies(process.env.GRAYBOARD_TRUSTED_PROXIES),
     healthzLag: {
       p99Ms: process.env.GRAYBOARD_HEALTHZ_LAG_P99_MS === "0" ? 0 : positiveInt(process.env, "GRAYBOARD_HEALTHZ_LAG_P99_MS", DEFAULT_LAG_GATE.p99Ms, 600_000, "milliseconds"),
@@ -273,8 +287,8 @@ function parseMcpLimits(env: Record<string, string | undefined>): McpLimits {
   for (const kind of ["listen", "legacy", "post"] as const) {
     const prefix = `GRAYBOARD_MCP_${kind.toUpperCase()}`;
     const defaults = DEFAULT_MCP_LIMITS[kind];
-    const { global, scoped } = globalAndScoped(env, prefix, "PER_USER", defaults.global, defaults.perUser, "requests");
-    limits[kind] = { global, perUser: scoped };
+    const { global, scoped } = globalAndScoped(env, prefix, "PER_CONTEXT", defaults.global, defaults.perContext, "requests");
+    limits[kind] = { global, perContext: scoped };
   }
   return limits;
 }
@@ -288,19 +302,21 @@ function serviceTokenCeiling(env: Record<string, string | undefined>): number {
 
 function parseHostedCaps(env: Record<string, string | undefined>): HostedCaps {
   const d = DEFAULT_HOSTED_CAPS;
-  const sessions = globalAndScoped(env, "GRAYBOARD_HOSTED_SESSIONS", "PER_USER", d.sessions.global, d.sessions.perUser, "sessions");
-  const leases = globalAndScoped(env, "GRAYBOARD_DELIVERY_LEASES", "PER_USER", d.leases.global, d.leases.perUser, "leases");
+  const sessions = globalAndScoped(env, "GRAYBOARD_HOSTED_SESSIONS", "PER_CONTEXT", d.sessions.global, d.sessions.perContext, "sessions");
+  const leases = globalAndScoped(env, "GRAYBOARD_DELIVERY_LEASES", "PER_CONTEXT", d.leases.global, d.leases.perContext, "leases");
   const watches = globalAndScoped(env, "GRAYBOARD_RESOURCE_WATCHES", "PER_SESSION", d.watches.global, d.watches.perSession, "watches");
-  // The service tier (#270 D4), clamped under the same global as the per-user value.
+  // The service tier (#270 D4), clamped under the same global as the per-context value.
   const sessionsPerService = globalAndScoped(env, "GRAYBOARD_HOSTED_SESSIONS", "PER_SERVICE", d.sessions.global, d.sessions.perService!, "sessions").scoped;
   const leasesPerService = globalAndScoped(env, "GRAYBOARD_DELIVERY_LEASES", "PER_SERVICE", d.leases.global, d.leases.perService!, "leases").scoped;
-  return { sessions: { global: sessions.global, perUser: sessions.scoped, perService: sessionsPerService }, leases: { global: leases.global, perUser: leases.scoped, perService: leasesPerService },
+  return { sessions: { global: sessions.global, perContext: sessions.scoped, perService: sessionsPerService }, leases: { global: leases.global, perContext: leases.scoped, perService: leasesPerService },
     watches: { global: watches.global, perSession: watches.scoped } };
 }
 
 // A server-wide cap and a narrower one (per user or per session), which can't exceed it. An unset narrower cap
 // keeps its default, lowered to the server-wide one when that is set below it.
 function globalAndScoped(env: Record<string, string | undefined>, prefix: string, scope: string, global0: number, scoped0: number, unit: string) {
+  // 4.0.0 (#1690 §2) counts these per authContext, not per user: a value set under the old name is refused, not ignored.
+  if (scope === "PER_CONTEXT" && env[`${prefix}_PER_USER`] !== undefined) throw new Error(`${prefix}_PER_USER was renamed ${prefix}_PER_CONTEXT in 4.0.0: it now caps one user's client (an authContext), not the user`);
   const global = positiveInt(env, `${prefix}_GLOBAL`, global0, CAP_CEILING, unit);
   const scoped = positiveInt(env, `${prefix}_${scope}`, Math.min(scoped0, global), global, unit);
   return { global, scoped };

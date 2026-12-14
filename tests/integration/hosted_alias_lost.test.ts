@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import { bindingOf } from "../../adapters/hosted-core/src/model.ts";
 import { accessAudits } from "../support/audit.ts";
-import { HOSTED_CLIENT, type HostedSession } from "../support/hosted_session.ts";
+import { HOSTED_CLIENT } from "../support/hosted_session.ts";
 import { seed } from "../support/seed.ts";
 import { TestServer } from "../support/server.ts";
 import { drained, row as sqlRow, rows } from "../support/repo_sql.ts";
@@ -37,7 +37,6 @@ const lostNotice = (tail: string) => `This session lost its bus name "eng/build"
 const audits = (action: string) => accessAudits(srv, action);
 const notified = () => audits("hosted.alias_lost_notified");
 const LOST = [{ alias: "eng/build", reason: REASON }];
-const rootId = async (s: HostedSession) => (await sqlRow<{ session_id: string }>(srv, "SELECT session_id FROM hosted_sessions WHERE source_session_id = ?", s.sessionId))!.session_id;
 const pending = async () => { await drained(srv); return (await sqlRow<{ n: number }>(srv, "SELECT count(*) AS n FROM hosted_alias_lost"))!.n; };
 
 test("the Controller's whoami reports alias_lost until its delivery_open; the native whoami carries it and the notice once; audited, then deleted", async () => {
@@ -47,8 +46,8 @@ test("the Controller's whoami reports alias_lost until its delivery_open; the na
 
   // The Controller's whoami (hosted-core's own Wire and validation) is reported its copy, unaudited, until it
   // opens delivery: a whoami whose response was lost costs nothing.
-  expect(bindingOf(await b.subscriber.call("whoami"))).toMatchObject({ held: [`${B}/fe`], alias_lost: LOST });
-  expect(await b.subscriber.call("whoami")).toMatchObject({ alias_lost: LOST });
+  expect(bindingOf(await b.subscriberCall("whoami"))).toMatchObject({ held: [`${B}/fe`], alias_lost: LOST });
+  expect(await b.subscriberCall("whoami")).toMatchObject({ alias_lost: LOST });
   expect(await notified()).toEqual([]);
 
   const told = await b.callRaw("whoami");
@@ -63,11 +62,11 @@ test("the Controller's whoami reports alias_lost until its delivery_open; the na
   expect(texts(await b.callRaw("board_list"))).toHaveLength(1);
   expect(await pending()).toBe(1);
 
-  await b.subscriber.call("delivery_open");
-  expect(await b.subscriber.call("whoami")).not.toHaveProperty("alias_lost");
+  await b.subscriberCall("delivery_open");
+  expect(await b.subscriberCall("whoami")).not.toHaveProperty("alias_lost");
   expect(await pending()).toBe(0);
 
-  const row = (await srv.app.repo.hosted.get(srv.app.repo.read, await rootId(b)))!;
+  const row = (await srv.app.repo.hosted.get(srv.app.repo.read, b.id!))!;
   const detail = { aliases: ["eng/build"], ownership: row.ownership_id, client_id: HOSTED_CLIENT };
   expect(await notified()).toMatchObject([{ actor: B, target: row.session_id, detail }]);
   expect(await audits("hosted.alias_lost_seen")).toMatchObject([{ actor: B, target: row.session_id, detail }]);
@@ -79,9 +78,9 @@ test("a delivery_open takes only the losses a Controller's whoami reported", asy
   await revoke();
 
   // No whoami reported it: the Controller hasn't applied it, so the open leaves it pending.
-  await b.subscriber.call("delivery_open");
+  await b.subscriberCall("delivery_open");
   expect(await audits("hosted.alias_lost_seen")).toEqual([]);
-  expect(await b.subscriber.call("whoami")).toMatchObject({ alias_lost: LOST });
+  expect(await b.subscriberCall("whoami")).toMatchObject({ alias_lost: LOST });
 });
 
 test("a lost hold bound again is no longer lost: neither reader is told it", async () => {
@@ -92,7 +91,7 @@ test("a lost hold bound again is no longer lost: neither reader is told it", asy
 
   await b.bind("eng/build");
   expect(await pending()).toBe(0);
-  expect(await b.subscriber.call("whoami")).not.toHaveProperty("alias_lost");
+  expect(await b.subscriberCall("whoami")).not.toHaveProperty("alias_lost");
   expect(texts(await b.callRaw("whoami"))).toHaveLength(1);
 });
 
@@ -112,8 +111,8 @@ test("the next tool result carries the notice once, naming the new primary when 
   expect(await notified()).toHaveLength(1);
 
   // The agent's call beat the Controller's reopen; the Controller still learns the shrunken set was a loss.
-  expect(await b.subscriber.call("whoami")).toMatchObject({ held: [`${B}/fe`], alias_lost: LOST });
-  await b.subscriber.call("delivery_open");
+  expect(await b.subscriberCall("whoami")).toMatchObject({ held: [`${B}/fe`], alias_lost: LOST });
+  await b.subscriberCall("delivery_open");
   expect(await pending()).toBe(0);
 });
 
@@ -129,7 +128,7 @@ test("a root that lost its only hold is told on its next call, though the write 
   expect(json(who)).toMatchObject({ held: [], primary: null, unbound: true });
   expect(json(who)).not.toHaveProperty("alias_lost");
   expect(await notified()).toHaveLength(1);
-  expect(await b.subscriber.call("whoami")).toMatchObject({ held: [], unbound: true, alias_lost: LOST });
+  expect(await b.subscriberCall("whoami")).toMatchObject({ held: [], unbound: true, alias_lost: LOST });
   // An unbound root opens no delivery, so the Controller keeps being reported it until a bind and an open.
   expect(await pending()).toBe(1);
   await b.bind("fe");
@@ -158,8 +157,9 @@ test("a root that lost a hold can't send or post as it; its other name still wri
 test("a child's whoami and tool results neither carry nor take its root's notice", async () => {
   const b = await srv.hosted(B, "fe");
   await b.bind("eng/build");
-  await b.subscriber.call("session_register", { child: "child-run" });
-  const child = await srv.hosted(B, null, { sessionId: "child-run", delivery: false });
+  const registered = await b.subscriberCall("session_register", { child: "child-run" }) as { child: string; session: string };
+  const child = await srv.hosted(B, null, { delivery: false });
+  await child.minted({ session: registered.session, id: registered.child });
   await revoke();
 
   const who = await child.callRaw("whoami");
@@ -178,19 +178,19 @@ test("a hold lost again before both readers took it is restated: the new reason,
   await revoke();
   // The agent took it and the Controller was reported it; neither has finished with it (no delivery_open yet).
   expect(texts(await b.callRaw("whoami")).slice(1)).toEqual([lostNotice(`It still sends as "fe".`)]);
-  expect(await b.subscriber.call("whoami")).toMatchObject({ alias_lost: LOST });
+  expect(await b.subscriberCall("whoami")).toMatchObject({ alias_lost: LOST });
 
   // A second loss of the same alias (lose's ON CONFLICT path) replaces the row and clears both readers' marks.
   const again = "eng/build was revoked again";
-  const root = await rootId(b);
+  const root = b.id!;
   await seed(srv.app.repo, tx => srv.app.repo.hosted.lose(tx, root, { alias: "eng/build", reason: again, primary: false }, Date.now()));
   expect(await pending()).toBe(1);
   // The open now takes nothing: the restated row's report was cleared, so the Controller must see it again first.
-  await b.subscriber.call("delivery_open");
+  await b.subscriberCall("delivery_open");
   expect(await pending()).toBe(1);
   expect(texts(await b.callRaw("whoami")).slice(1)).toEqual([`This session lost its bus name "eng/build": ${again}. It still sends as "fe".`]);
-  expect(await b.subscriber.call("whoami")).toMatchObject({ alias_lost: [{ alias: "eng/build", reason: again }] });
-  await b.subscriber.call("delivery_open");
+  expect(await b.subscriberCall("whoami")).toMatchObject({ alias_lost: [{ alias: "eng/build", reason: again }] });
+  await b.subscriberCall("delivery_open");
   expect(await pending()).toBe(0);
 });
 

@@ -427,4 +427,26 @@ function writes(it: It): void {
     expect((await h.aliasRow(fe))?.queue_off).toBeNull();
     expect(await b.idRow(h.read, s1)).toMatchObject({ place: null });
   });
+
+  // docs/server-events.md §1: the events view's stream.
+  it("eventsAfter is the binding events past an id, oldest first, less refusals; lastEventId is its newest", async h => {
+    const s1 = "id:0000000000001", fe = `${B}/fe`, be = `${B}/be`;
+    expect(await h.bindings.eventsAfter(h.read, 0, 10)).toEqual([]);
+    expect(await h.bindings.lastEventId(h.read)).toBe(0);
+    const log = (name: string, event: "bound" | "moved" | "refused" | "released", at: number) => h.write(tx => h.bindings.log(tx, s1, name, event, event === "refused" ? "held" : null, at));
+    await log(fe, "bound", 1000);
+    await log(be, "refused", 1001);
+    await log(be, "bound", 1002);
+    await log(fe, "released", 1003);
+    await log(fe, "refused", 1004);
+    const all = await h.bindings.eventsAfter(h.read, 0, 10);
+    expect(all.map(({ id: _, ...e }) => e)).toEqual([
+      { name: fe, event: "bound", at: 1000 }, { name: be, event: "bound", at: 1002 }, { name: fe, event: "released", at: 1003 },
+    ]);
+    expect(all.map(e => e.id)).toEqual([...all.map(e => e.id)].sort((a, b) => a - b));
+    expect(await h.bindings.eventsAfter(h.read, all[0]!.id, 1)).toEqual([all[1]!]);
+    expect(await h.bindings.eventsAfter(h.read, all[2]!.id, 10)).toEqual([]);
+    // The newest row is a refusal: the stream's head is the newest row in it.
+    expect(await h.bindings.lastEventId(h.read)).toBe(all[2]!.id);
+  });
 }

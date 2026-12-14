@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApplicationError, createApplication, type ApplicationSession } from "./application.ts";
 import { openDatabase, queuedTx } from "./db.ts";
-import { boardResourceUri, createResources, parseBoardResourceUri } from "./resources.ts";
+import { createResources } from "./resources.ts";
+import { boardResourceUri, parseBoardResourceUri } from "./events.ts";
 import { isSubscribed, subscribe, openAccess, setAccess } from "../core/boards.ts";
 import { storeAttachment } from "../core/attachments.ts";
 import { createTouchQueue, type AuthedUser } from "./auth.ts";
@@ -33,7 +34,7 @@ const hooks = () => {
 };
 // An upload is its user's (#284 #367): a send carries only uploads its principal made.
 const quotaOf = (user: AuthedUser) => ({ principal: user.user_email, unsent: 1 << 20, stored: 1 << 20 });
-// push: false is a tools-only session (it writes as the alias and holds nothing), push: true a holder that is delivered to.
+// push: false is a holder nothing is pushed to, push: true a holder that is delivered to.
 async function open(user: AuthedUser, name = "be", push = false) {
   const s = new AppSession(application, store.repo, user, name, { push });
   await s.connect();
@@ -98,7 +99,8 @@ test("separate multiwatcher fanout needs no attention subscriptions and preserve
   const owner = await open(alice, "be", true);
   const ownerEvents = owner.events;
   await owner.call("peer_status", { text: "working" });
-  const a = await select(alice);
+  // The watcher is another of alice's sessions, under its own name.
+  const a = await select(alice, "fe");
   const b = await select(bob);
   await call(a, "board_create", { name: "e2e", purpose: "tests" });
   await seed(store.repo, () => subscribe(store.db, a.identityFull, "e2e", "off"));
@@ -113,14 +115,14 @@ test("separate multiwatcher fanout needs no attention subscriptions and preserve
   expect((await resources.read(store.repo.read, a, boardResourceUri("e2e"))).posts[0]!.body).toBe("hello");
   expect(ownerEvents).toEqual([]);
   const peers = (await call(a, "peer_list", {})) as { peers: { handle: string; status?: string; online: boolean }[] };
-  expect(peers.peers.find(p => p.handle === a.identityFull)).toMatchObject({ status: "working", online: true });
+  expect(peers.peers.find(p => p.handle === owner.session.identityFull)).toMatchObject({ status: "working", online: true });
   // #284: a held alias refuses another session's bind as alias_held (was identity_in_use).
   await expect(select(alice, "be", true)).rejects.toMatchObject({ code: "alias_held" });
   resources.close();
   expect([h1.counts.closed, h2.counts.closed, h3.counts.closed]).toEqual([1, 1, 1]);
-  await seed(store.repo, tx => application.send(tx, b, a.identityFull, "direct"));
+  await seed(store.repo, tx => application.send(tx, b, owner.session.identityFull, "direct"));
   expect(ownerEvents).toHaveLength(1);
-  expect(await store.repo.cursors.directFor(store.repo.read, a.identityFull)).toBe(0);
+  expect(await store.repo.cursors.directFor(store.repo.read, owner.session.identityFull)).toBe(0);
 });
 
 test("only authorized same-board watchers receive hints; lost membership closes without private data", async () => {
@@ -278,7 +280,7 @@ test("real bearer CLI claim route hints committed posts without attention subscr
   const touches = createTouchQueue();
   const server = Bun.serve({
     port: 0,
-    fetch: req => handleHttp(req, store.repo, application.access, config, touches, application.wake, undefined, { disconnectUser: application.disconnectUser, accessChanged: application.accessChanged }, "127.0.0.1", application.boardsChanged),
+    fetch: req => handleHttp(req, store.repo, application.access, config, touches, application.wake, undefined, { disconnectUser: application.disconnectUser, accessChanged: application.accessChanged }, "127.0.0.1"),
   });
   const base = `http://localhost:${server.port}`;
   try {
@@ -480,8 +482,8 @@ for (const background of ["revalidate", "hint", "closed"] as const) test(`backgr
     if (failed) throw new Error("grant storage unavailable");
     return true;
   } });
-  const observe = application.observeBoard;
-  application.observeBoard = (...args) => {
+  const observe = application.observe;
+  application.observe = (...args) => {
     const unsubscribe = observe(...args);
     return () => { unsubscribe(); throw new Error("cleanup failed"); };
   };
@@ -500,7 +502,7 @@ for (const background of ["revalidate", "hint", "closed"] as const) test(`backgr
     expect(await store.repo.cursors.directFor(store.repo.read, b.identityFull)).toBe(0);
     expect(() => resources.close()).not.toThrow();
     expect(closed).toBe(1);
-  } finally { failed = false; application.observeBoard = observe; }
+  } finally { failed = false; application.observe = observe; }
 });
 
 test("resource background session storage faults fail closed, but authoritative refusals still refuse requests", async () => {

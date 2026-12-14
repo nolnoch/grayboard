@@ -89,6 +89,13 @@ test("incomplete public OAuth metadata fails closed rather than inventing client
     await expect(f.binding.capture("R")).rejects.toThrow("projection lacks");
   }
 });
+// #1690 §9: the replacement tools call over the plugin's wire under the limit OpenCode's own client would set.
+test("a native tool call's timeout is the entry's execution timeout, else OpenCode's 12 h default", async () => {
+  const f = fixture();
+  expect(await f.binding.executionTimeout()).toBe(12 * 60 * 60 * 1000);
+  f.config.timeout = { startup: 9_000, execution: 90_000 };
+  expect(await f.binding.executionTimeout()).toBe(90_000);
+});
 // #661: past expiry the plugin can only make OpenCode reconnect the entry, whose first request then draws the 401
 // that refreshes on 2.1.4. The reconnect flips `timeout.catalog`, outside the endpoint hash.
 test("refresh reconnects once per stored expiry, flipping only timeout.catalog and restoring the user's own value", async () => {

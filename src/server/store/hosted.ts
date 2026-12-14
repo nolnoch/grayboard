@@ -3,12 +3,17 @@
 // composes with its write queue and change notices (`write`, `subscribe`) and the Postgres store (pg/) implements. The
 // row types stay in hosted-types.ts, which re-exports this interface. Type-only imports, so a module under pg/ may
 // import it (pg/isolation.test.ts).
-import type { ChildEnd, EndedChild, HostedEnd, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
+import type { AuthContext, ChildEnd, EndedChild, HandleLookup, HostedEnd, HostedHandle, HostedLost, HostedSession, LostReader } from "../hosted-types.ts";
 import type { Read, Tx } from "./tx_base.ts";
+
+// grantExpired's rule on one row, which each store's end re-checks on the row it locked: a root whose attached grant
+// expired by `now`, however recently seen (#1690 §2: every call attaches its grant, so an attach since the read keeps it).
+export const grantExpiredDue = (row: HostedSession, now: number): boolean =>
+  !row.root_session_id && row.grant_expires_at !== null && row.grant_expires_at <= now;
 
 // The columns a row's `update` may change, each written only when the patch names it (#807 P3 C8 decision 2): a caller
 // writes what it means to change, so a write from a row read earlier can't undo another writer's column.
-export type HostedPatch = Partial<Pick<HostedSession, "grant_id" | "bind_gen" | "place" | "lease_deadline" | "last_seen_at">>;
+export type HostedPatch = Partial<Pick<HostedSession, "grant_id" | "grant_expires_at" | "bind_gen" | "place" | "lease_deadline" | "last_seen_at" | "delivery_mode" | "delivery_source">>;
 
 export interface HostedStore {
   // The store's reads all return promises, on the caller's handle (#807 P3 A7h1).
@@ -34,46 +39,70 @@ export interface HostedStore {
   // Admission's lock (`full()`): one for every count-then-insert, taken before the first count. A creating request
   // reads its row again after it, so a racer that inserted the same ID first is found rather than inserted twice.
   lockCapacity(tx: Tx): Promise<void>;
-  // Whether the grant is unrevoked and unexpired at `now`, read so that its revoke waits for this body (or this body
-  // for the revoke, then reads it revoked): a session written under it can't outlive the revoke's end. False for a
-  // missing grant.
-  grantLive(tx: Tx, grantId: string, now: number): Promise<boolean>;
+  // The grant's expires_at when it is unrevoked and unexpired at `now`, read so that its revoke waits for this body (or
+  // this body for the revoke, then reads it revoked): a session written under it can't outlive the revoke's end. What
+  // a row written under it records as grant_expires_at (#1683 B). Undefined for a missing or ended grant.
+  grantLive(tx: Tx, grantId: string, now: number): Promise<number | undefined>;
   // Whether the session ID is a hosted session's: a root's ownership row
   // stays after it ends; a child's row only while it is registered.
   owned(r: Read, id: string): Promise<boolean>;
   // Every row but parked children (#566): the row set the limits count (`counts`) and the sweeps scan. `get` still returns a
   // parked row, and `children` lists a root's children, parked or not.
   all(r: Read): Promise<HostedSession[]>;
-  // What admission counts, without loading rows (#805): unparked rows on the server and the user's. The user's is
-  // O(own rows) on idx_hosted_user; the server's walks idx_hosted_parked, bounded by the global row cap.
-  counts(r: Read, user: number): Promise<{ total: number; user: number }>;
+  // What admission counts, without loading rows (#805): unparked rows on the server and the authContext's (#1690 §2).
+  // The authContext's is O(the user's rows) on idx_hosted_user; the server's walks idx_hosted_parked, bounded by the
+  // global row cap.
+  counts(r: Read, context: AuthContext): Promise<{ total: number; context: number }>;
   // An ownership's unparked rows (idx_hosted_ownership): what a grant re-attach moves.
   ofOwnership(r: Read, ownership: number): Promise<HostedSession[]>;
   children(r: Read, root: string): Promise<HostedSession[]>;
   // A user's live roots, oldest first (#475): peer_list's unbound sessions are those holding nothing.
   roots(r: Read, user: number): Promise<HostedSession[]>;
   // Park an idle child (#566) last seen before `idleBefore`, so a touch committed after the sweep's read keeps it
-  // active; whether it parked. Or make a parked one active again under its root's current grant.
+  // active; whether it parked. Or make a parked one active again under its root's current grant and its expiry.
   park(tx: Tx, session: string, now: number, idleBefore: number): Promise<boolean>;
-  unpark(tx: Tx, session: string, grant: string, now: number): Promise<void>;
+  unpark(tx: Tx, session: string, grant: string, grantExpiresAt: number | null, now: number): Promise<void>;
   insert(tx: Tx, row: HostedSession): Promise<void>;
   // The patch's columns only; an empty patch writes nothing.
   update(tx: Tx, id: string, patch: HostedPatch): Promise<void>;
   // Activity only: `last_seen_at`, observed by no one (#399).
   touch(tx: Tx, session: string, now: number): Promise<void>;
   // The sweep's candidates by query, not by scanning every row (#399): roots whose lease lapsed by `now`; idle
-  // unparked rows (children, and roots with no lease and no hold) last seen before `cutoff`; disabled users' roots.
+  // unparked rows (children, and roots with no lease, names held or not: #1690 §2's one clock) last seen before `cutoff`; disabled users' roots.
   expired(r: Read, now: number): Promise<HostedSession[]>;
   idle(r: Read, cutoff: number): Promise<HostedSession[]>;
   disabled(r: Read): Promise<HostedSession[]>;
-  // `suggested`: the ownership's suggested name (#443), recorded in its `hosted.ownership_started` audit (#522).
-  start(tx: Tx, session: string, user: number, client: string, now: number, suggested?: string | null): Promise<number>;
+  // Roots whose grant expired by `now` and that were last seen before `cutoff` (#1683 B, idx_hosted_grant_expiry): a
+  // root's row keeps the old grant until its next attach while its calls run under the caller's live grant, so only an
+  // idle one is gone.
+  grantExpired(r: Read, now: number): Promise<HostedSession[]>;
+  // The 4.0.0 cutover's (#1690 §10), at each start: roots with no hosted_handles row, which only an older release writes
+  // (it minted none), and `clearWritesAs`, which clears every ids row's writes_as (only a removed tools-only hosted root
+  // set it) and says how many it cleared, so no server reader of it remains.
+  unhandled(r: Read): Promise<HostedSession[]>;
+  clearWritesAs(tx: Tx): Promise<number>;
+  start(tx: Tx, session: string, user: number, client: string, now: number): Promise<number>;
+  // Session handles (#1690 §2), keyed by the SHA-256 of the secret (`hash`, hex). `mintHandle` records a new one, never
+  // ended or presented; `handle` reads one with its session's row (absent once the session ended) in one indexed
+  // query; `presentHandle` sets presented_at on a live one's first presentation, whether it did; `pruneHandles` deletes
+  // the handles whose session ended before `endedBefore`, and says how many. `end` and `childEnd` end the handles of the rows they end.
+  mintHandle(tx: Tx, hash: string, handle: Omit<HostedHandle, "presented_at" | "ended_at" | "end_reason">): Promise<void>;
+  handle(r: Read, hash: string): Promise<HandleLookup | undefined>;
+  presentHandle(tx: Tx, hash: string, now: number): Promise<boolean>;
+  pruneHandles(tx: Tx, endedBefore: number): Promise<number>;
+  // The authContext of the root whose idle end last released `address` (#1690 §7, hosted_idle_rebind_total): when the
+  // name's latest bound, moved or released binding event is a release with reason idle at or after `since`, and that
+  // root's handle is still retained. One read on the name's binding_events, joined to hosted_handles by session.
+  idleReleaser(r: Read, address: string, since: number): Promise<{ user_id: number; client_id: string } | undefined>;
   // A root's end: its rows, its ownership, its holds and its children's IDs; false for a missing row, a child, or when
-  // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline, and
-  // `idleBefore` (an idle end) that the row was last seen before it.
+  // a guard fails on the row as the end locked it: `deadline` (an expiry) that the lease is still that deadline,
+  // `idleBefore` (an idle end) that the row was last seen before it, and for a grant_expired end that the row is still
+  // grantExpired's candidate at `now`, and for an unconfirmed end that the root's handle is live and still unpresented
+  // (#1690 §2; on Postgres the handle row is locked first, so a presentation waits or is seen). Every end audits hosted.session_ended and ends
+  // the handles of the root and its children with its reason.
   end(tx: Tx, session: string, reason: HostedEnd, now: number, deadline?: number, idleBefore?: number): Promise<boolean>;
-  // A child's release, or a root's end (each of its children), ends the child's ID in the same transaction. An
-  // eviction ends only a child still parked.
+  // A child's release, or a root's end (each of its children), ends the child's ID and its handle in the same
+  // transaction. An eviction ends only a child still parked.
   childEnd(tx: Tx, session: string, now: number, reason: ChildEnd): Promise<void>;
   // The child IDs ended since the last take: the application's post-commit wakes and bounce deliveries.
   takeEnded(): EndedChild[];
@@ -93,12 +122,9 @@ export interface HostedStore {
   // heartbeat on this schema. A restart credits leases with the downtime (#423).
   aliveAt(r: Read): Promise<number | undefined>;
   heartbeat(tx: Tx, now: number): Promise<void>;
-  // The hosted facts on a session's `ids` row (#807 P1c-15a): a child's root (#523), an ended ID live again (#475 item 7a),
-  // a tools-only root's writes_as (A4) and its ownership's launcher flag (#473, #520). `declareLauncher`: whether it turned
-  // the flag on.
+  // The hosted facts on a session's `ids` row (#807 P1c-15a): a child's root (#523) and its ownership's launcher flag
+  // (#473, #520). `declareLauncher`: whether it turned the flag on.
   setRoot(tx: Tx, id: string, root: string | null): Promise<void>;
-  reopenId(tx: Tx, id: string): Promise<void>;
-  restateWritesAs(tx: Tx, id: string, writesAs: string): Promise<void>;
   declareLauncher(tx: Tx, id: string): Promise<boolean>;
   launcher(r: Read, id: string): Promise<boolean>;
   // Every session's holds, oldest first: the hosted sweep's and reconcile's.

@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { createApplication, type DeliverySink } from "./application.ts";
 import { openDatabase } from "./db.ts";
 import type { AuthedUser } from "./auth.ts";
+import { boardResourceUri } from "./events.ts";
+import { INBOX_URI } from "../shared/source_uri.ts";
 import type { Tx } from "./store/tx.ts";
 import { writeAudit } from "./audit.ts";
 import { tokenSessionIn } from "../../tests/support/token_session.ts";
@@ -106,20 +108,20 @@ test("a receipt stamps delivered_at once; a cursor-only delivery shows delivered
   expect(skipped).not.toHaveProperty("delivered_at");
 });
 
-test("board observers are independent hints with concealed access and explicit lifecycle cleanup", async () => {
+test("source observers are independent hints with explicit lifecycle cleanup", async () => {
   const a = (await connect(alice, "be", { push: false })).session;
   await seed(store.repo, tx => application.call(tx, a, "board_create", { name: "e2e", purpose: "tests" }));
+  const uri = boardResourceUri("e2e");
   let changed = 0, closed = 0;
-  const unsubscribe = application.observeBoard(a, "#E2E", { changed: () => { changed++; }, closed: () => { closed++; } });
-  application.observeBoard(a, "e2e", { changed: () => { throw new Error("ignored hint"); } });
+  const unsubscribe = application.observe(a, uri, { changed: () => { changed++; }, closed: () => { closed++; } });
+  application.observe(a, uri, { changed: () => { throw new Error("ignored hint"); } });
   // #1500: commit effects aren't awaited, so wait for the hint; a witness that stays subscribed proves a later post
   // was delivered before the unsubscribed observer's count is read.
   let witnessed = 0;
-  application.observeBoard(a, "e2e", { changed: () => { witnessed++; } });
+  application.observe(a, uri, { changed: () => { witnessed++; } });
   await seed(store.repo, tx => application.call(tx, a, "board_post", { board: "e2e", body: "hello" }));
   await until(() => changed === 1 && witnessed === 1);
   expect((await application.boardSnapshot(store.repo.read, a, "e2e")).posts[0]!.body).toBe("hello");
-  expect((await application.boardCatalog(store.repo.read, a)).boards.map(b => b.name)).toContain("e2e");
   unsubscribe();
   unsubscribe();
   expect(closed).toBe(1);
@@ -127,19 +129,19 @@ test("board observers are independent hints with concealed access and explicit l
   await until(() => witnessed === 2);
   expect(changed).toBe(1);
   application.close(a);
-  expect(() => application.observeBoard(a, "e2e", { changed: () => {} })).toThrow("session is closed");
+  expect(() => application.observe(a, uri, { changed: () => {} })).toThrow("session is closed");
 });
 
-// #831: observers are indexed by board and by session. A post tells only its board's observers, a close ends only
-// its session's, an observer the walk finds dead leaves both indexes without costing the board's others, and a board
-// or session whose last observer left takes new ones.
-test("#831: board and session observer indexes: a post tells its board's observers, a close ends its session's", async () => {
+// #831: observers are indexed by source URI and by session. A post tells only its board's observers, a close ends only
+// its session's, an observer the walk finds dead leaves both indexes without costing the source's others, and a
+// source or session whose last observer left takes new ones.
+test("#831: source and session observer indexes: a post tells its board's observers, a close ends its session's", async () => {
   const a = (await connect(alice, "be", { push: false })).session;
   const b = (await connect(bob, "fe", { push: false })).session;
   await seed(store.repo, async tx => { for (const name of ["one", "two"]) await application.call(tx, a, "board_create", { name, purpose: "tests" }); });
   const seen: string[] = [];
   const watch = (s: typeof a, board: string, tag: string) =>
-    application.observeBoard(s, board, { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
+    application.observe(s, boardResourceUri(board), { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
   watch(a, "one", "a1"); watch(a, "two", "a2"); watch(b, "one", "b1");
   const b2off = watch(b, "two", "b2");
   expect(application.observerCount).toBe(4);
@@ -151,7 +153,7 @@ test("#831: board and session observer indexes: a post tells its board's observe
   application.close(a);
   expect(seen.sort()).toEqual(["a1-", "a2-"]);
   expect(application.observerCount).toBe(2);
-  expect(application.observerIndexKeys).toEqual({ boards: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1, inboxAddresses: 0 });
   seen.length = 0;
   await seed(store.repo, tx => application.call(tx, b, "board_post", { board: "two", body: "y" }));
   await until(() => seen.length >= 1);
@@ -159,9 +161,9 @@ test("#831: board and session observer indexes: a post tells its board's observe
 
   // "two"'s last observer leaves, emptying its index entry; a new one on the emptied board is told.
   b2off();
-  expect(application.observerIndexKeys).toEqual({ boards: 1, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 1, sessions: 1, inboxAddresses: 0 });
   watch(b, "two", "b2'");
-  expect(application.observerIndexKeys).toEqual({ boards: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1, inboxAddresses: 0 });
   seen.length = 0;
   await seed(store.repo, tx => application.call(tx, b, "board_post", { board: "two", body: "u" }));
   await until(() => seen.length >= 1);
@@ -188,64 +190,34 @@ test("#831: board and session observer indexes: a post tells its board's observe
   await until(() => seen.length >= 2);
   expect(seen.sort()).toEqual(["b1+", "c1-"]);
   expect(application.observerCount).toBe(2);
-  expect(application.observerIndexKeys).toEqual({ boards: 2, sessions: 1 });
+  expect(application.observerIndexKeys).toEqual({ uris: 2, sessions: 1, inboxAddresses: 0 });
   application.close(b);
   expect(application.observerCount).toBe(0);
-  expect(application.observerIndexKeys).toEqual({ boards: 0, sessions: 0 });
+  expect(application.observerIndexKeys).toEqual({ uris: 0, sessions: 0, inboxAddresses: 0 });
 });
 
-// liveObservers (#807 P3 B5a1, H3; #1214 item 3): a post's observer check reads the board's visibility once, on the
-// pool. Held there, an observer that closes meanwhile isn't told of the change; one that stays is.
-test("#1214: an observer closed while a change's visibility read awaits isn't told; the board's other observer is", async () => {
-  const a = (await connect(alice, "be", { push: false })).session;
-  await seed(store.repo, tx => application.call(tx, a, "board_create", { name: "one", purpose: "tests" }));
+// A `grayboard://inbox` observer is indexed by each address its session holds, and moves with its holds: a DM tells
+// only its recipient's inbox observers, never every one on the server (#1683, #831).
+test("#1683: inbox observers are indexed by address and follow the session's holds", async () => {
+  const a = await connect(alice, "be");
+  const b = await connect(bob, "fe");
   const seen: string[] = [];
-  const watch = (tag: string) =>
-    application.observeBoard(a, "one", { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
-  const leaving = watch("x");
-  watch("y");
-  const access = application.access;
-  const check = access.canSeeMany;
-  let held = false;
-  let release!: () => void;
-  const released = new Promise<void>(r => { release = r; });
-  access.canSeeMany = async (r, handles, b) => {
-    const seeing = await check.call(access, r, handles, b);
-    if (r === store.repo.read && b.name === "one" && !held) { held = true; await released; }
-    return seeing;
-  };
-  try {
-    await seed(store.repo, tx => application.call(tx, a, "board_post", { board: "one", body: "x" }));
-    await until(() => held, 5000, "the observer check held after its read");
-    leaving();
-    expect(seen).toEqual(["x-"]);
-    release();
-    await until(() => seen.includes("y+"), 5000, "the staying observer was told");
-    expect(seen).toEqual(["x-", "y+"]);
-  } finally { access.canSeeMany = check; release(); }
-});
-
-// A failed visibility read removes every observer it was checking, as a refused check would, and tells none of the change.
-test("#1214: a failed observer visibility read removes the board's observers and tells them nothing changed", async () => {
-  const a = (await connect(alice, "be", { push: false })).session;
-  await seed(store.repo, tx => application.call(tx, a, "board_create", { name: "one", purpose: "tests" }));
-  const seen: string[] = [];
-  for (const tag of ["x", "y"]) application.observeBoard(a, "one", { changed: () => { seen.push(`${tag}+`); }, closed: () => { seen.push(`${tag}-`); } });
-  expect(application.observerCount).toBe(2);
-  const access = application.access;
-  const check = access.canSeeMany;
-  access.canSeeMany = async (r, handles, b) => {
-    if (r === store.repo.read && b.name === "one") throw new Error("injected visibility read failure");
-    return check.call(access, r, handles, b);
-  };
-  const logged = spyOn(console, "error").mockImplementation(() => {});
-  try {
-    await seed(store.repo, tx => application.call(tx, a, "board_post", { board: "one", body: "x" }));
-    await until(() => application.observerCount === 0, 5000, "the failed check removed the observers");
-    expect(seen.sort()).toEqual(["x-", "y-"]);
-    expect(application.observerIndexKeys).toEqual({ boards: 0, sessions: 0 });
-    expect(logged.mock.calls.some(c => String(c[0]).includes("observer check failed"))).toBe(true);
-  } finally { access.canSeeMany = check; logged.mockRestore(); }
+  application.observe(a.session, INBOX_URI, { changed: () => { seen.push("a"); }, closed: () => {} });
+  application.observe(b.session, INBOX_URI, { changed: () => { seen.push("b"); }, closed: () => {} });
+  expect(application.observerIndexKeys.inboxAddresses).toBe(a.session.addresses.length + b.session.addresses.length);
+  await b.send("alice@example.com/be", "one");
+  await until(() => seen.length >= 1);
+  expect(seen).toEqual(["a"]);
+  // A name bound after the observer opened is indexed too; a released one no longer is.
+  await a.bind("be2", { create: true });
+  seen.length = 0;
+  await b.send("alice@example.com/be2", "two");
+  await until(() => seen.length >= 1);
+  expect(seen).toEqual(["a"]);
+  await a.unbind("be2");
+  expect(application.observerIndexKeys.inboxAddresses).toBe(a.session.addresses.length + b.session.addresses.length);
+  application.close(a.session); application.close(b.session);
+  expect(application.observerIndexKeys).toEqual({ uris: 0, sessions: 0, inboxAddresses: 0 });
 });
 
 // The server's catalog walks the async branch of core's catalogWalk (board_reads.ts boardCatalog; #1214 item 5): past a
@@ -267,21 +239,6 @@ test("#1214: the server's board catalog pages past one store page and conceals a
   expect(all).not.toContain("b050x");
   expect(all.filter(n => n.startsWith("b"))).toEqual(names);
   expect(new Set(all).size).toBe(all.length);
-});
-
-test("tools-only calls neither own nor drain deliveries nor reset the owner's status", async () => {
-  const owner = await connect(alice, "be");
-  await owner.call("peer_status", { text: "working" });
-  const tools = await connect(alice, "be", { push: false });
-  const b = await connect(bob, "fe");
-  await b.send("alice@example.com/be", "hi");
-  expect(await owner.next(isDirect)).toMatchObject({ message: { body: "hi" } });
-  await tools.none(isDirect);
-  const peers = await tools.call<{ peers: { handle: string; online: boolean; status?: string }[] }>("peer_list", {});
-  expect(peers.peers.find(p => p.handle === owner.session.identityFull)).toMatchObject({ online: true, status: "working" });
-  tools.close();
-  // #284: a held alias refuses another session's bind as alias_held.
-  await expect(connect(alice, "be")).rejects.toMatchObject({ code: "alias_held" });
 });
 
 test("bind budget is per user and spent before an alias is created or a hold taken", async () => {
@@ -464,9 +421,9 @@ test("unbound hosted reads never use the human address and still list and read b
   const principalOf = store.repo.principals.of.bind(store.repo.principals);
   store.repo.principals.of = (r, address) => { asked.push(address); return principalOf(r, address); };
   // One with no ids row (a foreign or pre-context ID), and one registered as hosted does at create.
-  const unregistered = (await application.hostedSession(store.repo.read, alice, "id:0000000000000", [], null, null, delivery())).session;
-  await seed(store.repo, tx => application.hostedRegister(tx, alice, "id:1111111111111", "opencode", null, () => { throw new Error("unexpected id_collision"); }));
-  const registered = (await application.hostedSession(store.repo.read, alice, "id:1111111111111", [], null, null, delivery())).session;
+  const unregistered = (await application.hostedSession(store.repo.read, alice, "id:0000000000000", [], null, delivery())).session;
+  await seed(store.repo, tx => application.hostedRegister(tx, alice, "id:1111111111111", "opencode"));
+  const registered = (await application.hostedSession(store.repo.read, alice, "id:1111111111111", [], null, delivery())).session;
   for (const session of [unregistered, registered]) {
     expect((await application.boardCatalog(store.repo.read, session)).boards.map(b => b.name)).toContain("e2e");
     expect((await application.boardCatalog(store.repo.read, session)).boards.map(b => b.name)).not.toContain("secret");
@@ -486,7 +443,7 @@ test("a hosted session whose hello facts throw is left unregistered (#385 item 9
   const pushed: unknown[] = [];
   const teams = spyOn(store.repo.teams, "listForUser").mockImplementation(() => Promise.reject(new Error("db gone")));
   try {
-    await expect(application.hostedSession(store.repo.read, alice, "id:2222222222222", ["alice@example.com/be"], null, null, { deliver: e => { pushed.push(e); }, closed: () => {} }, true)).rejects.toThrow("db gone");
+    await expect(application.hostedSession(store.repo.read, alice, "id:2222222222222", ["alice@example.com/be"], null, { deliver: e => { pushed.push(e); }, closed: () => {} }, true)).rejects.toThrow("db gone");
   } finally { teams.mockRestore(); }
   // An unheld "be": a DM to it is pushed only to a session the hub routes it to.
   await seed(store.repo, tx => store.repo.aliases.create(tx, { scope_kind: "person", scope_ref: "alice@example.com", name: "be" }, "alice@example.com"));
@@ -503,10 +460,10 @@ test("unbound hosted sessions cannot use named operations or persist synthetic h
     const ownership = await store.repo.hosted.start(tx, "hosted-unbound", alice.user_id, "test", now);
     await store.repo.hosted.insert(tx, {
       session_id: "hosted-unbound", ownership_id: ownership, user_id: alice.user_id, client_id: "test", grant_id: "grant", source_session_id: "hosted-unbound",
-      writes_as: null, bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, suggested: null, parked_at: null,
+      bind_gen: 0, root_session_id: null, place: null, lease_deadline: null, created_at: now, last_seen_at: now, delivery_mode: null, delivery_source: null, parked_at: null, grant_expires_at: null,
     });
   });
-  const { session, info } = await application.hostedSession(store.repo.read, alice, "hosted-unbound", [], null, null, delivery());
+  const { session, info } = await application.hostedSession(store.repo.read, alice, "hosted-unbound", [], null, delivery());
   expect(session.writerId).toBeUndefined();
   expect(info.candidates).toEqual([]);
   expect((await store.repo.aliases.listForScope(store.repo.read, "person", alice.user_email))).toEqual([]);
@@ -536,14 +493,11 @@ test("unbound hosted sessions cannot use named operations or persist synthetic h
   await expect(seed(store.repo, tx => application.call(tx, session, "board_list", {}))).rejects.toThrow("session is closed");
 });
 
-test("hold sessions block binding and candidates without push or online presence; a close leaves the hold", async () => {
-  const owner = await connect(alice, "held", { push: false, hold: true, key: "hold-secret" });
+test("a holder nothing is pushed to blocks binding and candidates without online presence; a close leaves the hold", async () => {
+  const owner = await connect(alice, "held", { push: false, key: "hold-secret" });
   await owner.call("peer_status", { text: "working" });
-  const tools = await connect(alice, "held", { push: false });
-  const observer = (await application.hostedSession(store.repo.read, alice, "hosted-observer", [], null, null, delivery())).session;
+  const observer = (await application.hostedSession(store.repo.read, alice, "hosted-observer", [], null, delivery())).session;
   expect(((await seed(store.repo, tx => application.call(tx, observer, "peer_list", { include_offline: true }))) as { peers: unknown[] }).peers).toMatchObject([{ online: false }]);
-  expect(tools.session.toolsOnly).toBe(true);
-  expect(tools.session.holds).toEqual([]);
   await expect(connect(alice, "held")).rejects.toMatchObject({ code: "alias_held", extra: { holder: expect.stringContaining(owner.id) } });
   expect((await application.hostedCandidates(store.repo.read, alice, null))).toEqual([]);
   const sender = await connect(bob, "sender");
@@ -596,7 +550,7 @@ test("bind adds a hold without taking another session's; unbind leaves claims an
 
 test("shared writes retain calling-session dedup, ID provenance and replay audit ownership", async () => {
   const first = await connect(alice, "be", { key: "first-session" });
-  const sibling = await connect(alice, "be", { push: false, key: "sibling-session" });
+  const sibling = await connect(alice, "sibling", { push: false, key: "sibling-session" });
   const recipient = await connect(bob, "fe");
   const send = (session: AppSession, resend = false) => session.send(recipient.session.identityFull, "same write", { resend });
   const a = await send(first);
@@ -609,20 +563,17 @@ test("shared writes retain calling-session dedup, ID provenance and replay audit
   expect(new Set([a.message_id, deliberate.message_id, other.message_id]).size).toBe(3);
   expect(recipient.events.filter(isDirect)).toHaveLength(3);
   expect(store.db.query("SELECT sender_id FROM messages WHERE id = ?").get(a.message_id)).toEqual({ sender_id: first.id });
-  // #284: a tools-only connection is a session too (S7), with its own ID.
+  // Another session's identical write is its own, under its own ID.
   expect(store.db.query("SELECT sender_id FROM messages WHERE id = ?").get(other.message_id)).toEqual({ sender_id: sibling.id });
   expect(first.id).toMatch(/^id:[0-9a-hjkmnp-tv-z]{13}$/);
   expect(store.db.query("SELECT principal, keyed FROM ids WHERE id = ?").get(first.id)).toEqual({ principal: alice.user_email, keyed: 0 });
   expect(store.db.query("SELECT id FROM alias_holds WHERE address = ?").get(first.session.identityFull)).toEqual({ id: first.id });
-  expect(store.db.query("SELECT writes_as FROM ids WHERE id = ?").get(sibling.id)).toEqual({ writes_as: "alice@example.com/be" });
   const audits = store.db.query("SELECT action, detail FROM access_log WHERE action IN ('request.replayed', 'request.resent') ORDER BY id").all() as { action: string; detail: string }[];
   expect(audits.map(a => a.action)).toEqual(["request.replayed", "request.resent"]);
   expect(JSON.parse(audits[0]!.detail)).toMatchObject({ session: first.id, transport: "hosted", tool: "dm_send" });
   first.close();
   // A close leaves its hold (#451).
   expect(store.db.query("SELECT id FROM alias_holds WHERE address = ?").get(first.session.identityFull)).toEqual({ id: first.id });
-  await expect(connect(bob, "other", { key: "first-session" })).rejects.toMatchObject({ code: "id_collision" });
-  expect(await store.repo.aliases.find(store.repo.read, `${bob.user_email}/other`)).toBeUndefined();
 });
 
 test("a reply to anyone but the parent's other party is refused bad_request and writes nothing (#524, #530)", async () => {
@@ -707,34 +658,6 @@ test("#807 P3 C10a: bind audits setMeta's diff on its own Tx after the store set
     expect(metaSets()).toHaveLength(2);
     expect(await store.repo.aliases.find(store.repo.read, "alice@example.com/be")).toBeUndefined();
   } finally { late.mockRestore(); }
-});
-
-// #807 P3 C10a Q4: a tools-only root's writes_as is judged under the alias's "use" lock on the create path, after the
-// lazy create and before the userOf check (on Postgres that lock serializes it against a bind's take, aliases.pg.test.ts
-// T-C5-6); the create=false re-check takes none. A lock that finds the alias gone (a delete committed first) refuses.
-test("#807 P3 C10a: hostedWritesAs locks the alias before its check on the create path only", async () => {
-  const steps: string[] = [];
-  const lock = store.repo.aliases.lock.bind(store.repo.aliases), userOf = store.repo.bindings.userOf.bind(store.repo.bindings);
-  const create = store.repo.aliases.create.bind(store.repo.aliases);
-  const locks = spyOn(store.repo.aliases, "lock").mockImplementation(async (...a: Parameters<typeof lock>) => { steps.push(`lock ${a[1]} ${a[2]}`); return lock(...a); });
-  const spies = [
-    locks,
-    spyOn(store.repo.bindings, "userOf").mockImplementation(async (...a: Parameters<typeof userOf>) => { steps.push(`userOf ${a[1]}`); return userOf(...a); }),
-    spyOn(store.repo.aliases, "create").mockImplementation(async (...a: Parameters<typeof create>) => { steps.push("create"); return create(...a); }),
-  ];
-  const fe = "alice@example.com/fe";
-  try {
-    expect(await seed(store.repo, tx => application.hostedWritesAs(tx, alice, "id:w1", "fe", true))).toBe(fe);
-    expect(steps).toEqual(["create", `lock ${fe} use`, `userOf ${fe}`]);
-    steps.length = 0;
-    expect(await seed(store.repo, tx => application.hostedWritesAs(tx, alice, "id:w1", "fe", false))).toBe(fe);
-    expect(steps).toEqual([`userOf ${fe}`]);
-    // Another user's session writing as the alias: refused on the create path, under the lock.
-    await seed(store.repo, tx => store.repo.bindings.registerId(tx, { id: "id:w2", principal: "bob@example.com", launcher: false, writesAs: fe }));
-    await expect(seed(store.repo, tx => application.hostedWritesAs(tx, alice, "id:w1", "fe", true))).rejects.toThrow("another user's session id:w2");
-    locks.mockImplementation(async () => undefined);
-    await expect(seed(store.repo, tx => application.hostedWritesAs(tx, alice, "id:w1", "be", true))).rejects.toThrow(`"alice@example.com/be" was deleted while this session declared it`);
-  } finally { for (const s of spies) s.mockRestore(); }
 });
 
 // #807 P3 B1c: close's rows. On a body's Tx they're written at its commit and roll back with it, as when written

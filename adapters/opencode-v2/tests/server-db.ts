@@ -9,8 +9,11 @@ export type HostedRow = { session_id: string; root_session_id: string | null; ow
 export function holds(db: Database, id: string): string[] {
   return db.query<{ address: string }, [string]>("SELECT address FROM alias_holds WHERE id = ? ORDER BY bound_at, address").all(id).map(h => h.address.slice(h.address.lastIndexOf("/") + 1));
 }
-export function hostedRow(db: Database, raw: string): HostedRow | null {
-  const r = db.query<Omit<HostedRow, "held" | "name">, [string]>("SELECT session_id, root_session_id, ownership_id, bind_gen, grant_id, lease_deadline FROM hosted_sessions WHERE source_session_id = ?").get(raw);
+// The row a session handle names (#1690 §2), through hosted_handles by the handle's hash; null for none or an ended one.
+export function hostedRow(db: Database, handle: string | undefined): HostedRow | null {
+  if (!handle) return null;
+  const hash = new Bun.CryptoHasher("sha256").update(handle).digest("hex");
+  const r = db.query<Omit<HostedRow, "held" | "name">, [string]>("SELECT s.session_id, s.root_session_id, s.ownership_id, s.bind_gen, s.grant_id, s.lease_deadline FROM hosted_handles h JOIN hosted_sessions s ON s.session_id = h.session_id WHERE h.handle_hash = ? AND h.ended_at IS NULL").get(hash);
   if (!r) return null;
   const held = holds(db, r.session_id);
   return { ...r, held, name: held[0] ?? null };

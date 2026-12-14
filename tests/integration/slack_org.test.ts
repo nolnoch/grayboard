@@ -113,8 +113,10 @@ test("a hosted child's DM to human names the subagent after the sender, as the h
   const alice = await login("alice@example.com");
   await link(alice);
   const be = await hosted("alice@example.com", "be");
-  const registered = await be.subscriber.call("session_register", { child: "reviewer-run" }) as { child: string };
-  const child = await srv.hosted("alice@example.com", null, { sessionId: "reviewer-run", delivery: false });
+  const registered = await be.subscriberCall("session_register", { child: "reviewer-run" }) as { child: string; session: string };
+  // The child's calls carry the handle its registration minted (#1690 §4).
+  const child = await srv.hosted("alice@example.com", null, { delivery: false });
+  child.handle = registered.session;
   expect(await child.call<SendResult>("dm_send", { to: "human", body: "Reviewed: LGTM" })).toMatchObject({ delivered_now: true });
   const top = await until(() => slack.posts().find((p) => p.markdown_text?.includes("LGTM")));
   expect(top).toMatchObject({ channel: DM, username: "be", markdown_text: `**be** (subagent ${registered.child}, harness-asserted) Reviewed: LGTM` });

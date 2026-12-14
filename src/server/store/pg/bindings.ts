@@ -2,8 +2,7 @@
 // BindingsStore, each method on its caller's handle through pgOf. The SQLite store (db.ts makeRepo's bindings, over
 // core/bindings.ts and core/boards.ts) is the reference; what differs, and why:
 // - take locks before it checks. The alias row first, through the aliases store's lock "use" (FOR NO KEY UPDATE): two
-//   takes, or a take and a tools-only root's writes_as (application.ts hostedWritesAs takes the same lock), serialize,
-//   so the second's userOf sees the first's committed hold or writes_as; a gone alias is no take (a delete won). Then
+//   takes serialize, so the second's userOf sees the first's committed hold; a gone alias is no take (a delete won). Then
 //   the taking ID's ids row FOR KEY SHARE, unended (E4, lockLive, which the server's claim take shares): an end locks that row FOR UPDATE first, so a take waits for it
 //   and then reads it ended (null), or the end waits for the take and releases its hold. KEY SHARE, not SHARE: it
 //   doesn't conflict with a presence touch's UPDATE (FOR NO KEY UPDATE). Then core's upsert, its 2-argument MAX as
@@ -32,9 +31,9 @@ import { addressParts } from "../../../core/addresses.ts";
 import { CoreError, IdCollision } from "../../../core/errors.ts";
 import { cleanFact, cleanPlace } from "../../../core/text.ts";
 import type { AliasesStore } from "../aliases.ts";
-import type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingsStore, IdSessionFacts, UnboundFacts } from "../bindings.ts";
+import type { AliasMetaDiff, AliasMetaSet, AliasUse, BindingEvent, BindingEventRecord, BindingsStore, IdSessionFacts, UnboundFacts } from "../bindings.ts";
 import { int8, int8OrNull } from "./sql.ts";
-import { pgOf } from "./tx.ts";
+import { appendedOn, pgOf, refuseKeyed } from "./tx.ts";
 
 type Row = Record<string, unknown>;
 
@@ -157,7 +156,19 @@ export function makePgBindings({ clock, aliases }: { clock: () => number; aliase
           return;
         }
       }
+      // eventsAfter reads the rows that aren't refusals by id, so their ids must commit in allocation order: only an
+      // exclusive body writes one (docs/server-events.md §1). A refusal isn't in that stream.
+      if (event !== "refused") refuseKeyed(tx, "binding_events insert");
       await sql`INSERT INTO binding_events (session_id, name, event, at, detail) VALUES (${id}, ${name}, ${event}, ${at}::int8, ${detail}::text)`;
+      if (event !== "refused") appendedOn(tx, { kind: "binding" });
+    },
+    async eventsAfter(r, afterId, limit) {
+      const rows: Row[] = await pgOf(r)`SELECT id, name, event, at FROM binding_events WHERE id > ${afterId} AND event <> 'refused' ORDER BY id ASC LIMIT ${limit}`;
+      return rows.map((x): BindingEventRecord => ({ id: int8(x.id), name: x.name as string, event: x.event as Exclude<BindingEvent, "refused">, at: int8(x.at) }));
+    },
+    async lastEventId(r) {
+      const [row] = await pgOf(r)`SELECT COALESCE(MAX(id), 0) AS id FROM binding_events WHERE event <> 'refused'`;
+      return int8(row!.id);
     },
     touchAlias,
     async touchId(tx, id, now = clock()) {

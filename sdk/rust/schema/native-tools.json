@@ -4,6 +4,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "name": {
           "type": "string",
           "maxLength": 160
@@ -35,6 +38,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "board": {
           "type": "string"
         },
@@ -43,6 +49,7 @@
         }
       },
       "required": [
+        "session",
         "board"
       ],
       "additionalProperties": false
@@ -53,6 +60,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "name": {
           "type": "string"
         },
@@ -71,6 +81,7 @@
         }
       },
       "required": [
+        "session",
         "name",
         "purpose"
       ],
@@ -81,7 +92,11 @@
     "name": "board_list",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "session": {
+          "type": "string"
+        }
+      },
       "additionalProperties": false
     }
   },
@@ -90,6 +105,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "board": {
           "type": "string"
         },
@@ -115,6 +133,7 @@
         }
       },
       "required": [
+        "session",
         "board",
         "body"
       ],
@@ -126,6 +145,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "board": {
           "type": "string"
         },
@@ -150,6 +172,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "board": {
           "type": "string"
         },
@@ -167,6 +192,7 @@
         }
       },
       "required": [
+        "session",
         "board",
         "mode"
       ],
@@ -178,6 +204,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "prefix": {
           "type": "string"
         }
@@ -190,6 +219,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "key": {
           "type": "string"
         },
@@ -198,6 +230,7 @@
         }
       },
       "required": [
+        "session",
         "key"
       ],
       "additionalProperties": false
@@ -208,6 +241,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "key": {
           "type": "string"
         },
@@ -228,6 +264,7 @@
         }
       },
       "required": [
+        "session",
         "key"
       ],
       "additionalProperties": false
@@ -238,6 +275,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "key": {
           "type": "string"
         },
@@ -246,6 +286,7 @@
         }
       },
       "required": [
+        "session",
         "key"
       ],
       "additionalProperties": false
@@ -256,6 +297,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "persona": {
           "type": "string"
         },
@@ -273,6 +317,7 @@
         }
       },
       "required": [
+        "session",
         "persona",
         "task"
       ],
@@ -284,6 +329,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "message_id": {
           "anyOf": [
             {
@@ -304,6 +352,7 @@
         }
       },
       "required": [
+        "session",
         "message_id"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -315,6 +364,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "peer": {
           "type": "string"
         },
@@ -327,6 +379,9 @@
           "maximum": 9007199254740991
         }
       },
+      "required": [
+        "session"
+      ],
       "additionalProperties": false
     }
   },
@@ -335,12 +390,18 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "days": {
           "type": "number",
           "exclusiveMinimum": 0,
           "maximum": 30
         }
       },
+      "required": [
+        "session"
+      ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false
     }
@@ -350,6 +411,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "message_id": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -357,6 +421,7 @@
         }
       },
       "required": [
+        "session",
         "message_id"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -368,6 +433,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "to": {
           "type": "string"
         },
@@ -398,6 +466,7 @@
         }
       },
       "required": [
+        "session",
         "to",
         "body"
       ],
@@ -409,6 +478,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "thread": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -416,6 +488,7 @@
         }
       },
       "required": [
+        "session",
         "thread"
       ],
       "additionalProperties": false
@@ -426,6 +499,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "board": {
           "type": "string"
         },
@@ -444,6 +520,9 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "text": {
           "type": "string"
         },
@@ -456,6 +535,7 @@
         }
       },
       "required": [
+        "session",
         "text"
       ],
       "additionalProperties": false
@@ -466,12 +546,16 @@
     "inputSchema": {
       "type": "object",
       "properties": {
+        "session": {
+          "type": "string"
+        },
         "name": {
           "type": "string",
           "maxLength": 160
         }
       },
       "required": [
+        "session",
         "name"
       ],
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -482,7 +566,11 @@
     "name": "whoami",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "session": {
+          "type": "string"
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false
     }

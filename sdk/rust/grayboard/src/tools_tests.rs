@@ -4,7 +4,7 @@
 
 use crate::envelope::CallToolResult;
 use crate::error::Error;
-use crate::tests::{Fake, Reply as HttpReply, session};
+use crate::tests::{Fake, HANDLE, Reply as HttpReply, session};
 use crate::tools::*;
 use schemars::JsonSchema;
 use schemars::generate::{Contract, SchemaSettings};
@@ -185,7 +185,7 @@ fn native_entries() -> Vec<Entry> {
 
 /// Every subscriber tool the crate sends (the delivery stream and `Session::end`), plus the shared bind tools.
 fn subscriber_entries() -> Vec<Entry> {
-    let shared = ["bind", "unbind", "whoami"];
+    let shared = ["bind", "unbind"];
     let mut entries: Vec<Entry> = native_entries()
         .into_iter()
         .filter(|e| shared.contains(&e.tool))
@@ -204,12 +204,27 @@ fn subscriber_entries() -> Vec<Entry> {
             DeliveryReceiptArgs { ids: vec![] },
         ),
         entry(DeliveryReleaseArgs {}, DeliveryReleaseArgs {}),
+        entry(
+            SubscriberWhoamiArgs {
+                suggested: Some("w-1".into()),
+            },
+            SubscriberWhoamiArgs::default(),
+        ),
         entry(DeliveryRenewArgs {}, DeliveryRenewArgs {}),
         entry(
             SessionEndArgs {
-                session: Some("id:0123456789abc".into()),
+                child: Some("id:0123456789abc".into()),
             },
             SessionEndArgs::default(),
+        ),
+        entry(
+            SessionUpdateArgs {
+                model: Some("m".into()),
+                effort: Some("high".into()),
+                launcher: Some(true),
+                delivery: Some(crate::DeliveryMode::push("rust-sdk-test").unwrap()),
+            },
+            SessionUpdateArgs::default(),
         ),
     ]);
     entries
@@ -322,16 +337,21 @@ fn mismatches(
             out.push(format!("{which} tool `{tool}` has no argument struct"));
             continue;
         };
-        let (snap_props, rust_props) = (properties(schema), properties(&entry.schema));
+        // `session` is the Session's to send (#1690 §2), injected into every call, so no argument struct carries it.
+        let mut snap_props = properties(schema);
+        snap_props.remove("session");
+        let rust_props = properties(&entry.schema);
         let snap_names: BTreeSet<&String> = snap_props.keys().collect();
         let rust_names: BTreeSet<&String> = rust_props.keys().collect();
         if snap_names != rust_names {
             out.push(format!("{which} `{tool}`: properties differ: snapshot {snap_names:?}, struct {rust_names:?}"));
         }
-        if required(schema) != required(&entry.schema) {
+        let mut snap_required = required(schema);
+        snap_required.remove("session");
+        if snap_required != required(&entry.schema) {
             out.push(format!(
                 "{which} `{tool}`: required differs: snapshot {:?}, struct {:?}",
-                required(schema),
+                snap_required,
                 required(&entry.schema)
             ));
         }
@@ -528,7 +548,10 @@ fn serialized_samples_validate_against_the_snapshot() {
                 continue;
             }; // reported by the schema test
             for sample in &e.samples {
-                validate(sample, schema, &format!("{which} {}", e.tool), &mut errors);
+                // As sent: the Session adds its handle.
+                let mut sample = sample.clone();
+                sample["session"] = json!(HANDLE);
+                validate(&sample, schema, &format!("{which} {}", e.tool), &mut errors);
             }
         }
     }
@@ -546,7 +569,7 @@ fn the_validator_refuses_a_renamed_field_and_an_unknown_keyword() {
     let schema = snapshot(NATIVE)["board_post"].clone();
     let mut errors = Vec::new();
     validate(
-        &json!({"board": "e2e", "body": "hi", "parent": 7}),
+        &json!({"session": HANDLE, "board": "e2e", "body": "hi", "parent": 7}),
         &schema,
         "board_post",
         &mut errors,
@@ -613,8 +636,13 @@ fn every_recorded_response_reads() {
         if let Err(e) = read_recorded(&tool, &result) {
             errors.push(format!("{tool}: {e}"));
         }
+        // As sent: the recorder's session injects the handle (#1690 §2), except into the minting bind.
+        let mut arguments = recorded["arguments"].clone();
+        if tool != "bind" {
+            arguments["session"] = json!(HANDLE);
+        }
         validate(
-            &recorded["arguments"],
+            &arguments,
             &snap[&tool],
             &format!("{tool} arguments"),
             &mut errors,
@@ -641,7 +669,7 @@ fn recorded_values_read_as_typed() {
         serde_json::from_value(v["result"].clone()).unwrap()
     };
     let bound = BindArgs::read(&load("bind")).unwrap();
-    assert_eq!((bound.name.as_str(), bound.ownership), ("rec-a", 1));
+    assert_eq!((bound.name.as_str(), bound.ownership), ("rec-a", 2));
     match ClaimTakeArgs::read(&load("claim_take")).unwrap().value {
         ClaimTaken::Taken { claim, renewed } => {
             assert_eq!(claim.key, "ticket:ENG-142");

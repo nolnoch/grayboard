@@ -3,7 +3,6 @@
     "name": "fixture-client",
     "version": "0.0.0"
   },
-  "session": "fixture-session",
   "source": "fixture-source",
   "operations": {
     "native_discover": [
@@ -21,11 +20,6 @@
           "method": "server/discover",
           "params": {
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -56,11 +50,6 @@
               "create": true
             },
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -87,11 +76,6 @@
           "method": "tools/list",
           "params": {
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -121,11 +105,6 @@
           "method": "server/discover",
           "params": {
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -134,6 +113,42 @@
               "io.modelcontextprotocol/clientCapabilities": {}
             }
           }
+        }
+      }
+    ],
+    "declare_delivery": [
+      {
+        "headers": {
+          "accept": "application/json, text/event-stream",
+          "authorization": "Bearer <token>",
+          "content-type": "application/json",
+          "mcp-method": "tools/call",
+          "mcp-name": "session_update",
+          "mcp-protocol-version": "2026-07-28",
+          "x-grayboard-client": "subscriber"
+        },
+        "body": {
+          "method": "tools/call",
+          "params": {
+            "name": "session_update",
+            "arguments": {
+              "delivery": {
+                "mode": "push",
+                "source": "fixture-source"
+              },
+              "session": "<handle>"
+            },
+            "_meta": {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": {
+                "name": "fixture-client",
+                "version": "0.0.0"
+              },
+              "io.modelcontextprotocol/clientCapabilities": {}
+            }
+          },
+          "jsonrpc": "2.0",
+          "id": "<id>"
         }
       }
     ],
@@ -152,13 +167,10 @@
           "method": "tools/call",
           "params": {
             "name": "delivery_open",
-            "arguments": {},
+            "arguments": {
+              "session": "<handle>"
+            },
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -186,11 +198,6 @@
           "method": "tools/list",
           "params": {
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -221,11 +228,6 @@
           "params": {
             "uri": "grayboard://inbox",
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -256,11 +258,6 @@
           "method": "subscriptions/listen",
           "params": {
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",
@@ -291,11 +288,6 @@
           "params": {
             "requestId": "<id>",
             "_meta": {
-              "io.github.nolnoch.grayboard/sessionID": "fixture-session",
-              "io.github.nolnoch.grayboard/delivery": {
-                "mode": "push",
-                "source": "fixture-source"
-              },
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
                 "name": "fixture-client",

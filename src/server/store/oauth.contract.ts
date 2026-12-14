@@ -17,6 +17,7 @@
 //   which C4b ports beside the store (c4-scope decision 3).
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { grantInvalidCount } from "../metrics.ts";
 import { OAUTH_SCOPES } from "../oauth-config.ts";
 import { OAUTH_TTL, type OAuthAuthorization, type OAuthBinding, type OAuthCode, type OAuthRequest, type OAuthStore, type OAuthTokenPair,
   type ServiceTokenLimits } from "../oauth-types.ts";
@@ -42,6 +43,8 @@ export type OAuthHarness = {
   revokeAllForUser(userId: number): Promise<void>;
   // n browser sessions for the user, expiring at `expiresAt`, in one statement (the 10,000 cap's fixture).
   fillBrowsers(userId: number, n: number, expiresAt: number): Promise<void>;
+  // The grant's writeCapable removed from its data, as an older binary writes a grant (#1683 B).
+  dropGrantBit(grantId: string): Promise<void>;
   // Raw reads: a table's rows (any order); an action's access_log rows in write order, detail parsed.
   rows(table: OAuthTable): Promise<Row[]>;
   audits(action: string): Promise<{ actor: string | null; target: string | null; detail: unknown; detail_type: string | null }[]>;
@@ -72,7 +75,7 @@ async function world(h: OAuthHarness, tag = "", auth: OAuthAuthorization = bindi
     userId, sessionHash, auth,
     request: { ...auth, requestHash: sha(`request${tag}`), browserHash: sha(`browser${tag}`), csrfHash: sha(`csrf${tag}`), stateHash: sha(`state${tag}`),
       consentSessionHash: null, createdAt: start, expiresAt: start + OAUTH_TTL.request } as OAuthRequest,
-    code: { ...auth, userId, codeHash: sha(`code${tag}`), createdAt: start, expiresAt: start + OAUTH_TTL.code } as OAuthCode,
+    code: { ...auth, userId, codeHash: sha(`code${tag}`), createdAt: start, expiresAt: start + OAUTH_TTL.code, writeCapable: true } as OAuthCode,
     decision: () => ({ requestHash: w.request.requestHash, browserHash: w.request.browserHash, csrfHash: w.request.csrfHash, sessionHash, approve: true, code: w.code }),
     async issueCode() {
       await h.write(async tx => {
@@ -197,7 +200,7 @@ function consent(it: It): void {
       "expiresAt", "redirectUri", "requestHash", "resource", "scopes", "stateHash"]);
     const [code] = await h.rows("oauth_codes");
     expect(code).toMatchObject({ data_type: "object" });
-    expect(Object.keys(code!.data as object).sort()).toEqual(["clientId", "codeChallenge", "codeHash", "createdAt", "expiresAt", "redirectUri", "resource", "scopes", "userId"]);
+    expect(Object.keys(code!.data as object).sort()).toEqual(["clientId", "codeChallenge", "codeHash", "createdAt", "expiresAt", "redirectUri", "resource", "scopes", "userId", "writeCapable"]);
     expect((await h.rows("oauth_grants")).map(g => g.data_type)).toEqual(["object"]);
   });
 
@@ -245,11 +248,11 @@ function codes(it: It): void {
     expect(await h.rows("oauth_grants")).toEqual([]);
     const issued = await h.write(tx => h.oauth.redeemCode(tx, input, start));
     expect(issued).toEqual({ status: "ok", value: { grant: { id: input.grantId, userId: w.userId, clientId: binding.clientId, resource: binding.resource, scopes: binding.scopes,
-      createdAt: start, expiresAt: input.grantExpiresAt, revokedAt: null }, tokens: input.tokens } });
-    expect(await h.audits("oauth.grant_issued")).toEqual([{ actor: EMAIL, target: input.grantId, detail: { client_id: binding.clientId }, detail_type: "object" }]);
+      createdAt: start, expiresAt: input.grantExpiresAt, revokedAt: null, writeCapable: true }, tokens: input.tokens } });
+    expect(await h.audits("oauth.grant_issued")).toEqual([{ actor: EMAIL, target: input.grantId, detail: { client_id: binding.clientId, write_capable: true }, detail_type: "object" }]);
     expect((await h.rows("oauth_codes"))[0]).toMatchObject({ grant_id: input.grantId, session_id: null });
     expect(await h.oauth.findActiveAccess(h.read, input.tokens.accessHash, binding.resource, binding.scopes, start)).toEqual({ clientId: binding.clientId, resource: binding.resource, scopes: binding.scopes,
-      tokenHash: input.tokens.accessHash, grantId: input.grantId, userId: w.userId, createdAt: start, expiresAt: input.tokens.accessExpiresAt, grantExpiresAt: input.grantExpiresAt, source: null });
+      tokenHash: input.tokens.accessHash, grantId: input.grantId, userId: w.userId, createdAt: start, expiresAt: input.tokens.accessExpiresAt, grantExpiresAt: input.grantExpiresAt, source: null, writeCapable: true });
     const replay = { ...input, grantId: "grant_2222222222222222", tokens: pair() };
     expect(await h.write(tx => h.oauth.redeemCode(tx, replay, start))).toEqual({ status: "replay" });
     // The replay's own grant was never kept; the winner's is revoked, with its tokens.
@@ -714,8 +717,43 @@ function cutover(it: It): void {
     expect(await h.rows("server_state")).toEqual([{ key: "builtin_clients", value: start + 1 }]);
   });
 
-  it("revokePreBuiltinGrants and cleanup refuse an invalid time and write nothing", async h => {
+  // The cutover (#1683 B §5): every grant's bit by the frozen rule (a listed client ID, or a service credential's grant
+  // by its join), whatever the grant's own bit said; unspent codes dropped, a spent one kept; one audit row; a second
+  // run claims nothing. Then a grant an older binary writes without the bit finds no access, and is counted. Mutation:
+  // the svc join dropped (the credential's grant reads false), or the claim checked after the update (a second run
+  // audits again).
+  it("migrateGrantCapability sets every grant's bit by the frozen rule, drops unspent codes, audits once; a grant without the bit finds no access", async h => {
+    const pi = { ...binding, clientId: "grayboard-pi" };
+    const builtin = await world(h, "-pi", pi);
+    builtin.code.writeCapable = false;
+    const builtinInput = await builtin.issue();
+    const native = await world(h, "-native");
+    const nativeInput = await native.issue();
+    const pending = await world(h, "-pending");
+    await pending.issueCode();
+    const svc = await h.write(tx => h.services.create(tx, "ingest"));
+    expect(await status(h.write(tx => h.oauth.addServiceCredential(tx, credential(svc.id), start)))).toBe("ok");
+    expect(await h.write(tx => h.oauth.migrateGrantCapability(tx, ["grayboard-pi"], start + 1))).toEqual({ writeCapable: 2, readOnly: 1, codesDropped: 1 });
+    const bits = Object.fromEntries((await h.rows("oauth_grants")).map(g => [g.id, (g.data as { writeCapable: unknown }).writeCapable]));
+    expect(bits).toEqual({ [builtinInput.grantId]: true, [nativeInput.grantId]: false, svcgrant_0123456789: true });
+    expect((await h.rows("oauth_codes")).map(c => c.hash).sort()).toEqual([builtin.code.codeHash, native.code.codeHash].sort());
+    const audit = { actor: null, target: null, detail: { write_capable: 2, read_only: 1, codes_dropped: 1 }, detail_type: "object" };
+    expect(await h.audits("oauth.grant_capability_migrated")).toEqual([audit]);
+    expect(await h.rows("server_state")).toEqual([{ key: "grant_write_capable", value: start + 1 }]);
+    expect((await h.oauth.findActiveAccess(h.read, nativeInput.tokens.accessHash, binding.resource, binding.scopes, start + 1))?.writeCapable).toBe(false);
+    expect(await h.write(tx => h.oauth.migrateGrantCapability(tx, ["grayboard-pi", "native"], start + 2))).toBeNull();
+    expect((await h.rows("oauth_grants")).find(g => g.id === nativeInput.grantId)!.data).toMatchObject({ writeCapable: false });
+    expect(await h.audits("oauth.grant_capability_migrated")).toEqual([audit]);
+    await h.dropGrantBit(builtinInput.grantId);
+    const before = grantInvalidCount("no_write_capable");
+    expect(await h.oauth.findActiveAccess(h.read, builtinInput.tokens.accessHash, binding.resource, binding.scopes, start + 2)).toBeUndefined();
+    expect(grantInvalidCount("no_write_capable")).toBe(before + 1);
+    expect(await h.oauth.isGrantActive(h.read, builtinInput.grantId, start + 2)).toBe(true);
+  });
+
+  it("revokePreBuiltinGrants, migrateGrantCapability and cleanup refuse an invalid time and write nothing", async h => {
     await expect(h.write(tx => h.oauth.revokePreBuiltinGrants(tx, ["grayboard-pi"], -1))).rejects.toThrow(RangeError);
+    await expect(h.write(tx => h.oauth.migrateGrantCapability(tx, ["grayboard-pi"], 1.5))).rejects.toThrow(RangeError);
     await expect(h.write(tx => h.oauth.cleanup(tx, 1.5))).rejects.toThrow(RangeError);
     expect(await h.rows("server_state")).toEqual([]);
   });
@@ -831,7 +869,7 @@ function serviceCredentials(it: It): void {
       detail: { client_id: SVC_CLIENT, secret_id: secretId, expires_at: start + 600_000 }, detail_type: "object" }]);
     expect(await h.oauth.findActiveAccess(h.read, sha("t1"), binding.resource, ["grayboard:tools"], start)).toEqual({ clientId: SVC_CLIENT, resource: binding.resource,
       scopes: ["grayboard:tools"], tokenHash: sha("t1"), grantId: credential(svc.id).grantId, userId: svc.id, createdAt: start, expiresAt: start + 600_000,
-      grantExpiresAt: credential(svc.id).expiresAt, source: "opencode" });
+      grantExpiresAt: credential(svc.id).expiresAt, source: "opencode", writeCapable: true });
     expect(await h.oauth.findActiveAccess(h.read, sha("t1"), binding.resource, ["grayboard:delivery"], start)).toBeUndefined();
     // The bucket: two mints in the minute, then capacity.
     expect(await status(mint(h, secretId, "t2"))).toBe("ok");

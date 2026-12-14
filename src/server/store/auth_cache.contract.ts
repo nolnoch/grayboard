@@ -93,7 +93,7 @@ export function authCacheContract(backend: AuthCacheBackend): void {
     const start = h.now(), n = ++serial;
     const binding: OAuthAuthorization = { clientId: "native", resource, scopes: ["grayboard:tools"], redirectUri: "http://127.0.0.1/callback", codeChallenge: "A".repeat(43) };
     const request = { ...binding, requestHash: sha(`request${n}`), browserHash: sha(`browser${n}`), csrfHash: sha(`csrf${n}`), stateHash: sha(`state${n}`), consentSessionHash: null, createdAt: start, expiresAt: start + OAUTH_TTL.request };
-    const code = { ...binding, userId, codeHash: sha(`code${n}`), createdAt: start, expiresAt: start + OAUTH_TTL.code };
+    const code = { ...binding, userId, codeHash: sha(`code${n}`), createdAt: start, expiresAt: start + OAUTH_TTL.code, writeCapable: true };
     const sessionHash = sha(`browser-session${n}`);
     const tokens = { ...binding, accessHash: sha(`access${n}`), refreshHash: sha(`refresh${n}`), accessExpiresAt: start + OAUTH_TTL.access, refreshExpiresAt: start + OAUTH_TTL.refresh };
     await h.write(async tx => {

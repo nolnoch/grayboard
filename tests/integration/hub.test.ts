@@ -314,38 +314,14 @@ test("a bind's notices carry active claims and DMs undelivered after a day", asy
   expect((await srv.appSession(alice, "sim").connect()).bind!.notices![0]).toContain("Others': ticket:ENG-2.");
 });
 // Audit W2 (#345): deleting an identity would drop its holds under a live
-// holder, and a second session could then bind it: refused while in use. A
-// session ends only by a restart now (a closed one keeps its hold), so the
-// holder releases with unbind and the tools-only session by the restart.
-test("an identity a session holds or writes as can't be deleted until those sessions end", async () => {
-  let alice = await login(A);
-  const a = await srv.connected(alice, "be");
-  const sidecar = await srv.connected(alice, "be", { push: false });
-  expect(await api(alice, "DELETE", "/api/identities/be")).toEqual({ status: 409, body: { code: "alias_held", message: expect.stringContaining("is in use by the session") } });
-  await a.unbind("be");
-  expect(await api(alice, "DELETE", "/api/identities/be")).toEqual({ status: 409, body: { code: "alias_held", message: expect.stringContaining(sidecar.id) } });
-  srv = await srv.restart();
-  alice = await login(A);
-  expect(await api(alice, "DELETE", "/api/identities/be")).toEqual({ status: 200, body: { ok: true } });
-});
-
-// hosted twin: #451 (tools-only writes_as)
-test("a tools-only connection works beside the live owner without taking its pushes", async () => {
+// holder, and a second session could then bind it: refused while held. A
+// closed session keeps its hold, so the holder releases with unbind.
+test("an identity a session holds can't be deleted until the session releases it", async () => {
   const alice = await login(A);
-  const owner = await srv.connected(alice, "be");
-  const tools = await srv.connected(alice, "be", { push: false });
-  const b = await srv.hosted(B, "fe");
-
-  const sent = await b.call<SendResult>("dm_send", { to: `${A}/be`, body: "hi" });
-  expect(sent.delivered_now).toBe(true);
-  expect((await owner.next(direct())).message.body).toBe("hi");
-  await b.call("board_create", { name: "e2e", purpose: "x" });
-  await tools.call("board_list");
-  await tools.none((e) => e.kind === "direct" || e.kind === "board");
-
-  tools.close();
-  const peers = (await b.call<WhoResult>("peer_list")).peers;
-  expect(peers.find((p) => p.handle === `${A}/be`)?.online).toBe(true);
+  const a = await srv.connected(alice, "be");
+  expect(await api(alice, "DELETE", "/api/identities/be")).toEqual({ status: 409, body: { code: "alias_held", message: expect.stringContaining(`is in use by the session ${a.id}`) } });
+  await a.unbind("be");
+  expect(await api(alice, "DELETE", "/api/identities/be")).toEqual({ status: 200, body: { ok: true } });
 });
 
 // Audits W1, W4 (#345): after a bind, the session still reads as its ID:

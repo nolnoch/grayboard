@@ -18,8 +18,9 @@ import { accessExpiry, DeliveryHeldElsewhere, Refusal, type AccessExpired, type 
 import type { HostPort } from "./port.js";
 import { CallAborted, failure, hostTools, snapshotTools, type NativeTool, type ToolProxy } from "./proxy.js";
 import { refusalOf } from "./results.js";
-import { end, register } from "./children.js";
+import { Handles, type FactsSource } from "./handles.js";
 import { AncestryError } from "./sessions.js";
+import { StoredSessions } from "./stored.js";
 import { deliveryPath, FileStorage, sessionPath, tryDelivery, waitDelivery } from "./storage.js";
 
 export type RootOptions = {
@@ -89,6 +90,8 @@ export class RootDelivery {
   private storeUnreadable = false;       // the sign-in store's read failure was said
   private hooked: ToolProxy | undefined; // the push proxy, whose Controller registers children itself
   private readonly children = new Set<string>();                  // child ids a host call passed
+  private sessionStorage: FileStorage | undefined;                // the root's state file: the Controller's and the tools-only handles share it
+  private storedSessions: StoredSessions | undefined;
 
   constructor(private readonly client: HostedClient, private readonly o: RootOptions) {
     this.carrying = o.carried;
@@ -99,6 +102,17 @@ export class RootDelivery {
   // records (a release that failed) are said too.
   private log(text: string, level: "info" | "warning" | "error") {
     if (!this.done) this.client.options.log(text, level);
+  }
+  private storage(): FileStorage {
+    return this.sessionStorage ??= new FileStorage(sessionPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, this.o.sessionID));
+  }
+  private handles() { return new Handles(this.storage()); }
+  // The tools-only proxy's sessions: the handles the delivery holder (this process's Controller, or another
+  // process's) keeps in the root's state file.
+  private stored(): StoredSessions {
+    const c = this.client.options;
+    const facts: FactsSource = { ...(c.facts ? { facts: this.client.facts } : {}), ...(c.launcher ? { launcher: true as const } : {}), delivery: { mode: "poll", source: c.source } };
+    return this.storedSessions ??= new StoredSessions(this.client, () => ({ root: this.o.sessionID, via: [] }), () => this.handles(), facts, () => !this.held);
   }
   private path() { return deliveryPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, this.o.sessionID); }
   // An unreadable store leaves the epoch unknown, so the sink may take a
@@ -167,7 +181,7 @@ export class RootDelivery {
   }
   private toolsOnly() {
     if (this.proxy) return;
-    this.proxy = this.client.proxy("poll", { onTools: tools => this.listed(tools) });
+    this.proxy = this.client.proxy("poll", { sessions: this.stored(), onTools: tools => this.listed(tools) });
     void this.client.connect(this.proxy);
   }
   private listed(tools: NativeTool[]) { if (!this.closed) this.o.onTools(tools); }
@@ -229,7 +243,7 @@ export class RootDelivery {
       await controller.restore();
       if (this.closed) return;
       // The tools-only proxy's calls in flight finish on it.
-      const proxy = this.client.proxy("push", { hooks: controller, onTools: tools => this.listed(tools), onAfterFailure: () => controller.backgroundFailure("after") });
+      const proxy = this.client.proxy("push", { sessions: controller, hooks: controller, onTools: tools => this.listed(tools), onAfterFailure: () => controller.backgroundFailure("after") });
       const old = this.proxy;
       this.proxy = this.hooked = proxy;
       if (old) void this.client.retire(old);
@@ -240,11 +254,12 @@ export class RootDelivery {
   }
 
   private port(): HostPort {
-    const c = this.client.options, id = this.o.sessionID, wire = this.client.wireOptions("push");
+    const c = this.client.options, id = this.o.sessionID;
     return {
-      harness: c.harness, resumeHint: c.resumeHint, loginAction: c.loginAction, sessionKey: wire.sessionKey,
-      client: wire.client, delivery: wire.delivery!, ...(wire.launcher ? { launcher: true as const } : {}), ...(wire.facts ? { facts: wire.facts } : {}), ...(wire.suggested ? { suggested: wire.suggested } : {}),
-      storage: new FileStorage(sessionPath(this.o.stateDir, this.client.login.resource, this.client.login.stateKey, id)),
+      harness: c.harness, resumeHint: c.resumeHint, loginAction: c.loginAction,
+      client: this.client.wireOptions().client, delivery: { mode: "push", source: c.source },
+      ...(c.launcher ? { launcher: true as const } : {}), ...(c.facts ? { facts: this.client.facts } : {}), ...(c.suggested ? { suggested: c.suggested } : {}),
+      storage: this.storage(),
       place: this.o.place,
       // This root, or a child a host call passed (Claude Code's subagents, #551);
       // any other session is refused.
@@ -431,13 +446,16 @@ export class RootDelivery {
     this.children.add(child);
     passed?.();
     this.used = true;
-    // The push proxy's Controller registers the child before each call. The
-    // tools-only proxy does the same here: a registration remembered across
-    // calls would outlive a root the server ended (idle, disabled), and the
-    // child's next call would then make it a root of its own (#553 audit 3).
+    // The push proxy's Controller registers the child through its ancestry. The
+    // tools-only proxy's stored sessions register it here, under the root's
+    // current handle, and keep its handle until that handle changes (#1690 §9):
+    // a failure is this call's answer.
     if (proxy !== this.hooked) {
-      try { await register(this.client.temporary, { root: this.o.sessionID, via: [], child }); }
-      catch (error) { return failure(`couldn't register this subagent's grayboard session ${child} under its root, so the call didn't run: ${message(error)}; ${this.client.options.retryHint}`); }
+      try { await this.stored().handle(child, tool); }
+      catch (error) {
+        if (error instanceof Refusal || accessExpiry(error)) throw error;
+        return failure(`couldn't register this subagent's grayboard session ${child} under its root, so the call didn't run: ${message(error)}; ${this.client.options.retryHint}`);
+      }
     }
     const result = await this.client.call(proxy, tool, args, child, signal);
     return after ? { ...result, content: [{ type: "text" as const, text: `grayboard: ${after}` }, ...result.content] } : result;
@@ -451,8 +469,7 @@ export class RootDelivery {
   // a request (the end's wire admits nothing, #1099). Never rejects.
   async endChild(child: string, called = false): Promise<void> {
     if (!this.children.delete(child) && !called) return;
-    try { await end(this.client.temporary, { child }); }
-    catch (error) { this.log(`couldn't end subagent session ${child} on the server: ${message(error)}`, "warning"); }
+    await this.stored().end(child);
   }
 
   tools(): NativeTool[] { return this.proxy?.tools() ?? hostTools(snapshotTools()); }
@@ -510,7 +527,7 @@ export class RootDelivery {
     // bound, and a start that took the lock but hasn't built its Controller
     // ends the session (a lease an earlier runtime kept). Never while another
     // process holds this session's delivery: that would end its session.
-    else if (mode === "release" && (this.lock || (this.used && !this.held))) await this.client.endSession(id);
+    else if (mode === "release" && (this.lock || (this.used && !this.held))) await this.stored().end(id);
     await this.controller?.close().catch(error => this.log(`couldn't stop delivery: ${message(error)}`, "warning"));
     this.lock?.release();
     await this.starting;
@@ -520,3 +537,4 @@ export class RootDelivery {
     return carried;
   }
 }
+

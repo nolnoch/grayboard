@@ -11,13 +11,14 @@ import { join, resolve } from "node:path";
 const root = resolve(import.meta.dir, "..");
 export const SOURCE = join(root, "adapters/hosted-core/src");
 export const TARGET = join(root, "adapters/opencode-v2/src/core");
-export const VENDORED = ["port", "wire", "model", "own-human", "sessions", "events", "diagnostics", "controller", "children", "attachments", "results"] as const;
+export const VENDORED = ["port", "wire", "model", "own-human", "sessions", "events", "diagnostics", "controller", "children", "handles", "attachments", "results"] as const;
 const SHARED = {
   "../../../src/shared/addressing.ts": ["addressing", "src/shared/addressing.ts"],
   "../../../src/shared/attachments.ts": ["attachment-files", "src/shared/attachments.ts"],
   "../../../src/shared/endpoint.ts": ["endpoint", "src/shared/endpoint.ts"],
   "../../../src/shared/http.ts": ["http", "src/shared/http.ts"],
   "../../../src/shared/naming.ts": ["naming", "src/shared/naming.ts"],
+  "../../../src/shared/session_meta.ts": ["session-meta", "src/shared/session_meta.ts"],
   "../core/errors.ts": ["attachment-errors", "src/core/errors.ts"],
   "./hash.ts": ["attachment-hash", "src/shared/hash.ts"],
 } as const;

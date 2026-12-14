@@ -12,12 +12,13 @@ import { join } from "node:path";
 import { hashToken } from "./auth.ts";
 import { createApplication } from "./application.ts";
 import { openDatabase } from "./db.ts";
-import { createHostedSessions, sessionContext } from "./hosted.ts";
-import { OPENCODE_CLIENT, OPENCODE_SESSION_META } from "./oauth-config.ts";
+import { createHostedSessions } from "./hosted.ts";
+import { OPENCODE_CLIENT } from "./oauth-config.ts";
 import { OAUTH_TTL } from "./oauth-types.ts";
 import type { OAuthPrincipal } from "./oauth.ts";
 import { sessionEndPort } from "./session_end.ts";
 import type { Read, Tx } from "./store/tx.ts";
+import { child, mint } from "../../tests/support/hosted_mint.ts";
 import { seed } from "../../tests/support/seed.ts";
 
 let dir: string, now: number;
@@ -26,7 +27,6 @@ let application: ReturnType<typeof createApplication>;
 let hosted: ReturnType<typeof createHostedSessions>;
 const resource = "https://grayboard.example/mcp";
 const random = () => randomBytes(32).toString("base64url");
-const context = (p: OAuthPrincipal, raw = "root") => sessionContext(p, { [OPENCODE_SESSION_META]: raw });
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "gb-revoke-order-"));
@@ -55,13 +55,13 @@ async function issue(email: string, clientId = OPENCODE_CLIENT) {
     await repo.oauth.createBrowserSession(tx, { sessionHash, userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.browser }, now);
     await repo.oauth.createRequest(tx, request, now);
     await repo.oauth.bindRequestSession(tx, request.requestHash, request.browserHash, sessionHash, now);
-    const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code };
+    const code = { ...binding, codeHash: hashToken(random()), userId: user.id, createdAt: now, expiresAt: now + OAUTH_TTL.code, writeCapable: true };
     await repo.oauth.decideRequest(tx, { requestHash: request.requestHash, browserHash: request.browserHash, csrfHash: request.csrfHash, sessionHash, approve: true, code }, now);
     const token = random(), refreshToken = random(), grantId = random();
     const tokens = { ...binding, accessHash: hashToken(token), refreshHash: hashToken(refreshToken), accessExpiresAt: now + OAUTH_TTL.access, refreshExpiresAt: now + OAUTH_TTL.refresh };
     const r = await repo.oauth.redeemCode(tx, { ...binding, codeHash: code.codeHash, grantId, grantExpiresAt: now + OAUTH_TTL.grant, tokens }, now);
     if (r.status !== "ok") throw new Error(`issue: ${r.status}`);
-    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, sourceKey: OPENCODE_SESSION_META,
+    const principal: OAuthPrincipal = { authed: { user_id: user.id, user_email: user.email, kind: user.kind, session_id: 0 }, clientId, writable: true,
       grantId, accessHash: tokens.accessHash, accessExpiry: tokens.accessExpiresAt, scopes: ["tools", "delivery"] };
     return { principal, binding, tokens, codeHash: code.codeHash, refreshToken, userId: user.id, grantId };
   });
@@ -72,13 +72,10 @@ type Issued = Awaited<ReturnType<typeof issue>>;
 // ends. Returns the IDs and the row marks the snapshot reads past.
 async function fixture(i: Issued) {
   const p = i.principal;
-  await hosted.bind(p, context(p), { name: "fe", create: true });
-  await hosted.register(p, context(p), "child");
-  const ids = database.db.query<{ session_id: string; root_session_id: string | null }, []>("SELECT session_id, root_session_id FROM hosted_sessions").all();
-  const child = ids.find(r => r.root_session_id !== null)!.session_id;
-  const root = ids.find(r => r.root_session_id === null)!.session_id;
-  await seed(database.repo, tx => database.repo.messages.insert(tx, root, "user", child, "unread before the end", null));
-  return { root, child, grant: i.grantId, marks: { audit: 0, msg: 0, bind: 0 } };
+  const root = await mint(hosted, p, "fe");
+  const sub = await child(hosted, p, root, "child");
+  await seed(database.repo, tx => database.repo.messages.insert(tx, root.id, "user", sub.id, "unread before the end", null));
+  return { root: root.id, child: sub.id, grant: i.grantId, marks: { audit: 0, msg: 0, bind: 0 } };
 }
 // Rows past this point are the revocation's (a case's setup writes before it).
 function markNow(f: Awaited<ReturnType<typeof fixture>>) {
@@ -160,8 +157,8 @@ const CASES: Case[] = [
 
 // The rows each case writes, recorded from the synchronous bodies (master 5ba5b00f) and unchanged since: the child's
 // release and its ID's end (with its bounce to the root) come first, inside the revocation, and the revocation's own
-// OAuth audit row last.
-const rows = (audits: string[], detail: string) => ({ audits, bounces: ["bounce child->root"], bindings: [`released root you@example.com/fe ${detail}`], childEnded: true, hostedRows: 0 });
+// OAuth audit row last. The root's hosted.session_ended (#1683 B) follows its child's end, inside the revocation too.
+const rows = (audits: string[], detail: string) => ({ audits: [...audits.slice(0, 2), "hosted.session_ended root", ...audits.slice(2)], bounces: ["bounce child->root"], bindings: [`released root you@example.com/fe ${detail}`], childEnded: true, hostedRows: 0 });
 const EXPECTED: Record<string, ReturnType<typeof snapshot>> = {
   "redeemCode replay": rows(["hosted.child_released root", "id.ended child", "oauth.code_replay_revoked grant"], "revoked"),
   "rotateRefresh replay": rows(["hosted.child_released root", "id.ended child", "oauth.refresh_replay_revoked grant"], "revoked"),

@@ -55,7 +55,7 @@ async function world(p: Pair, tag = "", auth = grantAuth) {
   const sessionHash = sha(`browser-session${tag}`);
   const request: OAuthRequest = { ...auth, requestHash: sha(`request${tag}`), browserHash: sha(`browser${tag}`), csrfHash: sha(`csrf${tag}`), stateHash: sha(`state${tag}`),
     consentSessionHash: null, createdAt: start, expiresAt: start + OAUTH_TTL.request };
-  const code = (n = ""): OAuthCode => ({ ...auth, userId, codeHash: sha(`code${tag}${n}`), createdAt: start, expiresAt: start + OAUTH_TTL.code });
+  const code = (n = ""): OAuthCode => ({ ...auth, userId, codeHash: sha(`code${tag}${n}`), createdAt: start, expiresAt: start + OAUTH_TTL.code, writeCapable: true });
   const browser = (h = sessionHash) => ({ sessionHash: h, userId, createdAt: start, expiresAt: start + OAUTH_TTL.browser });
   const w = {
     userId, sessionHash, request, code, browser,

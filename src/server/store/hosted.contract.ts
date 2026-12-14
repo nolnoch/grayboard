@@ -16,7 +16,7 @@
 //   on Postgres. The rows observe it through `takeEnded`'s order and the harness's `idEnded`.
 // - Fixture writes the store doesn't offer (users, grants, ids rows, holds) and the raw reads are the harness's.
 import { expect, test } from "bun:test";
-import type { HostedSession } from "../hosted-types.ts";
+import type { HostedHandle, HostedSession } from "../hosted-types.ts";
 import type { HostedStore } from "./hosted.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
@@ -29,11 +29,11 @@ export type HostedHarness = {
   // session's ids row; a hold (alias_holds).
   seedUser(email: string, disabled?: boolean): Promise<number>;
   seedGrant(id: string, user: number, expiresAt: number, revokedAt?: number | null): Promise<void>;
-  seedIds(id: string, facts?: { rootId?: string | null; endedAt?: number | null; heldAliasesJson?: string | null; writesAs?: string | null; launcher?: boolean | null }): Promise<void>;
+  seedIds(id: string, facts?: { rootId?: string | null; endedAt?: number | null; heldAliasesJson?: string | null; launcher?: boolean | null }): Promise<void>;
   seedHold(address: string, id: string, boundAt: number): Promise<void>;
   // Raw reads: an ids row's hosted facts; an ownership's end; every hold, binding event and audit row (in write order,
   // detail parsed); every hosted_alias_lost row's key.
-  ids(id: string): Promise<{ root_id: string | null; ended_at: number | null; held_aliases_json: string | null; writes_as: string | null; launcher: boolean } | undefined>;
+  ids(id: string): Promise<{ root_id: string | null; ended_at: number | null; held_aliases_json: string | null; launcher: boolean } | undefined>;
   ownership(id: number): Promise<{ session_id: string; ended_at: number | null; end_reason: string | null } | undefined>;
   holdRows(): Promise<{ address: string; id: string }[]>;
   bindingRows(): Promise<{ session_id: string; name: string; event: string; detail: string | null }[]>;
@@ -66,6 +66,7 @@ export function hostedContract(backend: HostedBackend): void {
   ends(it);
   audits(it);
   childEnds(it);
+  handles(it);
   lostHolds(it);
   facts(it);
   seams(it);
@@ -74,8 +75,8 @@ export function hostedContract(backend: HostedBackend): void {
 type It = (name: string, fn: (h: HostedHarness) => Promise<void>) => void;
 
 const rowOf = (over: Partial<HostedSession> & Pick<HostedSession, "session_id" | "ownership_id" | "user_id">): HostedSession => ({
-  client_id: "client", grant_id: "g1", source_session_id: over.session_id, writes_as: null, bind_gen: 0, root_session_id: null, place: null,
-  lease_deadline: null, created_at: T0, last_seen_at: T0, suggested: null, parked_at: null, ...over,
+  client_id: "client", grant_id: "g1", source_session_id: over.session_id, bind_gen: 0, root_session_id: null, place: null,
+  lease_deadline: null, created_at: T0, last_seen_at: T0, delivery_mode: null, delivery_source: null, parked_at: null, grant_expires_at: null, ...over,
 });
 // A root: its ownership and its row.
 async function root(h: HostedHarness, id: string, user: number, over: Partial<HostedSession> = {}): Promise<HostedSession> {
@@ -103,11 +104,11 @@ function basics(it: It): void {
   // H1.
   it("start returns increasing numeric ownership ids; insert round-trips every column; owned; all and ofOwnership skip parked rows, children doesn't", async h => {
     const u = await h.seedUser(ME);
-    const [a, b] = await h.write(async tx => [await h.hosted.start(tx, "r1", u, "client", T0), await h.hosted.start(tx, "r2", u, "client", T0 + 1, "fe")]);
+    const [a, b] = await h.write(async tx => [await h.hosted.start(tx, "r1", u, "client", T0), await h.hosted.start(tx, "r2", u, "client", T0 + 1)]);
     expect(typeof a).toBe("number");
     expect(b).toBeGreaterThan(a!);
-    const full = rowOf({ session_id: "r1", ownership_id: a!, user_id: u, client_id: "c9", grant_id: "g7", source_session_id: "src-1", writes_as: `${ME}/fe`,
-      bind_gen: 3, place: "here", lease_deadline: T0 + 30_000, created_at: T0 + 2, last_seen_at: T0 + 3, suggested: "fe" });
+    const full = rowOf({ session_id: "r1", ownership_id: a!, user_id: u, client_id: "c9", grant_id: "g7", source_session_id: "src-1",
+      bind_gen: 3, place: "here", lease_deadline: T0 + 30_000, created_at: T0 + 2, last_seen_at: T0 + 3, delivery_mode: "poll", delivery_source: "grayboard-pi" });
     await h.write(tx => h.hosted.insert(tx, full));
     const got = await get(h, "r1");
     expect(got).toEqual(full);
@@ -140,31 +141,34 @@ function basics(it: It): void {
 
 function counting(it: It): void {
   // H2.
-  it("counts count unparked rows per user and in total; roots are a user's roots by (created_at, session_id)", async h => {
+  it("counts count unparked rows per authContext and in total; roots are a user's roots by (created_at, session_id)", async h => {
     const u = await h.seedUser(ME), v = await h.seedUser("them@example.com");
     const r = await root(h, "r-b", u, { created_at: T0 + 5 });
     await root(h, "r-a", u, { created_at: T0 + 5 });
     await root(h, "r-z", u, { created_at: T0 + 1 });
+    await root(h, "r-o", u, { created_at: T0 + 2, client_id: "other" });
     await root(h, "v-1", v, { created_at: T0 });
     await child(h, "c1", r, { created_at: T0 });
     await child(h, "c2", r, { created_at: T0 });
-    expect(await h.hosted.counts(h.read, u)).toEqual({ total: 6, user: 5 });
+    const mine = { user_id: u, client_id: "client" };
+    expect(await h.hosted.counts(h.read, mine)).toEqual({ total: 7, context: 5 });
+    expect(await h.hosted.counts(h.read, { user_id: u, client_id: "other" })).toEqual({ total: 7, context: 1 });
     await h.write(tx => h.hosted.park(tx, "c2", T0 + 9, T0 + 1));
-    expect(await h.hosted.counts(h.read, u)).toEqual({ total: 5, user: 4 });
-    expect(await h.hosted.counts(h.read, v)).toEqual({ total: 5, user: 1 });
-    expect(ids(await h.hosted.roots(h.read, u))).toEqual(["r-z", "r-a", "r-b"]);
+    expect(await h.hosted.counts(h.read, mine)).toEqual({ total: 6, context: 4 });
+    expect(await h.hosted.counts(h.read, { user_id: v, client_id: "client" })).toEqual({ total: 6, context: 1 });
+    expect(ids(await h.hosted.roots(h.read, u))).toEqual(["r-z", "r-o", "r-a", "r-b"]);
     expect(ids(await h.hosted.roots(h.read, v))).toEqual(["v-1"]);
   });
 
-  it("expired, idle and disabled select the sweep's candidates: roots by lease and by user; idle unparked children and unleased, unheld roots", async h => {
+  it("expired, idle and disabled select the sweep's candidates: roots by lease and by user; idle unparked children and unleased roots, held or not (#1690 §2)", async h => {
     const u = await h.seedUser(ME), off = await h.seedUser("off@example.com", true);
     const lapsed = await root(h, "lapsed", u, { lease_deadline: T0 + 10 });
     await root(h, "live", u, { lease_deadline: T0 + 11 });
     // A child with a deadline is never an expiry candidate.
     await child(h, "c-lease", lapsed, { lease_deadline: T0 });
     expect(sorted(await h.hosted.expired(h.read, T0 + 10))).toEqual(["lapsed"]);
-    // Idle before T0 + 100: an old child; an old unleased root with no hold. Not: a recent row, a parked child, a held
-    // root, a leased root.
+    // Idle before T0 + 100: an old child; an old unleased root, a name held or not (one clock). Not: a recent row, a
+    // parked child, a leased root.
     const old = await root(h, "old", u, { last_seen_at: T0 + 50 });
     await root(h, "recent", u, { last_seen_at: T0 + 100 });
     await root(h, "held", u, { last_seen_at: T0 + 50 });
@@ -173,11 +177,25 @@ function counting(it: It): void {
     await child(h, "c-recent", old, { last_seen_at: T0 + 100 });
     await child(h, "c-parked", old, { last_seen_at: T0 + 50 });
     await h.write(tx => h.hosted.park(tx, "c-parked", T0 + 60, T0 + 100));
-    expect(sorted(await h.hosted.idle(h.read, T0 + 100))).toEqual(["c-lease", "c-old", "old"]);
+    expect(sorted(await h.hosted.idle(h.read, T0 + 100))).toEqual(["c-lease", "c-old", "held", "old"]);
     // Disabled: that user's roots, not their children nor anyone else's roots.
     const d = await root(h, "off-root", off);
     await child(h, "off-child", d);
     expect(sorted(await h.hosted.disabled(h.read))).toEqual(["off-root"]);
+  });
+
+  it("grantExpired selects roots past their grant's expiry, however recently seen (#1683 B, #1690 §2)", async h => {
+    const u = await h.seedUser(ME);
+    // Due at or past the expiry whether idle or just seen; an expiry after `now` is not due however idle.
+    const idle = await root(h, "k-idle", u, { grant_expires_at: T0 + 10, last_seen_at: T0 + 1 });
+    await root(h, "k-active", u, { grant_expires_at: T0 + 5, last_seen_at: T0 + 10 });
+    await root(h, "k-later", u, { grant_expires_at: T0 + 11, last_seen_at: T0 });
+    // Null (a row an older release inserted): never a candidate. A child, whatever its expiry: its root's end takes it.
+    await root(h, "unknown", u, { grant_expires_at: null, last_seen_at: T0 });
+    await child(h, "c", idle, { grant_expires_at: T0, last_seen_at: T0 });
+    expect(sorted(await h.hosted.grantExpired(h.read, T0 + 10))).toEqual(["k-active", "k-idle"]);
+    // The column round-trips through insert and get.
+    expect((await get(h, "k-idle"))?.grant_expires_at).toBe(T0 + 10);
   });
 }
 
@@ -198,13 +216,13 @@ function rowWrites(it: It): void {
     // Already parked: keeps its first parked_at.
     expect(await h.write(tx => h.hosted.park(tx, "c", T0 + 30, T0 + 99))).toBe(false);
     expect((await get(h, "c"))?.parked_at).toBe(T0 + 20);
-    await h.write(tx => h.hosted.unpark(tx, "c", "g2", T0 + 40));
-    expect(await get(h, "c")).toEqual(rowOf({ session_id: "c", ownership_id: r.ownership_id, user_id: u, root_session_id: "r", grant_id: "g2", last_seen_at: T0 + 40 }));
+    await h.write(tx => h.hosted.unpark(tx, "c", "g2", T0 + 77, T0 + 40));
+    expect(await get(h, "c")).toEqual(rowOf({ session_id: "c", ownership_id: r.ownership_id, user_id: u, root_session_id: "r", grant_id: "g2", grant_expires_at: T0 + 77, last_seen_at: T0 + 40 }));
   });
 
   it("touch and the update patch write only the columns they name; an empty patch writes nothing", async h => {
     const u = await h.seedUser(ME);
-    const base = await root(h, "r", u, { bind_gen: 3, place: "p", lease_deadline: T0 + 5, grant_id: "g1", last_seen_at: T0 });
+    const base = await root(h, "r", u, { bind_gen: 3, place: "p", lease_deadline: T0 + 5, grant_id: "g1", grant_expires_at: T0 + 500, last_seen_at: T0 });
     const other = await root(h, "o", u, { bind_gen: 7 });
     await h.write(tx => h.hosted.touch(tx, "r", T0 + 1));
     expect(await get(h, "r")).toEqual({ ...base, last_seen_at: T0 + 1 });
@@ -213,8 +231,8 @@ function rowWrites(it: It): void {
     // null is a value: it clears the column.
     await h.write(tx => h.hosted.update(tx, "r", { place: null, lease_deadline: null }));
     expect(await get(h, "r")).toEqual({ ...base, last_seen_at: T0 + 1, lease_deadline: null, place: null });
-    await h.write(tx => h.hosted.update(tx, "r", { bind_gen: 4, grant_id: "g2", last_seen_at: T0 + 7 }));
-    const now = { ...base, place: null, lease_deadline: null, bind_gen: 4, grant_id: "g2", last_seen_at: T0 + 7 };
+    await h.write(tx => h.hosted.update(tx, "r", { bind_gen: 4, grant_id: "g2", grant_expires_at: T0 + 900, last_seen_at: T0 + 7 }));
+    const now = { ...base, place: null, lease_deadline: null, bind_gen: 4, grant_id: "g2", grant_expires_at: T0 + 900, last_seen_at: T0 + 7 };
     expect(await get(h, "r")).toEqual(now);
     await h.write(tx => h.hosted.update(tx, "r", {}));
     expect(await get(h, "r")).toEqual(now);
@@ -230,7 +248,7 @@ function rowWrites(it: It): void {
 async function family(h: HostedHarness) {
   const u = await h.seedUser(ME), v = await h.seedUser("them@example.com");
   const r = await root(h, "r", u, { lease_deadline: T0 + 1_000 });
-  await h.seedIds("r", { writesAs: `${ME}/fe`, launcher: true });
+  await h.seedIds("r", { launcher: true });
   await child(h, "c-new", r, { created_at: T0 + 20 });
   await child(h, "c-old", r, { created_at: T0 + 10 });
   for (const c of ["c-new", "c-old"]) await h.seedIds(c, { rootId: "r" });
@@ -250,7 +268,7 @@ function ends(it: It): void {
     for (const id of ["r", "c-new", "c-old"]) expect(await get(h, id)).toBeUndefined();
     expect(await get(h, "keep")).toEqual(keep);
     expect(await h.ownership(r.ownership_id)).toEqual({ session_id: "r", ended_at: T0 + 50, end_reason: "closed" });
-    expect(await h.ids("r")).toMatchObject({ writes_as: null, launcher: false, ended_at: null });
+    expect(await h.ids("r")).toMatchObject({ launcher: false, ended_at: null });
     expect(await h.holdRows()).toEqual([{ address: "them@example.com/x", id: "keep" }]);
     // Oldest hold first (HOLD_ORDER): fe was bound before be.
     expect((await h.bindingRows()).filter(b => b.session_id === "r").map(b => [b.name, b.event, b.detail]))
@@ -266,6 +284,7 @@ function ends(it: It): void {
       ["hosted.child_released", "r", "c-old"],
       ["hosted.child_released", "r", "c-new"],
       ["hosted.lease_closed", "r", "closed"],
+      ["hosted.session_ended", "r", "closed"],
     ]);
     expect(audit.every(a => a.actor === ME && a.detail?.client_id === "client")).toBe(true);
     // A second end finds nothing: false, no audit, no child end.
@@ -306,26 +325,62 @@ function ends(it: It): void {
     expect(await h.ownership(idle.ownership_id)).toMatchObject({ ended_at: T0 + 20, end_reason: "idle" });
     expect((await h.auditRows()).slice(before).map(a => a.action)).not.toContain("hosted.lease_closed");
   });
+
+  it("a grant_expired end re-checks grantExpired's rule on the row it locked (#1683 B)", async h => {
+    const u = await h.seedUser(ME);
+    const ended = (id: string, now: number) => h.write(tx => h.hosted.end(tx, id, "grant_expired", now));
+    // A root attached since the read (a later expiry) stays; one just seen goes once its grant has expired.
+    await root(h, "k", u, { grant_expires_at: T0 + 10, last_seen_at: T0 + 20 });
+    expect(await ended("k", T0 + 9)).toBe(false);
+    expect(await get(h, "k")).toBeDefined();
+    expect(await ended("k", T0 + 20)).toBe(true);
+    // A null expiry never goes, however idle.
+    await root(h, "null", u, { grant_expires_at: null, last_seen_at: T0 });
+    expect(await ended("null", T0 + 99)).toBe(false);
+    expect(await h.ownership((await get(h, "null"))!.ownership_id)).toMatchObject({ ended_at: null });
+  });
 }
 
 function audits(it: It): void {
-  it("the store's audits name the session's latest ownership's user and client; ownership_started details a suggested name only when given", async h => {
+  it("the store's audits name the session's latest ownership's user and client", async h => {
     const u = await h.seedUser(ME), v = await h.seedUser("them@example.com");
     const before = (await h.auditRows()).length;
     const first = await root(h, "r", u, { client_id: "old" });
     expect(await h.write(tx => h.hosted.end(tx, "r", "closed", T0 + 5))).toBe(true);
     // The same session ID again, under another user and client: its rows name the new ownership's, not the first's.
     const second = await h.write(async tx => {
-      const ownership = await h.hosted.start(tx, "r", v, "new", T0 + 6, "fe");
+      const ownership = await h.hosted.start(tx, "r", v, "new", T0 + 6);
       await h.hosted.insert(tx, rowOf({ session_id: "r", ownership_id: ownership, user_id: v, client_id: "new", lease_deadline: T0 + 100 }));
       return ownership;
     });
     expect(await h.write(tx => h.hosted.end(tx, "r", "closed", T0 + 7))).toBe(true);
     expect((await h.auditRows()).slice(before).filter(a => a.action.startsWith("hosted.")).map(a => [a.action, a.actor, a.target, a.detail])).toEqual([
       ["hosted.ownership_started", ME, "r", { ownership: first.ownership_id, client_id: "old" }],
-      ["hosted.ownership_started", "them@example.com", "r", { ownership: second, suggested: "fe", client_id: "new" }],
+      ["hosted.session_ended", ME, "r", { reason: "closed", ownership: first.ownership_id, grant: "g1", client_id: "old" }],
+      ["hosted.ownership_started", "them@example.com", "r", { ownership: second, client_id: "new" }],
       ["hosted.lease_closed", "them@example.com", "r", { reason: "closed", ownership: second, client_id: "new" }],
+      ["hosted.session_ended", "them@example.com", "r", { reason: "closed", ownership: second, grant: "g1", client_id: "new" }],
     ]);
+  });
+
+  it("every root end audits hosted.session_ended with its reason, ownership and grant; a refused end audits none (#1683 B)", async h => {
+    const u = await h.seedUser(ME);
+    const reasons = ["idle", "closed", "revoked", "disabled", "expired", "grant_expired"] as const;
+    const before = (await h.auditRows()).length;
+    const owns: number[] = [];
+    for (const [i, reason] of reasons.entries()) {
+      const r = await root(h, `r-${reason}`, u, { grant_id: `g-${i}`, grant_expires_at: T0 + 1, last_seen_at: T0,
+        lease_deadline: reason === "expired" ? T0 + 2 : null });
+      owns.push(r.ownership_id);
+      expect(await h.write(tx => h.hosted.end(tx, r.session_id, reason, T0 + 10, reason === "expired" ? T0 + 2 : undefined, reason === "idle" || reason === "grant_expired" ? T0 + 5 : undefined))).toBe(true);
+    }
+    expect((await h.auditRows()).slice(before).filter(a => a.action === "hosted.session_ended").map(a => [a.target, a.detail])).toEqual(reasons.map((reason, i) =>
+      [`r-${reason}`, { reason, ownership: owns[i], grant: `g-${i}`, client_id: "client" }]));
+    // A refused end writes nothing.
+    const kept = await root(h, "kept", u, { last_seen_at: T0 + 9 });
+    const after = (await h.auditRows()).length;
+    expect(await h.write(tx => h.hosted.end(tx, kept.session_id, "idle", T0 + 10, undefined, T0 + 5))).toBe(false);
+    expect((await h.auditRows()).length).toBe(after);
   });
 }
 
@@ -381,6 +436,124 @@ function childEnds(it: It): void {
   });
 }
 
+// A handle for `row` (#1690 §2), minted at T0 under the row's user and client.
+async function mint(h: HostedHarness, hash: string, row: HostedSession): Promise<void> {
+  await h.write(tx => h.hosted.mintHandle(tx, hash, {
+    session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, created_at: T0,
+  }));
+}
+const handleOf = async (h: HostedHarness, hash: string) => {
+  const found = await h.hosted.handle(h.read, hash);
+  return found && { handle: found.handle, session: cols(found.session) };
+};
+const live = (row: HostedSession, over: Partial<HostedHandle> = {}): HostedHandle => ({
+  session_id: row.session_id, root_session_id: row.root_session_id, user_id: row.user_id, client_id: row.client_id, created_at: T0,
+  presented_at: null, ended_at: null, end_reason: null, ...over,
+});
+
+function handles(it: It): void {
+  it("a minted handle reads back with its session's row, a parked child's too; an unknown hash reads nothing; the first presentation sets presented_at once", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u, { client_id: "c9" });
+    const c = await child(h, "c", r, { client_id: "c9", last_seen_at: T0 });
+    await mint(h, "hr", r);
+    await mint(h, "hc", c);
+    expect(await handleOf(h, "hr")).toEqual({ handle: live(r), session: r });
+    expect(await handleOf(h, "hc")).toEqual({ handle: live(c), session: c });
+    expect(await h.hosted.handle(h.read, "nope")).toBeUndefined();
+    await h.write(tx => h.hosted.park(tx, "c", T0 + 3, T0 + 1));
+    expect((await handleOf(h, "hc"))?.session).toEqual({ ...c, parked_at: T0 + 3 });
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 5))).toBe(true);
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 6))).toBe(false);
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "nope", T0 + 6))).toBe(false);
+    expect((await handleOf(h, "hr"))?.handle).toEqual(live(r, { presented_at: T0 + 5 }));
+    // A hash names one session, and a session has one handle.
+    expect(await failure(() => mint(h, "hr", { ...r, session_id: "other" }))).not.toBe("(no error)");
+    expect(await failure(() => mint(h, "hr2", r))).not.toBe("(no error)");
+  });
+
+  it("a root's end ends its handle and its live children's with its reason; a child released earlier keeps its own; a refused end and another root's handles stay live", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u, { last_seen_at: T0 + 5 });
+    const [a, b] = [await child(h, "a", r), await child(h, "b", r)];
+    const other = await root(h, "o", u);
+    for (const [hash, row] of [["hr", r], ["ha", a], ["hb", b], ["ho", other]] as const) await mint(h, hash, row);
+    await h.write(tx => h.hosted.childEnd(tx, "a", T0 + 10, "closed"));
+    expect(await handleOf(h, "ha")).toEqual({ handle: live(a, { ended_at: T0 + 10, end_reason: "closed" }), session: undefined });
+    expect(await handleOf(h, "hr")).toEqual({ handle: live(r), session: r });
+    // Seen since the idle cutoff: the end is refused and ends no handle.
+    expect(await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 20, undefined, T0 + 5))).toBe(false);
+    expect((await handleOf(h, "hb"))?.handle).toEqual(live(b));
+    expect(await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 30, undefined, T0 + 6))).toBe(true);
+    expect(await handleOf(h, "hr")).toEqual({ handle: live(r, { ended_at: T0 + 30, end_reason: "idle" }), session: undefined });
+    expect(await handleOf(h, "hb")).toEqual({ handle: live(b, { ended_at: T0 + 30, end_reason: "idle" }), session: undefined });
+    expect((await handleOf(h, "ha"))?.handle).toEqual(live(a, { ended_at: T0 + 10, end_reason: "closed" }));
+    expect(await handleOf(h, "ho")).toEqual({ handle: live(other), session: other });
+    // An ended handle is never presented.
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hr", T0 + 31))).toBe(false);
+    expect((await handleOf(h, "hr"))?.handle.presented_at).toBeNull();
+  });
+
+  it("an unconfirmed end ends a root whose handle is live and unpresented; once presented, or with no handle, it is refused and ends nothing (#1690 §2)", async h => {
+    const u = await h.seedUser(ME);
+    const [a, b, c] = [await root(h, "a", u), await root(h, "b", u), await root(h, "c", u)];
+    await mint(h, "ha", a);
+    await mint(h, "hb", b);
+    expect(await h.write(tx => h.hosted.presentHandle(tx, "hb", T0 + 1))).toBe(true);
+    expect(await h.write(tx => h.hosted.end(tx, "b", "unconfirmed", T0 + 2))).toBe(false);
+    expect(await handleOf(h, "hb")).toEqual({ handle: live(b, { presented_at: T0 + 1 }), session: b });
+    expect(await h.write(tx => h.hosted.end(tx, "c", "unconfirmed", T0 + 2))).toBe(false);
+    expect(cols(await h.hosted.get(h.read, "c"))).toEqual(c);
+    expect(await h.write(tx => h.hosted.end(tx, "a", "unconfirmed", T0 + 2))).toBe(true);
+    expect(await handleOf(h, "ha")).toEqual({ handle: live(a, { ended_at: T0 + 2, end_reason: "unconfirmed" }), session: undefined });
+  });
+
+  it("idleReleaser names the authContext of the idle end that last released a name, since the cutoff; another reason's release names none", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u, { client_id: "c9" });
+    const o = await root(h, "o", u);
+    await mint(h, "hr", r);
+    await mint(h, "ho", o);
+    await h.seedHold(`${ME}/fe`, "r", T0);
+    await h.seedHold(`${ME}/be`, "o", T0);
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/fe`, T0)).toBeUndefined();
+    expect(await h.write(tx => h.hosted.end(tx, "r", "idle", T0 + 30, undefined, T0 + 6))).toBe(true);
+    expect(await h.write(tx => h.hosted.end(tx, "o", "closed", T0 + 30))).toBe(true);
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/fe`, T0 + 30)).toEqual({ user_id: u, client_id: "c9" });
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/fe`, T0 + 31)).toBeUndefined();
+    expect(await h.hosted.idleReleaser(h.read, `${ME}/be`, T0)).toBeUndefined();
+  });
+
+  it("a child's end ends its handle with its reason, an eviction's too; a rolled-back one leaves it live", async h => {
+    const u = await h.seedUser(ME);
+    const r = await root(h, "r", u);
+    const c = await child(h, "c", r, { last_seen_at: T0 });
+    await mint(h, "hr", r);
+    await mint(h, "hc", c);
+    expect(await failure(() => h.write(async tx => { await h.hosted.childEnd(tx, "c", T0 + 1, "closed"); throw new Error("rolled back"); }))).toBe("rolled back");
+    expect(await handleOf(h, "hc")).toEqual({ handle: live(c), session: c });
+    await h.write(tx => h.hosted.park(tx, "c", T0 + 3, T0 + 1));
+    await h.write(tx => h.hosted.childEnd(tx, "c", T0 + 4, "evicted"));
+    expect(await handleOf(h, "hc")).toEqual({ handle: live(c, { ended_at: T0 + 4, end_reason: "evicted" }), session: undefined });
+    expect((await handleOf(h, "hr"))?.handle).toEqual(live(r));
+    h.hosted.takeEnded();
+  });
+
+  it("pruneHandles deletes the handles whose session ended before the cutoff, and no live one, and counts them", async h => {
+    const u = await h.seedUser(ME);
+    const rows = [await root(h, "early", u), await root(h, "late", u), await root(h, "live", u)];
+    for (const row of rows) await mint(h, `h-${row.session_id}`, row);
+    await h.write(tx => h.hosted.end(tx, "early", "closed", T0 + 10));
+    await h.write(tx => h.hosted.end(tx, "late", "closed", T0 + 20));
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 10))).toBe(0);
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 20))).toBe(1);
+    expect(await h.hosted.handle(h.read, "h-early")).toBeUndefined();
+    expect((await handleOf(h, "h-late"))?.handle.end_reason).toBe("closed");
+    expect(await h.write(tx => h.hosted.pruneHandles(tx, T0 + 1_000))).toBe(1);
+    expect((await handleOf(h, "h-live"))?.session).toEqual(rows[2]);
+  });
+}
+
 function lostHolds(it: It): void {
   // H6.
   it("lost holds: each reader takes a row once, oldest first by (at, insertion); reportLost repeats until seeLost; a row both took is gone", async h => {
@@ -433,13 +606,13 @@ function lostHolds(it: It): void {
 
 function facts(it: It): void {
   // H7.
-  it("server liveness and the ids facts: aliveAt, setRoot, restateWritesAs, declareLauncher, launcher, reopenId, holds in (bound_at, address) order, heldSight", async h => {
+  it("server liveness and the ids facts: aliveAt, setRoot, declareLauncher, launcher, holds in (bound_at, address) order, heldSight", async h => {
     expect(await h.hosted.aliveAt(h.read)).toBeUndefined();
     await h.write(tx => h.hosted.heartbeat(tx, T0));
     expect(await h.hosted.aliveAt(h.read)).toBe(T0);
     await h.write(tx => h.hosted.heartbeat(tx, T0 + 5));
     expect(await h.hosted.aliveAt(h.read)).toBe(T0 + 5);
-    await h.seedIds("s", { writesAs: "a/fe", endedAt: T0, heldAliasesJson: '["a/fe"]' });
+    await h.seedIds("s");
     await h.seedIds("t");
     // A row from before the launcher flag: NULL, not false.
     await h.seedIds("n", { launcher: null });
@@ -447,11 +620,6 @@ function facts(it: It): void {
     expect((await h.ids("s"))?.root_id).toBe("root-1");
     await h.write(tx => h.hosted.setRoot(tx, "s", null));
     expect((await h.ids("s"))?.root_id).toBeNull();
-    // restateWritesAs fills only an empty writes_as.
-    await h.write(tx => h.hosted.restateWritesAs(tx, "s", "a/be"));
-    expect((await h.ids("s"))?.writes_as).toBe("a/fe");
-    await h.write(tx => h.hosted.restateWritesAs(tx, "t", "a/be"));
-    expect((await h.ids("t"))?.writes_as).toBe("a/be");
     expect(await h.hosted.launcher(h.read, "s")).toBe(false);
     expect(await h.write(tx => h.hosted.declareLauncher(tx, "s"))).toBe(true);
     expect(await h.write(tx => h.hosted.declareLauncher(tx, "s"))).toBe(false);
@@ -460,8 +628,6 @@ function facts(it: It): void {
     expect(await h.hosted.launcher(h.read, "n")).toBe(false);
     expect(await h.write(tx => h.hosted.declareLauncher(tx, "n"))).toBe(true);
     expect(await h.hosted.launcher(h.read, "n")).toBe(true);
-    await h.write(tx => h.hosted.reopenId(tx, "s"));
-    expect(await h.ids("s")).toMatchObject({ ended_at: null, held_aliases_json: null, writes_as: "a/fe", launcher: true });
     await h.seedHold("a/b", "s", T0 + 2);
     await h.seedHold("a/a", "t", T0 + 2);
     await h.seedHold("a/z", "t", T0 + 1);
@@ -475,18 +641,18 @@ function facts(it: It): void {
 
 function seams(it: It): void {
   // H8.
-  it("grantLive is true only for an unrevoked grant expiring after now; lock returns the row or undefined; the seams refuse a settled Tx", async h => {
+  it("grantLive is the expiry only of an unrevoked grant expiring after now; lock returns the row or undefined; the seams refuse a settled Tx", async h => {
     const u = await h.seedUser(ME);
     await h.seedGrant("live", u, T0 + 10);
     await h.seedGrant("revoked", u, T0 + 10, T0 - 1);
     await h.seedGrant("expired", u, T0);
     const live = (id: string, now = T0) => h.write(tx => h.hosted.grantLive(tx, id, now));
-    expect(await live("live")).toBe(true);
-    expect(await live("live", T0 + 9)).toBe(true);
-    expect(await live("live", T0 + 10)).toBe(false);
-    expect(await live("revoked")).toBe(false);
-    expect(await live("expired")).toBe(false);
-    expect(await live("missing")).toBe(false);
+    expect(await live("live")).toBe(T0 + 10);
+    expect(await live("live", T0 + 9)).toBe(T0 + 10);
+    expect(await live("live", T0 + 10)).toBeUndefined();
+    expect(await live("revoked")).toBeUndefined();
+    expect(await live("expired")).toBeUndefined();
+    expect(await live("missing")).toBeUndefined();
     const r = await root(h, "r", u);
     const c = await child(h, "c", r);
     expect(cols(await h.write(tx => h.hosted.lock(tx, "r")))).toEqual(r);
@@ -518,19 +684,18 @@ function seams(it: It): void {
     const lost = { alias: `${ME}/fe`, reason: "r", primary: true };
     const calls: [string, () => unknown][] = [
       ["lock", () => h.hosted.lock(kept, "r")], ["lockCapacity", () => h.hosted.lockCapacity(kept)], ["grantLive", () => h.hosted.grantLive(kept, "live", T0)],
-      ["park", () => h.hosted.park(kept, "c", T0 + 1, T0 + 1)], ["unpark", () => h.hosted.unpark(kept, "c", "g9", T0 + 1)],
+      ["park", () => h.hosted.park(kept, "c", T0 + 1, T0 + 1)], ["unpark", () => h.hosted.unpark(kept, "c", "g9", null, T0 + 1)],
       ["start", () => h.hosted.start(kept, "r2", u, "client", T0)], ["insert", () => h.hosted.insert(kept, { ...r, session_id: "r2" })],
       ["update", () => h.hosted.update(kept, "r", { bind_gen: 9 })], ["touch", () => h.hosted.touch(kept, "r", T0 + 9)],
       ["end", () => h.hosted.end(kept, "r", "closed", T0 + 9)], ["childEnd", () => h.hosted.childEnd(kept, "c", T0 + 9, "closed")],
       ["lose", () => h.hosted.lose(kept, "r", lost, T0 + 9)], ["tellLost", () => h.hosted.tellLost(kept, "r", T0 + 9)],
       ["reportLost", () => h.hosted.reportLost(kept, "r", T0 + 9)], ["seeLost", () => h.hosted.seeLost(kept, "r", T0 + 9)],
       ["forgetLost", () => h.hosted.forgetLost(kept, "r", lost.alias)], ["heartbeat", () => h.hosted.heartbeat(kept, T0 + 9)],
-      ["setRoot", () => h.hosted.setRoot(kept, "c", "r")], ["reopenId", () => h.hosted.reopenId(kept, "c")],
-      ["restateWritesAs", () => h.hosted.restateWritesAs(kept, "r", lost.alias)], ["declareLauncher", () => h.hosted.declareLauncher(kept, "r")],
+      ["setRoot", () => h.hosted.setRoot(kept, "c", "r")], ["declareLauncher", () => h.hosted.declareLauncher(kept, "r")],
       ["get", () => h.hosted.get(kept, "r")], ["getMany", () => h.hosted.getMany(kept, ["r", "c"])], ["owned", () => h.hosted.owned(kept, "r")], ["all", () => h.hosted.all(kept)],
-      ["counts", () => h.hosted.counts(kept, u)], ["ofOwnership", () => h.hosted.ofOwnership(kept, r.ownership_id)],
+      ["counts", () => h.hosted.counts(kept, { user_id: u, client_id: "client" })], ["ofOwnership", () => h.hosted.ofOwnership(kept, r.ownership_id)],
       ["children", () => h.hosted.children(kept, "r")], ["roots", () => h.hosted.roots(kept, u)], ["expired", () => h.hosted.expired(kept, T0 + 9)],
-      ["idle", () => h.hosted.idle(kept, T0 + 9)], ["disabled", () => h.hosted.disabled(kept)], ["lost", () => h.hosted.lost(kept, "r", "agent")],
+      ["idle", () => h.hosted.idle(kept, T0 + 9)], ["disabled", () => h.hosted.disabled(kept)], ["grantExpired", () => h.hosted.grantExpired(kept, T0 + 9)], ["lost", () => h.hosted.lost(kept, "r", "agent")],
       ["aliveAt", () => h.hosted.aliveAt(kept)], ["launcher", () => h.hosted.launcher(kept, "r")], ["holds", () => h.hosted.holds(kept)],
       ["heldSight", () => h.hosted.heldSight(kept, ["a/b"])],
     ];

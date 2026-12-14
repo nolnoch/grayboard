@@ -30,7 +30,7 @@ const row = (rows: Listed[], key: string) => rows.find((r) => r.key === key);
 
 test("a team alias's claim reads as held by nobody named outside the team; a person's holder stays listed", async () => {
   const build = await srv.hosted(B, null);
-  await build.call("bind", { name: "eng/build", create: true });
+  await build.bind("eng/build");
   await build.call("claim_take", { key: "ticket:ENG-1", note: "eng's secret plan" });
   const bfe = await srv.hosted(B, "fe");
   await bfe.call("claim_take", { key: "ticket:ENG-2", note: "bob's" });
@@ -66,7 +66,7 @@ test("a team alias's claim reads as held by nobody named outside the team; a per
 
 test("a non-member's @mention of a team alias reads as one that matched nobody, in its place; a member's resolves", async () => {
   const build = await srv.hosted(B, null);
-  await build.call("bind", { name: "eng/build", create: true });
+  await build.bind("eng/build");
   const ahost = await srv.hosted(A, "be");
   await ahost.call("board_create", { name: "lobby", purpose: "general" });
   const cqa = await srv.hosted(C, "qa");
@@ -85,7 +85,7 @@ test("a non-member's @mention of a team alias reads as one that matched nobody, 
 
 test("board_read's active_claims withholds a holder the reader may not see, with its note", async () => {
   const build = await srv.hosted(B, null);
-  await build.call("bind", { name: "eng/build", create: true });
+  await build.bind("eng/build");
   const ahost = await srv.hosted(A, "be");
   await ahost.call("board_create", { name: "lobby", purpose: "general" });
   await build.call("claim_take", { key: "ticket:ENG-3", note: "eng's secret plan", board: "lobby" });
@@ -97,7 +97,7 @@ test("board_read's active_claims withholds a holder the reader may not see, with
 
 test("on a queue board, a non-member's @mention of a team alias still routes to a lane, as one that matched nobody", async () => {
   const build = await srv.hosted(B, null);
-  await build.call("bind", { name: "eng/build", create: true });
+  await build.bind("eng/build");
   const lane = await srv.hosted(A, "lane");
   await lane.call("board_create", { name: "work", purpose: "a queue", kind: "queue" });
   const cqa = await srv.hosted(C, "qa");
@@ -114,7 +114,7 @@ test("on a queue board, a non-member's @mention of a team alias still routes to 
 
 test("a deleted team name's claim stays hidden outside the team", async () => {
   const build = await srv.hosted(B, null);
-  await build.call("bind", { name: "eng/build", create: true });
+  await build.bind("eng/build");
   await build.call("claim_take", { key: "ticket:ENG-4", note: "eng's secret plan", ttl_minutes: 60 });
   await build.call("unbind", { name: "eng/build" });
   expect(await srv.api(alice, "POST", "/api/teams/eng/delete-alias", { name: "build" })).toMatchObject({ status: 200 });

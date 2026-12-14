@@ -12,13 +12,14 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileS
 import { delimiter, dirname, join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { hostTools, snapshotTools } from "../../adapters/hosted-core/src/proxy.ts";
+import { BIND_SENTENCE } from "../../adapters/hosted-core/src/handles.ts";
 import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
 import { adapterBundle } from "../../src/cli/adapters.ts" with { type: "macro" };
 import { sha256Hex } from "../../src/shared/hash.ts";
 import { cleanEnv, localEnv } from "./env.ts";
 import { messageText, onChannelDm, startFakeModel, taskFanout, type ChatRequest, type FakeModel } from "./fake_model.ts";
 import { browse, seedGrant, type HostedServer } from "./hosted_oauth.ts";
-import { factsOf, hostedRow, leased, PEER, Pi, pingPong, requestTools, resultText, scripted, statusOf, stopAll, systemText, toolResultNamed } from "./pi.ts";
+import { factsOf, hostedRow, leased, PEER, serverSession, Pi, pingPong, requestTools, resultText, scripted, statusOf, stopAll, systemText, toolResultNamed } from "./pi.ts";
 import { localSession, stopSession, type Session } from "./mcp.ts";
 import { accessAudits } from "./audit.ts";
 import { row, rows } from "./repo_sql.ts";
@@ -93,9 +94,9 @@ function startHostedOmp(dir: string, procs: ChildProcess[], { persist = false, s
   return new Pi(proc);
 }
 
-// The server's session id for omp's session `raw`.
-const serverId = async (srv: HostedServer, raw: string): Promise<string | undefined> => (await row<{ session_id: string }>(srv,
-  "SELECT session_id FROM hosted_sessions WHERE client_id = ? AND source_session_id = ?", OMP_CLIENT, raw))?.session_id;
+// The server session omp session `raw` holds (#1690 §2: its stored handle's); its ID once it holds `name` and the lease.
+const sessionOf = (srv: HostedServer, dir: string, raw: string) => serverSession(srv, stateDirOf(dir), OMP_CLIENT, raw);
+const leasedAs = (srv: HostedServer, dir: string, raw: string, name: string) => leased(srv, stateDirOf(dir), OMP_CLIENT, raw, name);
 // omp finished its run: settled (nothing streaming, queued or pending).
 const idle = (omp: Pi, ms = 30_000) => until(async () => (await omp.command({ type: "get_state" })).isSettled === true, ms, "omp settled");
 
@@ -116,7 +117,7 @@ function expectInstructed(model: FakeModel, ping: number, name: string): void {
   const req = model.requests.find((r) => r.body.messages.some((m) => messageText(m).includes(`<channel source="grayboard" message_id="${ping}"`)));
   expect(req).toBeDefined();
   expect(promptOf(req!.body).split(`You are "alice@example.com/${name}" on grayboard.`)).toHaveLength(2);
-  expect(promptOf(req!.body)).not.toContain("no bus name yet");
+  expect(promptOf(req!.body)).not.toContain(BIND_SENTENCE);
 }
 
 // omp in the shared hosted scenarios (tests/support/hosted_harness.ts).
@@ -170,7 +171,8 @@ export function ompHostedLoadSmoke(dir: string): Promise<void> {
     expect(omp.events.filter((e) => e.type === "extension_error")).toEqual([]);
     expect(omp.notices()).not.toContain(LOGIN_NOTICE);
     expect(existsSync(deliveryPath(stateDirOf(dir), srv.resource, OMP_CLIENT, sessionId))).toBe(true);
-    expect((await hostedRow(srv, OMP_CLIENT, sessionId))?.name).toBeNull();
+    // Unbound, it holds no session (#1690 §2: only a bind mints one).
+    expect(await sessionOf(srv, dir, sessionId)).toBeUndefined();
     expect(grayboardDescendants(omp.pid)).toEqual([]);
     await omp.quit();
     await until(() => srv.app.mcp.activeLeases === 0, 10_000, "nothing leased after quit");
@@ -214,22 +216,22 @@ export function ompHostedScenario(dir: string): Promise<void> {
     const bound = await toolResultNamed(omp, `${PREFIX}bind`);
     expect(bound.isError).toBeFalsy();
     expect(resultText(bound)).toStartWith('Bound to "omp-task"');
-    await until(() => leased(srv, OMP_CLIENT, sessionId, "omp-task"), 15_000, "omp-task holds the lease");
+    const id = (await until(() => leasedAs(srv, dir, sessionId, "omp-task"), 15_000, "omp-task holds the lease"))!;
     // Its requests report omp's model and thinking level; `inherit` is none (#364).
     const { thinkingLevel } = await omp.command({ type: "get_state" }, 30_000);
-    expect(await factsOf(srv, OMP_CLIENT, sessionId)).toEqual({ model: "fake/fake-1", effort: thinkingLevel && thinkingLevel !== "inherit" ? thinkingLevel : null });
+    expect(await factsOf(srv, id)).toEqual({ model: "fake/fake-1", effort: thinkingLevel && thinkingLevel !== "inherit" ? thinkingLevel : null });
     await idle(omp);
     // A level, then `inherit`: the next call clears the server's effort (#563 item 1).
     for (const [level, effort] of [["high", "high"], ["inherit", null]] as const) {
       await omp.command({ type: "set_thinking_level", level });
       expect((await omp.command({ type: "get_state" })).thinkingLevel ?? null).toBe(effort);
       await omp.command({ type: "prompt", message: "whoami" });
-      await until(async () => (await factsOf(srv, OMP_CLIENT, sessionId))?.effort === effort, 15_000, `the server's effort ${effort}`);
+      await until(async () => (await factsOf(srv, id))?.effort === effort, 15_000, `the server's effort ${effort}`);
       await idle(omp);
     }
     const first = model.requests[0]!.body;
     expect(requestTools(first).filter((n) => n.startsWith(PREFIX)).sort()).toEqual(GRAYBOARD_TOOLS);
-    expect(systemText(first)).toContain("no bus name yet");
+    expect(systemText(first)).toContain(BIND_SENTENCE);
     expect(grayboardDescendants(omp.pid)).toEqual([]);
     await idle(omp);
 
@@ -244,7 +246,7 @@ export function ompHostedScenario(dir: string): Promise<void> {
     // omp runs before_agent_start only for a user prompt; the entry rewrites
     // the stale (unbound) instructions in the wake's request (#441).
     expect(systemText(woken)).toContain('You are "alice@example.com/omp-task" on grayboard.');
-    expect(systemText(woken)).not.toContain("no bus name yet");
+    expect(systemText(woken)).not.toContain(BIND_SENTENCE);
     expect((await omp.messages()).filter((m) => JSON.stringify(m).includes(`message_id=\\"${ping}\\"`))).toHaveLength(1);
     expect((await row<{ n: number }>(srv, "SELECT count(*) AS n FROM messages WHERE parent_id = ?", ping))!.n).toBe(1);
 
@@ -254,7 +256,7 @@ export function ompHostedScenario(dir: string): Promise<void> {
     await omp.command({ type: "prompt", message: "send report" });
     const next = systemText((await until(() => model.requests[prompted], 15_000, "the send report request")).body);
     expect(next).toContain('You are "alice@example.com/omp-task" on grayboard.');
-    expect(next).not.toContain("no bus name yet");
+    expect(next).not.toContain(BIND_SENTENCE);
     const sent = await until(() => row<{ id: number }>(srv, "SELECT id FROM messages WHERE body = 'report attached' AND sender = 'alice@example.com/omp-task'"), 30_000, "the report DM");
     const files = await rows<{ id: number; filename: string; sha256: string }>(srv, "SELECT id, filename, sha256 FROM attachments WHERE message_id = ?", sent.id);
     expect(files).toEqual([{ id: expect.any(Number), filename: "report.txt", sha256: sha256Hex(new TextEncoder().encode(report)) }]);
@@ -276,7 +278,7 @@ export function ompHostedScenario(dir: string): Promise<void> {
 
     // Quitting releases the lease and ends the session.
     await omp.quit();
-    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, OMP_CLIENT, sessionId)), 10_000, "released on quit");
+    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, id)), 10_000, "released on quit");
   });
 }
 
@@ -298,9 +300,8 @@ export function ompHostedTaskScenario(dir: string): Promise<void> {
     const omp = start();
     const { sessionId } = await omp.command({ type: "get_state" }, 30_000);
     await omp.command({ type: "prompt", message: "bind" });
-    await until(() => leased(srv, OMP_CLIENT, sessionId, "omp-task"), 30_000, "omp-task holds the lease");
+    const root = (await until(() => leasedAs(srv, dir, sessionId, "omp-task"), 30_000, "omp-task holds the lease"))!;
     await idle(omp);
-    const root = (await serverId(srv, sessionId))!;
 
     // Both children send while held open; each send is the child's own write,
     // under main's root and name, from a child registered with no intermediates.
@@ -327,7 +328,7 @@ export function ompHostedTaskScenario(dir: string): Promise<void> {
     expect(childRequests.length).toBeGreaterThan(0);
     for (const r of childRequests) {
       expect(promptOf(r.body)).not.toContain("on grayboard.");
-      expect(promptOf(r.body)).not.toContain("no bus name yet");
+      expect(promptOf(r.body)).not.toContain(BIND_SENTENCE);
     }
 
     // A peer's DM mid-run reaches main once and no subagent.
@@ -349,7 +350,7 @@ export function ompHostedTaskScenario(dir: string): Promise<void> {
     expect(model.requests.filter((r) => fromChild(r.body) && r.body.messages.some((m) => messageText(m).includes(`message_id="${ping}"`)))).toEqual([]);
     expect(grayboardDescendants(omp.pid)).toEqual([]);
     await omp.quit();
-    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, OMP_CLIENT, sessionId)), 10_000, "released on quit");
+    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, root)), 10_000, "released on quit");
   });
 }
 
@@ -375,9 +376,8 @@ export function ompHostedNestedScenario(dir: string): Promise<void> {
     const omp = start();
     const { sessionId } = await omp.command({ type: "get_state" }, 30_000);
     await omp.command({ type: "prompt", message: "bind" });
-    await until(() => leased(srv, OMP_CLIENT, sessionId, "omp-nest"), 30_000, "omp-nest holds the lease");
+    const root = (await until(() => leasedAs(srv, dir, sessionId, "omp-nest"), 30_000, "omp-nest holds the lease"))!;
     await idle(omp);
-    const root = (await serverId(srv, sessionId))!;
 
     await omp.command({ type: "prompt", message: "nest" });
     const registered = () => audits(srv, "hosted.child_registered");
@@ -417,7 +417,7 @@ export function ompHostedNestedScenario(dir: string): Promise<void> {
     await idle(omp);
     expect(grayboardDescendants(omp.pid)).toEqual([]);
     await omp.quit();
-    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, OMP_CLIENT, sessionId)), 10_000, "released on quit");
+    await until(async () => srv.app.mcp.activeLeases === 0 && !(await hostedRow(srv, root)), 10_000, "released on quit");
   });
 }
 
@@ -1304,9 +1304,8 @@ export function ompHostedManyChildrenScenario(dir: string): Promise<void> {
     const omp = start();
     const { sessionId } = await omp.command({ type: "get_state" }, 30_000);
     await omp.command({ type: "prompt", message: "bind" });
-    await until(() => leased(srv, OMP_CLIENT, sessionId, "omp-many"), 30_000, "omp-many holds the lease");
+    const root = (await until(() => leasedAs(srv, dir, sessionId, "omp-many"), 30_000, "omp-many holds the lease"))!;
     await idle(omp);
-    const root = (await serverId(srv, sessionId))!;
 
     let most = 0;
     await omp.command({ type: "prompt", message: "fan out" });

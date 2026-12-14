@@ -15,7 +15,7 @@ Rust platform services must join the bus as service principals (#270, #807 Stage
 
 ## Built (steps 1 to 6)
 
-The transport, raw calls, the delivery stream, the Stage 3 example, typed tools (a struct and method per native tool, and how a schema change fails CI), the conformance driver and the service credential (`ClientCredentials`, the `generic` source, the example and the conformance run minting their own tokens): as-built in `../sdk-rust.md` (§4 for the driver, §5 for the credential) and the crate's docs.
+The transport, raw calls, the delivery stream, the Stage 3 example, typed tools (a struct and method per native tool, and how a schema change fails CI), the conformance driver and the service credential (`ClientCredentials`, the example and the conformance run minting their own tokens) and the session handle `bind` mints (#1690): as-built in `../sdk-rust.md` (§4 for the driver, §5 for the credential) and the crate's docs.
 
 ## D8. CI
 
@@ -28,7 +28,7 @@ The transport, raw calls, the delivery stream, the Stage 3 example, typed tools 
 
 - A git dependency by release tag (`publish = false`). The crate stays out of user-facing docs until a pilot proves the API.
 - crates.io after a pilot proves the API, with an MSRV check then. Publishing is irreversible and its token is a supply-chain credential for the `release` environment, a maintainer change (principle 14).
-- The SDK refuses a server that doesn't offer `2026-07-28`. Tool arguments are additive; an SDK newer than its server probes for an argument before sending it, as `Wire.takes` does. Not built: every argument struct is this release's snapshot, which a server of the same version takes; the first argument added after a release gets the probe in its typed method.
+- The SDK refuses a server that doesn't offer `2026-07-28`. The session handle (#1690) is a wire break: a 3.x server's strict schemas refuse `session`, so a 4.x crate fails visibly against one. Otherwise tool arguments are additive; an SDK newer than its server probes for an argument before sending it, as `Wire.takes` does. Not built: every argument struct is this release's snapshot, which a server of the same version takes; the first argument added after a release gets the probe in its typed method.
 
 ## Sequence
 
@@ -37,7 +37,7 @@ Steps 1 to 6 are built. What remains is D9's release after a pilot.
 ## Open questions, with defaults
 
 1. A blocking API? Default: async on tokio only.
-2. Model, effort, launcher and `suggested` `_meta`? Default: the SDK sends none but lets a caller set them.
+2. Model, effort and launcher by `session_update`, `suggested` on the subscriber `whoami`? Default: the SDK sends only its delivery; `SessionUpdateArgs` and `SubscriberWhoamiArgs` already mirror the fields, crate-private.
 
 ## Risks
 

@@ -2,8 +2,8 @@
 // channel and the tool proxy for a hosted grayboard server, on hosted-core.
 // It signs in as the built-in client `grayboard-claude-code` with its own
 // grant (stored in CLAUDE_PLUGIN_DATA, shared by every session on this
-// machine), forwards the server's tools with CLAUDE_CODE_SESSION_ID in
-// `_meta` (hosted-core's HostedClient), and holds the session's delivery
+// machine), forwards the server's tools under the session handle it keeps
+// for CLAUDE_CODE_SESSION_ID (hosted-core's HostedClient), and holds the session's delivery
 // lease (hosted-core's RootDelivery) only when Claude Code will show its
 // channel notifications (the shared rule, src/shared/claude_channels.ts).
 //

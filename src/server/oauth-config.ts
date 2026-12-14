@@ -1,5 +1,4 @@
 import { SESSION_FACT_MAX } from "../shared/protocol.ts";
-import { GRAYBOARD_SESSION_META } from "../shared/session_meta.ts";
 import type { CredentialSource, ServiceCredential } from "./oauth-types.ts";
 
 export const OAUTH_SCOPES = ["grayboard:delivery", "grayboard:tools"] as const;
@@ -16,7 +15,8 @@ export type OAuthClient = {
   tokenEndpointAuthMethod: "none" | "client_secret_basic";
   clientSecretHash?: string;
   allowRefresh?: boolean;
-  // Operator opt-in to the generic hosted session source key; never set for a CIMD client.
+  // Operator opt-in to write trust (`writeTrusted`, #1683 B): its grants may bind, write and take delivery. Never set
+  // for a CIMD client.
   sessionSource?: boolean;
   // The lifetime of both the access token and the grant a code redeems to; absent, OAUTH_TTL's. Only adminClient sets it.
   tokenTtl?: number;
@@ -34,13 +34,9 @@ export const isServiceClientId = (id: string) => id.startsWith(SERVICE_CLIENT_PR
 // for the AS and for the admin route that writes a credential's grant.
 export const mcpResource = (publicUrl: string, devAuth: boolean) => new URL(oauthPublicUrl(publicUrl, devAuth) + "/mcp").href;
 
-// Hosted session source mapping (#414): the `_meta` key that carries a client's raw
-// session source, and the harness its sessions show in peer_list. OpenCode's CIMD client
-// keeps its own key; the built-in clients and an operator client with `sessionSource` map
-// the generic key (GRAYBOARD_SESSION_META, src/shared/session_meta.ts); every other
-// client is unmapped (reads only).
+// Hosted writes (#414, #1683 B): a writable grant's sessions write and show a harness in peer_list. Whether a grant is
+// writable is its consent-time bit AND writeTrusted below, on every request; a non-writable grant reads only.
 export const OPENCODE_CLIENT = "https://opencode.ai/oauth/opencode/client.json";
-export const OPENCODE_SESSION_META = "ai.opencode/sessionID";
 // Built-in native clients (#429): the hosted adapters ship these IDs as constants, so every
 // server accepts them with no operator registration and no outbound fetch, and none can be
 // disabled per server. Loopback-only redirects keep a consent-phished code on the victim's
@@ -76,22 +72,42 @@ export const adminClient = (issuer: string): OAuthClient => ({
   clientId: ADMIN_CLIENT_ID, name: "Grayboard admin dashboard", redirectUris: [issuer + "/admin/callback"],
   scopes: [ADMIN_SCOPE], tokenEndpointAuthMethod: "none", allowRefresh: false, tokenTtl: ADMIN_TOKEN_TTL, exactRedirect: true,
 });
-// `source`: a service credential's (#270 D3), carried on the access read; it decides alone for such a client.
-export function sourceKeyFor(clientId: string, clients: ReadonlyMap<string, OAuthClient>, source: CredentialSource | null = null): string | null {
-  if (source !== null) return source === "opencode" ? OPENCODE_SESSION_META : GRAYBOARD_SESSION_META;
-  if (clientId === OPENCODE_CLIENT) return OPENCODE_SESSION_META;
-  if (builtinHarness.has(clientId)) return GRAYBOARD_SESSION_META;
-  return clients.get(clientId)?.sessionSource === true ? GRAYBOARD_SESSION_META : null;
+// Whether the current config trusts a client to write (#1683 B): a service credential by its source (#270 D3), which
+// the access read carries; OpenCode's client by its ID, as before grants carried the bit; then in resolveClient's
+// precedence (src/server/oauth.ts) an ID in the startup map (built-ins, the CLI, the dashboard, operator clients) by
+// that entry alone, a built-in or an operator entry with `sessionSource`, else a CIMD ID in
+// GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS. A grant is writable only if its own bit is set too, so this lowers an issued grant
+// and never raises one.
+export function writeTrusted(clientId: string, clients: ReadonlyMap<string, OAuthClient>, cimdWrite: ReadonlySet<string>, source: CredentialSource | null = null): boolean {
+  if (source !== null || clientId === OPENCODE_CLIENT) return true;
+  const manual = clients.get(clientId);
+  if (manual) return builtinHarness.has(clientId) || manual.sessionSource === true;
+  return cimdWrite.has(clientId);
 }
-// Only a mapped client registers sessions; a built-in shows its harness, and the parser
-// keeps an opted-in operator ID within SESSION_FACT_MAX, so that label is the exact ID. A service credential's
+// The client IDs whose grants were write-capable before grants carried the bit (#1683 B's one-time cutover, frozen): a
+// built-in, OpenCode's client, or an operator `sessionSource` client whose ID isn't https: (the parser refused those
+// then). Service credentials' grants the store finds by join. Never writeTrusted: a first start that also lists a CIMD
+// ID for writes, or adds an https: operator `sessionSource` entry, must raise no grant consented before it.
+export const preCapabilityWriteIds = (operator: readonly OAuthClient[]): string[] =>
+  [...BUILTIN_CLIENT_IDS, OPENCODE_CLIENT, ...operator.filter(c => c.sessionSource === true && !httpsId(c.clientId)).map(c => c.clientId)];
+// Only a writable grant registers sessions; a built-in shows its harness. Any other client shows clientLabel: an
+// https: ID (a CIMD write-list ID, whose host the metadata fetch authenticates, or an operator one) its host, and the
+// operator parser keeps any other opted-in ID within SESSION_FACT_MAX, so that label is the exact ID (#1700). A service credential's
 // opencode source shows opencode. Its generic one names no harness, so its session shows the built-in client its
 // MCP client info declares (`declared`, hosted core's wire sends the built-in ID, #1298): a display label that grants
 // nothing, bounded to the built-in IDs; any other name, or none, shows the client ID (svc_ and 32 hex digits). No
 // other client's declaration is read, so a person's client can't relabel itself.
 export const harnessFor = (clientId: string, source: CredentialSource | null = null, declared?: string) =>
   clientId === OPENCODE_CLIENT || source === "opencode" ? "opencode"
-    : builtinHarness.get(clientId) ?? (source === "generic" && declared !== undefined ? builtinHarness.get(declared) : undefined) ?? clientId;
+    : builtinHarness.get(clientId) ?? (source === "generic" && declared !== undefined ? builtinHarness.get(declared) : undefined) ?? clientLabel(clientId);
+// An https: client ID's display label: its host (with any port), which is what names the party behind a metadata
+// document; grants, sessions and audit rows keep the full ID. A host past SESSION_FACT_MAX keeps its rightmost labels,
+// the registrable domain that owns it, behind "…", so a long host can't push its real owner out of view (#1700).
+export function clientLabel(clientId: string): string {
+  if (!httpsId(clientId)) return clientId;
+  const host = new URL(clientId).host;
+  return host.length <= SESSION_FACT_MAX ? host : `…${host.slice(host.length - SESSION_FACT_MAX + 1)}`;
+}
 const httpsId = (id: string) => { try { return new URL(id).protocol === "https:"; } catch { return false; } };
 
 const unsafe = /[\x00-\x20\x7f\\]/;
@@ -141,6 +157,20 @@ export function matchesRedirect(client: OAuthClient, raw: string): boolean {
   });
 }
 
+// GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS (#1683 B): metadata-document client IDs whose new grants are write-capable. Unset
+// or blank lists none. Each must be in the CIMD allowlist (`cimd`) and not an operator client's ID (the startup map
+// wins over CIMD, so the entry would never apply). Any length: peer_list shows its host (clientLabel), not the ID (#1700).
+export function parseCimdWriteClients(raw: string | undefined, cimd: readonly string[], operator: readonly OAuthClient[]): string[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  const ids = raw.split(",").map(s => s.trim());
+  for (const id of ids) {
+    if (!cimd.includes(id)) throw new Error(`GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry ${JSON.stringify(id)} is not in GRAYBOARD_OAUTH_CIMD_CLIENTS (unset allows ${OPENCODE_CLIENT} only)`);
+    if (operator.some(c => c.clientId === id)) throw new Error(`GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry ${id} is also a GRAYBOARD_OAUTH_CLIENTS entry, which decides for it; set sessionSource there instead`);
+  }
+  if (new Set(ids).size !== ids.length) throw new Error("duplicate GRAYBOARD_OAUTH_CIMD_WRITE_CLIENTS entry");
+  return ids;
+}
+
 export function parseOAuthClients(raw: string | undefined): OAuthClient[] {
   let value: unknown;
   try { value = raw === undefined ? [] : JSON.parse(raw); } catch { throw new Error("invalid OAuth client configuration"); }
@@ -163,12 +193,8 @@ export function parseOAuthClients(raw: string | undefined): OAuthClient[] {
     if (v.clientId === ADMIN_CLIENT_ID) throw new Error(`OAuth client ID ${v.clientId} is reserved for the admin dashboard's client; rename that GRAYBOARD_OAUTH_CLIENTS entry`);
     // The startup map wins over the store, so a configured svc_ ID would shadow a service's credential (#270 D2).
     if (isServiceClientId(v.clientId)) throw new Error(`OAuth client ID ${v.clientId} is under the prefix ${SERVICE_CLIENT_PREFIX}, reserved for service credentials; rename that GRAYBOARD_OAUTH_CLIENTS entry`);
-    // CIMD resolves only https: identifiers and grants keep only the client ID string, so an
-    // https: ID never maps the generic key: a grant consented under a metadata document can't
-    // turn write-capable because the operator later registers the same ID.
-    if (v.sessionSource === true && httpsId(v.clientId)) throw new Error("sessionSource is refused on an https: client ID");
-    // peer_list shows an opted-in client's ID as its sessions' harness; a longer ID would be cut.
-    if (v.sessionSource === true && v.clientId.length > SESSION_FACT_MAX) throw new Error(`sessionSource needs a client ID of at most ${SESSION_FACT_MAX} characters`);
+    // peer_list shows an opted-in client's ID as its sessions' harness, an https: one's host (clientLabel); a longer ID would be cut.
+    if (v.sessionSource === true && !httpsId(v.clientId) && v.clientId.length > SESSION_FACT_MAX) throw new Error(`sessionSource needs a client ID of at most ${SESSION_FACT_MAX} characters`);
     if (v.tokenEndpointAuthMethod === "none" ? v.clientSecretHash !== undefined :
       typeof v.clientSecretHash !== "string" || !/^[a-f0-9]{64}$/.test(v.clientSecretHash)) throw new Error("invalid OAuth client authentication configuration");
     for (const uri of v.redirectUris) validateRedirect(uri);

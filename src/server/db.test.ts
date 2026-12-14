@@ -124,6 +124,45 @@ test("an existing pre-OAuth database opens additively without losing old data", 
   }
 });
 
+// #1683 B: the column arrives with every hosted row's grant expiry, or the cutover time for a row whose grant cleanup
+// already deleted, so that row's root ends once idle; a later open never re-stamps.
+test("opening a database from before hosted_sessions.grant_expires_at backfills it once from each row's grant", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gb-grant-expiry-"));
+  const path = join(dir, "db.sqlite");
+  const opts = { blobDir: join(dir, "blobs") };
+  const old = openDatabase(path, opts);
+  const grant = await issueOAuth(old.repo, "http://localhost/mcp", "alice@example.com", ["grayboard:tools"], Date.now(), "grayboard-pi");
+  const expiry = old.db.query<{ expires_at: number }, [string]>("SELECT expires_at FROM oauth_grants WHERE id = ?").get(grant.grantId)!.expires_at;
+  await seed(old.repo, async tx => {
+    for (const [session, grantId] of [["live", grant.grantId], ["gone", "deleted-grant"]] as const) {
+      const ownership = await old.repo.hosted.start(tx, session, grant.authed.user_id, "grayboard-pi", 1);
+      old.db.run(`INSERT INTO hosted_sessions(session_id, ownership_id, user_id, client_id, grant_id, source_session_id, created_at, last_seen_at)
+        VALUES (?, ?, ?, 'grayboard-pi', ?, ?, 1, 1)`, [session, ownership, grant.authed.user_id, grantId, session]);
+    }
+    old.db.exec("DROP INDEX idx_hosted_grant_expiry; ALTER TABLE hosted_sessions DROP COLUMN grant_expires_at");
+  });
+  old.db.close();
+  const before = Date.now();
+  const reopened = openDatabase(path, opts);
+  const expiries = (db: Database) => db.query<{ session_id: string; grant_expires_at: number | null }, []>("SELECT session_id, grant_expires_at FROM hosted_sessions ORDER BY session_id").all();
+  try {
+    const [gone, live] = expiries(reopened.db);
+    expect(live!.grant_expires_at).toBe(expiry);
+    expect(gone!.grant_expires_at!).toBeGreaterThanOrEqual(before);
+    expect(reopened.db.query("SELECT name FROM sqlite_master WHERE name = 'idx_hosted_grant_expiry'").get()).not.toBeNull();
+    await seed(reopened.repo, () => reopened.db.run("UPDATE hosted_sessions SET grant_expires_at = NULL WHERE session_id = 'gone'"));
+  } finally {
+    reopened.db.close();
+  }
+  const again = openDatabase(path, opts);
+  try {
+    expect(expiries(again.db).map(r => r.grant_expires_at)).toEqual([null, expiry]);
+  } finally {
+    again.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // #930: the column arrives with every user's IdP clock started at the upgrade, so no one is stale on day one, and a row
 // with no issuer (one unlink-idp cleared, which would otherwise read as exempt) is on the clock too; a later open never
 // re-stamps.

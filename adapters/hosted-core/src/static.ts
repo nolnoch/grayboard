@@ -26,7 +26,6 @@ import { signOutCause } from "./proxy.js";
 import { sha256 } from "./storage.js";
 import { NativeWire, ServerUnreachable, subscriberError } from "./wire.js";
 import { canonicalEndpoint, issuerEndpoint } from "../../../src/shared/endpoint.ts";
-import { GRAYBOARD_SESSION_META } from "../../../src/shared/session_meta.ts";
 
 export const STATIC_AUTH = "GRAYBOARD_AUTH", STATIC_ISSUER = "GRAYBOARD_ISSUER", RUN_TOKEN = "GRAYBOARD_RUN_TOKEN", STATIC_PRINCIPAL = "GRAYBOARD_PRINCIPAL";
 const NAMES = [STATIC_AUTH, STATIC_ISSUER, RUN_TOKEN, STATIC_PRINCIPAL];
@@ -208,7 +207,7 @@ export class StaticLogin implements SignIn {
   }
   private async whoami(): Promise<{ kind?: string; principal?: string }> {
     const token = this.#token!;
-    const wire = new NativeWire({ url: this.resource, sessionKey: GRAYBOARD_SESSION_META, client: { name: this.#config.clientId, version: this.#config.version } }, {
+    const wire = new NativeWire({ url: this.resource, client: { name: this.#config.clientId, version: this.#config.version } }, {
       token: async () => token,
       onUnauthorized: async () => this.unauthorized(token),
     }, AbortSignal.timeout(10_000));

@@ -27,12 +27,12 @@
 import { LOGIN_SCOPE, OAUTH_SCOPES } from "../../oauth-config.ts";
 import {
   accessFits, accessLookup, browserData, browserSessionInput, BROWSER_SESSIONS, clampPair, clientLookup, codeData, codeInput,
-  grantInput, isLogin, LIVE_SECRETS, loginInput, lookup, MINT_WINDOW_MS, mintInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL,
+  grantInput, grantWritable, isLogin, LIVE_SECRETS, loginInput, lookup, MINT_WINDOW_MS, mintInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL,
   requestData, requestInput, rotationBinding, sameAuthorization, secretLookup, serviceCredentialInput, serviceSecretInput,
   successorInput, time, grantSummary, userGrantLookup, userLookup,
 } from "../../oauth-rules.ts";
 import type {
-  CredentialSource, OAuthAccess, OAuthAuthorization, OAuthBrowserSession, OAuthCode, OAuthFailure, OAuthGrant, OAuthRequest,
+  CredentialSource, GrantCapabilityMigration, OAuthAccess, OAuthAuthorization, OAuthBrowserSession, OAuthCode, OAuthFailure, OAuthGrant, OAuthRequest,
   OAuthStore, OAuthTokenPair, ServiceCredential,
 } from "../../oauth-types.ts";
 import { GRANT_LIST_MAX } from "../../oauth-types.ts";
@@ -258,7 +258,7 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       if (unusable) return unusable;
       if (!grantInput(input, c, now)) return invalid;
       const g: OAuthGrant = { id: input.grantId, userId: c.userId, clientId: c.clientId, resource: c.resource,
-        scopes: c.scopes, createdAt: now, expiresAt: input.grantExpiresAt, revokedAt: null };
+        scopes: c.scopes, createdAt: now, expiresAt: input.grantExpiresAt, revokedAt: null, writeCapable: c.writeCapable };
       await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${g.id}, ${g.userId}, ${g.expiresAt}, ${g})`;
       // The statement that sets grant_id spends the code (D3). A loser withdraws its grant and answers as a replay, or
       // not_found when the code or the winner's grant is gone.
@@ -268,7 +268,7 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
         return winner ? grantCodeReplay(tx, winner, now) : missing;
       }
       await insertPair(sql, input.tokens, g.id, now);
-      await audit(sql, "oauth.grant_issued", g, now);
+      await audit(sql, "oauth.grant_issued", g, now, { write_capable: g.writeCapable });
       return ok({ grant: g, tokens: input.tokens });
     },
     async redeemLoginCode(tx, input, now) {
@@ -364,8 +364,10 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       // Pre-downscope rows were issued with exactly the full grant scope.
       const accessScopes: string[] = row.access_scopes === null ? g.scopes : JSON.parse(row.access_scopes as string);
       if (!accessFits(g, accessScopes, resource, requiredScopes)) return undefined;
+      const writeCapable = grantWritable(g);
+      if (writeCapable === undefined) return undefined;
       const a: OAuthAccess = { tokenHash: h, grantId: g.id, userId: g.userId, clientId: g.clientId, resource: g.resource, scopes: accessScopes,
-        createdAt: int8(row.created_at), expiresAt: int8(row.token_expiry), grantExpiresAt: int8(row.grant_expiry), source: row.source as CredentialSource | null };
+        createdAt: int8(row.created_at), expiresAt: int8(row.token_expiry), grantExpiresAt: int8(row.grant_expiry), source: row.source as CredentialSource | null, writeCapable };
       return a;
     },
     async isGrantActive(r, id, now) {
@@ -419,6 +421,23 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       await sql`DELETE FROM oauth_codes WHERE grant_id IS NULL AND data->>'clientId' = ANY(${ids}::text[])`;
       return revoked.length;
     },
+    async migrateGrantCapability(tx, writeIds, now) {
+      if (!time(now)) throw new RangeError("invalid OAuth cutover time");
+      const sql = pgOf(tx);
+      // Claimed first (D3), as revokePreBuiltinGrants claims its key: a second pod booting at once waits on this
+      // uncommitted row, then inserts nothing and changes nothing.
+      if (!(await sql`INSERT INTO server_state (key, value) VALUES ('grant_write_capable', ${now}) ON CONFLICT (key) DO NOTHING RETURNING key`).length) return null;
+      // Every grant, revoked and expired ones too; a service credential's grant by its join, never by the svc_ prefix.
+      const [n] = await sql`WITH marked AS (UPDATE oauth_grants g SET data = jsonb_set(g.data, '{writeCapable}',
+          to_jsonb(g.data->>'clientId' = ANY(${[...writeIds]}::text[]) OR EXISTS (SELECT 1 FROM service_credentials c WHERE c.grant_id = g.id)))
+        RETURNING (g.data->>'clientId' = ANY(${[...writeIds]}::text[]) OR EXISTS (SELECT 1 FROM service_credentials c WHERE c.grant_id = g.id)) AS w)
+        SELECT count(*) FILTER (WHERE w) AS w, count(*) FILTER (WHERE NOT w) AS r FROM marked`;
+      // Unspent codes predate the bit: their clients start the flow again. A spent one keeps its grant_id or session_id.
+      const dropped = await sql`DELETE FROM oauth_codes WHERE grant_id IS NULL AND session_id IS NULL RETURNING hash`;
+      const m: GrantCapabilityMigration = { writeCapable: int8(n!.w), readOnly: int8(n!.r), codesDropped: dropped.length };
+      await insertAudit(sql, now, null, "oauth.grant_capability_migrated", null, { write_capable: m.writeCapable, read_only: m.readOnly, codes_dropped: m.codesDropped });
+      return m;
+    },
     async cleanup(tx, now) {
       if (!time(now)) throw new RangeError("invalid OAuth cleanup time");
       const sql = pgOf(tx);
@@ -440,7 +459,7 @@ export function makePgOAuth({ hosted }: { hosted: PgHostedEnds }): OAuthStore {
       const sql = pgOf(tx);
       // Only an enabled service holds a credential (D1): a person's grant comes from consent, never from here.
       if (!await activeUser(sql, userId, true, "service")) return invalid;
-      const g: OAuthGrant = { id: grantId, userId, clientId, resource, scopes: [...OAUTH_SCOPES], createdAt: now, expiresAt, revokedAt: null };
+      const g: OAuthGrant = { id: grantId, userId, clientId, resource, scopes: [...OAUTH_SCOPES], createdAt: now, expiresAt, revokedAt: null, writeCapable: true };
       await sql`INSERT INTO oauth_grants (id, user_id, expires_at, data) VALUES (${g.id}, ${g.userId}, ${g.expiresAt}, ${g})`;
       const [c] = await sql`INSERT INTO service_credentials (client_id, user_id, grant_id, source, token_seconds, created_at)
         VALUES (${clientId}, ${userId}, ${grantId}, ${source}, ${tokenSeconds}, ${now}) RETURNING id`;

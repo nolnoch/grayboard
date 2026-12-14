@@ -41,6 +41,7 @@ async function openPgOAuth(hosted: PgHostedEnds): Promise<OAuthHarness> {
           jsonb_build_object('sessionHash', 'fill-' || i, 'userId', ${userId}::int8, 'createdAt', 0, 'expiresAt', ${expiresAt}::int8)
         FROM generate_series(1, ${n}::int) i`;
     },
+    async dropGrantBit(grantId) { await sql`UPDATE oauth_grants SET data = data - 'writeCapable' WHERE id = ${grantId}`; },
     // to_jsonb renders int8 as JSON numbers and keeps `data` an object; data_type is the database's jsonb_typeof.
     async rows(table) {
       const typed = WITH_DATA.has(table) ? sql`, jsonb_typeof(t.data) AS data_type` : sql``;
@@ -82,7 +83,7 @@ async function issued(h: OAuthHarness, tag = "") {
   const sessionHash = sha(`browser-session${tag}`);
   const request = { ...auth, requestHash: sha(`request${tag}`), browserHash: sha(`browser${tag}`), csrfHash: sha(`csrf${tag}`), stateHash: sha(`state${tag}`),
     consentSessionHash: null, createdAt: start, expiresAt: start + OAUTH_TTL.request };
-  const code: OAuthCode = { ...auth, userId, codeHash: sha(`code${tag}`), createdAt: start, expiresAt: start + OAUTH_TTL.code };
+  const code: OAuthCode = { ...auth, userId, codeHash: sha(`code${tag}`), createdAt: start, expiresAt: start + OAUTH_TTL.code, writeCapable: true };
   const redemption = { ...auth, codeHash: code.codeHash, grantId: `grant_${tag}0123456789abcdef`, grantExpiresAt: start + OAUTH_TTL.grant, tokens: tokens(tag) };
   await h.write(async tx => {
     expect((await o.createBrowserSession(tx, { sessionHash, userId, createdAt: start, expiresAt: start + OAUTH_TTL.browser }, start)).status).toBe("ok");

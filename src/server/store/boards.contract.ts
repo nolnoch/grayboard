@@ -705,6 +705,25 @@ function reads(it: It): void {
     await h.write(tx => h.boards.setArchived(tx, "attic", BE, T0));
     expect((await h.boards.openSummaries(h.read)).map(r => [r.name, r.mode, r.unread, r.posts])).toEqual([["dock", null, 0, 1], ["hall", null, 0, 0]]);
   });
+
+  // docs/server-events.md §1: the events view's stream.
+  it("postsAfter is one board's posts past an id, oldest first; lastPostId is its newest", async h => {
+    await board(h, "hall");
+    await board(h, "den");
+    expect(await h.boards.postsAfter(h.read, "hall", 0, 10)).toEqual([]);
+    expect(await h.boards.lastPostId(h.read, "hall")).toBe(0);
+    const one = await write(h, np("hall", BE, "one", T0));
+    await write(h, np("den", BE, "elsewhere", T0 + 1));
+    const two = await write(h, np("hall", FE, "two", T0 + 2, { parentId: one, via: CHILD }));
+    const three = await write(h, np("hall", BE, "three", T0 + 3));
+    const den = await write(h, np("den", BE, "later", T0 + 4));
+    const all = await h.boards.postsAfter(h.read, "hall", 0, 10);
+    expect(all.map(p => [p.id, p.body, p.parent_id, p.via])).toEqual([[one, "one", null, undefined], [two, "two", one, CHILD], [three, "three", null, undefined]]);
+    expect((await h.boards.postsAfter(h.read, "hall", one, 1)).map(p => p.id)).toEqual([two]);
+    expect(await h.boards.postsAfter(h.read, "hall", three, 10)).toEqual([]);
+    expect(await h.boards.lastPostId(h.read, "hall")).toBe(three);
+    expect(await h.boards.lastPostId(h.read, "den")).toBe(den);
+  });
 }
 
 function roster(it: It): void {

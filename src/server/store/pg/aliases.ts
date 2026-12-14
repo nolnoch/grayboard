@@ -9,8 +9,8 @@
 // - create is insert-if-absent (ON CONFLICT (address) DO NOTHING RETURNING): a second creator of one address waits on
 //   the first's uncommitted row and gets no row, where a plain insert fails 23505 and aborts its whole body.
 // - lock reads the alias row FOR UPDATE ("delete": a remove, its holds checked after it) or FOR NO KEY UPDATE ("use":
-//   a hold or a writes_as, bindings' take, C10a). Two "use"s serialize, so a bind's take and a tools-only root's
-//   writes_as for two users can't both pass their check; a delete and a take serialize, so no hold outlives its alias.
+//   a hold, bindings' take, C10a). Two "use"s serialize, so two binds' takes for two users can't both pass their
+//   check; a delete and a take serialize, so no hold outlives its alias.
 //   No table has a foreign key to aliases, so no FK check's KEY SHARE meets either.
 // - human is boolean: a cleared mark stores NULL, as SQLite does, and the reads test the bare column.
 // - No savepoints, and no generation bump (c5-scope §4).

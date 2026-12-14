@@ -1,4 +1,4 @@
-import { McpServer, createMcpHandler, fromJsonSchema, isLegacyRequest, PROTOCOL_VERSION_META_KEY, WebStandardStreamableHTTPServerTransport, ProtocolError, ProtocolErrorCode, type ServerContext, type McpHttpHandler, type ServerEventBus } from "@modelcontextprotocol/server";
+import { McpServer, createMcpHandler, fromJsonSchema, isLegacyRequest, PROTOCOL_VERSION_META_KEY, SUBSCRIPTION_ID_META_KEY, WebStandardStreamableHTTPServerTransport, ProtocolError, ProtocolErrorCode, type ServerContext, type McpHttpHandler, type ServerEventBus } from "@modelcontextprotocol/server";
 import { SubscriptionsListenRequestSchema, type CallToolResultSchema } from "@modelcontextprotocol/core";
 import { z } from "zod";
 import { boardTools, DEFAULT_CHANNEL_SOURCE, dmTools, type ToolDef } from "../core/tools.ts";
@@ -10,13 +10,14 @@ import { HUMAN_NAME, isValidIdentityName } from "../shared/addressing.ts";
 import { ATTACHMENT_LIMITS_CAPABILITY } from "../shared/attachments.ts";
 import { GRAYBOARD_ALIAS_LOST_META } from "../shared/session_meta.ts";
 import { testPauseAsync } from "../shared/testpause.ts";
-import { ApplicationError, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
+import { ApplicationError, UNBOUND_READS, type Application, type ApplicationSession, type IdentityInfo } from "./application.ts";
 import type { createOAuthServer, OAuthPrincipal } from "./oauth.ts";
 import { setRequestClient } from "./request_context.ts";
-import { createResources, parseBoardResourceUri } from "./resources.ts";
+import { createResources } from "./resources.ts";
+import { DEFAULT_NEXT_POLL_MS, EVENT_ERRORS, EVENT_NAME, EVENT_TYPE, EVENTS_EXTENSION, EventsRefusal, HEARTBEAT_BOUNDS, decodeNameHeader, grantHeartbeat, isSourceUri, pageOptions, parseBoardResourceUri, parseSource, readPage, type HeartbeatBounds, type PageOptions, type Source } from "./events.ts";
 import { createDelivery } from "./delivery.ts";
-import { createHostedSessions, deliveryDeclaration, hostedBoundInstruction, hostedChildInstruction, hostedUnboundInstruction, sessionContext, withoutFacts, type DeclaredDelivery, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
-import type { HostedSession } from "./hosted-types.ts";
+import { authContext, createHostedSessions, hostedConnectInstruction, requestFacts, sessionRequired, UNBOUND_HINT, type RequestFacts, type SessionContext, type HostedSessions, type Verdict } from "./hosted.ts";
+import { contextKey, REQUEST_DEADLINE_MS, type HostedSession } from "./hosted-types.ts";
 import { domainData, HOSTED_BIND_INPUT, HOSTED_UNBIND_INPUT, hostedRole, roleScopes, registerHostedResources, type HostedRole } from "./mcp-resources.ts";
 import { forwardMcpStream, readMcpBody, type OwnedStream } from "./mcp-streams.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -24,11 +25,11 @@ import { hostedFailure } from "./hosted-diagnostics.ts";
 import { diagnosticOrigin, failureDiagnostic, type FailureSource } from "./diagnostics.ts";
 import { atSite, RequestAbortedError } from "./store/queue.ts";
 import { permitsOrigin } from "./origin.ts";
-import { RateLimiter } from "./rate_limit.ts";
+import { rowBudget } from "./rate_limit.ts";
 import { DEFAULT_HOSTED_CAPS, DEFAULT_MCP_LIMITS, type HostedCaps, type McpLimits } from "./config.ts";
 import { writeAudit } from "./audit.ts";
 import pkg from "../../package.json" with { type: "json" };
-import { countRefusal, timeTool } from "./metrics.ts";
+import { countEventRefusal, countEventRequest, countEventsSent, countHostedRefusal, countRefusal, timeTool, type EVENT_REFUSALS } from "./metrics.ts";
 import type { Tx } from "./store/tx.ts";
 import type { AuthPeek } from "./db.ts";
 
@@ -43,17 +44,22 @@ export function claimsModern(body: unknown): boolean {
   return isPlainObject(meta) && PROTOCOL_VERSION_META_KEY in meta;
 }
 
-// Subscriber calls that end a session: their selection admits no unknown ID (#1097).
+// The `session` argument of a tool call's arguments, removed from them (#1690 §2); undefined when absent.
+function takeSession(args: unknown): unknown {
+  if (!isPlainObject(args) || !("session" in args)) return undefined;
+  const handle = args.session;
+  delete args.session;
+  return handle;
+}
+// The `session` argument's schema in a writable grant's tools/list (#1690 §2).
+const SESSION_ARGUMENT = { type: "string", description: "Your session handle: the `session` value bind returned. Pass it on every call." };
+// Subscriber calls that end a session: their selection runs even after the request aborts (#1535).
 const ENDING_CALLS = new Set<unknown>(["session_end", "delivery_release"]);
 export const MCP_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"];
 // The failure log's class for a dispatched modern call the endpoint's close cut off (#1342): the SDK swallowed its error.
 class EndpointClosedError extends Error { override name = "EndpointClosedError"; }
 // A request the closing endpoint refused before dispatch (closedError): a server cut, whatever its signal says.
 class RequestClosedError extends Error { override name = "RequestClosedError"; constructor() { super("MCP request is closed"); } }
-// The listener's idle timeout (app.ts `idleTimeout`): Bun closes a connection silent this long. A handler that hasn't
-// answered is silent, so the request deadline below fires first and the cut is the server's, logged as such (#1591).
-export const IDLE_TIMEOUT_S = 75;
-const REQUEST_DEADLINE_MS = (IDLE_TIMEOUT_S - 5) * 1000;
 // The reason a request's signal carries when its deadline passed before its handler answered (#1591).
 class RequestDeadlineError extends Error { override name = "RequestDeadlineError"; constructor() { super("MCP request passed the server's deadline"); } }
 type CallToolResult = z.infer<typeof CallToolResultSchema>;
@@ -71,52 +77,59 @@ function capacityRefused(message: string): Response {
 }
 const text = (value: unknown): CallToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
 const LEGACY_GET_PRIME = ": keepalive\n\n";
-// `declared`: the native request's declared delivery (#429), for text only.
-// `instruction`: what the bound text reads from the ownership (its launcher flag and lease), read by `select` for a
-// context makeServer may give the bound text (#807 P3 A7h2).
-type Context = { request: Request; principal: OAuthPrincipal; sessionContext: SessionContext; declared?: DeclaredDelivery; stamp?: { ownership: number; generation: number; holding: boolean }; verdict?: Verdict; role: HostedRole; session: ApplicationSession; info: IdentityInfo; instruction?: { launcher: boolean; leased: boolean }; finish(): void };
+type Context = { request: Request; principal: OAuthPrincipal; sessionContext: SessionContext; stamp?: { ownership: number; generation: number; holding: boolean }; verdict?: Verdict; role: HostedRole; session: ApplicationSession; info: IdentityInfo; finish(): void };
 type Binding = { user: number; email: string; grant: string; role: HostedRole; identity: string };
 // A legacy session whose access token expired with its grant still active sleeps
 // (#476): its admission is released, its sid stays, and the binding's next
 // authenticated request re-admits it. `dormant` holds the separate dormant bound.
 // `controls`: the tail of this protocol session's subscribe/unsubscribe chain; each runs after the previous settles (#431).
-type Legacy = { ref: string; meta?: unknown; server: McpServer; transport: WebStandardStreamableHTTPServerTransport; binding: Binding; principal: OAuthPrincipal; release(): void; subscriptions: Map<string, string | null>; stream?: Live; posts: number; lastUsed: number; stopped: boolean; controls: Promise<unknown>; pruning?: Promise<void>; dormant?: { since: number; release(): void } };
+type Legacy = { ref: string; server: McpServer; transport: WebStandardStreamableHTTPServerTransport; binding: Binding; principal: OAuthPrincipal; release(): void; subscriptions: Map<string, string | null>; stream?: Live; posts: number; lastUsed: number; stopped: boolean; controls: Promise<unknown>; pruning?: Promise<void>; dormant?: { since: number; release(): void } };
 // `seq`: the hosted notice number when the read began; a notice since naming one of its rows makes it stale (#807 P3
-// A7h2, `moved`). `boards`: of the boards authorize was asked about, which the session may receive, read with it
-// (#807 P3 B5a2); a sync judge reads them with no await since, and a board it wasn't asked about is refused.
-type Checked = { row: HostedSession | undefined; root?: HostedSession; seq: number; boards?: Map<string, boolean> };
+// A7h2, `moved`). `sources`: of the §1 sources (docs/server-events.md) authorize was asked about, keyed by uri, which
+// the session may see, read with it (#807 P3 B5a2); a sync judge reads them with no await since, and a source it wasn't
+// asked about is refused.
+type Checked = { row: HostedSession | undefined; root?: HostedSession; seq: number; sources?: Map<string, boolean> };
 type Bound = { row: HostedSession | undefined; root?: HostedSession };
 // `bound`: the binding's row and root as the last read or commit notice left them, which a notice judges (#807 P3
 // A7h2). `rechecking`: the context a re-read of them is in flight for. `noted`: per bound row, the seq of the last
 // notice that carried its facts into `bound`, so a raced re-read keeps those halves and takes its own for the rest (#1486).
-type Live = { context: Context; rows: Set<string>; bound: Bound; rechecking?: Context; noted?: Map<string, number>; uris: Map<string, string | null>; watches: string[]; stream?: OwnedStream; handler?: McpHttpHandler; legacy?: Legacy; stopped: boolean; hint(uri: string): void; stop(): void };
+type Live = { context: Context; rows: Set<string>; bound: Bound; rechecking?: Context; noted?: Map<string, number>; uris: Map<string, string | null>; watches: string[]; stream?: OwnedStream; handler?: McpHttpHandler; legacy?: Legacy; events?: EventsLive; stopped: boolean; hint(uri: string): void; stop(): void };
+// An events/stream live's own half (docs/server-events.md §5, §6): `kick` runs the poll read from its position and sends
+// what it finds; `end` writes the stream's last frame, as it owns its close; `attached` hands it the forwarded stream.
+type EventsLive = { closeAs?: "complete"; readonly opened: boolean; kick(): void; end(): void; attached(stream: OwnedStream): void };
+// The extension's request params: `name` is checked by the schema, the rest by events.ts, which owns their refusals.
+const EVENTS_PARAMS = z.looseObject({ name: z.string() });
+type EventsParams = z.infer<typeof EVENTS_PARAMS> & { arguments?: unknown; cursor?: unknown; maxEvents?: unknown; maxAgeMs?: unknown; heartbeatMs?: unknown };
+type StreamResult = { resultType: "complete"; _meta: Record<string, unknown> };
+const EVENT_REFUSAL_NAMES = new Map<number, (typeof EVENT_REFUSALS)[number]>(Object.entries(EVENT_ERRORS).map(([name, code]) => [code, name as (typeof EVENT_REFUSALS)[number]]));
 
-export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number }) {
+export function createHostedMcp(application: Application, oauth: Pick<ReturnType<typeof createOAuthServer>, "authenticate" | "isAuthorized" | "peekAuthorized" | "isGrantActive" | "issuer" | "resource">, opts: { trustedOrigin: string; now?: () => number; limits?: McpLimits; caps?: HostedCaps; idleSeconds?: number; streamRecheckMs?: number; stopping?: () => boolean; requestDeadlineMs?: number; eventsPollMs?: number; heartbeat?: HeartbeatBounds }) {
   const now = opts.now ?? Date.now;
   const trustedOrigin = new URL(opts.trustedOrigin).origin;
   let closed = false, posts = 0, busListeners = 0;
   const limits = opts.limits ?? DEFAULT_MCP_LIMITS, caps = opts.caps ?? DEFAULT_HOSTED_CAPS;
   // Dormant legacy sessions hold no admission; their own bound reuses the legacy limits (#476).
   type CapacityKind = keyof McpLimits | "dormant";
-  const capacity: Record<CapacityKind, Map<number, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
+  // Counted per authContext (#1690 §2), under each kind's global count.
+  const capacity: Record<CapacityKind, Map<string, number>> = { listen: new Map(), legacy: new Map(), post: new Map(), dormant: new Map() };
   const used: Record<CapacityKind, number> = { listen: 0, legacy: 0, post: 0, dormant: 0 };
   // `detail` adds to the refusal row; a dormant session's rehydration names its `ref` (#494).
   function reserve(kind: CapacityKind, principal: OAuthPrincipal, detail: Record<string, unknown> = {}): (() => void) | undefined {
-    const counts = capacity[kind], user = principal.authed.user_id, limit = limits[kind === "dormant" ? "legacy" : kind];
-    const count = counts.get(user) ?? 0;
-    const scope = used[kind] >= limit.global ? "global" : count >= limit.perUser ? "user" : undefined;
+    const counts = capacity[kind], key = contextKey(authContext(principal)), limit = limits[kind === "dormant" ? "legacy" : kind];
+    const count = counts.get(key) ?? 0;
+    const scope = used[kind] >= limit.global ? "global" : count >= limit.perContext ? "context" : undefined;
     if (scope) {
       countRefusal(`mcp_${kind}`);
       writeAudit(application.repo, application.repo.read, "hosted.capacity_refused", principal.authed.user_email, null, { kind, scope, client_id: principal.clientId, ...detail });
       return undefined;
     }
-    used[kind]++; counts.set(user, count + 1);
+    used[kind]++; counts.set(key, count + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true; used[kind]--;
-      const remaining = counts.get(user)! - 1;
-      if (remaining) counts.set(user, remaining); else counts.delete(user);
+      const remaining = counts.get(key)! - 1;
+      if (remaining) counts.set(key, remaining); else counts.delete(key);
     };
   }
   function isolatedBus(): ServerEventBus {
@@ -176,13 +189,13 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const principal = resourcePrincipal(session);
     return !!principal && await oauth.isAuthorized(principal, r) && !closed;
   } });
-  const hosted = createHostedSessions(application, { now, caps: caps.sessions, ...(opts.idleSeconds ? { idleSeconds: opts.idleSeconds } : {}), isAuthorized: (principal, r) => oauth.isAuthorized(principal, r) });
+  const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
+  const hosted = createHostedSessions(application, { now, caps: caps.sessions, requestDeadlineMs: deadlineMs, ...(opts.idleSeconds ? { idleSeconds: opts.idleSeconds } : {}), isAuthorized: (principal, r) => oauth.isAuthorized(principal, r) });
   const delivery = createDelivery(hosted, { isAuthorized: (principal, r) => oauth.isAuthorized(principal, r), now, caps: caps.leases });
-  type Exchange = { request: Request; address: string; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
+  type Exchange = { request: Request; address: string; live?: Live; protocol: string; principal?: number; identity?: string; session?: string; tool?: string; logged?: boolean; failure?: ApplicationError; meta?: unknown; handle?: unknown; id?: string | number | null; method?: unknown; call?: unknown; refusal?: Response; context?: Context; legacy?: Legacy; lost?: boolean; closedAtFactory?: boolean; cutAtFactory?: boolean };
   const exchanges = new AsyncLocalStorage<Exchange>();
   const deadlineHit = (exchange: Exchange | undefined) => exchange?.request.signal.reason instanceof RequestDeadlineError;
-  const deadlineMs = opts.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
-  const refusalLogs = new RateLimiter({ burst: 1, perSec: 0.1 }, { start() {}, end() {} }, now, 4096);
+  const refusalLogs = rowBudget(now), writeRefusals = rowBudget(now), eventRefusals = rowBudget(now);
   // A request its client abandoned (#1535: it aborted while the request waited, in the write queue or in `select`) is
   // the client's timeout, i.e. server latency, not a server failure: its own line and category, at warn. A request the
   // server cut (#1541) is neither: the endpoint closing, or the app stopping, which cuts every connection before it
@@ -204,8 +217,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     console.error(`[grayboard] hosted MCP failed: ${JSON.stringify({ principal: exchange?.principal, identity: exchange?.identity, session: exchange?.session, tool: exchange?.tool, protocol: exchange?.protocol, ...failureDiagnostic(source, error) })}`);
   };
   const logRefusal = (reason: string, exchange: Exchange, detail: Record<string, unknown> = {}) => {
-    refusalLogs.sweep();
-    if (refusalLogs.size >= 4096 || !refusalLogs.take(exchange.address).ok) return;
+    if (!refusalLogs(exchange.address)) return;
     console.error(`[grayboard] hosted MCP refused: ${JSON.stringify({ reason, address: exchange.address, origin: diagnosticOrigin(exchange.request.headers.get("Origin")), public_origin: trustedOrigin, principal: exchange.principal, identity: exchange.identity, protocol: exchange.protocol, ...detail })}`);
   };
   // A tool's `unauthenticated` refusal past admission (a revoke that landed mid-call, #1312): noted, so the response
@@ -244,41 +256,39 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // The grant and user checks share one auth-generation read (#902). `withRow: false` (a native tool, whose hosted
   // gate reads and settles the row itself) skips the row.
   // `root`: the row's root as read, when no settle wrote since (#899).
-  // `uris`: the resources the caller will judge with the result; a native session's board visibility for them is
+  // `uris`: the resources the caller will judge with the result; a native session's source visibility for them is
   // read first, before the row, so the row's synchronous reuse window stays the last (#807 P3 B5a2).
   async function authorize(context: Context, signal?: AbortSignal, withRow?: true, uris?: Iterable<string>): Promise<Checked>;
   async function authorize(context: Context, signal: AbortSignal | undefined, withRow: false): Promise<void>;
   async function authorize(context: Context, signal?: AbortSignal, withRow = true, uris: Iterable<string> = []): Promise<Checked | void> {
     await authCheck(context, signal);
     if (!withRow) return;
-    const boards = await boardFacts(context, uris);
-    // Holds any row check past its board read (a subscribe's too), where a control may add a uri the read missed and
+    const sources = await sourceFacts(context, uris);
+    // Holds any row check past its source read (a subscribe's too), where a control may add a uri the read missed and
     // `authorizeFor` must read again (#1216).
     await testPauseAsync("mcp:authorize:facts");
     if (cancelled(context, signal)) throw new ApplicationError("unauthenticated", "request cancelled");
     const checked = await rowCheck(context);
     if (cancelled(context, signal)) throw new ApplicationError("unauthenticated", "request cancelled");
-    return { ...checked, boards };
+    return { ...checked, sources };
   }
-  // A native session's boards among `uris` (a uri that names none is refused by `capability` itself).
-  function boardsOf(context: Context, uris: Iterable<string>): string[] {
-    if (context.role !== "native") return [];
-    const out: string[] = [];
-    for (const uri of uris) { try { out.push(parseBoardResourceUri(uri)); } catch { /* capability refuses it */ } }
-    return out;
+  // A native session's sources among `uris` (a uri that names none is refused by `capability` itself).
+  function sourcesOf(context: Context, uris: Iterable<string>): string[] {
+    return context.role === "native" ? [...uris].filter(isSourceUri) : [];
   }
-  // Their visibility for the session's addresses as they stand at the call; `capability` checks the session itself.
-  async function boardFacts(context: Context, uris: Iterable<string>): Promise<Map<string, boolean>> {
-    const boards = boardsOf(context, uris);
-    return boards.length ? application.boardsVisibleTo(application.repo.read, [...context.session.addresses], boards) : new Map();
+  // Their visibility for the session as it stands at the call, by the events view's read rule; `capability` checks
+  // the session itself.
+  async function sourceFacts(context: Context, uris: Iterable<string>): Promise<Map<string, boolean>> {
+    const sources = sourcesOf(context, uris);
+    return sources.length ? resources.sourcesVisible(context.session, sources) : new Map();
   }
   // authorize for a set of uris read after its awaits (a live's, a legacy session's registrations), which a control
-  // may grow meanwhile: read again while a board the set names went unread, up to three times; past that the
-  // unread board is refused, as `capability` refuses one it wasn't asked about.
+  // may grow meanwhile: read again while a source the set names went unread, up to three times; past that the
+  // unread source is refused, as `capability` refuses one it wasn't asked about.
   async function authorizeFor(context: Context, uris: () => Iterable<string>, signal?: AbortSignal): Promise<Checked> {
     for (let attempt = 1; ; attempt++) {
       const checked = await authorize(context, signal, true, uris());
-      if (attempt >= 3 || boardsOf(context, uris()).every(b => checked.boards!.has(b))) return checked;
+      if (attempt >= 3 || sourcesOf(context, uris()).every(u => checked.sources!.has(u))) return checked;
     }
   }
   // authorize's hosted-row part, also a live's recheck (#807 P3 A7h2). The row and root are two pool reads: a commit
@@ -320,9 +330,30 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     application.revalidateNow(context.session, true);
     return true;
   }
+  // The session a request acts as (#1690 §2, §5): a tool call's `session` handle, validated against the principal's
+  // authContext; a subscriber's other methods, the session of the lease its X-Grayboard-Lease names; a native non-tool
+  // method, none (principal only). A refused handle, or none on a tool that needs one, is a missing context carrying
+  // its refusal, which the tool's own gate throws: the exchange still selects, so the refusal is the tool's answer.
+  async function route(request: Request, principal: OAuthPrincipal, role: HostedRole, facts: RequestFacts): Promise<SessionContext> {
+    const exchange = exchanges.getStore();
+    if (exchange?.method === "tools/call") {
+      try {
+        const resolved = await hosted.resolve(principal, exchange.handle, String(exchange.call));
+        if ("id" in resolved) return { ...resolved, ...facts };
+        return { ...resolved, ...facts, ...(sessionRequired(String(exchange.call)) ? { refusal: new ApplicationError("unbound", `unbound; ${UNBOUND_HINT}`) } : {}) };
+      } catch (error) {
+        if (!(error instanceof ApplicationError)) throw error;
+        return { missing: error.message, refusal: error, ...facts };
+      }
+    }
+    if (role === "subscriber") {
+      const id = delivery.sessionOf(principal, request.headers.get("X-Grayboard-Lease"));
+      if (id !== undefined) return { id, raw: id, ...facts };
+    }
+    return { missing: UNBOUND_HINT };
+  }
   // `admit: false` skips hosted admission, for a re-selection the prompting request already paid for (#431).
-  // `instruct: false` skips the bound text's facts, for a selection no makeServer is built for (#1196).
-  async function select(request: Request, admit = true, instruct = true): Promise<Context> {
+  async function select(request: Request, admit = true): Promise<Context> {
     const role = hostedRole(request);
     const principal = await oauth.authenticate(request, roleScopes(role));
     if (principal instanceof Response) {
@@ -332,32 +363,15 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       return refuse(principal);
     }
     setRequestClient(principal.clientId);
-    const meta = exchanges.getStore()?.meta;
-    // A malformed `_meta` field is the client's bug: refused with its own message and logged, so it's diagnosable.
-    const metaRefusal = (reason: string, error: unknown): never => {
-      if (!(error instanceof ApplicationError)) throw error;
-      const exchange = exchanges.getStore();
-      if (exchange) {
-        exchange.principal = principal.authed.user_id;
-        logRefusal(reason, exchange, { client_id: principal.clientId });
-      }
-      return refuse(Response.json({ code: error.code, message: error.message }, { status: 400 }));
-    };
-    let routing: SessionContext;
-    try { routing = sessionContext(principal, meta); }
-    catch (error) { return metaRefusal("session_meta", error); }
-    let declared: DeclaredDelivery | undefined;
-    // Native requests only, before admission: the subscriber role ignores the declaration.
-    try { declared = role === "native" ? deliveryDeclaration(principal, meta) : undefined; }
-    catch (error) { return metaRefusal("delivery_declaration", error); }
+    const routing = await route(request, principal, role, requestFacts(principal, exchanges.getStore()?.meta));
     let selected: Awaited<ReturnType<typeof hosted.snapshot>>;
     try {
-      if (admit) application.admitHosted(principal.authed, "id" in routing ? routing.id : null, role);
+      if (admit) application.admitHosted(principal.authed, principal.clientId, "id" in routing ? routing.id : null, role);
       // A native tool call's end is touched by its tool's gate, which also reuses this selection's verdict (#907). A
       // subscriber's ending call admits no unknown ID (#1097): ending must never start a session.
       const exchange = exchanges.getStore();
       // An ending call's selection always runs (#1535): a client that ends and exits may not wait for the answer.
-      selected = await hosted.snapshot(principal, routing, !(role === "native" && exchange?.method === "tools/call"), !(role === "subscriber" && ENDING_CALLS.has(exchange?.call)), ENDING_CALLS.has(exchange?.call) ? undefined : request.signal);
+      selected = await hosted.snapshot(principal, routing, !(role === "native" && exchange?.method === "tools/call"), ENDING_CALLS.has(exchange?.call) ? undefined : request.signal);
     } catch (error) {
       const exchange = exchanges.getStore();
       if (exchange && error instanceof ApplicationError && error.code === "rate_limited" && typeof error.extra.retry_after_ms === "number" && Number.isFinite(error.extra.retry_after_ms) && error.extra.retry_after_ms > 0) {
@@ -375,7 +389,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       report(error, "hosted-admission");
       throw error;
     }
-    const context: Context = { request, principal, sessionContext: routing, declared, role, ...selected, finish() {
+    const context: Context = { request, principal, sessionContext: routing, role, ...selected, finish() {
       if (!contexts.delete(context)) return;
       principals.delete(context.session);
       application.close(context.session);
@@ -386,13 +400,6 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     if (exchange) { exchange.principal = principal.authed.user_id; exchange.identity = context.session.identityName; exchange.session = context.session.sessionId; }
     try {
       if (closed || request.signal.aborted) throw closedError(request);
-      // The bound text's facts, for a context makeServer would give it (boundInstruction): read here, since the
-      // server's instructions are built synchronously. The selection read the root moments ago (#907).
-      if (instruct && role !== "subscriber" && !context.session.via && !context.session.readOnly && "id" in routing) {
-        const row = context.verdict ? undefined : await hosted.readRow(routing.id);
-        const root = context.verdict?.root ?? (row && await hosted.readRoot(row));
-        context.instruction = { launcher: await application.hostedLauncher(routing.id), leased: root?.lease_deadline != null };
-      }
       if (!await oauth.isAuthorized(principal)) {
         const refusal = await oauth.authenticate(request, roleScopes(role));
         if (refusal instanceof Response) refuse(refusal);
@@ -411,14 +418,17 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     return { user: context.principal.authed.user_id, email: context.principal.authed.user_email, grant: context.principal.grantId, role: context.role, identity: context.session.identityFull };
   }
   function matches(a: Binding, b: Binding) { return a.user === b.user && a.email === b.email && a.grant === b.grant && a.role === b.role; }
-  // Judged from rows already read (a Checked, or a live's `bound`): the pair must be the row and the root it names,
-  // under one ownership (the readRoot check), so a pair a commit split is refused. Whether the root holds a name is
-  // the stamp's (#807 P3 B1b), read with it: it stands while the root's generation matches the stamp's.
+  // A native context has no session (docs/server-events.md §1): it reads sources by its principal, which `authorize`
+  // judges, so its binding always stands. A subscriber's is judged from rows already read (a Checked, or a live's
+  // `bound`): the pair must be the lease's row and the root it names, under one ownership (the readRoot check), so a
+  // pair a commit split is refused. Whether the root holds a name is the stamp's (#807 P3 B1b), read with it: it stands
+  // while the root's generation matches the stamp's.
   function bindingLive(context: Context, bound: Bound) {
+    if (context.role === "native") return true;
     if (!("id" in context.sessionContext)) return false;
     const { row, root } = bound;
     if (!row || !root || root.session_id !== (row.root_session_id ?? row.session_id) || root.ownership_id !== row.ownership_id) return false;
-    return (context.stamp?.holding || root.writes_as !== null) && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
+    return context.stamp?.holding === true && root.ownership_id === context.stamp?.ownership && root.bind_gen === context.stamp.generation;
   }
   // The rows a live's binding reads: its own and its root's (from `row`, its own as its creator read it), fixed at
   // creation (#399). A commit names the one row it changed, so only the lives reading it are checked.
@@ -497,10 +507,29 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       live.stop();
     }));
   }
+  // A bind (or unbind) on the session moved its root's generation under the same ownership, or wrote the row a
+  // never-bound keyed session lacked: what the session reads changed, not its access. The pair must still be one
+  // ownership's, so a split or ended binding is not mistaken for one.
+  function rebound(context: Context, bound: Bound) {
+    if (!("id" in context.sessionContext)) return false;
+    const { row, root } = bound;
+    if (!row || !root || root.session_id !== (row.root_session_id ?? row.session_id) || root.ownership_id !== row.ownership_id) return false;
+    return !context.stamp || root.ownership_id === context.stamp.ownership && root.bind_gen !== context.stamp.generation;
+  }
+  // An events stream the judge stops owns its close (docs/server-events.md §6): a rebind ends it with the empty
+  // result, as the reconnect reads under the new binding; anything else is revocation, `terminated`.
   function judge(live: Live) {
     if (live.stopped) return;
-    try { if (!idle(live) && !bindingLive(live.context, live.bound)) live.stop(); }
-    catch (e) { hostedFailure("mcp.binding", e); live.stop(); }
+    try {
+      if (idle(live) || bindingLive(live.context, live.bound)) return;
+      if (live.events) {
+        const again = rebound(live.context, live.bound);
+        if (again) live.events.closeAs = "complete";
+        // Before `active` the open's refusal answers: no stream was opened to close.
+        if (live.events.opened) streamClosed(live.context, undefined, again ? "rebound" : "unbound");
+      }
+      live.stop();
+    } catch (e) { hostedFailure("mcp.binding", e); live.stop(); }
   }
   // A row from a commit (null: gone) into a live's bound: its own, its root's, or both for a root.
   function note(live: Live, id: string, row: HostedSession | undefined) {
@@ -533,13 +562,14 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     },
   });
   // `checked`: authorize's result for this context, awaited by the caller with no await since (#853).
-  function watchable(context: Context, uri: string, checked: Checked): string | null {
+  // `legacy`: for a legacy protocol session, which watches boards alone.
+  function watchable(context: Context, uri: string, checked: Checked, legacy: boolean): string | null {
     if (!bindingLive(context, checked)) throw new ApplicationError("unbound", "ownership changed; subscribe again with current session context");
-    return capability(context, uri, checked);
+    return capability(context, uri, checked, legacy);
   }
   // watchable's check of the resource itself, past the binding: a subscriber's lease (in memory, against
-  // `checked.row`), a native session's board access (`checked.boards`, read with the row).
-  function capability(context: Context, uri: string, checked: Checked): string | null {
+  // `checked.row`), a native session's source access (`checked.sources`, read with the row).
+  function capability(context: Context, uri: string, checked: Checked, legacy: boolean): string | null {
     if (context.role === "subscriber") {
       const cap = context.request.headers.get("X-Grayboard-Lease");
       if (uri !== "grayboard://inbox" || !cap || !/^[A-Za-z0-9_-]{43}$/.test(cap) ||
@@ -548,9 +578,9 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       }
       return cap;
     }
-    const board = parseBoardResourceUri(uri);
-    application.revalidateNow(context.session);
-    if (checked.boards?.get(board) !== true) throw new ApplicationError("not_found", "resource not found");
+    if (legacy) parseBoardResourceUri(uri);
+    application.revalidateNow(context.session, true);
+    if (checked.sources?.get(uri) !== true) throw new ApplicationError("not_found", "resource not found");
     return null;
   }
   // One authorize for the live's every uri: watchable and describe reuse its row (#853). The uris are read after
@@ -564,32 +594,32 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     return checked;
   }
   function validChecked(live: Live, checked: Checked, context = live.context): Checked {
-    for (const [uri, cap] of live.uris) if (watchable(context, uri, checked) !== cap) throw new ApplicationError("not_found", "resource not found");
+    for (const [uri, cap] of live.uris) if (watchable(context, uri, checked, !!live.legacy) !== cap) throw new ApplicationError("not_found", "resource not found");
     return checked;
   }
   // valid for a live whose stamp is fresh (#899), from the auth cache (phase A): every check but the binding's row,
   // root and holds reads, which nothing could have changed; the lease is checked against the stamped row, unchanged
-  // since. Undefined on an auth cache miss, which phase B checks in full. "boards": a native live, whose board
-  // visibility no stamp covers (membership writes move no generation and send no notice), so phase B reads it alone
-  // (`checkBoards`, #807 P3 B5a2), as the sync read here did each tick.
-  function validStamped(live: Live, s: Stamp, peek: AuthPeek): true | "boards" | undefined {
+  // since. Undefined on an auth cache miss, which phase B checks in full. "sources": a native live, whose source
+  // visibility no stamp covers (membership and hold writes move no generation and send no notice), so phase B reads it
+  // alone (`checkSources`, #807 P3 B5a2), as the sync read here did each tick.
+  function validStamped(live: Live, s: Stamp, peek: AuthPeek): true | "sources" | undefined {
     if (!authPeekCheck(live.context, peek)) return undefined;
-    if (live.context.role === "native" && live.uris.size) return "boards";
-    for (const [uri, cap] of live.uris) if (capability(live.context, uri, { row: s.row, seq: s.seq }) !== cap) throw new ApplicationError("not_found", "resource not found");
+    if (live.context.role === "native" && live.uris.size) return "sources";
+    for (const [uri, cap] of live.uris) if (capability(live.context, uri, { row: s.row, seq: s.seq }, !!live.legacy) !== cap) throw new ApplicationError("not_found", "resource not found");
     return true;
   }
   function addWatch(live: Live, uri: string, checked: Checked) {
     // Every caller has just authorized live.context, with no read since (makeLive's callers, the legacy control).
     if (live.context.role === "native") live.watches.push(resources.watch(live.context.session, uri, {
       changed: () => live.hint(uri), closed: () => live.stop(),
-    }, checked.boards?.get(parseBoardResourceUri(uri)) === true));
+    }, checked.sources?.get(uri) === true));
   }
   // A legacy GET with no watched resource carries nothing a binding governs, so it stays
   // open (idle) across bind changes until a resource subscription attaches it (#431).
   // It receives nothing, so peer_list doesn't show its session (`ApplicationSession.listed`).
   const idle = (live: Live) => !!live.legacy && live.uris.size === 0;
-  // Re-selects an idle legacy GET's context from the subscribing POST: its `_meta` routes the
-  // stream and its headers carry the current token and any lease; the GET's signal keeps the
+  // Re-selects an idle legacy GET's context from the subscribing POST: its headers carry the
+  // current token and any lease, and a subscriber's lease routes the stream (`route`); the GET's signal keeps the
   // lifetime. An idle GET is re-authorized by a POST under the same binding; a GET watching
   // resources keeps its own credentials. Hosted admission isn't charged again: the POST paid it.
   // A refusal, or a GET closed meanwhile, is `unauthenticated`; anything else is a fault.
@@ -598,7 +628,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     const request = new Request(via.url, { method: "GET", headers: via.headers, signal: live.context.request.signal });
     const exchange: Exchange = { ...exchanges.getStore()!, request, refusal: undefined, context: undefined, failure: undefined, logged: false };
     let next: Context;
-    try { next = await exchanges.run(exchange, () => select(request, false, false)); }
+    try { next = await exchanges.run(exchange, () => select(request, false)); }
     catch (error) {
       if (error instanceof ApplicationError) throw error;
       if (exchange.refusal || closed || request.signal.aborted) throw new ApplicationError("unauthenticated", "unauthenticated");
@@ -624,6 +654,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       // live stopped, or a uri dropped, while the check awaited gets no notification (#807 P3 A7d).
       hint(uri) {
         if (live.stopped || !live.uris.has(uri)) return;
+        // An events stream's hint runs its read, which authorizes itself (§5): push is poll driven by the hint.
+        if (live.events) { live.events.kick(); return; }
         track(valid(live).then(() => {
           if (live.stopped || !live.uris.has(uri)) return;
           if (handler) handler.notify.resourceUpdated(uri);
@@ -638,21 +670,24 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         const context = live.context;
         if (legacy && context.role === "native" && live.uris.size) {
           // A lost board must not poison every later GET on this protocol session: its registration goes. Access
-          // rotation alone preserves registrations that remain visible. The read awaits (#807 P3 B5a2), for the
-          // addresses as they stand now; the next GET waits for it (`pruning`). A failed read prunes nothing.
-          const addresses = [...context.session.addresses], uris = [...live.uris.keys()];
+          // rotation alone preserves registrations that remain visible. The read awaits (#807 P3 B5a2), by the read
+          // rule the live was judged by (its principal's, `sourceFacts`); the next GET waits for it (`pruning`). A
+          // failed read prunes nothing.
+          const uris = [...live.uris.keys()];
           const prune = (async () => {
-            const seen = await application.boardsVisibleTo(application.repo.read, addresses, uris.flatMap(uri => { try { return [parseBoardResourceUri(uri)]; } catch { return []; } }));
+            const seen = await sourceFacts(context, uris);
             await testPauseAsync("mcp:legacy:pruned");
-            for (const uri of uris) { try { if (seen.get(parseBoardResourceUri(uri)) === false) legacy.subscriptions.delete(uri); } catch { /* not a board */ } }
+            for (const uri of uris) if (seen.get(uri) === false) legacy.subscriptions.delete(uri);
           })().catch(e => hostedFailure("mcp.stream", e));
           const pruning: Promise<void> = Promise.all([legacy.pruning, prune]).then(() => {});
           legacy.pruning = pruning;
           track(pruning.finally(() => { if (legacy.pruning === pruning) legacy.pruning = undefined; }));
         }
         if (legacy?.stream === live) legacy.stream = undefined;
-        // The SDK closes the source first; application.close releases its observer set.
-        if (live.stream) track(live.stream.stop());
+        // The SDK closes the source first; application.close releases its observer set. An events stream writes its
+        // last frame first, then drains (§6).
+        if (live.events) live.events.end();
+        else if (live.stream) track(live.stream.stop());
         if (handler) track(handler.close());
         if (legacy) { try { legacy.transport.closeStandaloneSSEStream(); } catch (e) { hostedFailure("mcp.stream", e); } }
         try { context.finish(); } catch (e) { hostedFailure("mcp.stream", e); }
@@ -680,10 +715,180 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       },
     };
   }
-  // The bound text follows the ownership: its launcher flag, and (with no declaration) its lease (#531).
-  function boundInstruction(context: Context): string {
-    if (!("id" in context.sessionContext) || !context.instruction) return hostedBoundInstruction(context.info, context.declared);
-    return hostedBoundInstruction(context.info, context.declared, context.instruction.launcher, context.instruction.leased, context.principal.authed.kind === "service");
+  // The Events view's requests (docs/server-events.md §4). The name is checked first: NotFound means only an unknown
+  // name, which has the client re-list.
+  const heartbeatBounds = opts.heartbeat ?? HEARTBEAT_BOUNDS;
+  function eventsRequest(params: EventsParams): { source: Source; paging: PageOptions } {
+    if (params.name !== EVENT_NAME) throw new EventsRefusal(EVENT_ERRORS.NotFound, "NotFound");
+    return { source: parseSource(isPlainObject(params.arguments) ? params.arguments.uri : undefined), paging: pageOptions(params, application.eventDeps.now()) };
+  }
+  // A refusal in the extension's terms: an unreadable source, or a binding that no longer stands, is Forbidden, one
+  // answer whether it is hidden or doesn't exist. `unauthenticated` is noted for the response point's bearer check.
+  // Every refusal counts; a Forbidden one with its request's context and source is also audited
+  // `hosted.events_refused {source, mode}` at most once per grant per ten seconds (eventRefusals, #1690 §7), so a
+  // client polling or reopening another's inbox/<address> is on the record without writing a row per request.
+  function eventsFailure(error: unknown, refused?: { context: Context; source: string; mode: "poll" | "stream" }): never {
+    const forbidden = () => {
+      if (!refused || !eventRefusals(refused.context.principal.grantId)) return;
+      try { auditContext(refused.context, "hosted.events_refused", { source: refused.source, mode: refused.mode, reason: "Forbidden" }); }
+      catch (e) { hostedFailure("mcp.events_refused", e); }
+    };
+    if (error instanceof EventsRefusal) {
+      countEventRefusal(EVENT_REFUSAL_NAMES.get(error.code)!);
+      if (error.code === EVENT_ERRORS.Forbidden) forbidden();
+      throw new ProtocolError(error.code as ProtocolErrorCode, error.message, error.data);
+    }
+    if (error instanceof ApplicationError && (error.code === "unbound" || error.code === "not_found")) {
+      countEventRefusal("Forbidden");
+      forbidden();
+      throw new ProtocolError(EVENT_ERRORS.Forbidden as ProtocolErrorCode, "Forbidden");
+    }
+    noteRefused(error);
+    throw error;
+  }
+  async function pollEvents(params: EventsParams, ctx: ServerContext) {
+    countEventRequest("poll");
+    let refused: Parameters<typeof eventsFailure>[1];
+    try {
+      const context = current(ctx);
+      const { source, paging } = eventsRequest(params);
+      refused = { context, source: source.uri, mode: "poll" };
+      await authorize(context, ctx.mcpReq.signal, false);
+      const r = application.repo.read;
+      const reader = await application.eventReader(r, context.session);
+      const page = await readPage(application.eventDeps, r, reader, source, params.cursor, paging);
+      countEventsSent("poll", page.events.length);
+      return { resultType: "complete" as const, events: page.events.map(e => e.event), cursor: page.cursor, truncated: page.truncated, hasMore: page.hasMore, nextPollMs: opts.eventsPollMs ?? DEFAULT_NEXT_POLL_MS };
+    } catch (error) { return eventsFailure(error, refused); }
+  }
+  // Streams being ended: each waits for its last frame to reach the client, bounded, then stops (§6).
+  const draining = new Set<Promise<unknown>>();
+  let ending = false;
+  // events/stream (§4–6): the live is made, and its watch installed, before the first read, so no append between them
+  // is missed. A refusal before `active` is a JSON-RPC error and no stream; after it, the stream owns its close.
+  async function streamEvents(params: EventsParams, ctx: ServerContext) {
+    countEventRequest("stream");
+    let live: Live | undefined, opened = false, finished: Promise<StreamResult> | undefined;
+    let refused: Parameters<typeof eventsFailure>[1];
+    try {
+      const context = current(ctx);
+      const { source, paging } = eventsRequest(params);
+      refused = { context, source: source.uri, mode: "stream" };
+      const heartbeatMs = grantHeartbeat(params.heartbeatMs, heartbeatBounds);
+      const checked = await authorize(context, ctx.mcpReq.signal, true, [source.uri]);
+      const meta = { [SUBSCRIPTION_ID_META_KEY]: ctx.mcpReq.id };
+      const result: StreamResult = { resultType: "complete", _meta: meta };
+      // Shutdown began while the open awaited: endEventStreams has passed, so the empty result now, and the client
+      // reconnects with its cursor. From here to the live's registration nothing awaits.
+      if (ending) return result;
+      watchable(context, source.uri, checked, false);
+      const created: Live = live = makeLive(context, checked, new Map([[source.uri, null]]));
+      let position: unknown = params.cursor ?? null, sends = 0, dirty = false, running: Promise<void> | undefined;
+      let heartbeat: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined;
+      let settle!: (value: StreamResult) => void;
+      finished = new Promise<StreamResult>(resolve => { settle = resolve; });
+      const send = async (method: string, body: Record<string, unknown>) => {
+        await ctx.mcpReq.notify({ method, params: { ...body, _meta: meta } });
+        sends++;
+        arm();
+      };
+      const arm = () => {
+        clearTimeout(heartbeat);
+        if (created.stopped) return;
+        heartbeat = setTimeout(() => {
+          const before = sends;
+          track(pump().then(() => {
+            if (!created.stopped && sends === before) return send("notifications/events/heartbeat", { cursor: position });
+          }).catch(failed));
+        }, heartbeatMs);
+        heartbeat.unref?.();
+      };
+      // A failure after `active`: the stream is closed and audited, ending with `terminated`.
+      const failed = (error: unknown) => {
+        if (!opened || created.stopped) return;
+        unexpected(error); streamClosed(created.context, error); created.stop();
+      };
+      const read = async () => {
+        do {
+          dirty = false;
+          for (let more = true; more;) {
+            await valid(created);
+            if (created.stopped) return;
+            const page = await readPage(application.eventDeps, application.repo.read, application.eventReaderNow(created.context.session), source, position, paging);
+            if (created.stopped) return;
+            // The first page's `active` carries where it began (its events carry their own); a later page that finds
+            // a gap sends a fresh one with `truncated` (the extension's Cursor Lifecycle). A truncated start's time is
+            // the gap's cutoff, so a reconnect from it isn't told of the same gap again.
+            // `opened` is set before the send: a stop while it awaits then ends the stream after `active`.
+            if (!opened) { opened = true; await send("notifications/events/active", { cursor: page.start, truncated: page.truncated, heartbeatMs }); }
+            else if (page.truncated) await send("notifications/events/active", { cursor: page.start, truncated: true, heartbeatMs });
+            for (const e of page.events) await send("notifications/events/event", { ...e.event, cursor: e.cursor });
+            countEventsSent("push", page.events.length);
+            position = page.cursor;
+            more = page.hasMore && !created.stopped;
+          }
+        } while (dirty && !created.stopped);
+      };
+      const drain = () => {
+        const stream = created.stream;
+        if (!stream) return;
+        const drained = Promise.race([stream.done, new Promise(resolve => setTimeout(resolve, 1000).unref?.())]).then(() => stream.stop());
+        draining.add(drained);
+        track(drained.finally(() => draining.delete(drained)));
+      };
+      // Serialized: a hint while a read runs marks it dirty, and the read runs once more after.
+      const pump = () => {
+        if (running) { dirty = true; return running; }
+        if (created.stopped) return Promise.resolve();
+        const run = running = read().finally(() => { if (running === run) running = undefined; });
+        return run;
+      };
+      const events: EventsLive = {
+        get opened() { return opened; },
+        // A hint's read: a failure before `active` is the open's to answer, so only one after it closes here.
+        kick() { track(pump().catch(failed)); },
+        end() {
+          clearTimeout(heartbeat); clearTimeout(expiry);
+          // Not yet open: the open's own throw answers.
+          if (!opened) return;
+          // The client's own abort: no frame can be sent.
+          if (ctx.mcpReq.signal.aborted || created.context.request.signal.aborted) { settle(result); return; }
+          // Token expiry and shutdown are not revocation: the empty result, and the client reconnects with its cursor.
+          const graceful = events.closeAs === "complete" || ending || closed || created.context.principal.accessExpiry <= now();
+          if (!graceful) countEventRefusal("Terminated");
+          const last = graceful ? Promise.resolve() : send("notifications/events/terminated", { error: { code: EVENT_ERRORS.Forbidden, message: "Forbidden" } });
+          const ended = last.catch(() => {}).then(() => { settle(result); drain(); });
+          draining.add(ended);
+          track(ended.finally(() => draining.delete(ended)));
+        },
+        attached() { if (created.stopped) drain(); },
+      };
+      created.events = events;
+      const exchange = exchanges.getStore();
+      if (exchange) exchange.live = created;
+      await pump();
+      // Stopped (a lost watch, a judge) before `active` was sent; a rebind's stop is the empty result, as after it.
+      if (!opened) { if (events.closeAs === "complete") return result; throw new EventsRefusal(EVENT_ERRORS.Forbidden, "Forbidden"); }
+      auditContext(created.context, "hosted.events_opened", { source: source.uri, client_id: created.context.principal.clientId, grant: created.context.principal.grantId });
+      arm();
+      if (created.stopped) return await finished;
+      // Just before the token expires, the stream ends with the empty result: the client reconnects under a fresh one.
+      expiry = setTimeout(() => {
+        if (created.stopped) return;
+        streamClosed(created.context, undefined, "access_expired");
+        events.closeAs = "complete"; created.stop();
+      }, Math.max(0, created.context.principal.accessExpiry - 1000 - now()));
+      expiry.unref?.();
+      return await finished;
+    } catch (error) {
+      if (opened && live) {
+        // A read after `active` failed during the open: the stream owns its close.
+        if (!live.stopped) { unexpected(error); streamClosed(live.context, error); live.stop(); }
+        return await finished!;
+      }
+      live?.stop();
+      return eventsFailure(error, refused);
+    }
   }
   function makeServer(context: Context, legacy?: Legacy) {
     const { role, info } = context;
@@ -691,10 +896,9 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       supportedProtocolVersions: legacy ? MCP_PROTOCOL_VERSIONS.slice(1) : MCP_PROTOCOL_VERSIONS,
       capabilities: { tools: { listChanged: false }, experimental: { [ATTACHMENT_LIMITS_CAPABILITY]: { ...application.repo.attachmentLimits } } },
       cacheHints: { "resources/list": { ttlMs: 0, cacheScope: "private" }, "resources/read": { ttlMs: 0, cacheScope: "private" } },
-      instructions: role === "subscriber" ? undefined
-        : context.session.via ? hostedChildInstruction(info, context.session.via, context.session.readOnly)
-        : context.session.readOnly ? hostedUnboundInstruction(info.candidates ?? [])
-        : boundInstruction(context),
+      // Principal-only (#1690 §3): no connect names a session; bind, unbind, session_register and whoami {session}
+      // return a session's own text.
+      instructions: role === "subscriber" ? undefined : hostedConnectInstruction(info.candidates ?? []),
     });
     server.server.onerror = error => report(error);
     server.server.registerCapabilities({ resources: { subscribe: true } });
@@ -702,6 +906,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       role, current, issuer: oauth.issuer, resource: oauth.resource, resources, delivery, hosted, leaseHooks,
       authorize() { return authorize(current()); }, refused: noteRefused,
     });
+    // The Events extension (docs/server-events.md §4): 2026-07-28 and the native role only, so a legacy session or the
+    // subscriber role gets the SDK's -32601.
+    if (!legacy && role === "native") {
+      server.server.registerCapabilities({ extensions: { [EVENTS_EXTENSION]: {} } });
+      server.server.setRequestHandler("events/list", { params: z.looseObject({}).optional() }, (_params, ctx) => {
+        countEventRequest("list");
+        current(ctx);
+        return { resultType: "complete", events: [EVENT_TYPE] };
+      });
+      server.server.setRequestHandler("events/poll", { params: EVENTS_PARAMS }, (params, ctx) => pollEvents(params, ctx));
+      server.server.setRequestHandler("events/stream", { params: EVENTS_PARAMS }, (params, ctx) => streamEvents(params, ctx));
+    }
     if (legacy) {
       const control = async (uri: string, ctx: ServerContext, subscribe: boolean) => {
         const context = current(ctx);
@@ -712,11 +928,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
           const checked = await authorize(context, ctx.mcpReq.signal, true, [uri]);
           if (subscribe) {
             if (!legacy.subscriptions.has(uri) && legacy.subscriptions.size >= caps.watches.perSession) { countRefusal("resource_watch"); throw new ApplicationError("bad_request", "resource watch capacity reached"); }
-            const cap = watchable(context, uri, checked);
-            const previous = sessionContext(context.principal, legacy.meta);
-            if (legacy.subscriptions.size && (!("id" in previous) || !("id" in context.sessionContext) || previous.id !== context.sessionContext.id)) {
-              throw new ApplicationError("bad_request", "legacy subscriptions require one session context per protocol session");
-            }
+            const cap = watchable(context, uri, checked, true);
             const idleStream = legacy.stream && idle(legacy.stream) ? legacy.stream : undefined;
             if (idleStream) {
               // An expected refusal falls back to the incompatible path below: the GET ends and its
@@ -743,11 +955,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
             // A session retired or parked meanwhile takes no registration, and the capability is checked again, since
             // an inbox lease may have closed, or the board been lost, while the checks awaited.
             if (legacy.stopped || legacy.dormant) throw new ApplicationError("unauthenticated", "MCP session is closed");
-            if (watchable(context, uri, final) !== cap) throw new ApplicationError("not_found", "resource not found");
+            if (watchable(context, uri, final, true) !== cap) throw new ApplicationError("not_found", "resource not found");
             let compatible = false;
             if (stream && streamChecked && stream.context === streamContext) {
               try {
-                compatible = watchable(streamContext, uri, streamChecked) === cap && (!stream.uris.has(uri) || stream.uris.get(uri) === cap);
+                compatible = watchable(streamContext, uri, streamChecked, true) === cap && (!stream.uris.has(uri) || stream.uris.get(uri) === cap);
               } catch (error) {
                 if (!expected(error)) throw error;
               }
@@ -769,10 +981,9 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
               // with fresh credentials rather than inherit this request's snapshot.
               stream.stop();
             }
-            legacy.meta = exchanges.getStore()?.meta;
             legacy.subscriptions.set(uri, cap);
           } else {
-            watchable(context, uri, checked);
+            watchable(context, uri, checked, true);
             legacy.subscriptions.delete(uri);
             if (legacy.stream?.uris.has(uri)) {
               // Retire the stream and its watches; SDK recovery gets the remaining registrations.
@@ -796,6 +1007,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       server.server.setRequestHandler("resources/unsubscribe", (req, ctx) => serialized(req.params.uri, ctx, false));
     }
     if (role !== "subscriber") registerNativeTools(server, application, hosted, async ctx => { await authorize(current(ctx), ctx.mcpReq.signal, false); return current(ctx); }, (error, tool) => { const exchange = exchanges.getStore(); if (exchange) exchange.tool = tool; noteRefused(error); report(error, "hosted-tool"); }, code => { const exchange = exchanges.getStore(); if (exchange) logRefusal(code, exchange); });
+    if (!context.principal.writable) server.gateTools(READ_ONLY_TOOLS[role], tool => writeRefused(context, tool));
+    else server.listSession(sessionRequired);
     return server;
   }
   const modernFactory = async () => {
@@ -838,19 +1051,35 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
   // access token's expiry (the hourly rollover), else the refusal's code. A
   // stream whose client already closed it isn't the server's stop: it goes unaudited.
   const auditedStreams = new WeakSet<Context>();
-  function streamClosed(context: Context, error: unknown) {
-    if (!("id" in context.sessionContext) || context.request.signal.aborted || auditedStreams.has(context)) return;
+  // `reason` names a close the server chose (an events stream's expiry or shutdown). With no session id the row names
+  // the principal and grant, so a stateless client is on the record too (docs/server-events.md §6).
+  // An events read's refusal is audited as the recheck audits the same lost source: `not_found`.
+  function streamClosed(context: Context, error: unknown, reason?: string) {
+    if (context.request.signal.aborted || auditedStreams.has(context)) return;
     auditedStreams.add(context);
     try {
-      const reason = context.principal.accessExpiry <= now() ? "access_expired" : error instanceof ApplicationError ? error.code : "failed";
-      hosted.auditAs(application.repo.read, context.sessionContext.id, "hosted.stream_closed", { reason, role: context.role, ...(context.stamp ? { ownership: context.stamp.ownership } : {}) }, context.principal);
+      const why = reason ?? (context.principal.accessExpiry <= now() ? "access_expired" : error instanceof ApplicationError ? error.code : error instanceof EventsRefusal ? "not_found" : "failed");
+      auditContext(context, "hosted.stream_closed", { reason: why, role: context.role, ...(context.stamp ? { ownership: context.stamp.ownership } : {}) });
     } catch (e) { hostedFailure("mcp.stream", e); }
+  }
+  // A write tool under a grant that isn't writable (#1683 B): refused `read_only`, counted, and audited at most once per
+  // grant per ten seconds (writeRefusals), so a client looping on a cached write tool can't write unbounded rows.
+  function writeRefused(context: Context, tool: string): CallToolResult {
+    countHostedRefusal("read_only");
+    if (writeRefusals(context.principal.grantId)) {
+      try { auditContext(context, "hosted.write_refused", { tool, reason: "read_only" }); }
+      catch (e) { hostedFailure("mcp.write_refused", e); }
+    }
+    return { ...text(`error: ${tool} needs a write-capable grant, and this client's grant is read-only; it can call ${[...READ_ONLY_TOOLS[context.role]].join(", ")}`), structuredContent: { code: "read_only" }, isError: true };
+  }
+  function auditContext(context: Context, action: "hosted.stream_closed" | "hosted.events_opened" | "hosted.events_refused" | "hosted.write_refused", detail: Record<string, unknown>) {
+    if ("id" in context.sessionContext) hosted.auditAs(application.repo.read, context.sessionContext.id, action, detail, context.principal);
+    else writeAudit(application.repo, application.repo.read, action, context.principal.authed.user_email, null, { ...detail, grant: context.principal.grantId, client_id: context.principal.clientId });
   }
   // Legacy lifecycle transitions are audited with a per-session random ref, never the sid (#476).
   function legacyAudit(legacy: Legacy, action: "hosted.legacy_dormant" | "hosted.legacy_rehydrated" | "hosted.legacy_dropped", detail: Record<string, unknown>) {
     try {
-      const context = sessionContext(legacy.principal, legacy.meta);
-      writeAudit(application.repo, application.repo.read, action, legacy.principal.authed.user_email, "id" in context ? context.id : null, { ...detail, ref: legacy.ref, grant: legacy.principal.grantId, client_id: legacy.principal.clientId });
+      writeAudit(application.repo, application.repo.read, action, legacy.principal.authed.user_email, null, { ...detail, ref: legacy.ref, grant: legacy.principal.grantId, client_id: legacy.principal.clientId });
     } catch (e) { hostedFailure("mcp.legacy", e); }
   }
   function sleep(legacy: Legacy) {
@@ -890,8 +1119,10 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       while (next < items.length) { try { await fn(items[next++]!); } catch (e) { hostedFailure("mcp.stream", e); } }
     }));
   }
-  // An access expiry or revoke is an expected close, audited by streamClosed; only other failures are logged (#494 item 10).
-  const unexpected = (e: unknown) => { if (!(e instanceof ApplicationError && e.code === "unauthenticated")) hostedFailure("mcp.stream", e); };
+  // An access expiry or revoke, a lost binding and a source that turned unreadable are expected closes, audited by
+  // streamClosed; only other failures are logged (#494 item 10).
+  const EXPECTED_CLOSES = new Set(["unauthenticated", "unbound", "not_found"]);
+  const unexpected = (e: unknown) => { if (!(e instanceof EventsRefusal || e instanceof ApplicationError && EXPECTED_CLOSES.has(e.code))) hostedFailure("mcp.stream", e); };
   // A full check under one generation read, which its stamp keeps: a commit after the read moves the generation and
   // stales the stamp. The notice number is read before it, so a notice during the check stales it too.
   async function fullCheck(context: Context, rest: (checked: Checked) => Checked, uris: () => Iterable<string> = () => []): Promise<{ gen: string | undefined; start: number; checked: Checked }> {
@@ -922,18 +1153,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       stamps.delete(context); unexpected(e); streamClosed(context, e); live.stop();
     }
   }
-  // Phase B's board check for a native live phase A passed (`validStamped`'s "boards"): its uris' visibility read
-  // now, judged with no await since, as `capability` judges a full check's (#807 P3 B5a2). Each uri whose board was read
-  // is judged; one a control added while the read awaited waits for the next tick. A lost board stops the live.
-  async function checkBoards(live: Live, context: Context) {
+  // Phase B's source check for a native live phase A passed (`validStamped`'s "sources"): its uris' visibility read
+  // now, judged with no await since, as `capability` judges a full check's (#807 P3 B5a2). Each uri whose source was
+  // read is judged; one a control added while the read awaited waits for the next tick. A lost source stops the live.
+  async function checkSources(live: Live, context: Context) {
     checking.set(context, seq);
     try {
-      const boards = await boardFacts(context, live.uris.keys());
+      const sources = await sourceFacts(context, live.uris.keys());
       await testPauseAsync("mcp:board:checked");
       if (closed || live.stopped || live.context !== context) return;
       for (const [uri, cap] of live.uris) {
-        if (!boardsOf(context, [uri]).every(b => boards.has(b))) continue;
-        if (capability(context, uri, { row: live.bound.row, seq, boards }) !== cap) throw new ApplicationError("not_found", "resource not found");
+        if (!sources.has(uri)) continue;
+        if (capability(context, uri, { row: live.bound.row, seq, sources }, !!live.legacy) !== cap) throw new ApplicationError("not_found", "resource not found");
       }
     } catch (e) {
       if (closed || live.stopped || live.context !== context) return;
@@ -991,7 +1222,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     // A live's stream is in streamContexts too (wrap adds both): valid() just authorized its context (#853).
     // Phase A, synchronous, from the auth cache (#899, #807 P3 A7d): a fresh stamp's checks, which read no hosted row
     // and write nothing. A stale stamp or an auth cache miss waits for phase B's full check, whose settle may commit.
-    const owned = new Set<Context>(), full: [Live, Context][] = [], boardsDue: [Live, Context][] = [], fullStreams: [OwnedStream, Context][] = [];
+    const owned = new Set<Context>(), full: [Live, Context][] = [], sourcesDue: [Live, Context][] = [], fullStreams: [OwnedStream, Context][] = [];
     const t = now();
     let peek: AuthPeek | undefined;
     // A failed generation read leaves every context to phase B, whose own checks close the ones that fail.
@@ -1004,7 +1235,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       try {
         const v = s && validStamped(live, s, peek!);
         if (v === true) continue;
-        if (v === "boards") { boardsDue.push([live, live.context]); checking.set(live.context, seq); continue; }
+        if (v === "sources") { sourcesDue.push([live, live.context]); checking.set(live.context, seq); continue; }
       }
       catch (e) { unexpected(e); streamClosed(live.context, e); live.stop(); continue; }
       full.push([live, live.context]); checking.set(live.context, seq);
@@ -1021,7 +1252,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     // drives the timer by hand, to which it's returned.
     const phaseB = Promise.all([
       bounded(full, ([live, context]) => checkLive(live, context, t)),
-      bounded(boardsDue, ([live, context]) => checkBoards(live, context)),
+      bounded(sourcesDue, ([live, context]) => checkSources(live, context)),
       bounded(fullStreams, ([stream, context]) => checkStream(stream, context, t)),
       bounded(legacies, sweepLegacy),
     ]).then(() => {}, e => hostedFailure("mcp.stream", e));
@@ -1055,7 +1286,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
     }, live?.legacy ? new TextEncoder().encode(LEGACY_GET_PRIME) : undefined);
     forwarding.add(wrapped.stream);
     streamContexts.set(wrapped.stream, context);
-    if (live) { live.stream = wrapped.stream; if (live.stopped) track(wrapped.stream.stop()); }
+    if (live) {
+      live.stream = wrapped.stream;
+      if (live.events) live.events.attached(wrapped.stream);
+      else if (live.stopped) track(wrapped.stream.stop());
+    }
     return wrapped.response;
   }
   return {
@@ -1119,8 +1354,11 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         if (body instanceof Response) { releasePost(); return body; }
         timer = setTimeout(() => deadline.abort(new RequestDeadlineError()), Math.max(0, deadlineMs - (reading - arrived)));
         const req = body.request;
-        const parsed = body.parsedBody as { id?: string | number | null; method?: unknown; params?: { _meta?: unknown; name?: unknown } } | undefined;
-        return await exchanges.run({ ...boundary, request: req, meta: parsed?.params?._meta, id: parsed?.id, method: parsed?.method, call: parsed?.method === "tools/call" ? parsed.params?.name : undefined }, async () => {
+        const parsed = body.parsedBody as { id?: string | number | null; method?: unknown; params?: { _meta?: unknown; name?: unknown; arguments?: unknown } } | undefined;
+        // A tool call's `session` handle (#1690 §2), taken out of its arguments here, before any SDK handler, write
+        // dedup fingerprint, audit or argument log can see it; `select` validates it.
+        const handle = parsed?.method === "tools/call" ? takeSession(parsed.params?.arguments) : undefined;
+        return await exchanges.run({ ...boundary, request: req, meta: parsed?.params?._meta, handle, id: parsed?.id, method: parsed?.method, call: parsed?.method === "tools/call" ? parsed.params?.name : undefined }, async () => {
           const exchange = exchanges.getStore()!;
           let live: Live | undefined;
           let ownHandler: McpHttpHandler | undefined;
@@ -1135,14 +1373,39 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
             if (!legacyRequest) {
               // Only a body naming the method can parse, so the schema's zod parse runs on listens alone (#940).
               const listen = isPlainObject(body.parsedBody) && body.parsedBody.method === "subscriptions/listen" ? SubscriptionsListenRequestSchema.safeParse(body.parsedBody) : undefined;
-              if (listen?.success) {
+              const eventsMethod = parsed?.method === "events/poll" || parsed?.method === "events/stream" ? parsed.method : undefined;
+              // The extension's routing header (SEP-2243), which the SDK checks only for its own methods: missing is a
+              // mismatch too.
+              if (eventsMethod) {
+                const header = req.headers.get("Mcp-Name");
+                const name = header === null ? undefined : decodeNameHeader(header);
+                if (name === undefined || !isPlainObject(parsed?.params) || name !== parsed.params.name) {
+                  countEventRefusal("HeaderMismatch"); releasePost();
+                  return Response.json({ jsonrpc: "2.0", id: parsed?.id ?? null, error: { code: EVENT_ERRORS.HeaderMismatch, message: "HeaderMismatch" } }, { status: 400 });
+                }
+              }
+              if (eventsMethod === "events/stream") {
+                if (ending) { releasePost(); return new Response("MCP endpoint is closing", { status: 503 }); }
+                // A stream takes a listen slot, not a POST slot: the extension exempts it from the request cap (§6).
+                releaseListen = reserve("listen", principal);
+                if (!releaseListen) {
+                  countEventRefusal("ResourceExhausted"); releasePost(); // mcp_listen counted in reserve()
+                  return Response.json({ jsonrpc: "2.0", id: parsed?.id ?? null, error: { code: EVENT_ERRORS.ResourceExhausted, message: "ResourceExhausted", data: { limit: "streams" } } }, { status: 429 });
+                }
+                releasePost();
+                exchange.context = await select(req);
+                response = await modern.fetch(req, { parsedBody: body.parsedBody });
+                live ??= exchange.live;
+              } else if (listen?.success) {
                 releaseListen = reserve("listen", principal);
                 if (!releaseListen) { releasePost(); return new Response("MCP listen capacity reached", { status: 429 }); } // counted in reserve()
+                // A listen holds the listen cap, not a POST slot (§6).
+                releasePost();
                 const context = exchange.context = await select(req);
                 const uris = listen.data.params.notifications.resourceSubscriptions ?? [];
                 if (uris.length > caps.watches.perSession) { countRefusal("resource_watch"); throw new ApplicationError("bad_request", "resource watch capacity reached"); }
                 const checked = await authorize(context, undefined, true, uris);
-                const authorized = new Map(uris.map(uri => [uri, watchable(context, uri, checked)]));
+                const authorized = new Map(uris.map(uri => [uri, watchable(context, uri, checked, false)]));
                 ownHandler = createMcpHandler(modernFactory, { legacy: "reject", keepAliveMs: 5000, bus: isolatedBus(), onerror: error => report(error) });
                 live = makeLive(context, checked, authorized, ownHandler);
                 response = await ownHandler.fetch(req, { parsedBody: body.parsedBody });
@@ -1154,10 +1417,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
               const sid = req.headers.get("Mcp-Session-Id");
               let legacy = sid ? legacySessions.get(sid) : undefined;
               if (sid && !legacy) { releasePost(); return new Response("unknown MCP session", { status: 404 }); }
-              // A GET or DELETE replays the creating POST's `_meta` for routing; its model and effort are stale by then (#364).
-              if (req.method !== "POST" && legacy) exchange.meta = withoutFacts(legacy.meta);
               // Only a session's creating POST builds a server (makeServer): the rest skip the bound text's facts.
-              const context = exchange.context = await select(req, true, !legacy);
+              const context = exchange.context = await select(req);
               // The timer may have dropped this sid while identity selection awaited.
               if (legacy?.stopped) { context.finish(); releasePost(); return new Response("unknown MCP session", { status: 404 }); }
               if (legacy?.dormant) {
@@ -1186,7 +1447,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
                 if (req.method !== "POST") { context.finish(); releasePost(); return new Response("missing MCP session", { status: 400 }); }
                 const release = reserve("legacy", principal);
                 if (!release) { context.finish(); releasePost(); return new Response("MCP session capacity reached", { status: 429 }); } // counted in reserve()
-                legacy = { ref: crypto.randomUUID(), meta: exchange.meta, binding: binding(context), principal, release, subscriptions: new Map(), posts: 0, lastUsed: now(), stopped: false, controls: Promise.resolve() } as Legacy;
+                legacy = { ref: crypto.randomUUID(), binding: binding(context), principal, release, subscriptions: new Map(), posts: 0, lastUsed: now(), stopped: false, controls: Promise.resolve() } as Legacy;
                 const created = legacy;
                 newLegacy = legacy;
                 legacy.transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), keepAliveMs: 5000,
@@ -1212,7 +1473,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
                 if (legacy.stream) { context.finish(); releasePost(); return new Response("MCP GET already active", { status: 409 }); }
                 const uris = new Map<string, string | null>();
                 for (const [uri, cap] of legacy.subscriptions) {
-                  if (watchable(context, uri, checked) !== cap) throw new ApplicationError("not_found", "resource not found");
+                  if (watchable(context, uri, checked, true) !== cap) throw new ApplicationError("not_found", "resource not found");
                   uris.set(uri, cap);
                 }
                 live = makeLive(context, checked, uris, undefined, legacy);
@@ -1269,6 +1530,18 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       } catch (error) { report(error, "hosted-fetch", boundary); releasePost(); return Response.json({ code: "internal", message: "internal error" }, { status: 500 }); }
       finally { clearTimeout(timer); pendingRequests.delete(pendingRequest); finishRequest(); }
     },
+    // Server shutdown's first step (app.ts stop), before connections are cut: each events stream ends with the empty
+    // result, audited `shutdown`, and its last frame is drained, so its client reconnects with its cursor (§6).
+    async endEventStreams() {
+      ending = true;
+      for (const live of [...lives]) {
+        if (!live.events || live.stopped) continue;
+        streamClosed(live.context, undefined, "shutdown");
+        live.events.closeAs = "complete";
+        live.stop();
+      }
+      while (draining.size) await Promise.allSettled([...draining]);
+    },
     async close() {
       closed = true;
       clearInterval(timer);
@@ -1276,6 +1549,8 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
       for (const live of [...lives]) live.stop();
       for (const legacy of [...legacyDormant]) drop(legacy, "shutdown");
       for (const legacy of [...legacyAll]) retire(legacy);
+      // An events stream's last frame before its forwarding stops.
+      while (draining.size) await Promise.allSettled([...draining]);
       // A failed drain or lease detach mustn't skip the final heartbeat or leave
       // the hosted timer running against a closed database (#423).
       try { await Promise.all([...forwarding].map(stream => stream.stop())); }
@@ -1311,7 +1586,54 @@ const WHOAMI_INPUT = z.strictObject({});
 // disabled tool, this defers to the SDK unchanged.
 const INPUT_SCHEMA_JSON = new WeakMap<object, Record<string, unknown>>();
 type RegisteredTools = Record<string, { enabled: boolean; inputSchema?: object } | undefined>;
+// A grant that isn't writable (#1683 B, docs/server-hosted-mcp.md) lists only the tools it can call, per role: the
+// reads that need no bound name, and whoami. Its tools stay registered, so a call to an unlisted one reaches the gate
+// below and gets the `read_only` refusal, audited, not the SDK's unaudited "Tool disabled".
+export const READ_ONLY_TOOLS: Record<HostedRole, ReadonlySet<string>> = {
+  native: new Set(["whoami", ...UNBOUND_READS]),
+  subscriber: new Set(["whoami"]),
+};
+type ToolsHandler = (request: { params?: { name?: unknown } }, ctx: ServerContext) => Promise<Record<string, unknown>>;
 export class HostedMcpServer extends McpServer {
+  // Filters tools/list to `listed` and refuses a tools/call of a registered tool outside it with `refuse`, before the
+  // SDK validates its arguments. It wraps the SDK's stored handlers (setToolRequestHandlers puts both in
+  // `server._requestHandlers`, a Map, when the server is built with the tools capability), so call it once the
+  // server is built; it throws if the SDK no longer stores them there, rather than serve an ungated list.
+  gateTools(listed: ReadonlySet<string>, refuse: (name: string) => CallToolResult) {
+    const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
+    const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
+    const call = handlers instanceof Map ? handlers.get("tools/call") as ToolsHandler | undefined : undefined;
+    if (!(handlers instanceof Map) || typeof list !== "function" || typeof call !== "function") throw new Error(`@modelcontextprotocol/server ${pkg.dependencies["@modelcontextprotocol/server"]} stores no tools/list and tools/call handlers in Server._requestHandlers: the #1683 read-only gate in src/server/mcp.ts needs updating for this SDK`);
+    const registered = (this as unknown as { _registeredTools: RegisteredTools })._registeredTools;
+    handlers.set("tools/list", async (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
+      const result = await list(request, ctx);
+      return { ...result, tools: (result.tools as { name: string }[]).filter(tool => listed.has(tool.name)) };
+    });
+    handlers.set("tools/call", (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
+      const name = request.params?.name;
+      if (typeof name === "string" && !listed.has(name) && Object.hasOwn(registered, name)) return Promise.resolve(refuse(name));
+      return call(request, ctx);
+    });
+  }
+  // A writable grant's tools/list gives each tool its `session` handle argument (#1690 §2), required where the tool
+  // needs a session (`required`). The registered validation schemas stay session-free: the exchange took the
+  // argument out of the call before the SDK validates it (takeSession).
+  listSession(required: (name: string) => boolean) {
+    const handlers = (this.server as unknown as { _requestHandlers?: unknown })._requestHandlers;
+    const list = handlers instanceof Map ? handlers.get("tools/list") as ToolsHandler | undefined : undefined;
+    if (!(handlers instanceof Map) || typeof list !== "function") throw new Error(`@modelcontextprotocol/server ${pkg.dependencies["@modelcontextprotocol/server"]} stores no tools/list handler in Server._requestHandlers: the #1690 session argument in src/server/mcp.ts needs updating for this SDK`);
+    handlers.set("tools/list", async (request: Parameters<ToolsHandler>[0], ctx: ServerContext) => {
+      const result = await list(request, ctx);
+      return { ...result, tools: (result.tools as { name: string; inputSchema: { properties?: Record<string, unknown>; required?: string[] } }[]).map(tool => ({
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: { session: SESSION_ARGUMENT, ...tool.inputSchema.properties },
+          ...(required(tool.name) ? { required: ["session", ...(tool.inputSchema.required ?? [])] } : {}),
+        },
+      })) };
+    });
+  }
   override toolInputSchemaJson(name: string): Record<string, unknown> | undefined {
     const tool = (this as unknown as { _registeredTools?: RegisteredTools })._registeredTools?.[name];
     if (!tool?.enabled || tool.inputSchema === undefined) return super.toolInputSchemaJson(name);
@@ -1392,11 +1714,11 @@ function registerNativeTools(server: McpServer, application: Application, hosted
   // The shared bind/unbind definitions (BIND_TOOL, UNBIND_TOOL), with the hosted input both roles take.
   server.registerTool(BIND_TOOL.name, { description: `${BIND_TOOL.description} Until you hold a name, you can read boards, peers and claims, but not send or receive.`, _meta: BIND_TOOL._meta,
     inputSchema: HOSTED_BIND_INPUT }, async (args, ctx) => {
-    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.declared, context.request.signal, context.verdict); }); }
+    try { return await timeTool("bind", async () => { const context = await current(ctx); return hosted.bind(context.principal, context.sessionContext, args, context.request.signal, context.verdict); }); }
     catch (e) { return bindRefusal(e, "bind"); }
   });
   server.registerTool(UNBIND_TOOL.name, { description: UNBIND_TOOL.description, inputSchema: HOSTED_UNBIND_INPUT }, async (args, ctx) => {
-    try { return await timeTool("unbind", async () => { const context = await current(ctx); return hosted.unbind(context.principal, context.sessionContext, args, context.declared, context.request.signal); }); }
+    try { return await timeTool("unbind", async () => { const context = await current(ctx); return hosted.unbind(context.principal, context.sessionContext, args, context.request.signal); }); }
     catch (e) { return bindRefusal(e, "unbind"); }
   });
   // The definitions local serves too (src/core/tools.ts), with files named by uploaded IDs (#385).

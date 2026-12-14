@@ -107,6 +107,8 @@ var VALUE_OPTS = new Set(["-C", "--cd", "--directory", "--project", "-E", "--env
 var SESSION_FACT_MAX = 64;
 
 // src/shared/session_meta.ts
+var handleLine = (handle) => `Your session handle is ${handle}; pass it as "session" to every tool.`;
+var HANDLE_LINE = new RegExp(`\\s*${handleLine("HANDLE").replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace("HANDLE", "gbs_[A-Za-z0-9_-]{43}")}`, "g");
 function validSourceId(raw) {
   return typeof raw === "string" && raw.length > 0 && raw.length <= 1024 && !/[\x00-\x1f\x7f]/.test(raw);
 }

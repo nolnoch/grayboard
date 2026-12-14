@@ -190,7 +190,7 @@ test("refresh-adapters in local mode installs the hooks on a pre-#551 setup, kee
   expect(f.run("refresh-adapters")).not.toContain("Installed grayboard's hooks");
 });
 
-test("refresh-adapters in server mode updates an enabled plugin, skips a disabled or absent one, reports a failed update, and warns about a repo .mcp.json entry (#443)", () => {
+test("refresh-adapters updates an enabled plugin, signed in or not (#1719), skips a disabled or absent one, reports a failed update, and warns about a repo .mcp.json entry (#443)", () => {
   const f = fixture();
   f.signIn();
   writeFileSync(join(f.root, ".mcp.json"), JSON.stringify({ mcpServers: { grayboard: { command: "grayboard", args: ["mcp"] } } }));
@@ -216,7 +216,14 @@ test("refresh-adapters in server mode updates an enabled plugin, skips a disable
   writeFileSync(join(f.root, ".mcp.json"), "{ // not JSON");
   expect(f.run("refresh-adapters")).toContain(`${join(f.root, ".mcp.json")} isn't valid JSON, so it wasn't checked for a grayboard entry`);
   f.argv();
+  // Signed out (#1719): the enabled plugin, which holds its own sign-in, still updates.
+  rmSync(join(f.root, ".mcp.json"));
+  rmSync(join(f.root, "credentials"));
+  expect(f.run("refresh-adapters")).toContain(`Claude Code plugin grayboard@grayboard: already at the latest version (${pkg.version}).`);
+  expect(f.argv()).toEqual(UPDATE);
+  expect(f.hook()).toBeUndefined();
   // Disabled: left alone.
+  f.signIn();
   writeFileSync(join(f.root, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "grayboard@grayboard": false } }));
   f.run("refresh-adapters");
   expect(f.argv()).toEqual([]);

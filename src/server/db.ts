@@ -1,15 +1,17 @@
 import type { Database } from "bun:sqlite";
-import type { EndedChild, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
-import type { HostedPatch, HostedStore } from "./store/hosted.ts";
+import type { EndedChild, HandleLookup, HostedHandle, HostedSession, HostedEnd, LostReader, HostedLost } from "./hosted-types.ts";
+import { grantExpiredDue, type HostedPatch, type HostedStore } from "./store/hosted.ts";
 import { testPause } from "../shared/testpause.ts";
 import { makeAuthCache, type AuthPeek } from "./store/auth_cache.ts";
 import { queueFor } from "./store/queue.ts";
 import { isThenable } from "./store/tx_base.ts";
 import { makeNotices } from "./store/notices.ts";
+import { appended, ownAppended } from "../core/appended.ts";
+import { makeAppendedSignal, type AppendedListener } from "../shared/appended.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
+import { acknowledge, redeliveryFacts, aliasScopeRows, authorAddresses, claimQueuePost, humansAmong, insertOutbox, insertPost, lastPostId, postsAfter, queueLaneRows, subscriberRows, threadFacts, insertBoard, isHuman, readRows, setArchived, setMute, threadRoot, type AliasScopeRow, ALIAS_SESSION_SQL, boardViewRows, openSummaryRows, setQueueParticipation, whoRows, writeStatus, type UnboundFacts, ensureBoard, forgetHandle, isSubscribed, markHuman, prunePosts, setSubscription, unsubscribeScope, catalogPage, getBoard, getPost, HOLD_ORDER, lastSeen, pendingDigests, pendingPushes, snapshotPage, pruneEndedIds, registerId, writeAliasMeta, setIdFacts, setPlace, touchAlias, touchId, type CoreDb, setAccess, type Access } from "../core/boards.ts";
 import { ackQueueClaim, addClaimWatch, claimRow, claimWatchers, expireClaims, holderUser, listClaims, liveClaim, logEvent, recentClaimEvents, releaseClaim, removeClaimWatch, takeClaim, takeClaimWatchers } from "../core/claims.ts";
 import { addressSet, aliasUser, aliasUses, dropHold, holderOf, holdsOf, idRow, idStatuses, logBinding, unendedIds } from "../core/bindings.ts";
 import type { AuditAction } from "./audit.ts";
@@ -30,18 +32,18 @@ import { blobStore } from "./blobs.ts";
 import { requestOrigin } from "./request_context.ts";
 import { GOOGLE_ISSUER } from "./idp_google.ts";
 import { LOGIN_SCOPE, OAUTH_SCOPES } from "./oauth-config.ts";
-import type { CredentialSource, ServiceCredential, OAuthStore, OAuthAuthorization, OAuthRequest, OAuthBrowserSession, OAuthCode, OAuthGrant, OAuthTokenPair, OAuthAccess, OAuthFailure } from "./oauth-types.ts";
+import type { CredentialSource, GrantCapabilityMigration, ServiceCredential, OAuthStore, OAuthAuthorization, OAuthRequest, OAuthBrowserSession, OAuthCode, OAuthGrant, OAuthTokenPair, OAuthAccess, OAuthFailure } from "./oauth-types.ts";
 import { GRANT_LIST_MAX } from "./oauth-types.ts";
-import { accessFits, accessLookup, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
+import { accessFits, accessLookup, grantWritable, BROWSER_SESSIONS, browserData, browserSessionInput, clampPair, clientLookup, codeData, codeInput, grantInput, isLogin, LIVE_SECRETS,
   loginInput, lookup, MINT_WINDOW_MS, mintInput, requestData, requestInput, REQUESTS_PER_BROWSER, REQUESTS_TOTAL, sameAuthorization, rotationBinding, secretLookup,
   grantSummary, serviceCredentialInput, serviceSecretInput, successorInput, time, userGrantLookup, userLookup } from "./oauth-rules.ts";
 import { AuthorityLost, LastOwner, MissingParent, MissingPost, PrincipalTaken } from "./store/errors.ts";
 import type { Alias, AliasesStore } from "./store/aliases.ts";
 import type { MessageRow, MessagesStore, RetractResult } from "./store/messages.ts";
 import type { AttachmentsStore } from "./store/attachments.ts";
-import type { BindingsStore } from "./store/bindings.ts";
+import type { BindingEventRecord, BindingsStore } from "./store/bindings.ts";
 import type { BoardsStore } from "./store/boards.ts";
-import type { ClaimsStore } from "./store/claims.ts";
+import type { ClaimEventRecord, ClaimsStore } from "./store/claims.ts";
 import type { CursorsStore } from "./store/cursors.ts";
 import type { AdminStore } from "./store/admin.ts";
 import { makeSqliteAdmin } from "./store/admin_sqlite.ts";
@@ -291,6 +293,10 @@ export interface Repo {
   // outside writer's notice still in flight). The hosted gate reads equal values as "no auth commit between them"
   // (#807 P3 A7d2b), which only this contract makes sound; authGeneration's equality (#899) promises less.
   commitGeneration(): string | undefined;
+  // The "record appended" signal (shared/appended.ts, docs/server-events.md §5): `fn` is told after each commit that
+  // appended a row to one of the events view's streams. It runs in that commit's flush: it must not write or await the
+  // store there. Returns its unsubscribe.
+  onAppended(fn: AppendedListener): () => void;
   oauth: OAuthStore;
   hosted: RepoHosted;
   users: UsersStore;
@@ -400,7 +406,7 @@ export function openDatabase(path: string, opts: OpenOptions): { db: Database; r
     initSchema(d);
     initCoreSchema(d);
     adminIndexes(d);
-    migrateHostedHolds(d);
+    migrateHostedHolds(d, (opts.now ?? Date.now)());
     recordChildRoots(d);
     sweepStaleLaunchers(d, (opts.now ?? Date.now)());
     seedSchema(d, first, firstRoles);
@@ -442,15 +448,26 @@ function authGenerationTriggers(db: Database): void {
 // column an old index covered without a rebuild, and schema changes here are additive, so
 // the column stays, unread and unwritten. A row an older release bound has its name copied
 // into alias_holds once (a v2.x server already wrote the matching hold, so this is normally
-// a no-op), then cleared, so a later open finds nothing to do. writes_as: the alias a
-// tools-only hosted root writes as. Runs after initCoreSchema, which creates alias_holds.
-function migrateHostedHolds(db: Database): void {
+// a no-op), then cleared, so a later open finds nothing to do. writes_as (a removed tools-only root's alias, #1690 §3)
+// and suggested (#443, now an argument of the subscriber whoami) stay for the same reason, unread and unwritten. Runs
+// after initCoreSchema, which creates alias_holds.
+function migrateHostedHolds(db: Database, now: number): void {
   const cols = new Set((db.prepare(`PRAGMA table_info(hosted_sessions)`).all() as { name: string }[]).map((c) => c.name));
   if (!cols.has("writes_as")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN writes_as TEXT`);
-  // The name a root's first request suggested (#443): written at insert, never updated.
   if (!cols.has("suggested")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN suggested TEXT`);
+  // A root's declared delivery (#1690 §3, session_update): "push" or "poll" and its channel source; null with none.
+  if (!cols.has("delivery_mode")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN delivery_mode TEXT`);
+  if (!cols.has("delivery_source")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN delivery_source TEXT`);
   // When the sweep parked an idle child (#566); null while active.
   if (!cols.has("parked_at")) db.exec(`ALTER TABLE hosted_sessions ADD COLUMN parked_at INTEGER`);
+  // When the row's grant expires (#1683 B), written wherever grant_id is: the sweep ends a root past it (grant_expired).
+  // Backfilled once with the column, from the row's grant, or the cutover time for a row whose grant cleanup deleted
+  // (grant_id has no foreign key), so that row ends once idle.
+  if (!cols.has("grant_expires_at")) {
+    db.exec(`ALTER TABLE hosted_sessions ADD COLUMN grant_expires_at INTEGER`);
+    db.run(`UPDATE hosted_sessions SET grant_expires_at = COALESCE((SELECT g.expires_at FROM oauth_grants g WHERE g.id = hosted_sessions.grant_id), ?)`, [now]);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_hosted_grant_expiry ON hosted_sessions(grant_expires_at)`);
   // `all()` reads the active rows and `children()` a root's: a long ownership's parked backlog stays off both scans.
   db.exec(`CREATE INDEX IF NOT EXISTS idx_hosted_parked ON hosted_sessions(parked_at); CREATE INDEX IF NOT EXISTS idx_hosted_root ON hosted_sessions(root_session_id)`);
   db.exec(`
@@ -560,6 +577,17 @@ function initSchema(db: Database): void {
       told_at INTEGER, reported_at INTEGER, seen_at INTEGER,
       PRIMARY KEY (session_id, alias)
     );
+    -- A hosted session's handle (#1690 §2): the secret a call names its session by, stored only as its SHA-256, bound to
+    -- the authContext (user_id, client_id) that minted it. Its own table because an end deletes the hosted_sessions
+    -- row (and a child has none of its own past its release), so only this row can answer session_ended after it. An end
+    -- sets ended_at/end_reason in its transaction; ended rows are pruned nightly past GRAYBOARD_HOSTED_HANDLE_RETENTION_SECONDS (retention.ts). presented_at: the
+    -- first call that carried it, which tells a held session from one whose bind answer may have been lost.
+    CREATE TABLE IF NOT EXISTS hosted_handles (
+      handle_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, root_session_id TEXT,
+      user_id INTEGER NOT NULL REFERENCES users(id), client_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL, presented_at INTEGER, ended_at INTEGER, end_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_hosted_handles_ended ON hosted_handles(ended_at);
     -- Server-wide scalar state. alive_at: the server's last heartbeat (epoch ms),
     -- so a restart can credit hosted leases with the downtime (#423). builtin_clients:
     -- when this database first ran with the built-in OAuth clients (#429), which revoked
@@ -1049,6 +1077,9 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
   // The hosted change notices (store/notices.ts), each waiting on this connection's commit frames.
   const notices = makeNotices((_tx, effect) => afterCommit(db, effect));
   const { change, marks } = notices;
+  const appendedSignal = makeAppendedSignal();
+  // After the caller's transaction commits (now, outside one).
+  ownAppended(db, a => { if (appendedSignal.active) afterCommit(db, () => appendedSignal.emit(a)); });
   const hosted = makeHostedStore(db, sessionEnd);
   const { ends: _ends, ...hostedStore } = hosted;
   const oauth = makeOAuthStore(hosted);
@@ -1130,6 +1161,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       return posted(db, fn, committed, what);
     },
     read: sqliteRead(db),
+    onAppended: appendedSignal.subscribe,
     authRead: auth.authRead,
     authPeek: auth.authPeek,
     authGeneration: auth.authGeneration,
@@ -1374,6 +1406,10 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       release: async (tx, address, id) => dropHold(sqliteOf(tx), address, id),
       // A stamp the caller doesn't give is core's default (Date.now), as when the server called core directly.
       log: async (tx, id, name, event, detail = null, at) => logBinding(sqliteOf(tx), id, name, event, detail, at),
+      eventsAfter: async (r, afterId, limit) => sqliteOf(r).query<BindingEventRecord, [number, number]>(
+        `SELECT id, name, event, at FROM binding_events WHERE id > ? AND event != 'refused' ORDER BY id ASC LIMIT ?`).all(afterId, limit),
+      lastEventId: async (r) => sqliteOf(r).query<{ id: number }, []>(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM binding_events WHERE event != 'refused'`).get()!.id,
       touchAlias: async (tx, address, now) => touchAlias(sqliteOf(tx), address, now),
       touchId: async (tx, id, now) => touchId(sqliteOf(tx), id, now),
       registerId: async (tx, facts) => registerId(sqliteOf(tx), facts),
@@ -1417,6 +1453,11 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       take: async (tx, t) => takeClaim(sqliteOf(tx), t),
       release: async (tx, key, holder, now) => releaseClaim(sqliteOf(tx), key, holder, now),
       recentEvents: async (r, key) => recentClaimEvents(sqliteOf(r), key),
+      eventsAfter: async (r, afterId, limit) => sqliteOf(r).query<ClaimEventRecord, [number, number]>(
+        `SELECT id, key, handle, event, note, board, expires_at, held_by, at FROM claim_events
+         WHERE id > ? AND event != 'refused' AND substr(key, 1, 6) != 'queue:' ORDER BY id ASC LIMIT ?`).all(afterId, limit),
+      lastEventId: async (r) => sqliteOf(r).query<{ id: number }, []>(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM claim_events WHERE event != 'refused' AND substr(key, 1, 6) != 'queue:'`).get()!.id,
       watchers: async (r, key) => claimWatchers(sqliteOf(r), key),
       liveForWatch: async (tx, key, now) => liveClaim(sqliteOf(tx), key, now),
       addWatch: async (tx, key, handle) => addClaimWatch(sqliteOf(tx), key, handle),
@@ -1451,6 +1492,8 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
       post: async (r, id) => getPost(sqliteOf(r), id),
       catalogPage: async (r, cursor) => catalogPage(sqliteOf(r), cursor),
       snapshotPage: async (r, board, opts) => snapshotPage(sqliteOf(r), board, opts),
+      postsAfter: async (r, board, afterId, limit) => postsAfter(sqliteOf(r), board, afterId, limit),
+      lastPostId: async (r, board) => lastPostId(sqliteOf(r), board),
       pendingPushes: async (r, handle) => pendingPushes(sqliteOf(r), handle),
       pendingDigests: async (r, handle) => pendingDigests(sqliteOf(r), handle),
       acknowledge: async (tx, handle, ref, receiver) => acknowledge(sqliteOf(tx), handle, ref, receiver),
@@ -1679,6 +1722,7 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${MSG_COLS}`,
           ).get(sender, senderId, recipientType, recipient, body, parentId, clock(), pending ? 1 : 0, via, senderUser, human ? 1 : 0)!;
           const attachments = files ? bindAttachments(db, files.ids, files.uploader, { message_id: row.id }, attachmentLimits) : [];
+          if (recipientType === "user") appended(db, { kind: "dm", recipient });
           return attachments.length ? { ...row, attachments } : row;
         })();
       },
@@ -1773,6 +1817,14 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
         all.sort((a, b) => a.id - b.id);
         return att(c, all);
       },
+      async after(r, recipient, afterId, limit) {
+        const c = sqliteOf(r);
+        return att(c, c.query<MessageRow, [string, number, number]>(
+          `SELECT ${MSG_COLS} FROM messages WHERE recipient_type = 'user' AND recipient = ? AND id > ? ORDER BY id ASC LIMIT ?`,
+        ).all(recipient, afterId, limit));
+      },
+      lastTo: async (r, recipient) => sqliteOf(r).query<{ id: number }, [string]>(
+        `SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE recipient_type = 'user' AND recipient = ?`).get(recipient)!.id,
       async queuedTo(r, recipients) {
         const c = sqliteOf(r);
         const rows = c.query<{ recipient: string; n: number }, [string]>(
@@ -1859,10 +1911,15 @@ function makeRepo(db: Database, blobs: BlobStore, attachmentLimits: AttachmentLi
           ORDER BY m.id`,
       ).all(id),
       // A system DM: never the human mark (#1364). The single writer keeps the parent the end just read.
-      bounce: async (tx, from, to, parentId, body, now) => sqliteOf(tx).query<MessageRow, [string, string, string, number, number]>(
-        `INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, kind, human)
-         VALUES (?1, ?1, 'user', ?2, ?3, ?4, ?5, 0, 'bounce', 0) RETURNING ${MSG_COLS}`,
-      ).get(from, to, body, parentId, now),
+      bounce: async (tx, from, to, parentId, body, now) => {
+        const c = sqliteOf(tx);
+        const row = c.query<MessageRow, [string, string, string, number, number]>(
+          `INSERT INTO messages (sender, sender_id, recipient_type, recipient, body, parent_id, created_at, pending, kind, human)
+           VALUES (?1, ?1, 'user', ?2, ?3, ?4, ?5, 0, 'bounce', 0) RETURNING ${MSG_COLS}`,
+        ).get(from, to, body, parentId, now);
+        if (row) appended(c, { kind: "dm", recipient: to });
+        return row;
+      },
       async dropReader(tx, id) {
         const db = sqliteOf(tx);
         db.run(`DELETE FROM mailbox_cursors WHERE address = ?`, [id]);
@@ -2106,6 +2163,7 @@ function makeOAuthStore(hosted: HostedStoreOf): OAuthStore {
     findActiveAccess: async (r, ...a) => on(r).findActiveAccess(...a),
     isGrantActive: async (r, ...a) => on(r).isGrantActive(...a),
     revokePreBuiltinGrants: (tx, ...a) => settledOn(() => on(tx).revokePreBuiltinGrants(tx, ...a)),
+    migrateGrantCapability: async (tx, ...a) => on(tx).migrateGrantCapability(...a),
     cleanup: async (tx, ...a) => on(tx).cleanup(...a),
     addServiceCredential: async (tx, ...a) => on(tx).addServiceCredential(...a),
     rotateServiceCredential: async (tx, ...a) => on(tx).rotateServiceCredential(...a),
@@ -2309,7 +2367,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         if (unusable) return unusable;
         if (!grantInput(input, c, now)) return invalid;
         const g: OAuthGrant = { id: input.grantId, userId: c.userId, clientId: c.clientId, resource: c.resource,
-          scopes: c.scopes, createdAt: now, expiresAt: input.grantExpiresAt, revokedAt: null };
+          scopes: c.scopes, createdAt: now, expiresAt: input.grantExpiresAt, revokedAt: null, writeCapable: c.writeCapable };
         db.run("INSERT INTO oauth_grants(id, user_id, expires_at, data) VALUES (?, ?, ?, ?)", [g.id, g.userId, g.expiresAt, JSON.stringify(g)]);
         // The statement that sets grant_id spends the code (D3), so of two concurrent redeemers one wins at any isolation
         // level. The grant goes in first because grant_id references it; a loser withdraws it and answers as a replay, or
@@ -2320,7 +2378,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
           return winner ? grantCodeReplay(sp, winner, now) : missing;
         }
         insertPair(input.tokens, g.id, now);
-        audit("oauth.grant_issued", g, now);
+        audit("oauth.grant_issued", g, now, { write_capable: g.writeCapable });
         return ok({ grant: g, tokens: input.tokens });
       });
     },
@@ -2419,9 +2477,11 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       // Pre-downscope rows were issued with exactly the full grant scope.
       const accessScopes: string[] = row.access_scopes === null ? g.scopes : JSON.parse(row.access_scopes);
       if (!accessFits(g, accessScopes, resource, requiredScopes)) return undefined;
+      const writeCapable = grantWritable(g);
+      if (writeCapable === undefined) return undefined;
       const a: OAuthAccess = { tokenHash: h, grantId: g.id, userId: g.userId, clientId: g.clientId,
         resource: g.resource, scopes: accessScopes, createdAt: row.created_at, expiresAt: row.token_expiry, grantExpiresAt: row.grant_expiry,
-        source: row.source };
+        source: row.source, writeCapable };
       return a;
     },
     isGrantActive(id, now) {
@@ -2459,6 +2519,26 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
         return grants.length;
       });
     },
+    migrateGrantCapability(writeIds, now) {
+      if (!time(now)) throw new RangeError("invalid OAuth cutover time");
+      return db.transaction(() => {
+        // Claimed first, as revokePreBuiltinGrants claims its key: a second run finds it taken and changes nothing.
+        if (!db.query("INSERT INTO server_state(key, value) VALUES ('grant_write_capable', ?) ON CONFLICT(key) DO NOTHING RETURNING key").get(now)) return null;
+        // Every grant, revoked and expired ones too, so no row is left without the bit. A service credential's grant by
+        // its join, never by the svc_ prefix.
+        db.run(`UPDATE oauth_grants SET data = json_set(data, '$.writeCapable', json(CASE
+          WHEN json_extract(data, '$.clientId') IN (SELECT value FROM json_each(?)) OR id IN (SELECT grant_id FROM service_credentials) THEN 'true' ELSE 'false' END))`,
+          [JSON.stringify(writeIds)]);
+        const n = db.query<{ w: number; r: number }, []>(`SELECT COALESCE(SUM(json_extract(data, '$.writeCapable') = 1), 0) AS w,
+          COALESCE(SUM(json_extract(data, '$.writeCapable') = 0), 0) AS r FROM oauth_grants`).get()!;
+        // Unspent codes predate the bit (five-minute life): their clients start the flow again. A spent one keeps its
+        // grant_id or session_id for replay and needs no bit.
+        const codesDropped = db.run("DELETE FROM oauth_codes WHERE grant_id IS NULL AND session_id IS NULL").changes;
+        const m: GrantCapabilityMigration = { writeCapable: n.w, readOnly: n.r, codesDropped };
+        insertAudit(db, now, null, "oauth.grant_capability_migrated", null, JSON.stringify({ write_capable: m.writeCapable, read_only: m.readOnly, codes_dropped: m.codesDropped }));
+        return m;
+      }).immediate();
+    },
     cleanup(now) {
       if (!time(now)) throw new RangeError("invalid OAuth cleanup time");
       db.transaction(() => {
@@ -2480,7 +2560,7 @@ function oauthOps(db: Database, hosted: HostedStoreOf): OAuthOps {
       return db.transaction(() => {
         // Only an enabled service holds a credential (D1): a person's grant comes from consent, never from here.
         if (!activeUser(userId, true, "service")) return invalid;
-        const g: OAuthGrant = { id: grantId, userId, clientId, resource, scopes: [...OAUTH_SCOPES], createdAt: now, expiresAt, revokedAt: null };
+        const g: OAuthGrant = { id: grantId, userId, clientId, resource, scopes: [...OAUTH_SCOPES], createdAt: now, expiresAt, revokedAt: null, writeCapable: true };
         db.run("INSERT INTO oauth_grants(id, user_id, expires_at, data) VALUES (?, ?, ?, ?)", [g.id, g.userId, g.expiresAt, JSON.stringify(g)]);
         const { id } = db.query<{ id: number }, [string, number, string, string, number, number]>(`INSERT INTO service_credentials(client_id, user_id, grant_id, source, token_seconds, created_at)
           VALUES (?, ?, ?, ?, ?, ?) RETURNING id`).get(clientId, userId, grantId, source, tokenSeconds, now)!;
@@ -2620,14 +2700,14 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     // pool Read (sqliteOf alone accepts one): on Postgres a lock outside a transaction would be released at once.
     lock: async (tx, id) => hostedRow(lockOn(tx), id),
     async lockCapacity(tx) { lockOn(tx); },
-    grantLive: async (tx, grantId, now) => lockOn(tx).query<{ n: number }, [string, number]>(
-      "SELECT 1 AS n FROM oauth_grants WHERE id = ? AND revoked_at IS NULL AND expires_at > ?").get(grantId, now) !== null,
+    grantLive: async (tx, grantId, now) => lockOn(tx).query<{ expires_at: number }, [string, number]>(
+      "SELECT expires_at FROM oauth_grants WHERE id = ? AND revoked_at IS NULL AND expires_at > ?").get(grantId, now)?.expires_at,
     owned: async (r, id) => sqliteOf(r).query<{ n: number }, [string, string]>(
       "SELECT 1 AS n WHERE EXISTS (SELECT 1 FROM hosted_ownerships WHERE session_id = ?1) OR EXISTS (SELECT 1 FROM hosted_sessions WHERE session_id = ?2)",
     ).get(id, id) !== null,
     all: async (r) => sqliteOf(r).query<HostedSession, []>("SELECT * FROM hosted_sessions WHERE parked_at IS NULL").all(),
-    counts: async (r, user) => sqliteOf(r).query<{ total: number; user: number }, [number]>(
-      "SELECT (SELECT count(*) FROM hosted_sessions WHERE parked_at IS NULL) AS total, (SELECT count(*) FROM hosted_sessions WHERE user_id = ?1 AND parked_at IS NULL) AS user").get(user)!,
+    counts: async (r, c) => sqliteOf(r).query<{ total: number; context: number }, [number, string]>(
+      "SELECT (SELECT count(*) FROM hosted_sessions WHERE parked_at IS NULL) AS total, (SELECT count(*) FROM hosted_sessions WHERE user_id = ?1 AND client_id = ?2 AND parked_at IS NULL) AS context").get(c.user_id, c.client_id)!,
     ofOwnership: async (r, ownership) => sqliteOf(r).query<HostedSession, [number]>("SELECT * FROM hosted_sessions WHERE ownership_id = ? AND parked_at IS NULL").all(ownership),
     children: async (r, root) => sqliteOf(r).query<HostedSession, [string]>("SELECT * FROM hosted_sessions WHERE root_session_id = ?").all(root),
     roots: async (r, user) => sqliteOf(r).query<HostedSession, [number]>(
@@ -2643,9 +2723,26 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     expired: async (r, now) => sqliteOf(r).query<HostedSession, [number]>(
       "SELECT * FROM hosted_sessions WHERE lease_deadline <= ? AND +root_session_id IS NULL").all(now),
     idle: async (r, cutoff) => sqliteOf(r).query<HostedSession, [number]>(`SELECT * FROM hosted_sessions h WHERE h.parked_at IS NULL AND h.last_seen_at < ?
-      AND (h.root_session_id IS NOT NULL OR (h.lease_deadline IS NULL AND NOT EXISTS (SELECT 1 FROM alias_holds a WHERE a.id = h.session_id)))`).all(cutoff),
+      AND (h.root_session_id IS NOT NULL OR h.lease_deadline IS NULL)`).all(cutoff),
     disabled: async (r) => sqliteOf(r).query<HostedSession, []>(
       "SELECT * FROM hosted_sessions WHERE user_id IN (SELECT id FROM users WHERE disabled_at IS NOT NULL) AND +root_session_id IS NULL").all(),
+    // idx_hosted_grant_expiry's range; grantExpiredDue's rule (store/hosted.ts).
+    grantExpired: async (r, now) => sqliteOf(r).query<HostedSession, [number]>(`SELECT * FROM hosted_sessions
+      WHERE grant_expires_at <= ? AND +root_session_id IS NULL`).all(now),
+    unhandled: async r => sqliteOf(r).query<HostedSession, []>(`SELECT s.* FROM hosted_sessions s
+      WHERE s.root_session_id IS NULL AND NOT EXISTS (SELECT 1 FROM hosted_handles h WHERE h.session_id = s.session_id)`).all(),
+    clearWritesAs: async tx => sqliteOf(tx).query("UPDATE ids SET writes_as = NULL WHERE writes_as IS NOT NULL").run().changes,
+    mintHandle: async (tx, hash, h) => {
+      sqliteOf(tx).query("INSERT INTO hosted_handles (handle_hash, session_id, root_session_id, user_id, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(hash, h.session_id, h.root_session_id, h.user_id, h.client_id, h.created_at);
+    },
+    handle: async (r, hash) => handleOf(sqliteOf(r), hash),
+    presentHandle: async (tx, hash, now) => sqliteOf(tx).query(
+      "UPDATE hosted_handles SET presented_at = ? WHERE handle_hash = ? AND presented_at IS NULL AND ended_at IS NULL").run(now, hash).changes > 0,
+    pruneHandles: async (tx, endedBefore) => sqliteOf(tx).query("DELETE FROM hosted_handles WHERE ended_at < ?").run(endedBefore).changes,
+    idleReleaser: async (r, address, since) => sqliteOf(r).query<{ user_id: number; client_id: string }, [string, number]>(`SELECT h.user_id, h.client_id
+      FROM (SELECT session_id, event, detail, at FROM binding_events WHERE name = ? AND event IN ('bound', 'moved', 'released') ORDER BY id DESC LIMIT 1) b
+      JOIN hosted_handles h ON h.session_id = b.session_id WHERE b.event = 'released' AND b.detail = 'idle' AND b.at >= ?`).get(address, since) ?? undefined,
     childEnd: ends.childEnd,
     takeEnded() {
       const taken = ended.list;
@@ -2662,8 +2759,6 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
     aliveAt: async (r) => sqliteOf(r).query<{ value: number }, []>("SELECT value FROM server_state WHERE key = 'alive_at'").get()?.value,
     heartbeat: async (tx, ...a) => on(tx).heartbeat(...a),
     setRoot: async (tx, id, root) => { sqliteOf(tx).query("UPDATE ids SET root_id = ? WHERE id = ? AND root_id IS NOT ?").run(root, id, root); },
-    reopenId: async (tx, id) => { sqliteOf(tx).query("UPDATE ids SET ended_at = NULL, held_aliases_json = NULL WHERE id = ?").run(id); },
-    restateWritesAs: async (tx, id, writesAs) => { sqliteOf(tx).query("UPDATE ids SET writes_as = ? WHERE id = ? AND writes_as IS NULL").run(writesAs, id); },
     declareLauncher: async (tx, id) => sqliteOf(tx).query("UPDATE ids SET launcher = 1 WHERE id = ? AND launcher IS NOT 1").run(id).changes > 0,
     launcher: async (r, id) => launcherOf(sqliteOf(r), id),
     holds: async (r) => sqliteOf(r).query<{ id: string; address: string }, []>(`SELECT id, address FROM alias_holds ${HOLD_ORDER}`).all(),
@@ -2674,10 +2769,28 @@ function makeHostedStore(db: Database, port: () => SessionEndPort): HostedStoreO
   return store;
 }
 
+// A handle's row and its session's (#1690 §2): one primary-key lookup joined to hosted_sessions, the handle's columns
+// prefixed so the session's `SELECT *` (the same shape `get` returns) keeps its own names.
+const HANDLE_COLUMNS = ["session_id", "root_session_id", "user_id", "client_id", "created_at", "presented_at", "ended_at", "end_reason"] as const satisfies readonly (keyof HostedHandle)[];
+function handleOf(db: Database, hash: string): HandleLookup | undefined {
+  const row = db.query<Record<string, unknown>, [string]>(`SELECT ${HANDLE_COLUMNS.map(c => `h.${c} AS h_${c}`).join(", ")}, s.*
+    FROM hosted_handles h LEFT JOIN hosted_sessions s ON s.session_id = h.session_id WHERE h.handle_hash = ?`).get(hash);
+  if (!row) return undefined;
+  const handle = Object.fromEntries(HANDLE_COLUMNS.map(c => [c, row[`h_${c}`]])) as HostedHandle;
+  for (const c of HANDLE_COLUMNS) delete row[`h_${c}`];
+  return { handle, session: row.session_id === null ? undefined : row as HostedSession };
+}
+// An end's handles (#1690 §2): the live ones of the sessions it ended, with its reason, in its transaction.
+const endHandles = (db: Database, sessions: readonly string[], reason: string, now: number) => db.query(
+  "UPDATE hosted_handles SET ended_at = ?, end_reason = ? WHERE session_id IN (SELECT value FROM json_each(?)) AND ended_at IS NULL",
+).run(now, reason, JSON.stringify(sessions));
+// Whether a session's handle is live and was never presented (#1690 §2, the unconfirmed end's guard).
+const unpresented = (db: Database, session: string) => db.query<{ n: number }, [string]>(
+  "SELECT 1 AS n FROM hosted_handles WHERE session_id = ? AND presented_at IS NULL AND ended_at IS NULL").get(session) !== null;
 const launcherOf = (db: Database, id: string) => db.query<{ launcher: number | null }, [string]>("SELECT launcher FROM ids WHERE id = ?").get(id)?.launcher === 1;
 const hostedRow = (db: Database, id: string) => db.query<HostedSession, [string]>("SELECT * FROM hosted_sessions WHERE session_id = ?").get(id) ?? undefined;
 // The columns a hosted row's update may write (HostedPatch), in a fixed order.
-const PATCH_COLUMNS = ["grant_id", "bind_gen", "place", "lease_deadline", "last_seen_at"] as const satisfies readonly (keyof HostedPatch)[];
+const PATCH_COLUMNS = ["grant_id", "grant_expires_at", "bind_gen", "place", "lease_deadline", "last_seen_at", "delivery_mode", "delivery_source"] as const satisfies readonly (keyof HostedPatch)[];
 // The hosted_alias_lost column each reader's take marks (#453).
 const LOST_READ: Record<LostReader, string> = { agent: "told_at", controller: "seen_at" };
 const hostedLostOf = (db: Database) => (session: string, where: string): HostedLost[] => db.query<{ alias: string; reason: string; was_primary: number }, [string]>(
@@ -2716,6 +2829,7 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       // An eviction re-checks the row it ends: a request that woke the child since the sweep's read keeps it (#807 P3 C8).
       if (!row?.root_session_id || (reason === "evicted" && row.parked_at === null)) return;
       db.run("DELETE FROM hosted_sessions WHERE session_id = ?", [session]);
+      endHandles(db, [session], reason, now);
       hostedAudit(db, row.root_session_id, "hosted.child_released", { child: session, reason }, now);
       await endChild(tx, db, session, reason, now);
     },
@@ -2723,19 +2837,23 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
       const db = sqliteOf(tx);
       const row = hostedRow(db, session);
       if (!row || row.root_session_id || (deadline !== undefined && row.lease_deadline !== deadline)) return false;
-      // An idle end re-checks idleness on the row it ends: a touch since the sweep's read keeps it (#807 P3 C8).
-      if (idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      // An idle end re-checks idleness on the row it ends: a touch since the sweep's read keeps it (#807 P3 C8). A
+      // grant_expired end re-checks its rule, so an attach since the read keeps the root (#1683 B, #1690 §2).
+      if (reason === "grant_expired" ? !grantExpiredDue(row, now) : idleBefore !== undefined && !(row.last_seen_at < idleBefore)) return false;
+      // An unconfirmed end re-checks that the root's handle is still unpresented (#1690 §2): a call that presented it
+      // since the bind's read keeps the root, and the bind meets its hold.
+      if (reason === "unconfirmed" && !unpresented(db, session)) return false;
       testPause(reason === "expired" ? "hosted:lease-expire:in-txn" : "hosted:release:in-txn");
       // The children in start order, whatever order the DELETE returns them in.
       const children = db.query<HostedSession, [number]>("DELETE FROM hosted_sessions WHERE ownership_id = ? RETURNING *").all(row.ownership_id)
         .sort((a, b) => a.created_at - b.created_at || (a.session_id < b.session_id ? -1 : a.session_id > b.session_id ? 1 : 0));
       db.run("UPDATE hosted_ownerships SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL", [now, reason, row.ownership_id]);
-      // A hosted root's ID row is never ended (the ID is the store's), so a tools-only root's writes_as would keep the
-      // alias in use (aliasUser, aliasUses) after its ownership ends; the next ownership restates it. The
-      // launcher flag (#473) is the ownership's too: a resumed session that no longer declares one isn't one. Clearing
-      // it is audited as its setting is (#532), so the trail shows when a hosted launcher stopped being one.
+      // The DELETE's rows are the root's and its children's: every handle the end ends.
+      endHandles(db, children.map(c => c.session_id), reason, now);
+      // The launcher flag (#473) is the ownership's: a hosted root's ID row is never ended (the ID is the store's), so the
+      // end clears it, audited as its setting is (#532), so the trail shows when a hosted launcher stopped being one.
       const launcher = db.query<{ launcher: number | null }, [string]>("SELECT launcher FROM ids WHERE id = ?").get(session)?.launcher === 1;
-      db.run("UPDATE ids SET writes_as = NULL, launcher = 0 WHERE id = ?", [session]);
+      db.run("UPDATE ids SET launcher = 0 WHERE id = ?", [session]);
       if (launcher) hostedAudit(db, session, "handle.launcher_set", { on: false, ownership: row.ownership_id, reason }, now);
       // Every hold the ownership has, not one name's (#451): ending it releases them all, oldest first (HOLD_ORDER), so
       // its binding events land in the order Postgres writes them (pg/hosted.ts).
@@ -2750,6 +2868,8 @@ function hostedEnds(ended: { list: EndedChild[] }, port: () => SessionEndPort): 
         await endChild(tx, db, child.session_id, reason, now);
       }
       if (row.lease_deadline !== null) hostedAudit(db, session, "hosted.lease_closed", { reason, ownership: row.ownership_id }, now);
+      // Every root end, whatever its reason (#1683 B); its names are in the binding_events release rows above.
+      hostedAudit(db, session, "hosted.session_ended", { reason, ownership: row.ownership_id, grant: row.grant_id }, now);
       return true;
     },
   };
@@ -2773,18 +2893,18 @@ function hostedWrites(db: Database, ended: { list: EndedChild[] }): HostedWrites
       return db.run("UPDATE hosted_sessions SET parked_at = ? WHERE session_id = ? AND root_session_id IS NOT NULL AND parked_at IS NULL AND last_seen_at < ?",
         [now, session, idleBefore]).changes > 0;
     },
-    unpark(session, grant, now) {
-      db.run("UPDATE hosted_sessions SET parked_at = NULL, grant_id = ?, last_seen_at = ? WHERE session_id = ?", [grant, now, session]);
+    unpark(session, grant, grantExpiresAt, now) {
+      db.run("UPDATE hosted_sessions SET parked_at = NULL, grant_id = ?, grant_expires_at = ?, last_seen_at = ? WHERE session_id = ?", [grant, grantExpiresAt, now, session]);
     },
-    start(session, user, client, now, suggested) {
+    start(session, user, client, now) {
       const r = db.run("INSERT INTO hosted_ownerships(session_id, user_id, client_id, started_at) VALUES (?, ?, ?, ?)", [session, user, client, now]);
       const id = Number(r.lastInsertRowid);
-      audit(session, "hosted.ownership_started", { ownership: id, ...(suggested ? { suggested } : {}) }, now);
+      audit(session, "hosted.ownership_started", { ownership: id }, now);
       return id;
     },
     insert(row) {
-      db.run("INSERT INTO hosted_sessions(session_id, ownership_id, user_id, client_id, grant_id, source_session_id, writes_as, bind_gen, root_session_id, place, lease_deadline, created_at, last_seen_at, suggested) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [row.session_id, row.ownership_id, row.user_id, row.client_id, row.grant_id, row.source_session_id, row.writes_as, row.bind_gen, row.root_session_id, row.place, row.lease_deadline, row.created_at, row.last_seen_at, row.suggested]);
+      db.run("INSERT INTO hosted_sessions(session_id, ownership_id, user_id, client_id, grant_id, grant_expires_at, source_session_id, bind_gen, root_session_id, place, lease_deadline, created_at, last_seen_at, delivery_mode, delivery_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [row.session_id, row.ownership_id, row.user_id, row.client_id, row.grant_id, row.grant_expires_at, row.source_session_id, row.bind_gen, row.root_session_id, row.place, row.lease_deadline, row.created_at, row.last_seen_at, row.delivery_mode, row.delivery_source]);
     },
     update(id, patch) {
       // The column names come from this fixed list, never from the patch's keys.

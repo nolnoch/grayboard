@@ -1,12 +1,14 @@
 import type { AliasesStore, AliasTarget } from "./store/aliases.ts";
 import type { Tx } from "./store/tx_base.ts";
 
-// Names one scope (a user's, a team's) may hold (#347). Every create path a
-// client reaches (bind, writes_as, `grayboard identity create`) checks it before
-// a new name; an existing name binds at any count, so a server already past a
-// lowered cap keeps working. The Slack link's `human` is neither capped nor
+// Names one scope (a user's, a team's, a service's) may hold (#347). Every create
+// path a client reaches (bind, writes_as, `grayboard identity create`, the team
+// and service create-alias routes, #1695) checks it before a new name; an
+// existing name binds at any count, so a server already past a lowered cap
+// keeps working. The Slack link's `human` is neither capped nor
 // counted. Fleet sessions mint a name per task and nothing prunes names, so
 // the default is generous; a team owner frees one with `grayboard team
+// delete-alias`, an admin a service's with `grayboard admin service
 // delete-alias`, a user with `grayboard identity rm`. GRAYBOARD_ALIAS_SCOPE_CAP.
 export const ALIAS_SCOPE_CAP = 500;
 

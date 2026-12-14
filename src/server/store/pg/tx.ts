@@ -29,6 +29,7 @@ import { errorDiagnostic } from "../../diagnostics.ts";
 import { queueStatementsBody } from "../../metrics.ts";
 import { currentSite, DEFAULT_DATABASE_WRITERS, WriteQueue } from "../queue.ts";
 import { BaseRead, BaseTx, flushEffect, isThenable, ProbeWrite, type Read, type SavepointFrame, type Tx } from "../tx_base.ts";
+import { makeAppendedSignal, type Appended, type AppendedListener, type AppendedSignal } from "../../../shared/appended.ts";
 import { pgFailure } from "./errors.ts";
 import { openPg, type PgOptions } from "./sql.ts";
 
@@ -37,7 +38,7 @@ type Effect = () => void | Promise<void>;
 // The store's state the handles share: its read pool, its scheduler, and each running body's root Tx while its
 // transaction is open, keyed on the body's scheduler token (queue.token): bodies overlap once one is keyed (#1510), so
 // "the open transaction" is the calling body's, never one slot for the store.
-type Store = { readonly sql: SQL; readonly queue: WriteQueue; readonly open: WeakMap<object, PgTx> };
+type Store = { readonly sql: SQL; readonly queue: WriteQueue; readonly open: WeakMap<object, PgTx>; readonly appended: AppendedSignal };
 
 // The calling body's open root Tx: set from BEGIN until its `begin` settles, for the body and the tasks it started.
 function openOf(store: Store): PgTx | undefined {
@@ -131,6 +132,17 @@ export function refuseKeyedNotice(h: Read, op: string | undefined, label: string
   const opted = h instanceof PgTx && op !== undefined && h.txn.notices?.has(op) === true;
   if (opted && !h.txn.probe && id !== null && h.txn.keys?.has(`root:${id}`)) return;
   refuseKeyed(h, opted ? `${label} for ${id ?? "any row"}, not this body's root` : label);
+}
+// The "record appended" signal for a row `tx` inserted (shared/appended.ts), told after its transaction commits and
+// dropped with a savepoint that rolls back, as an afterCommit effect is. Allowed in a keyed body, whose own effects
+// refuse (D4): it runs no caller's code, only the store's listeners, which schedule and never touch the store in the
+// flush. A probe refuses it, as it refuses the insert that raises it. A non-Postgres handle is a caller's bug.
+export function appendedOn(tx: Tx, a: Appended): void {
+  if (!(tx instanceof PgTx)) throw new Error("not a Postgres store handle");
+  tx.assertLive();
+  if (tx.txn.probe) probeRefusal(tx.txn, "an appended signal");
+  const signal = tx.store.appended;
+  if (signal.active) tx.effects.push(() => signal.emit(a));
 }
 const keyedRefusal = (op: string, keys: ReadonlySet<string>, needs?: string) =>
   `${op} refused in a keyed write body (keys ${[...keys].join(", ")})${needs === undefined ? "" : ` without the key ${needs}`}: it runs in an exclusive body (write) (docs/future/postgres-server.md D4)`;
@@ -450,6 +462,8 @@ export type PgTransactions = {
   // Whether the calling body's root transaction is open (from BEGIN until `begin` settles): false outside any body,
   // whatever other bodies have open.
   inTransaction(): boolean;
+  // Repo.onAppended: the listeners appendedOn's signals reach.
+  onAppended(fn: AppendedListener): () => void;
   // NOTIFY through the pool, outside any transaction (the auth generation's heartbeat, pg/auth_generation.ts).
   notify(channel: string, payload: string): Promise<void>;
   close(): Promise<void>;
@@ -482,7 +496,7 @@ export function makePgTransactions(url: string, { ownAuthCommit, writers = DEFAU
   const queue = new WriteQueue(writers);
   const sql = openPg(url, { ...opts, connection });
   const writePool = openPg(url, { ...opts, max: writers, connection });
-  const store: Store = { sql, queue, open: new WeakMap() };
+  const store: Store = { sql, queue, open: new WeakMap(), appended: makeAppendedSignal() };
 
   const write = <T, R = T>(fn: (tx: Tx) => T | PromiseLike<T>, committed?: (value: T) => R) => run(undefined, fn, committed);
   const writeKeyed = <T, R = T>(keys: readonly string[], fn: (tx: Tx) => T | PromiseLike<T>, committed?: (value: T) => R, opts?: KeyedOptions) => run(keys, fn, committed, opts?.effects === true, opts?.effects === true && opts.notices?.length ? new Set(opts.notices) : undefined);
@@ -578,6 +592,7 @@ export function makePgTransactions(url: string, { ownAuthCommit, writers = DEFAU
     read: new PgRead(store) as unknown as Read,
     queue,
     inTransaction: () => openOf(store) !== undefined,
+    onAppended: store.appended.subscribe,
     notify: (channel, payload) => sql.notify(channel, payload),
     close: async () => { await Promise.all([sql.close(), writePool.close()]); },
   };

@@ -18,7 +18,7 @@ import { deliveryPath } from "../../adapters/hosted-core/src/storage.ts";
 import { NEW_RUN, StaticLogin, staticMode, type StaticMode } from "../../adapters/hosted-core/src/static.ts";
 import { ServerUnreachable } from "../../adapters/hosted-core/src/wire.ts";
 import { hashToken } from "../../src/server/auth.ts";
-import { hostedRowCount } from "../support/hosted_rows.ts";
+import { holderOf, hostedRowCount } from "../support/hosted_rows.ts";
 import { row as sqlRow } from "../support/repo_sql.ts";
 import { hostedServer, seedGrant, storeLogin, tokenRequests, type HostedServer } from "../support/hosted_oauth.ts";
 import { seed } from "../support/seed.ts";
@@ -243,7 +243,8 @@ describe("a run on a run token", () => {
     await root.start();
     const r = { root, client, logs };
     await until(() => record(r, "svc-root-1")?.state === "active" && record(r, "svc-root-1")?.held?.[0] === `${SVC}/w-1`, 15_000, "active as ingest/w-1");
-    const row = await sqlRow<{ client_id: string; lease_deadline: number | null }>(srv, "SELECT client_id, lease_deadline FROM hosted_sessions WHERE source_session_id = ?", "svc-root-1");
+    // Its session's ID is random (#1690 §2): found as its name's holder.
+    const row = await sqlRow<{ client_id: string; lease_deadline: number | null }>(srv, "SELECT client_id, lease_deadline FROM hosted_sessions WHERE session_id = ?", await holderOf(srv, `${SVC}/w-1`));
     expect(row?.client_id).toBe(run.clientId);
     expect(row?.lease_deadline).not.toBeNull();
     const peer = await serviceRun(srv);
@@ -308,9 +309,11 @@ describe("a run on a run token", () => {
     const first = rig(signIn(mode(run.env)), "svc-restore-1", "w-1");
     await first.root.start();
     await until(() => record(first, "svc-restore-1")?.held?.[0] === `${SVC}/w-1`, 15_000, "the first run bound as ingest/w-1");
+    const firstId = await holderOf(srv, `${SVC}/w-1`);
+    expect(firstId).not.toBeNull();
     await first.root.shutdown("release");
     roots.splice(roots.indexOf(first.root), 1);
-    await until(async () => !(await sqlRow(srv, "SELECT 1 FROM hosted_sessions WHERE source_session_id = 'svc-restore-1'")), 10_000, "the first run's session ended");
+    await until(async () => !(await sqlRow(srv, "SELECT 1 FROM hosted_sessions WHERE session_id = ?", firstId)), 10_000, "the first run's session ended");
 
     // The next run: a fresh run token from the same credential, no BUS_IDENTITY, so the start restores the remembered name.
     const env = { ...run.env, GRAYBOARD_RUN_TOKEN: await run.mint() };
@@ -329,7 +332,7 @@ describe("a run on a run token", () => {
       // A sign-out at the resume pauses the root, as the run loop's does (#1312, L1 of #1303); the sink says it once.
       expect(record(second, "svc-restore-1")).toMatchObject({ state: "paused", message: ENDED, operation: "enroll" });
       expect(second.logs).toEqual([{ level: "warning", message: `delivery paused: ${ENDED}` }]);
-      expect(await sqlRow(srv, "SELECT 1 FROM alias_holds h JOIN hosted_sessions s ON s.session_id = h.id WHERE s.source_session_id = 'svc-restore-1'")).toBeNull();
+      expect(await holderOf(srv, `${SVC}/w-1`)).toBeNull();
       // The 401 spent the token for the process: nothing carries it again.
       const net = outgoing();
       try {
@@ -350,9 +353,11 @@ describe("a run on a run token", () => {
     const first = rig(login(), id, "w-1");
     await first.root.start();
     await until(() => record(first, id)?.held?.[0] === held, 15_000, `the first run bound as ${held}`);
+    const firstId = await holderOf(srv, held);
+    expect(firstId).not.toBeNull();
     await first.root.shutdown("release");
     roots.splice(roots.indexOf(first.root), 1);
-    await until(async () => !(await sqlRow(srv, "SELECT 1 FROM hosted_sessions WHERE source_session_id = ?", id)), 10_000, "the first run's session ended");
+    await until(async () => !(await sqlRow(srv, "SELECT 1 FROM hosted_sessions WHERE session_id = ?", firstId)), 10_000, "the first run's session ended");
     const go = join(dir, "go"), hits: string[] = [];
     const said = spyOn(console, "error").mockImplementation((...args: unknown[]) => { hits.push(args.join(" ")); });
     process.env.BUS_TEST_PAUSE = "hosted:bind:after-commit";

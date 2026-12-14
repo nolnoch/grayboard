@@ -634,12 +634,12 @@ describe("a claim's renewal and release announced on a service's board are invoc
 });
 
 describe("an ID is judged as its session's primary alike on every route (audit F5)", () => {
-  test("a tools-only session writing as a team's name: its ID invokes as the team over HTTP and MCP", async () => {
+  test("a session whose primary is a team's name: its ID invokes as the team over HTTP and MCP", async () => {
     await cast();
     expect((await api(tokens[B]!, "POST", "/api/teams", { name: "eng" })).status).toBe(201);
-    // Tools-only: it holds nothing and writes as eng/tool, so its primary is that name, not a hold.
-    const tool = await srv.connected(tokens[B]!, "eng/tool", { push: false });
-    expect(await row(srv, "SELECT count(*) AS n FROM alias_holds WHERE id = ?", tool.id)).toEqual({ n: 0 });
+    // Its only hold is eng/tool, so its primary is that name.
+    const tool = await srv.connected(tokens[B]!, "eng/tool");
+    expect(await row(srv, "SELECT address FROM alias_holds WHERE id = ?", tool.id)).toEqual({ address: "eng/tool" });
     let before = (await invokes()).length;
     const h = await api(tokens[B]!, "POST", "/api/claims/call", { as: tool.id, tool: "claim_take", args: { key: "ticket:TOOL-1", board: "jobs" } });
     expect(h.status).toBe(400);
