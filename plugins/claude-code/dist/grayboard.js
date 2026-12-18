@@ -14157,7 +14157,7 @@ class StdioServerTransport {
 // package.json
 var package_default = {
   name: "grayboard",
-  version: "4.1.0",
+  version: "4.1.1",
   description: "Durable Claude-to-Claude message bus over the channels protocol",
   type: "module",
   private: true,
