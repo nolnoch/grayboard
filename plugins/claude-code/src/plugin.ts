@@ -376,13 +376,13 @@ export function createPlugin(o: PluginOptions): Plugin {
     // No tool_use_id: not a model's call (nothing to join); it acts as the root.
     const toolUse = meta?.[TOOL_USE_META];
     if (toolUse === undefined) {
-      if (!unjoinedSaid) { unjoinedSaid = true; say(`${name} came without _meta["${TOOL_USE_META}"], so it runs as the main agent (said once)`); }
+      if (!unjoinedSaid) { unjoinedSaid = true; say(`${showToolUseId(name)} came without _meta["${TOOL_USE_META}"], so it runs as the main agent (said once)`); }
       return root!.call(name, args, before);
     }
     const taken = takeRecord(config.dataDir, o.claude.pid, o.claude.start, toolUse);
     if ("missing" in taken) {
       const detail = taken.detail ? `: ${taken.detail}` : "";
-      say(`refused ${name} (tool_use_id ${showToolUseId(toolUse)}, kind ${toolUseKind(toolUse)}): no agent record: ${taken.missing}: ${MISSING_TEXT[taken.missing]}${detail}`);
+      say(`refused ${showToolUseId(name)} (tool_use_id ${showToolUseId(toolUse)}, kind ${toolUseKind(toolUse)}): no agent record: ${taken.missing}: ${MISSING_TEXT[taken.missing]}${detail}`);
       return failure(missingRefusal(taken, toolUse, "plugin"));
     }
     if (taken.agent === null) return root!.call(name, args, before);

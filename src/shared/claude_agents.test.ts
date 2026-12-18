@@ -160,6 +160,18 @@ describe("REPL calls (#1778)", () => {
     expect(takeRecord(base, pid, start(), SUB)).toEqual({ agent: "a23fcdaa34e856cd8" });
   });
 
+  test("a record write that fails leaves a write-failure note with its own remedy", () => {
+    hook("session-start", {});
+    // A directory where the record's temporary goes: the write fails, the note's doesn't.
+    mkdirSync(join(sessionDir(base, pid), `${MAIN}.tmp.${process.pid}`));
+    hook("pre-tool-use", payload(MAIN));
+    const got = takeRecord(base, pid, start(), MAIN);
+    expect(got).toMatchObject({ missing: "hook_write_failed" });
+    expect((got as { detail: string }).detail).toStartWith("writing its record failed: ");
+    expect((got as { detail: string }).detail).not.toMatch(/\.tmp\.\d/);
+    expect(missingRefusal(got as { missing: "hook_write_failed" }, MAIN, "plugin")).toContain("Free disk space");
+  });
+
   test("a forged repl id with no record is absent", () => {
     hook("session-start", {});
     expect(takeRecord(base, pid, start(), "repl_00000000-0000-4000-8000-000000000000")).toEqual({ missing: "absent" });

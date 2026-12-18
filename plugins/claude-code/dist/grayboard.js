@@ -39422,6 +39422,7 @@ async function testPauseAsync(point, env = process.env) {
 var SIGN_IN = "signin";
 var ROOT = "-";
 var LEFTOVER_TTL_MS = 10 * 60000;
+var RECORD_CAP = 256;
 var TOOL_USE_META = "claudecode/toolUseId";
 var TOOL_USE_ID = /^[a-z]{1,16}_[A-Za-z0-9_-]{1,128}$/;
 var validToolUseId = (id) => typeof id === "string" && TOOL_USE_ID.test(id);
@@ -39434,6 +39435,7 @@ var agentsRoot = (base) => join6(base, "claude-agents");
 var sessionDir = (base, claudePid) => join6(agentsRoot(base), String(claudePid));
 var FACTS = ["model", "effort"];
 var HOOK_ERROR = "hook-error";
+var RESERVED_NAMES = ["start", "current", ...FACTS, SIGN_IN, HOOK_ERROR, "ended", "called", "connections"];
 var HOOK_ERROR_MAX = 1024;
 var FACT = new RegExp(`^[\\x21-\\x7e]{1,${SESSION_FACT_MAX}}$`);
 var validFact = (v) => typeof v === "string" && FACT.test(v);
@@ -39478,6 +39480,7 @@ var MISSING_TEXT = {
   recycled_pid: "the record directory belongs to an earlier process with the same pid, so this process's SessionStart hook didn't run",
   absent: "the grayboard PreToolUse hook wrote no record for this call",
   hook_skipped: "the grayboard PreToolUse hook saw this call and wrote no record",
+  hook_write_failed: "the grayboard PreToolUse hook couldn't write this call's record",
   bad_record: "the call's record isn't an agent id",
   other_conversation: "the call's record names another Claude Code conversation than the one this grayboard serves"
 };
@@ -39493,10 +39496,12 @@ function missingRemedy(cause, surface) {
     case "recycled_pid":
       return surface === "plugin" ? `Restart Claude Code so the grayboard plugin's hooks run; ${HOOKS_OFF}.` : `Rerun \`grayboard setup\` and restart Claude Code; ${HOOKS_OFF}.`;
     case "absent":
-      return `Hooks may be off (${HOOKS_OFF_BY}), the hook may not have started (\`bun\` not on its PATH, or it timed out), or an earlier call with this id already took its record. If hooks are on and it repeats, this Claude Code reports a different tool_use_id to hooks than to MCP servers: ${UPDATE[surface]}, and report it with the id shown.`;
+      return `Hooks may be off (${HOOKS_OFF_BY}), the hook may not have started (\`bun\` not on its PATH, or it timed out), an earlier call with this id already took its record, the hook ran without \`CLAUDE_PID\`, or the record waited past ${LEFTOVER_TTL_MS / 60000} minutes while more than ${RECORD_CAP} were in flight and was pruned. If hooks are on and it repeats, this Claude Code reports a different tool_use_id to hooks than to MCP servers: ${UPDATE[surface]}, and report it with the id shown.`;
     case "hook_skipped":
     case "bad_tool_use_id":
       return `Grayboard may be older than this Claude Code: ${UPDATE[surface]}, and report it with the id shown if it repeats.`;
+    case "hook_write_failed":
+      return "Free disk space or fix the record directory's permissions (the error above names it), then retry the call.";
     case "bad_record":
       return "Retry the call; if it repeats, something other than grayboard's hooks writes its record directory.";
     case "other_conversation":
@@ -39548,8 +39553,10 @@ function skipNote(dir, toolUseId) {
     return { missing: "absent" };
   }
   try {
-    const why = readSmall(taken, SKIP_MAX * 4).replace(CONTROLS, " ").slice(0, SKIP_MAX);
-    return why ? { missing: "hook_skipped", detail: why } : { missing: "absent" };
+    const note = JSON.parse(readSmall(taken, SKIP_MAX * 4));
+    if (note.cause !== "hook_skipped" && note.cause !== "hook_write_failed" || typeof note.why !== "string" || !note.why)
+      return { missing: "absent" };
+    return { missing: note.cause, detail: note.why.replace(CONTROLS, " ").slice(0, SKIP_MAX) };
   } catch {
     return { missing: "absent" };
   } finally {
@@ -40125,14 +40132,14 @@ function createPlugin(o) {
     if (toolUse === undefined) {
       if (!unjoinedSaid) {
         unjoinedSaid = true;
-        say(`${name} came without _meta["${TOOL_USE_META}"], so it runs as the main agent (said once)`);
+        say(`${showToolUseId(name)} came without _meta["${TOOL_USE_META}"], so it runs as the main agent (said once)`);
       }
       return root.call(name, args, before);
     }
     const taken = takeRecord(config.dataDir, o.claude.pid, o.claude.start, toolUse);
     if ("missing" in taken) {
       const detail = taken.detail ? `: ${taken.detail}` : "";
-      say(`refused ${name} (tool_use_id ${showToolUseId(toolUse)}, kind ${toolUseKind(toolUse)}): no agent record: ${taken.missing}: ${MISSING_TEXT[taken.missing]}${detail}`);
+      say(`refused ${showToolUseId(name)} (tool_use_id ${showToolUseId(toolUse)}, kind ${toolUseKind(toolUse)}): no agent record: ${taken.missing}: ${MISSING_TEXT[taken.missing]}${detail}`);
       return failure2(missingRefusal(taken, toolUse, "plugin"));
     }
     if (taken.agent === null)

@@ -95,8 +95,6 @@ export const TOOL_USE_META = "claudecode/toolUseId";
 // Claude Code's `<kind>_<id>` (header): no `/`, `.` or traversal, and never a reserved name.
 const TOOL_USE_ID = /^[a-z]{1,16}_[A-Za-z0-9_-]{1,128}$/;
 export const validToolUseId = (id: unknown): id is string => typeof id === "string" && TOOL_USE_ID.test(id);
-/** The session dir's own names besides records; validToolUseId refuses each (a test pins it). */
-export const RESERVED_NAMES = ["start", "current", "model", "effort", "signin", "hook-error", "ended", "called", "connections"] as const;
 /** The most of a tool_use_id an error, log line or audit row shows: a whole valid one. */
 export const TOOL_USE_ID_SHOW = 145;
 /** A tool_use_id as one plain bounded line, or its type when it isn't a string. */
@@ -116,6 +114,8 @@ export const FACTS = ["model", "effort"] as const;
 export type Fact = (typeof FACTS)[number];
 /** Why the last fact-writing hook event failed; the plugin says it (#561). */
 export const HOOK_ERROR = "hook-error";
+/** The session dir's own names besides records; validToolUseId refuses each (a test pins it). */
+export const RESERVED_NAMES: readonly string[] = ["start", "current", ...FACTS, SIGN_IN, HOOK_ERROR, "ended", "called", "connections"];
 const HOOK_ERROR_MAX = 1024;
 // The events that write facts.
 // A model id or effort level: printable ASCII without spaces, as Claude Code's
@@ -294,7 +294,7 @@ function hookEvent(event: string, stdin: string, o: HookOptions, facts: FactWrit
       const content = agent === undefined ? ROOT : validSourceId(agent) && agent !== ROOT ? agent : undefined;
       if (content === undefined) {
         // Said by the reader in place of "no record" (#1778 amendment 3).
-        skipped(dir, id, `its agent_id (${typeof agent === "string" ? `${agent.length} characters` : typeof agent}) isn't one grayboard can name a session by`, now);
+        skipped(dir, id, "hook_skipped", `its agent_id (${typeof agent === "string" ? `${agent.length} characters` : typeof agent}) isn't one grayboard can name a session by`, now);
         return;
       }
       // The model file as this call's effort found it, taken first (see below).
@@ -303,7 +303,7 @@ function hookEvent(event: string, stdin: string, o: HookOptions, facts: FactWrit
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         put(join(dir, id), JSON.stringify({ agent: content === ROOT ? null : content, ...(!o.hosted && validSourceId(input.session_id) ? { session: input.session_id } : {}) }));
       } catch (error) {
-        skipped(dir, id, `writing its record failed: ${error instanceof Error ? error.message : String(error)}`, now);
+        skipped(dir, id, "hook_write_failed", `writing its record failed: ${error instanceof Error ? error.message : String(error)}`, now);
         throw error;
       }
       pruneRecords(dir, now);
@@ -374,10 +374,10 @@ function hookEvent(event: string, stdin: string, o: HookOptions, facts: FactWrit
 // A call the hook saw and wrote no record for: its reason, in the record's
 // place, bounded and pruned as records are. Never throws: the reader then says
 // only that no record was written.
-function skipped(dir: string, id: string, why: string, now: number) {
+function skipped(dir: string, id: string, cause: SkipCause, why: string, now: number) {
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    put(join(dir, `${id}${SKIP}`), why.replace(/\.tmp\.\d+/g, ".tmp").replace(CONTROLS, " ").slice(0, SKIP_MAX));
+    put(join(dir, `${id}${SKIP}`), JSON.stringify({ cause, why: why.replace(/\.tmp\.\d+/g, ".tmp").replace(CONTROLS, " ").slice(0, SKIP_MAX) }));
     pruneRecords(dir, now);
   } catch { /* the reader says "no record" */ }
 }
@@ -440,7 +440,8 @@ function pruneSessions(base: string, self: number) {
  * Why a call has no usable record. `other_conversation` is local only: the
  * record names a conversation other than the one this `grayboard mcp` serves.
  */
-export type MissingCause = "bad_tool_use_id" | "no_session" | "recycled_pid" | "absent" | "hook_skipped" | "bad_record" | "other_conversation";
+export type MissingCause = "bad_tool_use_id" | "no_session" | "recycled_pid" | "absent" | "hook_skipped" | "hook_write_failed" | "bad_record" | "other_conversation";
+type SkipCause = "hook_skipped" | "hook_write_failed";
 export type Missing = { missing: MissingCause; detail?: string };
 export type Taken = { agent: string | null; session?: string } | Missing;
 
@@ -451,6 +452,7 @@ export const MISSING_TEXT: Record<MissingCause, string> = {
   recycled_pid: "the record directory belongs to an earlier process with the same pid, so this process's SessionStart hook didn't run",
   absent: "the grayboard PreToolUse hook wrote no record for this call",
   hook_skipped: "the grayboard PreToolUse hook saw this call and wrote no record",
+  hook_write_failed: "the grayboard PreToolUse hook couldn't write this call's record",
   bad_record: "the call's record isn't an agent id",
   other_conversation: "the call's record names another Claude Code conversation than the one this grayboard serves",
 };
@@ -464,7 +466,7 @@ const UPDATE: Record<RecordSurface, string> = {
   local: "run `grayboard update`, which the next Claude Code session loads",
 };
 /** The remedy for each cause on each surface: "restart" only where restarting fixes it. */
-export function missingRemedy(cause: MissingCause, surface: RecordSurface): string {
+function missingRemedy(cause: MissingCause, surface: RecordSurface): string {
   switch (cause) {
     case "no_session":
     case "recycled_pid":
@@ -472,10 +474,12 @@ export function missingRemedy(cause: MissingCause, surface: RecordSurface): stri
         ? `Restart Claude Code so the grayboard plugin's hooks run; ${HOOKS_OFF}.`
         : `Rerun \`grayboard setup\` and restart Claude Code; ${HOOKS_OFF}.`;
     case "absent":
-      return `Hooks may be off (${HOOKS_OFF_BY}), the hook may not have started (\`bun\` not on its PATH, or it timed out), or an earlier call with this id already took its record. If hooks are on and it repeats, this Claude Code reports a different tool_use_id to hooks than to MCP servers: ${UPDATE[surface]}, and report it with the id shown.`;
+      return `Hooks may be off (${HOOKS_OFF_BY}), the hook may not have started (\`bun\` not on its PATH, or it timed out), an earlier call with this id already took its record, the hook ran without \`CLAUDE_PID\`, or the record waited past ${LEFTOVER_TTL_MS / 60_000} minutes while more than ${RECORD_CAP} were in flight and was pruned. If hooks are on and it repeats, this Claude Code reports a different tool_use_id to hooks than to MCP servers: ${UPDATE[surface]}, and report it with the id shown.`;
     case "hook_skipped":
     case "bad_tool_use_id":
       return `Grayboard may be older than this Claude Code: ${UPDATE[surface]}, and report it with the id shown if it repeats.`;
+    case "hook_write_failed":
+      return "Free disk space or fix the record directory's permissions (the error above names it), then retry the call.";
     case "bad_record":
       return "Retry the call; if it repeats, something other than grayboard's hooks writes its record directory.";
     case "other_conversation":
@@ -520,8 +524,9 @@ function skipNote(dir: string, toolUseId: string): Missing {
   const taken = join(dir, `${toolUseId}${SKIP}.taken.${process.pid}`);
   try { renameSync(join(dir, `${toolUseId}${SKIP}`), taken); } catch { return { missing: "absent" }; }
   try {
-    const why = readSmall(taken, SKIP_MAX * 4).replace(CONTROLS, " ").slice(0, SKIP_MAX);
-    return why ? { missing: "hook_skipped", detail: why } : { missing: "absent" };
+    const note = JSON.parse(readSmall(taken, SKIP_MAX * 4)) as { cause?: unknown; why?: unknown };
+    if ((note.cause !== "hook_skipped" && note.cause !== "hook_write_failed") || typeof note.why !== "string" || !note.why) return { missing: "absent" };
+    return { missing: note.cause, detail: note.why.replace(CONTROLS, " ").slice(0, SKIP_MAX) };
   } catch { return { missing: "absent" }; }
   finally { try { unlinkSync(taken); } catch { /* pruned by the hook's next write */ } }
 }

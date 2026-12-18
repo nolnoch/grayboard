@@ -367,6 +367,9 @@ test("a call whose PreToolUse record is missing or from a recycled pid is refuse
   const forged = await root.c.callTool({ name: "whoami", arguments: {}, _meta: { "claudecode/toolUseId": "repl_00000000-0000-4000-8000-000000000000" } });
   expect(forged.isError).toBe(true);
   expect(root.stderr()).toContain("kind repl): no agent record: absent");
+  // Calls without a tool_use_id run as the root, said once per process (#1778 amendment 7).
+  for (let i = 0; i < 2; i++) expect((await root.c.callTool({ name: "whoami", arguments: {} })).isError).toBeFalsy();
+  expect(root.stderr().split("whoami came without _meta[\"claudecode/toolUseId\"], so it runs as the main agent (said once)").length).toBe(2);
   // A start time that isn't Claude Code's: the dir belongs to an earlier process with this pid.
   writeFileSync(join(data, "claude-agents", String(claudePid(root)), "start"), "Mon Jan  1 00:00:00 2001");
   const recycled = await modelCall(root, "dm_send", { to: "solo", body: "unattributed" });
