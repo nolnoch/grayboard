@@ -55,7 +55,7 @@ import { deliverEnded, listenForWakeup, poke } from "./wakeup.ts";
 import { sockDir } from "../shared/sockdir.ts";
 import { ChildSessions, acquireName, displaceableHolder, attachSession, candidateNames, childFallback, conversationSnapshot, detachSession, endLocalSession, keyedHarness, liveSessions, nothingEnded, recordPredecessor, recordYieldReads, recordYields, registerChild, registerSession, releaseName, runnerRoot, runnerRootLive, setHeldMeta, SIBLING_WAIT_MS, siblingGone, thisSession, type Ended, type Leave, type SessionKind } from "./binding.ts";
 import { GRAYBOARD_AGENT_META, validSourceId } from "../shared/session_meta.ts";
-import { MISSING_TEXT, TOOL_USE_META, readCurrent, takeRecord, type MissingCause } from "../shared/claude_agents.ts";
+import { missingRefusal, readCurrent, showToolUseId, takeRecord, TOOL_USE_META, toolUseKind, type Missing } from "../shared/claude_agents.ts";
 import { listenIdentity, type IdentityRequest } from "../shared/claude_identity.ts";
 import { z } from "zod";
 import { hooksDisabledBy, recordHookInstalled } from "../shared/claude_settings.ts";
@@ -661,12 +661,14 @@ let sessionEnded = false;
 const calls = new Set<Promise<unknown>>();
 // A Claude Code call with no usable subagent record (#551 §3): refused and
 // audited, never run as the root; the cause names a settings layer that turns
-// hooks off when one does.
-function recordMissing(tool: string, toolUseId: unknown, cause: MissingCause) {
+// hooks off when one does, and the id's kind shows a new one at a glance (#1778).
+function recordMissing(tool: string, toolUseId: unknown, m: Missing) {
   const layer = hooksDisabledBy(process.cwd());
-  writeCoreAudit(db, "claude.agent_record_missing", SESSION_ID, null, { tool_use_id: String(toolUseId).slice(0, 128), tool, cause, ...(layer ? { layer } : {}) });
-  const why = layer ? `${MISSING_TEXT[cause]}; ${layer}` : MISSING_TEXT[cause];
-  return refusal(`grayboard can't tell which Claude Code agent made this call (${why}), so it didn't run. Rerun \`grayboard setup\` and restart Claude Code.`);
+  writeCoreAudit(db, "claude.agent_record_missing", SESSION_ID, null, {
+    tool_use_id: showToolUseId(toolUseId), id_kind: toolUseKind(toolUseId), tool, cause: m.missing,
+    ...(m.detail ? { detail: m.detail } : {}), ...(layer ? { layer } : {}),
+  });
+  return refusal(missingRefusal(m, toolUseId, "local", layer ?? undefined));
 }
 // The child sessions this process has seen within the idle window (#523),
 // under its root: a runner child's subagents are its root's children, as
@@ -816,9 +818,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req, { signal, requestId }) 
   if (agent === undefined && meta?.[TOOL_USE_META] !== undefined) {
     if (CLAUDE_HARNESS) {
       const taken = takeRecord(sockDir(), CLAUDE_HARNESS.pid, CLAUDE_HARNESS.start, meta[TOOL_USE_META]);
-      if ("missing" in taken) return recordMissing(name, meta[TOOL_USE_META], taken.missing);
+      if ("missing" in taken) return recordMissing(name, meta[TOOL_USE_META], taken);
+      if (taken.session !== undefined && taken.session !== HARNESS_SESSION) return recordMissing(name, meta[TOOL_USE_META], { missing: "other_conversation" });
       if (taken.agent !== null) agent = taken.agent;
-      if (taken.session !== undefined && taken.session !== HARNESS_SESSION) return recordMissing(name, meta[TOOL_USE_META], "bad_record");
     } else if ((ATTRIBUTION_OFF || CLAUDE_UNRECOGNIZED) && !attributionOffAudited) {
       attributionOffAudited = true;
       writeCoreAudit(db, "claude.attribution_off", SESSION_ID, null, ATTRIBUTION_OFF ? { tool: name } : { tool: name, reason: "harness_not_claude" });

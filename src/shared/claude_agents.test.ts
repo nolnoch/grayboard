@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dropCalled, dropSignIn, factReader, HOOK_ERROR, hasCalled, LEFTOVER_TTL_MS, markCalled, ownDir, putSignIn, readFacts, RECORD_CAP, ROOT, runHook, sessionDir, SIGN_IN, takeCalled, takeEnded, takeRecord } from "./claude_agents.ts";
+import { dropCalled, dropSignIn, factReader, HOOK_ERROR, hasCalled, LEFTOVER_TTL_MS, markCalled, missingRefusal, ownDir, putSignIn, readFacts, RECORD_CAP, RESERVED_NAMES, ROOT, runHook, showToolUseId, TOOL_USE_ID_SHOW, toolUseKind, validToolUseId, sessionDir, SIGN_IN, takeCalled, takeEnded, takeRecord } from "./claude_agents.ts";
 import { SIGN_IN_FLOW_MS } from "./signin.ts";
 import { procStart } from "./proc.ts";
 import { pauseEnv, releasePause } from "../../tests/support/local_bus.ts";
@@ -41,11 +41,16 @@ describe("records", () => {
     expect(readdirSync(sessionDir(base, pid))).toEqual(["start"]);
   });
 
-  test("a bad agent id writes nothing, and a forged bad record is refused", () => {
+  test("a bad agent id writes no record but a skip note the reader says once, and a forged bad record is refused", () => {
     hook("session-start", {});
     hook("pre-tool-use", { tool_use_id: id(1), agent_id: "a\nb" });
     hook("pre-tool-use", { tool_use_id: id(2), agent_id: ROOT });
     hook("pre-tool-use", { tool_use_id: id(3), agent_id: 7 });
+    expect(readdirSync(sessionDir(base, pid)).sort()).toEqual(["start", `${id(1)}.skip`, `${id(2)}.skip`, `${id(3)}.skip`]);
+    expect(takeRecord(base, pid, start(), id(1))).toEqual({ missing: "hook_skipped", detail: "its agent_id (3 characters) isn't one grayboard can name a session by" });
+    expect(takeRecord(base, pid, start(), id(3))).toEqual({ missing: "hook_skipped", detail: "its agent_id (number) isn't one grayboard can name a session by" });
+    expect(takeRecord(base, pid, start(), id(1))).toEqual({ missing: "absent" });
+    takeRecord(base, pid, start(), id(2));
     expect(readdirSync(sessionDir(base, pid))).toEqual(["start"]);
     writeFileSync(join(sessionDir(base, pid), id(4)), "x\u0000y");
     expect(takeRecord(base, pid, start(), id(4))).toEqual({ missing: "bad_record" });
@@ -84,13 +89,18 @@ console.log(JSON.stringify(out));`);
     }
   });
 
-  test("the hook keeps at most RECORD_CAP records and prunes old takes", () => {
+  test("past RECORD_CAP the hook drops the oldest records older than LEFTOVER_TTL_MS, never a younger one, and prunes old takes", () => {
     hook("session-start", {});
     const dir = sessionDir(base, pid);
     const old = (Date.now() - LEFTOVER_TTL_MS - 1000) / 1000;
     writeFileSync(join(dir, `${id("x")}.taken.1`), "a");
     utimesSync(join(dir, `${id("x")}.taken.1`), old, old);
     writeFileSync(join(dir, `${id("y")}.taken.2`), "a");
+    // Three stale records (one a skip note), then a cap's worth of young ones.
+    for (const name of [id("old0"), id("old1"), `${id("old2")}.skip`]) {
+      writeFileSync(join(dir, name), JSON.stringify({ agent: null }));
+      utimesSync(join(dir, name), old, old);
+    }
     for (let i = 0; i < RECORD_CAP + 5; i++) {
       writeFileSync(join(dir, id(`r${i}`)), JSON.stringify({ agent: null }));
       const t = (Date.now() - (RECORD_CAP + 5 - i) * 1000) / 1000;
@@ -98,11 +108,96 @@ console.log(JSON.stringify(out));`);
     }
     hook("pre-tool-use", { tool_use_id: id("new") });
     const names = readdirSync(dir);
-    expect(names.filter(n => /^toolu_[A-Za-z0-9_]+$/.test(n)).length).toBe(RECORD_CAP);
+    // Every young record stays, over the cap: each is a call still in flight.
+    expect(names.filter(n => /^toolu_[A-Za-z0-9_]+$/.test(n)).length).toBe(RECORD_CAP + 6);
     expect(names).toContain(id("new"));
-    expect(names).not.toContain(id("r0"));
+    expect(names).toContain(id("r0"));
+    for (const name of [id("old0"), id("old1"), `${id("old2")}.skip`]) expect(names).not.toContain(name);
     expect(names).not.toContain(`${id("x")}.taken.1`);
     expect(names).toContain(`${id("y")}.taken.2`);
+  });
+
+  test("past RECORD_CAP stale records go only down to the cap, oldest first", () => {
+    hook("session-start", {});
+    const dir = sessionDir(base, pid);
+    for (let i = 0; i < RECORD_CAP + 3; i++) {
+      writeFileSync(join(dir, id(`s${i}`)), JSON.stringify({ agent: null }));
+      const t = (Date.now() - LEFTOVER_TTL_MS - (RECORD_CAP + 10 - i) * 1000) / 1000;
+      utimesSync(join(dir, id(`s${i}`)), t, t);
+    }
+    hook("pre-tool-use", { tool_use_id: id("new") });
+    const names = readdirSync(dir);
+    expect(names.filter(n => n.startsWith("toolu_")).length).toBe(RECORD_CAP);
+    for (const i of [0, 1, 2, 3]) expect(names).not.toContain(id(`s${i}`));
+    expect(names).toContain(id("s4"));
+  });
+
+  test("more than RECORD_CAP concurrent records are all taken (#1778 amendment 1)", () => {
+    hook("session-start", {});
+    const n = RECORD_CAP + 20;
+    const repl = (i: number) => `repl_${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
+    for (let i = 0; i < n; i++) hook("pre-tool-use", { tool_use_id: repl(i), ...(i % 2 ? { agent_id: `a${i}` } : {}) });
+    for (let i = 0; i < n; i++) expect(takeRecord(base, pid, start(), repl(i))).toEqual({ agent: i % 2 ? `a${i}` : null });
+  });
+});
+
+// Claude Code's REPL tool runs a script whose MCP calls each fire PreToolUse
+// with a `repl_<uuid>` id (#1778, captured on 2.1.351); synthetic ids of that shape.
+describe("REPL calls (#1778)", () => {
+  const MAIN = "repl_cbfd4e93-f9f8-44b2-94ea-02e97e38f7df";
+  const SUB = "repl_48fc4589-76d2-48e9-af05-4e8714707273";
+  const payload = (tool_use_id: string, agent?: string) => ({
+    hook_event_name: "PreToolUse", tool_name: "mcp__plugin_grayboard_grayboard__whoami", tool_use_id,
+    effort: { level: "medium" }, mcp_server: { name: "plugin:grayboard:grayboard", source: "plugin" },
+    ...(agent ? { agent_id: agent, agent_type: "general-purpose" } : {}),
+  });
+
+  for (const hosted of [false, true]) test(`${hosted ? "hosted" : "local"}: a main-agent REPL call is the root's; a subagent's is its agent's`, () => {
+    hook("session-start", {}, hosted);
+    hook("pre-tool-use", payload(MAIN), hosted);
+    hook("pre-tool-use", payload(SUB, "a23fcdaa34e856cd8"), hosted);
+    expect(takeRecord(base, pid, start(), MAIN)).toEqual({ agent: null });
+    expect(takeRecord(base, pid, start(), SUB)).toEqual({ agent: "a23fcdaa34e856cd8" });
+  });
+
+  test("a forged repl id with no record is absent", () => {
+    hook("session-start", {});
+    expect(takeRecord(base, pid, start(), "repl_00000000-0000-4000-8000-000000000000")).toEqual({ missing: "absent" });
+  });
+
+  test("malformed ids are refused and the local hook writes nothing for them, nor answers", () => {
+    hook("session-start", {});
+    const bad = ["../start", "repl_a/b", "Repl_x", "start", "hook-error", "repl_a.b", "_x", `repl_${"a".repeat(129)}`, `${"a".repeat(17)}_x`, "repl_", 7, null];
+    for (const b of bad) {
+      expect(validToolUseId(b)).toBe(false);
+      expect(hook("pre-tool-use", { tool_use_id: b })).toBeUndefined();
+      expect(takeRecord(base, pid, start(), b)).toEqual({ missing: "bad_tool_use_id" });
+    }
+    expect(readdirSync(sessionDir(base, pid))).toEqual(["start"]);
+    expect(validToolUseId(`${"a".repeat(16)}_${"b".repeat(128)}`)).toBe(true);
+  });
+
+  test("every reserved record-dir name, and a take, temporary or skip note's name, fails the rule", () => {
+    for (const name of [...RESERVED_NAMES, `${MAIN}.taken.12`, `${MAIN}.tmp.12`, `${MAIN}.skip`]) expect(validToolUseId(name)).toBe(false);
+  });
+
+  test("an id shows bounded and folded, with its kind", () => {
+    expect(showToolUseId(`repl_a\u0007\nb`)).toBe("repl_a b");
+    expect(showToolUseId("x".repeat(300)).length).toBe(TOOL_USE_ID_SHOW);
+    expect(TOOL_USE_ID_SHOW).toBeGreaterThanOrEqual(`${"a".repeat(16)}_${"b".repeat(128)}`.length);
+    expect(showToolUseId(42)).toBe("(number)");
+    expect([toolUseKind(MAIN), toolUseKind("toolu_01x"), toolUseKind("Repl_x"), toolUseKind("start"), toolUseKind(3)]).toEqual(["repl", "toolu", "none", "none", "none"]);
+  });
+
+  test("a refusal names its cause and says restart only where restarting fixes it", () => {
+    for (const surface of ["plugin", "local"] as const) {
+      for (const cause of ["absent", "bad_tool_use_id", "hook_skipped", "bad_record", "other_conversation"] as const) {
+        expect(missingRefusal({ missing: cause }, MAIN, surface)).not.toMatch(/restart/i);
+      }
+      for (const cause of ["no_session", "recycled_pid"] as const) expect(missingRefusal({ missing: cause }, MAIN, surface)).toContain("estart Claude Code");
+    }
+    expect(missingRefusal({ missing: "hook_skipped", detail: "why" }, MAIN, "plugin")).toContain(`tool_use_id ${MAIN}: the grayboard PreToolUse hook saw this call and wrote no record: why`);
+    expect(missingRefusal({ missing: "absent" }, "repl_x", "local", "a layer")).toContain("wrote no record for this call; a layer)");
   });
 });
 
