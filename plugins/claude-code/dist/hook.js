@@ -160,12 +160,15 @@ var SIGN_IN = "signin";
 var ROOT = "-";
 var LEFTOVER_TTL_MS = 10 * 60000;
 var RECORD_CAP = 256;
-var TOOL_USE_ID = /^toolu_[A-Za-z0-9_]{1,128}$/;
+var TOOL_USE_ID = /^[a-z]{1,16}_[A-Za-z0-9_-]{1,128}$/;
 var validToolUseId = (id) => typeof id === "string" && TOOL_USE_ID.test(id);
+var SKIP = ".skip";
+var SKIP_MAX = 512;
 var agentsRoot = (base) => join(base, "claude-agents");
 var sessionDir = (base, claudePid) => join(agentsRoot(base), String(claudePid));
 var FACTS = ["model", "effort"];
 var HOOK_ERROR = "hook-error";
+var RESERVED_NAMES = ["start", "current", ...FACTS, SIGN_IN, HOOK_ERROR, "ended", "called", "connections"];
 var HOOK_ERROR_MAX = 1024;
 var FACT = new RegExp(`^[\\x21-\\x7e]{1,${SESSION_FACT_MAX}}$`);
 var validFact = (v) => typeof v === "string" && FACT.test(v);
@@ -290,11 +293,18 @@ function hookEvent(event, stdin, o, facts) {
         return;
       const agent = input.agent_id;
       const content = agent === undefined ? ROOT : validSourceId(agent) && agent !== ROOT ? agent : undefined;
-      if (content === undefined)
+      if (content === undefined) {
+        skipped(dir, id, "hook_skipped", `its agent_id (${typeof agent === "string" ? `${agent.length} characters` : typeof agent}) isn't one grayboard can name a session by`, now);
         return;
+      }
       const modelAt = o.hosted && content === ROOT ? stamp(join(dir, "model")) : undefined;
-      mkdirSync(dir, { recursive: true, mode: 448 });
-      put(join(dir, id), JSON.stringify({ agent: content === ROOT ? null : content, ...!o.hosted && validSourceId(input.session_id) ? { session: input.session_id } : {} }));
+      try {
+        mkdirSync(dir, { recursive: true, mode: 448 });
+        put(join(dir, id), JSON.stringify({ agent: content === ROOT ? null : content, ...!o.hosted && validSourceId(input.session_id) ? { session: input.session_id } : {} }));
+      } catch (error) {
+        skipped(dir, id, "hook_write_failed", `writing its record failed: ${error instanceof Error ? error.message : String(error)}`, now);
+        throw error;
+      }
       pruneRecords(dir, now);
       if (o.hosted && content === ROOT) {
         const level = input.effort?.level;
@@ -354,6 +364,13 @@ function hookEvent(event, stdin, o, facts) {
       throw error;
   }
 }
+function skipped(dir, id, cause, why, now) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 448 });
+    put(join(dir, `${id}${SKIP}`), JSON.stringify({ cause, why: why.replace(/\.tmp\.\d+/g, ".tmp").replace(CONTROLS, " ").slice(0, SKIP_MAX) }));
+    pruneRecords(dir, now);
+  } catch {}
+}
 function pruneRecords(dir, now) {
   const records = [];
   for (const name of readdirSync(dir)) {
@@ -361,17 +378,20 @@ function pruneRecords(dir, now) {
       const age = ageMs(join(dir, name), now);
       if (age !== undefined && age > LEFTOVER_TTL_MS)
         rmSync(join(dir, name), { force: true });
-    } else if (validToolUseId(name)) {
+    } else if (validToolUseId(name.endsWith(SKIP) ? name.slice(0, -SKIP.length) : name)) {
       const age = ageMs(join(dir, name), now);
       if (age !== undefined)
-        records.push({ name, mtime: now - age });
+        records.push({ name, age });
     }
   }
   if (records.length <= RECORD_CAP)
     return;
-  records.sort((a, b) => a.mtime - b.mtime);
-  for (const r of records.slice(0, records.length - RECORD_CAP))
+  records.sort((a, b) => b.age - a.age);
+  for (const r of records.slice(0, records.length - RECORD_CAP)) {
+    if (r.age <= LEFTOVER_TTL_MS)
+      break;
     rmSync(join(dir, r.name), { force: true });
+  }
 }
 function pruneEnded(dir) {
   const markers = readdirSync(dir).filter((n) => !n.includes(".tmp.") && !n.includes(".taken."));
@@ -402,6 +422,8 @@ function pruneSessions(base, self) {
     }
   }
 }
+var HOOKS_OFF_BY = "disableAllHooks, or managed settings that allow only managed hooks";
+var HOOKS_OFF = `hooks turned off (${HOOKS_OFF_BY}) stop every grayboard call`;
 function readSmall(path, max) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {

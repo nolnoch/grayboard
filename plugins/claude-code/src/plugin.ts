@@ -35,7 +35,7 @@ import { NotStarted, RootDelivery } from "../../../adapters/hosted-core/src/root
 import { NEW_RUN, StaticLogin, staticMode } from "../../../adapters/hosted-core/src/static.ts";
 import { CLAUDE_PLUGIN, claudeChannels, interactiveClaude, type ChannelsVerdict, type ClaudeFiles } from "../../../src/shared/claude_channels.ts";
 import { attachRoots } from "../../../src/shared/attachments.ts";
-import { dropCalled, dropSignIn, factReader, hasCalled, markCalled, ownDir, MISSING_TEXT, putSignIn, readFacts, sessionDir, takeCalled, takeEnded, takeRecord, TOOL_USE_META } from "../../../src/shared/claude_agents.ts";
+import { dropCalled, dropSignIn, factReader, hasCalled, markCalled, ownDir, MISSING_TEXT, missingRefusal, putSignIn, readFacts, sessionDir, takeCalled, takeEnded, takeRecord, TOOL_USE_META, showToolUseId, toolUseKind } from "../../../src/shared/claude_agents.ts";
 import { SIGN_IN_FLOW_MS } from "../../../src/shared/signin.ts";
 import { testPauseAsync } from "../../../src/shared/testpause.ts";
 import { canonicalEndpoint } from "../../../src/shared/endpoint.ts";
@@ -369,16 +369,21 @@ export function createPlugin(o: PluginOptions): Plugin {
   // A restarted plugin watches at once when an earlier process passed a subagent's call (#555).
   if (!("error" in config) && ownDir(config.dataDir, o.claude.pid, o.claude.start) && hasCalled(config.dataDir, o.claude.pid)) watchEnded();
 
+  // A call without a tool_use_id is said once per process (#1778 amendment 7).
+  let unjoinedSaid = false;
   const call = async (name: string, args: Record<string, unknown>, meta: Record<string, unknown> | undefined): Promise<CallToolResult> => {
     if ("error" in config) return failure(config.error);
     // No tool_use_id: not a model's call (nothing to join); it acts as the root.
     const toolUse = meta?.[TOOL_USE_META];
-    if (toolUse === undefined) return root!.call(name, args, before);
+    if (toolUse === undefined) {
+      if (!unjoinedSaid) { unjoinedSaid = true; say(`${showToolUseId(name)} came without _meta["${TOOL_USE_META}"], so it runs as the main agent (said once)`); }
+      return root!.call(name, args, before);
+    }
     const taken = takeRecord(config.dataDir, o.claude.pid, o.claude.start, toolUse);
     if ("missing" in taken) {
-      const cause = MISSING_TEXT[taken.missing];
-      say(`refused ${name} (tool_use_id ${String(toolUse).slice(0, 160)}): no agent record: ${cause}`);
-      return failure(`grayboard couldn't tell which Claude Code agent made this call (${cause}), so it didn't run. Restart Claude Code so the grayboard plugin's hooks run; hooks turned off (disableAllHooks, or managed settings that allow only managed hooks) stop every grayboard call.`);
+      const detail = taken.detail ? `: ${taken.detail}` : "";
+      say(`refused ${showToolUseId(name)} (tool_use_id ${showToolUseId(toolUse)}, kind ${toolUseKind(toolUse)}): no agent record: ${taken.missing}: ${MISSING_TEXT[taken.missing]}${detail}`);
+      return failure(missingRefusal(taken, toolUse, "plugin"));
     }
     if (taken.agent === null) return root!.call(name, args, before);
     // The server takes a session id of at most 1024 characters (#555 item 15);

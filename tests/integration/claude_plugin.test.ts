@@ -221,8 +221,9 @@ const linkFile = (s: Session) => existsSync(join(sessionDir(data, claudePid(s)),
 const STARTED = "grayboard: sign-in started: ask the user to open the sign-in link Claude Code shows under this call (or approve its sign-in prompt), then call a grayboard tool again";
 let uses = 0;
 // One model call as Claude Code makes it: PreToolUse's record (an `agent` for a subagent's), then the call with its tool_use_id.
-const modelCall = async (s: Session, name: string, args: Record<string, unknown>, o: { agent?: string; hook?: boolean; effort?: string } = {}) => {
-  const id = `toolu_01Test${++uses}`;
+// `repl`: as a REPL script's call makes it, under a `repl_<uuid>` id (#1778).
+const modelCall = async (s: Session, name: string, args: Record<string, unknown>, o: { agent?: string; hook?: boolean; effort?: string; repl?: boolean } = {}) => {
+  const id = o.repl ? `repl_${(++uses).toString(16).padStart(8, "0")}-f9f8-44b2-94ea-02e97e38f7df` : `toolu_01Test${++uses}`;
   if (o.hook !== false) runHook(s, "pre-tool-use", { hook_event_name: "PreToolUse", tool_name: `mcp__plugin_grayboard_grayboard__${name}`, tool_use_id: id, ...(o.agent ? { agent_id: o.agent } : {}), ...(o.effort ? { effort: { level: o.effort } } : {}) });
   const r = await s.c.callTool({ name, arguments: args, _meta: { "claudecode/toolUseId": id } });
   return { error: r.isError === true, texts: (r.content as { type: string; text: string }[]).filter(b => b.type === "text").map(b => b.text), structured: r.structuredContent as Record<string, unknown> | undefined };
@@ -326,6 +327,24 @@ test("a /mcp reconnect's release ends the subagent's session and its note, so it
   expect(minted).toBe(0);
 }, 60_000);
 
+test("REPL script calls (#1778): the main agent's runs as the root, a subagent's as its child with via", async () => {
+  await seedGrant(srv, data, CLIENT_ID, EMAIL);
+  const id = "sess-sub-repl", agent = "a23fcdaa34e856cd8";
+  const root = await plugin(id, { flags: [] });
+  runHook(root, "session-start", { hook_event_name: "SessionStart", source: "startup" });
+  expect((await modelCall(root, "bind", { name: "repl-lead", create: true }, { repl: true, effort: "medium" })).error).toBe(false);
+  const rootId = (await rootOf("repl-lead"))!;
+  const peer = await plugin("sess-sub-repl-peer");
+  expect((await texts(peer, "bind", { name: "repl-peer", create: true })).error).toBe(false);
+  expect((await modelCall(root, "dm_send", { to: "repl-peer", body: "repl main" }, { repl: true })).error).toBe(false);
+  expect((await modelCall(root, "dm_send", { to: "repl-peer", body: "repl sub" }, { repl: true, agent })).error).toBe(false);
+  const child = (await childRow(rootId, id, agent))!;
+  expect(child).not.toBeNull();
+  const by = (body: string) => sqlRow<{ sender: string; via: string | null }>(srv, "SELECT sender, via FROM messages WHERE body = ?", body);
+  expect(await by("repl main")).toEqual({ sender: `${EMAIL}/repl-lead`, via: null });
+  expect(await by("repl sub")).toEqual({ sender: `${EMAIL}/repl-lead`, via: child });
+}, 40_000);
+
 test("a call whose PreToolUse record is missing or from a recycled pid is refused and writes nothing", async () => {
   await seedGrant(srv, data, CLIENT_ID, EMAIL);
   const root = await plugin("sess-sub-missing");
@@ -333,14 +352,29 @@ test("a call whose PreToolUse record is missing or from a recycled pid is refuse
   expect((await modelCall(root, "bind", { name: "solo", create: true })).error).toBe(false);
   const missing = await modelCall(root, "dm_send", { to: "solo", body: "unattributed" }, { hook: false });
   expect(missing.error).toBe(true);
-  expect(missing.texts.join("\n")).toContain("couldn't tell which Claude Code agent made this call (the grayboard PreToolUse hook wrote no record for this call)");
-  expect(root.stderr()).toContain("no agent record");
+  const said = missing.texts.join("\n");
+  expect(said).toMatch(/grayboard couldn't tell which Claude Code agent made this call \(tool_use_id toolu_01Test\d+: the grayboard PreToolUse hook wrote no record for this call\)/);
+  expect(said).toContain("update the grayboard plugin");
+  expect(said).not.toMatch(/restart/i);
+  expect(root.stderr()).toMatch(/refused dm_send \(tool_use_id toolu_01Test\d+, kind toolu\): no agent record: absent/);
   const bad = await root.c.callTool({ name: "whoami", arguments: {}, _meta: { "claudecode/toolUseId": "../start" } });
   expect(bad.isError).toBe(true);
+  const badText = (bad.content as { text: string }[])[0]!.text;
+  expect(badText).toContain("(tool_use_id ../start: Claude Code sent a tool_use_id grayboard doesn't recognize)");
+  expect(badText).not.toMatch(/restart/i);
+  expect(root.stderr()).toContain("refused whoami (tool_use_id ../start, kind none): no agent record: bad_tool_use_id");
+  // A forged REPL-shaped id with no record is refused the same way.
+  const forged = await root.c.callTool({ name: "whoami", arguments: {}, _meta: { "claudecode/toolUseId": "repl_00000000-0000-4000-8000-000000000000" } });
+  expect(forged.isError).toBe(true);
+  expect(root.stderr()).toContain("kind repl): no agent record: absent");
+  // Calls without a tool_use_id run as the root, said once per process (#1778 amendment 7).
+  for (let i = 0; i < 2; i++) expect((await root.c.callTool({ name: "whoami", arguments: {} })).isError).toBeFalsy();
+  expect(root.stderr().split("whoami came without _meta[\"claudecode/toolUseId\"], so it runs as the main agent (said once)").length).toBe(2);
   // A start time that isn't Claude Code's: the dir belongs to an earlier process with this pid.
   writeFileSync(join(data, "claude-agents", String(claudePid(root)), "start"), "Mon Jan  1 00:00:00 2001");
   const recycled = await modelCall(root, "dm_send", { to: "solo", body: "unattributed" });
   expect(recycled.texts.join("\n")).toContain("an earlier process with the same pid");
+  expect(recycled.texts.join("\n")).toContain("Restart Claude Code so the grayboard plugin's hooks run");
   expect(await sqlRow(srv, "SELECT count(*) AS n FROM messages WHERE body = 'unattributed'")).toEqual({ n: 0 });
 }, 40_000);
 

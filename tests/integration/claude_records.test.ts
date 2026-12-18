@@ -105,6 +105,8 @@ test("a call with no usable record is refused and audited, never run as the root
   r = await dm(b, "absent", toolUse());
   expect(r.isError).toBe(true);
   expect(textOf(r)).toContain("wrote no record");
+  expect(textOf(r)).toContain("run `grayboard update`");
+  expect(textOf(r)).not.toMatch(/restart/i);
 
   // An old record is still the call's: it may have waited on the permission prompt.
   const old = toolUse();
@@ -123,11 +125,50 @@ test("a call with no usable record is refused and audited, never run as the root
   expect(r.isError).toBe(true);
   expect(textOf(r)).toContain("earlier process with the same pid");
 
+  expect(textOf(r)).toContain("Rerun `grayboard setup` and restart Claude Code");
+
   for (const body of ["no-session", "absent", "recycled"]) expect(sent(b, body)).toBeNull();
-  expect(audits(b, "claude.agent_record_missing").map((d) => [d.tool, d.cause])).toEqual([
-    ["dm_send", "no_session"], ["dm_send", "absent"], ["dm_send", "recycled_pid"],
+  expect(audits(b, "claude.agent_record_missing").map((d) => [d.tool, d.cause, d.id_kind])).toEqual([
+    ["dm_send", "no_session", "toolu"], ["dm_send", "absent", "toolu"], ["dm_send", "recycled_pid", "toolu"],
   ]);
   expect(audits(b, "claude.attribution_off")).toEqual([]);
+});
+
+// #1778: a REPL script's call fires PreToolUse with a `repl_<uuid>` id (synthetic here).
+test("a REPL-shaped call is attributed; a forged one and another conversation's record are refused and audited", async () => {
+  const b = await claudeBus(true);
+  hook(b, "session-start", {});
+  const main = `repl_${(++seq).toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
+  hook(b, "pre-tool-use", { tool_use_id: main });
+  expect((await dm(b, "repl-root", main)).isError).toBeFalsy();
+  expect(sent(b, "repl-root")).toEqual({ via: null });
+  const sub = `repl_${(++seq).toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
+  hook(b, "pre-tool-use", { tool_use_id: sub, agent_id: "agent-a1" });
+  expect((await dm(b, "repl-child", sub)).isError).toBeFalsy();
+  expect(sent(b, "repl-child")!.via).toBeString();
+
+  const forged = "repl_ffffffff-0000-4000-8000-000000000000";
+  let r = await dm(b, "repl-forged", forged);
+  expect(r.isError).toBe(true);
+  expect(textOf(r)).toContain(`tool_use_id ${forged}: the grayboard PreToolUse hook wrote no record`);
+
+  // The hook saw a call whose agent id it can't name a session by: its reason, not "no record".
+  const skipped = `repl_${(++seq).toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
+  hook(b, "pre-tool-use", { tool_use_id: skipped, agent_id: "a\nb" });
+  r = await dm(b, "repl-skipped", skipped);
+  expect(textOf(r)).toContain("saw this call and wrote no record: its agent_id (3 characters)");
+
+  const other = `repl_${(++seq).toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
+  hook(b, "pre-tool-use", { tool_use_id: other, session_id: "another-conversation" });
+  r = await dm(b, "repl-other", other);
+  expect(textOf(r)).toContain("names another Claude Code conversation");
+
+  for (const body of ["repl-forged", "repl-skipped", "repl-other"]) expect(sent(b, body)).toBeNull();
+  expect(audits(b, "claude.agent_record_missing").map((d) => [d.tool_use_id, d.id_kind, d.cause, d.detail])).toEqual([
+    [forged, "repl", "absent", undefined],
+    [skipped, "repl", "hook_skipped", "its agent_id (3 characters) isn't one grayboard can name a session by"],
+    [other, "repl", "other_conversation", undefined],
+  ]);
 });
 
 test("a missing record names the project setting that turned hooks off", async () => {

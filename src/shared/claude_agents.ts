@@ -11,6 +11,8 @@
 //   start                 procStart(CLAUDE_PID), written by SessionStart: a reader
 //                         whose harness started at another time sees a recycled pid
 //   <tool_use_id>         JSON {agent, session?}; session is local conversation identity
+//   <tool_use_id>.skip    why PreToolUse saw that call and wrote no record (#1778),
+//                         taken by the reader in the record's place
 //   current               local only: atomic {session, start, token} from SessionStart
 //   connections/<pid>     local only: retained MCP control endpoint (claude_identity.ts)
 //   <id>.taken.<pid>      a record a reader claimed (rename is the atomic take)
@@ -26,6 +28,15 @@
 //                         removed when one succeeds (#561)
 //   signin                hosted only: the live sign-in link (#500), which the
 //                         plugin's server writes and its post-tool-use hook shows
+//
+// A tool_use_id is Claude Code's `<kind>_<id>`: `toolu_…` for a model's call,
+// `repl_<uuid>` for one a REPL script makes, whose PreToolUse fires per inner
+// call with its own id and the agent's agent_id (#1778, measured on 2.1.351).
+// The id is a join key, not a credential: trust comes from the record existing,
+// so the shape check (validToolUseId) only keeps the name a plain file name
+// that none of the dir's own names (RESERVED_NAMES, and the `.taken.`, `.tmp.`
+// and `.skip` suffixes, which hold a dot) can be. On a case-insensitive
+// filesystem a kind like `start_x` still differs from every reserved name.
 //
 // Records and facts are harness-asserted, in a same-user directory. A forged
 // record can only attribute a call to a child of the same root (docs/child-sessions.md).
@@ -71,13 +82,29 @@ export const ROOT = "-";
  * tool_use_id is never reused (#553 audit 1).
  */
 export const LEFTOVER_TTL_MS = 10 * 60_000;
-/** Records, and SubagentStop markers, kept per session; the hook drops the oldest past it. */
+/**
+ * Records, and SubagentStop markers, kept per session. Past it the hook drops
+ * the oldest records older than LEFTOVER_TTL_MS only: a REPL script's
+ * `Promise.all` can hold more than this many calls in flight (#1778), and
+ * dropping a young record would refuse its call.
+ */
 export const RECORD_CAP = 256;
 /** The `_meta` key Claude Code puts the call's tool_use_id under. */
 export const TOOL_USE_META = "claudecode/toolUseId";
 
-const TOOL_USE_ID = /^toolu_[A-Za-z0-9_]{1,128}$/;
+// Claude Code's `<kind>_<id>` (header): no `/`, `.` or traversal, and never a reserved name.
+const TOOL_USE_ID = /^[a-z]{1,16}_[A-Za-z0-9_-]{1,128}$/;
 export const validToolUseId = (id: unknown): id is string => typeof id === "string" && TOOL_USE_ID.test(id);
+/** The most of a tool_use_id an error, log line or audit row shows: a whole valid one. */
+export const TOOL_USE_ID_SHOW = 145;
+/** A tool_use_id as one plain bounded line, or its type when it isn't a string. */
+export const showToolUseId = (id: unknown): string =>
+  typeof id === "string" ? id.replace(CONTROLS, " ").slice(0, TOOL_USE_ID_SHOW) : `(${typeof id})`;
+/** A tool_use_id's kind, the prefix before its `_` (`toolu`, `repl`), or `none`. */
+export const toolUseKind = (id: unknown): string =>
+  typeof id === "string" ? /^[a-z]{1,16}(?=_)/.exec(id)?.[0] ?? "none" : "none";
+const SKIP = ".skip";
+const SKIP_MAX = 512;
 
 export const agentsRoot = (base: string) => join(base, "claude-agents");
 export const sessionDir = (base: string, claudePid: number) => join(agentsRoot(base), String(claudePid));
@@ -87,6 +114,8 @@ export const FACTS = ["model", "effort"] as const;
 export type Fact = (typeof FACTS)[number];
 /** Why the last fact-writing hook event failed; the plugin says it (#561). */
 export const HOOK_ERROR = "hook-error";
+/** The session dir's own names besides records; validToolUseId refuses each (a test pins it). */
+export const RESERVED_NAMES: readonly string[] = ["start", "current", ...FACTS, SIGN_IN, HOOK_ERROR, "ended", "called", "connections"];
 const HOOK_ERROR_MAX = 1024;
 // The events that write facts.
 // A model id or effort level: printable ASCII without spaces, as Claude Code's
@@ -263,11 +292,20 @@ function hookEvent(event: string, stdin: string, o: HookOptions, facts: FactWrit
       if (!validToolUseId(id)) return;
       const agent = input.agent_id;
       const content = agent === undefined ? ROOT : validSourceId(agent) && agent !== ROOT ? agent : undefined;
-      if (content === undefined) return;
+      if (content === undefined) {
+        // Said by the reader in place of "no record" (#1778 amendment 3).
+        skipped(dir, id, "hook_skipped", `its agent_id (${typeof agent === "string" ? `${agent.length} characters` : typeof agent}) isn't one grayboard can name a session by`, now);
+        return;
+      }
       // The model file as this call's effort found it, taken first (see below).
       const modelAt = o.hosted && content === ROOT ? stamp(join(dir, "model")) : undefined;
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      put(join(dir, id), JSON.stringify({ agent: content === ROOT ? null : content, ...(!o.hosted && validSourceId(input.session_id) ? { session: input.session_id } : {}) }));
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        put(join(dir, id), JSON.stringify({ agent: content === ROOT ? null : content, ...(!o.hosted && validSourceId(input.session_id) ? { session: input.session_id } : {}) }));
+      } catch (error) {
+        skipped(dir, id, "hook_write_failed", `writing its record failed: ${error instanceof Error ? error.message : String(error)}`, now);
+        throw error;
+      }
       pruneRecords(dir, now);
       // The root's effort, which the call this record names carries. None means
       // the model has no effort level: an empty file, which the reader sends as
@@ -333,22 +371,38 @@ function hookEvent(event: string, stdin: string, o: HookOptions, facts: FactWrit
   }
 }
 
-// Past the cap, the oldest records go; a take (or a temporary) older than
-// LEFTOVER_TTL_MS was left by a process that died between its rename and its unlink.
+// A call the hook saw and wrote no record for: its reason, in the record's
+// place, bounded and pruned as records are. Never throws: the reader then says
+// only that no record was written.
+function skipped(dir: string, id: string, cause: SkipCause, why: string, now: number) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    put(join(dir, `${id}${SKIP}`), JSON.stringify({ cause, why: why.replace(/\.tmp\.\d+/g, ".tmp").replace(CONTROLS, " ").slice(0, SKIP_MAX) }));
+    pruneRecords(dir, now);
+  } catch { /* the reader says "no record" */ }
+}
+
+// Past the cap, the oldest records (and skip notes) older than LEFTOVER_TTL_MS
+// go, never a younger one: a REPL script can have more than the cap in flight,
+// each waiting for its take (#1778 amendment 1). A take (or a temporary) older
+// than LEFTOVER_TTL_MS was left by a process that died between its rename and its unlink.
 function pruneRecords(dir: string, now: number) {
-  const records: { name: string; mtime: number }[] = [];
+  const records: { name: string; age: number }[] = [];
   for (const name of readdirSync(dir)) {
     if (name.includes(".taken.") || name.includes(".tmp.")) {
       const age = ageMs(join(dir, name), now);
       if (age !== undefined && age > LEFTOVER_TTL_MS) rmSync(join(dir, name), { force: true });
-    } else if (validToolUseId(name)) {
+    } else if (validToolUseId(name.endsWith(SKIP) ? name.slice(0, -SKIP.length) : name)) {
       const age = ageMs(join(dir, name), now);
-      if (age !== undefined) records.push({ name, mtime: now - age });
+      if (age !== undefined) records.push({ name, age });
     }
   }
   if (records.length <= RECORD_CAP) return;
-  records.sort((a, b) => a.mtime - b.mtime);
-  for (const r of records.slice(0, records.length - RECORD_CAP)) rmSync(join(dir, r.name), { force: true });
+  records.sort((a, b) => b.age - a.age);
+  for (const r of records.slice(0, records.length - RECORD_CAP)) {
+    if (r.age <= LEFTOVER_TTL_MS) break;
+    rmSync(join(dir, r.name), { force: true });
+  }
 }
 
 // Past the cap, the oldest SubagentStop markers go: one is written for every
@@ -382,17 +436,62 @@ function pruneSessions(base: string, self: number) {
   }
 }
 
-/** Why a call has no usable record. */
-export type MissingCause = "bad_tool_use_id" | "no_session" | "recycled_pid" | "absent" | "bad_record";
-export type Taken = { agent: string | null; session?: string } | { missing: MissingCause };
+/**
+ * Why a call has no usable record. `other_conversation` is local only: the
+ * record names a conversation other than the one this `grayboard mcp` serves.
+ */
+export type MissingCause = "bad_tool_use_id" | "no_session" | "recycled_pid" | "absent" | "hook_skipped" | "hook_write_failed" | "bad_record" | "other_conversation";
+type SkipCause = "hook_skipped" | "hook_write_failed";
+export type Missing = { missing: MissingCause; detail?: string };
+export type Taken = { agent: string | null; session?: string } | Missing;
 
+/** What each cause says happened, shared by every surface; `detail` is the hook's skip reason. */
 export const MISSING_TEXT: Record<MissingCause, string> = {
-  bad_tool_use_id: "the call's tool_use_id isn't one Claude Code makes",
-  no_session: "no SessionStart record for this Claude Code process (its grayboard hooks didn't run)",
-  recycled_pid: "the record directory belongs to an earlier process with the same pid",
+  bad_tool_use_id: "Claude Code sent a tool_use_id grayboard doesn't recognize",
+  no_session: "no SessionStart record for this Claude Code process (its grayboard SessionStart hook didn't run)",
+  recycled_pid: "the record directory belongs to an earlier process with the same pid, so this process's SessionStart hook didn't run",
   absent: "the grayboard PreToolUse hook wrote no record for this call",
+  hook_skipped: "the grayboard PreToolUse hook saw this call and wrote no record",
+  hook_write_failed: "the grayboard PreToolUse hook couldn't write this call's record",
   bad_record: "the call's record isn't an agent id",
+  other_conversation: "the call's record names another Claude Code conversation than the one this grayboard serves",
 };
+
+/** The surface a refusal is said on: its remedies differ (#1778 amendment 4). */
+export type RecordSurface = "plugin" | "local";
+const HOOKS_OFF_BY = "disableAllHooks, or managed settings that allow only managed hooks";
+const HOOKS_OFF = `hooks turned off (${HOOKS_OFF_BY}) stop every grayboard call`;
+const UPDATE: Record<RecordSurface, string> = {
+  plugin: "update the grayboard plugin (`grayboard update`, or `claude plugin update grayboard@grayboard`), which the next Claude Code session loads",
+  local: "run `grayboard update`, which the next Claude Code session loads",
+};
+/** The remedy for each cause on each surface: "restart" only where restarting fixes it. */
+function missingRemedy(cause: MissingCause, surface: RecordSurface): string {
+  switch (cause) {
+    case "no_session":
+    case "recycled_pid":
+      return surface === "plugin"
+        ? `Restart Claude Code so the grayboard plugin's hooks run; ${HOOKS_OFF}.`
+        : `Rerun \`grayboard setup\` and restart Claude Code; ${HOOKS_OFF}.`;
+    case "absent":
+      return `Hooks may be off (${HOOKS_OFF_BY}), the hook may not have started (\`bun\` not on its PATH, or it timed out), an earlier call with this id already took its record, the hook ran without \`CLAUDE_PID\`, or the record waited past ${LEFTOVER_TTL_MS / 60_000} minutes while more than ${RECORD_CAP} were in flight and was pruned. If hooks are on and it repeats, this Claude Code reports a different tool_use_id to hooks than to MCP servers: ${UPDATE[surface]}, and report it with the id shown.`;
+    case "hook_skipped":
+    case "bad_tool_use_id":
+      return `Grayboard may be older than this Claude Code: ${UPDATE[surface]}, and report it with the id shown if it repeats.`;
+    case "hook_write_failed":
+      return "Free disk space or fix the record directory's permissions (the error above names it), then retry the call.";
+    case "bad_record":
+      return "Retry the call; if it repeats, something other than grayboard's hooks writes its record directory.";
+    case "other_conversation":
+      return "Retry the call: the conversation changed while it was made.";
+  }
+}
+
+/** A refused call's whole text: what happened (with the id and the hook's reason), then the surface's remedy. */
+export function missingRefusal(m: Missing, toolUseId: unknown, surface: RecordSurface, context?: string): string {
+  const cause = [`${MISSING_TEXT[m.missing]}${m.detail ? `: ${m.detail}` : ""}`, ...(context ? [context] : [])].join("; ");
+  return `grayboard couldn't tell which Claude Code agent made this call (tool_use_id ${showToolUseId(toolUseId)}: ${cause}), so it didn't run. ${missingRemedy(m.missing, surface)}`;
+}
 
 /**
  * Takes the record for `toolUseId` in `claudePid`'s dir: the agent id, null for
@@ -407,7 +506,7 @@ export function takeRecord(base: string, claudePid: number, harnessStart: string
   try { start = readFileSync(join(dir, "start"), "utf8"); } catch { return { missing: "no_session" }; }
   if (harnessStart !== null && start !== "" && start !== harnessStart) return { missing: "recycled_pid" };
   const taken = join(dir, `${toolUseId}.taken.${process.pid}`);
-  try { renameSync(join(dir, toolUseId), taken); } catch { return { missing: "absent" }; }
+  try { renameSync(join(dir, toolUseId), taken); } catch { return skipNote(dir, toolUseId); }
   try {
     const content = JSON.parse(readFileSync(taken, "utf8")) as { agent?: unknown; session?: unknown };
     if (content.agent !== null && (!validSourceId(content.agent) || content.agent === ROOT)) return { missing: "bad_record" };
@@ -418,6 +517,18 @@ export function takeRecord(base: string, claudePid: number, harnessStart: string
   } finally {
     try { unlinkSync(taken); } catch { /* pruned by the hook's next write */ }
   }
+}
+
+// The hook's reason for writing no record, taken once; else no record at all.
+function skipNote(dir: string, toolUseId: string): Missing {
+  const taken = join(dir, `${toolUseId}${SKIP}.taken.${process.pid}`);
+  try { renameSync(join(dir, `${toolUseId}${SKIP}`), taken); } catch { return { missing: "absent" }; }
+  try {
+    const note = JSON.parse(readSmall(taken, SKIP_MAX * 4)) as { cause?: unknown; why?: unknown };
+    if ((note.cause !== "hook_skipped" && note.cause !== "hook_write_failed") || typeof note.why !== "string" || !note.why) return { missing: "absent" };
+    return { missing: note.cause, detail: note.why.replace(CONTROLS, " ").slice(0, SKIP_MAX) };
+  } catch { return { missing: "absent" }; }
+  finally { try { unlinkSync(taken); } catch { /* pruned by the hook's next write */ } }
 }
 
 // At most `max` bytes of a regular file, never following a link or waiting on a
