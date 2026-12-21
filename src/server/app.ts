@@ -243,9 +243,10 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
           }
         }
       }
+      if (await Promise.race([atSite("startup", () => repo.write(() => {})).then(() => {}, () => {}), expired]) === "expired") fail(`the queued writes never finished within ${ms} ms`);
+      // Flush only after the FIFO barrier. Each observation is awaited and posts no further work.
       const overdue = () => performance.now() >= deadline;
       if (await Promise.race([activity.sweep(true, overdue), expired]) === "expired" || overdue()) fail(`user activity never flushed within ${ms} ms`);
-      if (await Promise.race([atSite("startup", () => repo.write(() => {})).then(() => {}, () => {}), expired]) === "expired") fail(`the queued writes never finished within ${ms} ms`);
     } finally { clearTimeout(timer); }
   }
 
