@@ -1364,7 +1364,7 @@ export function createHostedMcp(application: Application, oauth: Pick<ReturnType
         // The client release floor (#1735), before any capacity is held: a refused client holds none. Its refusal row
         // names the client and actor, as every later row of this request does.
         setRequestClient(principal.clientId, principal.actor?.id ?? null);
-        const outdated = opts.gate?.check(original, { kind: "grant", id: principal.grantId, clientId: principal.clientId, email: principal.authed.user_email }, "mcp");
+        const outdated = opts.gate?.check(original, { kind: "grant", id: principal.grantId, userId: principal.authed.user_id, clientId: principal.clientId, email: principal.authed.user_email }, "mcp");
         if (outdated) return outdated;
         postReservation = post ? reserve("post", principal) : undefined;
       } catch (error) { report(error, "hosted-fetch", boundary); return Response.json({ code: "internal", message: "internal error" }, { status: 500 }); }

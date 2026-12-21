@@ -14,6 +14,7 @@ import type { Read } from "./tx_base.ts";
 
 export type AdminHarness = {
   admin: AdminStore;
+  observe(id: number, at: number, version: string | null): Promise<void>;
   read: Read;
   // INSERT one row into `table`; returns its id, or 0 for a table without one (boards, claims).
   insert(table: string, row: Record<string, string | number | null>): Promise<number>;
@@ -70,11 +71,20 @@ function identity(it: It): void {
     for (const e of ["c@example.com", "a@example.com", "b@example.com", "e@example.com", "d@example.com"]) {
       ids.push(await h.insert("users", { email: e, display_name: null, created_at: T0, disabled_at: e === "a@example.com" ? T0 + 1 : null }));
     }
+    await h.observe(ids[1]!, 2000, "4.3.0");
+    await h.observe(ids[1]!, 1000, "5.0.0");
+    await h.observe(ids[1]!, 2000, null);
+    await h.observe(ids[2]!, 3000, "4.2.0");
+    await h.observe(ids[2]!, 4000, null);
+    await h.observe(ids[4]! + 1, 5000, "4.4.0");
     const got = await pages(0, after => h.admin.users(h.read, after, 2), u => u.id);
     expect(got.map(p => p.length)).toEqual([2, 2, 1]);
     const flat = got.flat();
     expect(flat.map(u => u.id)).toEqual(ids);
     expect(flat.map(u => u.email)).toEqual(["c@example.com", "a@example.com", "b@example.com", "e@example.com", "d@example.com"]);
+    expect(flat.map(u => [u.last_activity_at, u.client_version])).toEqual([
+      [null, null], [2000, "4.3.0"], [4000, null], [null, null], [null, null],
+    ]);
     expect(flat[1]).toMatchObject({ disabled_at: T0 + 1, kind: "user", created_at: T0 });
     expect(await h.admin.users(h.read, ids[4]!, 10)).toEqual([]);
   });

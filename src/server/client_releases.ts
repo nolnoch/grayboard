@@ -1,4 +1,4 @@
-// Which client releases are connected (#1735 S4): the client gate's onRelease records each authenticated request's
+// Which client releases are connected (#1735 S4): the client gate records each authenticated request's
 // declared release in client_releases, at most once an hour per (credential, release), as the actor touch writes
 // last_used_at (actors.ts): an in-memory last-write map, whose entry is set when a write starts, so one write per key
 // is in flight. The write is housekeeping, so
@@ -38,7 +38,7 @@ export function createClientReleaseRecorder(repo: Repo, now: () => number = () =
   }
 
   return {
-    // The gate's onRelease: returns the write it started, if any, for tests to await.
+    // On an accepted declaration: returns the write it started, if any, for tests to await.
     record(caller: GateCaller, release: string): Promise<void> | undefined {
       const t = now();
       const credential = `${caller.kind}:${caller.id}`;

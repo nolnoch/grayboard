@@ -14,6 +14,7 @@ export const sqliteAdminBackend: AdminBackend = {
     const { repo } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
     return {
       admin: repo.admin,
+      observe: (id, at, version) => repo.write(tx => repo.clientReleases.observe(tx, id, at, version)),
       read: repo.read,
       insert: (table, row) => repo.write(async tx => {
         const cols = Object.keys(row);

@@ -1113,7 +1113,7 @@ export async function handleHttp(
   }
   // The client release floor (#1735) judges CLI session tokens only: the dashboard's bearer below is not judged.
   if (authed && sessions.clientGate) {
-    const outdated = sessions.clientGate.check(req, { kind: "session", id: authed.session_id, email: authed.user_email, service: authed.kind === "service" }, "api");
+    const outdated = sessions.clientGate.check(req, { kind: "session", id: authed.session_id, userId: authed.user_id, email: authed.user_email, service: authed.kind === "service" }, "api");
     if (outdated) return outdated;
   }
   // The dashboard's token reaches the read routes and nothing else: every other route, admin writes included, takes a

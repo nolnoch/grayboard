@@ -225,7 +225,8 @@ function listView(spec) {
         return td;
       }))) : [h("tr", {}, h("td", { class: "empty", colspan: spec.columns.length }, spec.empty || "Nothing here."))];
       const more = h("div", { class: "more" }, `${this.rows.length} shown`,
-        this.next != null ? h("button", { on: { click: () => run(() => this.more()) } }, "Load more") : h("span", {}, "· end"));
+        this.next != null ? h("button", { on: { click: () => run(() => this.more()) } }, "Load more") : h("span", {}, "· end"),
+        this.pages > 1 ? h("span", {}, "Only the first page refreshes automatically.") : null);
       return [h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, head), h("tbody", {}, rows))), more];
     },
   };
@@ -318,13 +319,14 @@ const VIEWS = {
         { h: "name", f: u => u.display_name ?? "", cls: "wrap" },
         { h: "kind", f: u => chip(u.kind, u.kind === "service" ? "accent" : null) },
         { h: "state", f: u => u.disabled_at ? h("span", { title: `disabled ${when(u.disabled_at)}` }, chip("disabled", "bad")) : chip("active", "ok") },
-        { h: "identity", f: u => h("td", { class: "mono dim wrap", title: u.idp_subject ?? "" }, u.idp_issuer ?? "") },
         { h: "created", f: u => timeCell(u.created_at) },
+        { h: "last activity", f: u => u.last_activity_at == null ? "Not observed" : timeCell(u.last_activity_at) },
+        { h: "client version", f: u => u.client_version ?? (u.last_activity_at == null ? "Unknown" : "Not reported"), cls: "mono wrap" },
         { h: "", f: u => h("td", { class: "nowrap" }, link(hashOf("audit", { actor: u.email }), "audit")) },
       ],
     });
     return {
-      title: "Users", nav: "users", note: "Users and service principals in id order. Open a user for grants and roles.",
+      title: "Users", nav: "users", note: "Last activity is sampled client traffic, including automated requests, not live presence. Version is self-reported by that request. Open a user for grants and roles.",
       model: composite([{ model }, { title: "Role bindings", model: bindingsView({}) }, { title: "Services", model: servicesView() }]),
     };
   },

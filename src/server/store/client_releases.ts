@@ -13,6 +13,8 @@ export type ClientReleaseGroup = { client_id: string | null; release: string; cr
 export const CLIENT_RELEASE_GROUPS_MAX = 500;
 
 export interface ClientReleasesStore {
+  // Pair the timestamp with that request's version, including a permitted missing header.
+  observe(tx: Tx, userId: number, at: number, version: string | null): Promise<void>;
   // Upserts the (kind, id, release) row's seen_at and client_id.
   touch(tx: Tx, seen: ClientReleaseSeen): Promise<void>;
   // Counts the live credentials (a session not revoked, a grant neither revoked nor expired at `now`) seen at or after

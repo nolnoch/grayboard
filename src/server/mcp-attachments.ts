@@ -39,7 +39,7 @@ export function createMcpAttachments(repo: Repo, oauth: Pick<ReturnType<typeof c
       const principal = await oauth.authenticate(req, ["grayboard:tools"]);
       if (principal instanceof Response) return principal;
       setRequestClient(principal.clientId, principal.actor?.id ?? null);
-      const outdated = opts.gate?.check(req, { kind: "grant", id: principal.grantId, clientId: principal.clientId, email: principal.authed.user_email }, "api");
+      const outdated = opts.gate?.check(req, { kind: "grant", id: principal.grantId, userId: principal.authed.user_id, clientId: principal.clientId, email: principal.authed.user_email }, "api");
       if (outdated) return outdated;
       if (pending.size >= 128) { countRefusal("attachment_requests"); return error("unavailable", "too many attachment requests", 503); }
       if (url.hash || url.search.length > 2048 || /%(?![0-9a-f]{2})/i.test(url.search)) return error("bad_request", "invalid query", 400);
