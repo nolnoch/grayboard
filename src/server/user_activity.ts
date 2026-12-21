@@ -1,4 +1,5 @@
 // #1784: unlike the hourly fleet sample, this pair follows the user across credentials and version switches.
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import type { Repo } from "./db.ts";
 import { hostedFailure } from "./hosted-diagnostics.ts";
 import { atSite, background } from "./store/queue.ts";
@@ -18,7 +19,7 @@ export function createUserActivity(repo: Repo, monotonic = () => performance.now
     sample.dirty = false;
     sample.writes++;
     sample.pending++;
-    return atSite("touch", () => background(() => repo.write(tx => repo.clientReleases.observe(tx, id, at, version))))
+    return atSite("touch", () => background(() => repo.writeKeyed([`activity:${id}`], tx => repo.clientReleases.observe(tx, id, at, version))))
       .then(() => {
         sample.pending--;
         if (sample.at === at) sample.failures = 0;
@@ -33,12 +34,14 @@ export function createUserActivity(repo: Repo, monotonic = () => performance.now
     record(id: number, version: string | null) {
       const now = monotonic(), at = repo.now();
       const sample = samples.get(id);
+      // A backwards wall-clock jump cannot displace a newer pending pair, even at window rollover.
+      if (sample && at <= sample.at) return;
       if (!sample || now >= sample.until) {
         const next = { until: now + WINDOW_MS, writes: 0, at, version, dirty: true, failures: 0, pending: 0 };
         samples.set(id, next);
         return flush(id, next);
       }
-      if (at <= sample.at) return;
+
       const changed = version !== sample.version;
       sample.at = at;
       sample.version = version;
@@ -49,10 +52,13 @@ export function createUserActivity(repo: Repo, monotonic = () => performance.now
       }
     },
     // Keep the trailing request even if two clients alternate faster than the immediate write budget.
-    async sweep(stopping = false, expired = () => false) {
+    async sweep(stopping = false, cancelled = () => false) {
       const now = monotonic();
+      let visited = 0;
       for (const [id, sample] of samples) {
-        if (expired()) break;
+        // SQLite writes can settle entirely in microtasks. Give timers and other requests a turn.
+        if (++visited % 32 === 0) await yieldTurn();
+        if (cancelled()) break;
         if (sample.pending || (!stopping && now < sample.until)) continue;
         if (sample.dirty) await flush(id, sample);
         if (samples.get(id) === sample && !sample.dirty) samples.delete(id);

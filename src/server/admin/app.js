@@ -225,7 +225,8 @@ function listView(spec) {
         return td;
       }))) : [h("tr", {}, h("td", { class: "empty", colspan: spec.columns.length }, spec.empty || "Nothing here."))];
       const more = h("div", { class: "more" }, `${this.rows.length} shown`,
-        this.next != null ? h("button", { on: { click: () => run(() => this.more()) } }, "Load more") : h("span", {}, "· end"));
+        this.next != null ? h("button", { on: { click: () => run(() => this.more()) } }, "Load more") : h("span", {}, "· end"),
+        this.pages > 1 ? h("span", {}, "Only the first page refreshes automatically.") : null);
       return [h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, head), h("tbody", {}, rows))), more];
     },
   };

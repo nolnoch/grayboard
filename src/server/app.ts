@@ -159,7 +159,7 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
   });
   const sweepLimits = () => {
     application.sweepHellos(); authGate.sweep(); clientGate.sweep(); clientReleases.sweep();
-    if (!stopping) pass("user activity sweep", activity.sweep());
+    if (!stopping) pass("user activity sweep", activity.sweep(false, () => stopping));
   };
 
   // The deferred session-touch queue this server owns; stop() cancels it
@@ -225,9 +225,9 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
     ].filter(Boolean).join(" and ");
     // Bounded: unauthenticated requests are tracked too, so the list and each path are capped.
     const named = () => { const all = [...inFlight.values(), ...passes.values()].map(w => w.length > 120 ? `${w.slice(0, 120)}…` : w); return all.length > 10 ? `${all.slice(0, 10).join(", ")} +${all.length - 10} more` : all.join(", "); };
-    let timedOut = false;
+    const deadline = performance.now() + ms;
     const { promise: expired, resolve } = Promise.withResolvers<"expired">();
-    const timer = setTimeout(() => { timedOut = true; resolve("expired"); }, ms);
+    const timer = setTimeout(() => resolve("expired"), ms);
     const fail = (what: string): never => {
       // Said here as well: main.ts redacts a failed stop's error, and a method and path or a pass's name carry no secret.
       const message = `stop: ${what}`;
@@ -243,7 +243,8 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
           }
         }
       }
-      if (await Promise.race([activity.sweep(true, () => timedOut), expired]) === "expired") fail(`user activity never flushed within ${ms} ms`);
+      const overdue = () => performance.now() >= deadline;
+      if (await Promise.race([activity.sweep(true, overdue), expired]) === "expired" || overdue()) fail(`user activity never flushed within ${ms} ms`);
       if (await Promise.race([atSite("startup", () => repo.write(() => {})).then(() => {}, () => {}), expired]) === "expired") fail(`the queued writes never finished within ${ms} ms`);
     } finally { clearTimeout(timer); }
   }

@@ -506,7 +506,7 @@ Open `https://<your server>/admin` in a browser and sign in as an admin (an emai
 The dashboard is read-only: it changes nothing on the server. Its views:
 
 - **Overview**: version, uptime, health, event-loop lag, queue depth, refusals, capacity gauges and whether the Slack bridge is up.
-- **Users**: every user and service, its state and identity, role bindings and services; open a user for their bound names, sign-ins (OAuth grants and CLI tokens) and roles.
+- **Users**: every user and service, its state, creation time and last sampled client request. **Client version** is what that request reported, even if other sessions run different versions. Automated requests count; this isn't live presence. Allow about 90 seconds for updates. **Not observed** means no sample yet; **Not reported** means that client didn't send a version. Open a user for bound names, sign-ins (OAuth grants and CLI tokens) and roles.
 - **Audit**: the audit log, newest first, filtered by action, target or actor.
 - **Boards**: boards with their access and archive state; open one for its threads, and a thread for its posts.
 - **DMs**: direct messages newest first, without their text; open a pair to read their conversation.

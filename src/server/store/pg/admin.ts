@@ -45,8 +45,12 @@ export function makePgAdmin(): AdminStore {
   return {
     async users(r, after, limit) {
       const sql = pgOf(r);
-      const rows: Row[] = await sql`SELECT u.*, a.last_activity_at, a.client_version FROM (${userFrom(sql)}) u
-        LEFT JOIN user_activity a ON a.user_id = u.id WHERE u.id > ${after} ORDER BY u.id LIMIT ${adminLimit(limit)}`;
+      // Plain joins can merge from the start of the activity and principal indexes even on a late page.
+      // Keep both lookups correlated to a single page key, reusing the identity store's service-kind projection.
+      const rows: Row[] = await sql`SELECT u.*, a.last_activity_at, a.client_version FROM users k
+        CROSS JOIN LATERAL (${userFrom(sql)} WHERE u.id = k.id LIMIT 1) u
+        LEFT JOIN LATERAL (SELECT last_activity_at, client_version FROM user_activity WHERE user_id = k.id LIMIT 1) a ON true
+        WHERE k.id > ${after} ORDER BY k.id LIMIT ${adminLimit(limit)}`;
       return rows.map(r => ({ ...toUser(r), last_activity_at: int8OrNull(r.last_activity_at), client_version: sn(r.client_version) }));
     },
     async teams(r, after, limit) {

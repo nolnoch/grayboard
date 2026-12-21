@@ -33,13 +33,14 @@ test("activity coalesces repeats, bounds alternating versions and flushes the tr
     const { id } = await read();
     let t = 1000, fail = true;
     const clocked = new Proxy(repo, {
-      get: (target, key, receiver) => key === "now" ? () => t : key === "write" && fail ? () => Promise.reject(new Error("disk full")) : Reflect.get(target, key, receiver),
+      get: (target, key, receiver) => key === "now" ? () => t : key === "writeKeyed" && fail ? () => Promise.reject(new Error("disk full")) : Reflect.get(target, key, receiver),
     });
-    const activity = createUserActivity(clocked, () => t);
+    let elapsed = 0;
+    const activity = createUserActivity(clocked, () => elapsed);
     await activity.record(id, "4.2.0");
     expect((await read()).last_activity_at).toBeNull();
     fail = false;
-    t += 60_000;
+    elapsed += 60_000;
     await activity.sweep();
     expect(await read()).toMatchObject({ last_activity_at: 1000, client_version: "4.2.0" });
     for (let i = 0; i < 9; i++) {
@@ -48,8 +49,13 @@ test("activity coalesces repeats, bounds alternating versions and flushes the tr
     }
     expect(await read()).toMatchObject({ last_activity_at: t - 1, client_version: "4.3.0" });
     const last = t;
-    t += 60_000;
+    elapsed += 60_000;
+    t -= 5;
+    await activity.record(id, "4.3.0");
+    await activity.sweep(false, () => true);
+    expect((await read()).last_activity_at).toBe(last - 1);
     await activity.sweep();
+    t = last + 1;
     expect(await read()).toMatchObject({ last_activity_at: last, client_version: "4.2.0" });
     await activity.record(id, null);
     t++;
