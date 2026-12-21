@@ -12,6 +12,12 @@ type Row = Record<string, unknown>;
 
 export function makePgClientReleases(): ClientReleasesStore {
   return {
+    async observe(tx, userId, at, version) {
+      await pgOf(tx)`INSERT INTO user_activity (user_id, last_activity_at, client_version)
+        SELECT id, LEAST(${at}::int8, floor(extract(epoch FROM clock_timestamp()) * 1000)::int8), ${version} FROM users WHERE id = ${userId}
+        ON CONFLICT (user_id) DO UPDATE SET last_activity_at = excluded.last_activity_at, client_version = excluded.client_version
+        WHERE excluded.last_activity_at > user_activity.last_activity_at`;
+    },
     async touch(tx, seen) {
       await pgOf(tx)`INSERT INTO client_releases (credential_kind, credential_id, release, client_id, seen_at)
         VALUES (${seen.kind}, ${seen.id}, ${seen.release}, ${seen.clientId}, ${seen.at})

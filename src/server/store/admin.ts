@@ -46,9 +46,11 @@ export type AuditFilter = { action?: undefined; target?: undefined; actor?: unde
 // The audit page's cursor: the last row's (at, id); the next page is older than it.
 export type AuditCursor = { at: number; id: number };
 
+export type AdminUser = User & { last_activity_at: number | null; client_version: string | null };
+
 export interface AdminStore {
   // Users and services with ids above `after`, in id order (the users primary key).
-  users(r: Read, after: number, limit: number): Promise<User[]>;
+  users(r: Read, after: number, limit: number): Promise<AdminUser[]>;
   // Teams with ids above `after`, in id order (the teams primary key).
   teams(r: Read, after: number, limit: number): Promise<Team[]>;
   // Claims live at `now` with keys after `after` ("" for the first), in byte order (the claims primary key; Postgres

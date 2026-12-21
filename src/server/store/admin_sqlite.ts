@@ -4,8 +4,8 @@
 // tie on at by id with no sort. INDEXED BY makes a missing or unusable index an error rather than a scan, and
 // admin_plan.test.ts asserts each statement's plan sorts nothing.
 import type { Claim } from "../../core/claims.ts";
-import { adminLimit, type AdminAuditRow, type AdminClaimEvent, type AdminMessage, type AdminPost, type AdminStore, type AdminThread } from "./admin.ts";
-import type { Team, User } from "./identity.ts";
+import { adminLimit, type AdminAuditRow, type AdminClaimEvent, type AdminMessage, type AdminPost, type AdminStore, type AdminThread, type AdminUser } from "./admin.ts";
+import type { Team } from "./identity.ts";
 import { sqliteOf } from "./tx.ts";
 
 // The keyset over (at, id), newest first: `at <= ?` is the index's range, the OR breaks a tie on at by id.
@@ -14,7 +14,8 @@ const AUDIT = "SELECT id, at, actor, action, target, detail, ip, ua, client_id F
 const BIG = Number.MAX_SAFE_INTEGER;
 
 // What follows db.ts USER_SQL in the users read; admin_plan.test.ts explains the two joined.
-export const USERS_PAGE = "WHERE u.id > ? ORDER BY u.id LIMIT ?";
+export const usersPage = (userSql: string) => `SELECT u.*, a.last_activity_at, a.client_version FROM (${userSql}) u
+  LEFT JOIN user_activity a ON a.user_id = u.id WHERE u.id > ? ORDER BY u.id LIMIT ?`;
 
 // Every statement but users', by read: what admin_plan.test.ts explains.
 export const ADMIN_SQL = {
@@ -39,9 +40,10 @@ type P = (string | number)[];
 
 // userSql: db.ts USER_SQL (a user row with its kind), passed in so this module needn't import db.ts, which imports it.
 export function makeSqliteAdmin(userSql: string): AdminStore {
+  const users = usersPage(userSql);
   return {
     async users(r, after, limit) {
-      return sqliteOf(r).query<User, P>(`${userSql} ${USERS_PAGE}`).all(after, adminLimit(limit));
+      return sqliteOf(r).query<AdminUser, P>(users).all(after, adminLimit(limit));
     },
     async teams(r, after, limit) {
       return sqliteOf(r).query<Team, P>(ADMIN_SQL.teams).all(after, adminLimit(limit));

@@ -28,6 +28,7 @@ import { atSite } from "./store/queue.ts";
 import { createTeamOps } from "./team_ops.ts";
 import { createClientGate } from "./client_gate.ts";
 import { createClientReleaseRecorder } from "./client_releases.ts";
+import { createUserActivity } from "./user_activity.ts";
 import { MIN_CLIENT_RELEASE, RELEASE } from "../shared/release.ts";
 import { SERVER_RELEASE_HEADER } from "../shared/http.ts";
 import type { HeartbeatBounds } from "./events.ts";
@@ -147,8 +148,19 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
   const release = opts.release ?? RELEASE;
   // The connected releases the dashboard shows (#1735 S4), recorded from the gate's passing requests.
   const clientReleases = createClientReleaseRecorder(repo);
-  const clientGate = createClientGate(repo, { floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, onRelease: (caller, declared) => { void clientReleases.record(caller, declared); }, ...(opts.now ? { now: opts.now } : {}) });
-  const sweepLimits = () => { application.sweepHellos(); authGate.sweep(); clientGate.sweep(); clientReleases.sweep(); };
+  const activity = createUserActivity(repo);
+  const clientGate = createClientGate(repo, {
+    floor: config.minClientRelease ?? MIN_CLIENT_RELEASE, release, ...(opts.now ? { now: opts.now } : {}),
+    onAccepted(caller, declared) {
+      if (declared !== null) void clientReleases.record(caller, declared);
+      const write = activity.record(caller.userId, declared);
+      if (write) pass("user activity", write);
+    },
+  });
+  const sweepLimits = () => {
+    application.sweepHellos(); authGate.sweep(); clientGate.sweep(); clientReleases.sweep();
+    if (!stopping) pass("user activity sweep", activity.sweep());
+  };
 
   // The deferred session-touch queue this server owns; stop() cancels it
   // before closing the db (a fired-after-close touch is an unhandled crash).
@@ -213,8 +225,9 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
     ].filter(Boolean).join(" and ");
     // Bounded: unauthenticated requests are tracked too, so the list and each path are capped.
     const named = () => { const all = [...inFlight.values(), ...passes.values()].map(w => w.length > 120 ? `${w.slice(0, 120)}…` : w); return all.length > 10 ? `${all.slice(0, 10).join(", ")} +${all.length - 10} more` : all.join(", "); };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const expired = new Promise<"expired">(resolve => { timer = setTimeout(() => resolve("expired"), ms); });
+    let timedOut = false;
+    const { promise: expired, resolve } = Promise.withResolvers<"expired">();
+    const timer = setTimeout(() => { timedOut = true; resolve("expired"); }, ms);
     const fail = (what: string): never => {
       // Said here as well: main.ts redacts a failed stop's error, and a method and path or a pass's name carry no secret.
       const message = `stop: ${what}`;
@@ -230,6 +243,7 @@ function serve(config: Config, opts: StartOptions, { db: testDb, repo }: ReturnT
           }
         }
       }
+      if (await Promise.race([activity.sweep(true, () => timedOut), expired]) === "expired") fail(`user activity never flushed within ${ms} ms`);
       if (await Promise.race([atSite("startup", () => repo.write(() => {})).then(() => {}, () => {}), expired]) === "expired") fail(`the queued writes never finished within ${ms} ms`);
     } finally { clearTimeout(timer); }
   }

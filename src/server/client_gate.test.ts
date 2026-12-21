@@ -13,18 +13,18 @@ const FLOOR = "4.1.0";
 function gate(floor = FLOOR, streakKeys?: number) {
   const { db, repo } = openDatabase(scratchDbPath(), { blobDir: mkdtempSync(join(tmpdir(), "gb-blobs-")) });
   const clock = { t: 1_000_000 };
-  const seen: [GateCaller, string][] = [];
-  const g = createClientGate(repo, { floor, release: "4.2.0", now: () => clock.t, onRelease: (caller, release) => seen.push([caller, release]), streakKeys });
+  const seen: [GateCaller, string | null][] = [];
+  const g = createClientGate(repo, { floor, release: "4.2.0", now: () => clock.t, onAccepted: (caller, release) => seen.push([caller, release]), streakKeys });
   const audit = (action: string) => (db.query(`SELECT actor, target, detail FROM access_log WHERE action = ? ORDER BY id`).all(action) as { actor: string | null; target: string; detail: string }[])
     .map(r => ({ ...r, detail: JSON.parse(r.detail) as Record<string, unknown> }));
   return { g, audit, clock, seen };
 }
 
 const req = (release?: string) => new Request("http://x/api/whoami", { headers: release === undefined ? {} : { [RELEASE_HEADER]: release } });
-const cli: GateCaller = { kind: "session", id: 7, email: "a@example.com", service: false };
-const service: GateCaller = { kind: "session", id: 8, email: "svc@example.com", service: true };
-const firstParty: GateCaller = { kind: "grant", id: "g1", clientId: "grayboard-pi", email: "a@example.com" };
-const thirdParty: GateCaller = { kind: "grant", id: "g2", clientId: "some-registered-client", email: "a@example.com" };
+const cli: GateCaller = { userId: 1, kind: "session", id: 7, email: "a@example.com", service: false };
+const service: GateCaller = { userId: 1, kind: "session", id: 8, email: "svc@example.com", service: true };
+const firstParty: GateCaller = { userId: 1, kind: "grant", id: "g1", clientId: "grayboard-pi", email: "a@example.com" };
+const thirdParty: GateCaller = { userId: 1, kind: "grant", id: "g2", clientId: "some-registered-client", email: "a@example.com" };
 
 test("a declared release below the floor is refused; at and above it passes and is recorded", async () => {
   const { g, seen } = gate();
@@ -66,7 +66,7 @@ test("no header: a CLI session and a first-party OAuth client are refused; the s
   expect(g.check(req(), firstParty, "mcp")?.status).toBe(426);
   expect(g.check(req(), service, "api")).toBeNull();
   expect(g.check(req(), thirdParty, "mcp")).toBeNull();
-  expect(seen).toEqual([]);
+  expect(seen).toEqual([[service, null], [thirdParty, null]]);
 });
 
 test("the MCP form is a JSON-RPC error with a null id, its message before its data, under 512 characters", async () => {

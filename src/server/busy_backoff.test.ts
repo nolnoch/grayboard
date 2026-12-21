@@ -241,7 +241,7 @@ describe("background writes under another process's write lock (SQLite)", () => 
     const w = warnings();
     try {
       const r = createClientReleaseRecorder(repo);
-      const callers = Array.from({ length: 20 }, (_, i): GateCaller => ({ kind: "session", id: i + 1, email: "a@example.com", service: false }));
+      const callers = Array.from({ length: 20 }, (_, i): GateCaller => ({ userId: 1, kind: "session", id: i + 1, email: "a@example.com", service: false }));
       const lock = inProcessLock();
       const n = begins("touch");
       try {

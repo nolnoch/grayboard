@@ -15,6 +15,10 @@ export function clientReleaseSchema(db: { exec(sql: string): void }): void {
       PRIMARY KEY (credential_kind, credential_id, release)
     );
     CREATE INDEX IF NOT EXISTS idx_client_releases_seen ON client_releases(seen_at);
+    CREATE TABLE IF NOT EXISTS user_activity (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      last_activity_at INTEGER NOT NULL, client_version TEXT
+    );
   `);
 }
 
@@ -29,6 +33,12 @@ export const CLIENT_RELEASES_SUMMARY = `SELECT client_id, release, COUNT(*) AS c
 
 export function makeSqliteClientReleases(): ClientReleasesStore {
   return {
+    async observe(tx, userId, at, version) {
+      sqliteOf(tx).run(
+        `INSERT INTO user_activity (user_id, last_activity_at, client_version) SELECT id, ?, ? FROM users WHERE id = ?
+         ON CONFLICT(user_id) DO UPDATE SET last_activity_at = excluded.last_activity_at, client_version = excluded.client_version
+         WHERE excluded.last_activity_at > user_activity.last_activity_at`, [at, version, userId]);
+    },
     async touch(tx, seen) {
       sqliteOf(tx).run(
         `INSERT INTO client_releases (credential_kind, credential_id, release, client_id, seen_at) VALUES (?, ?, ?, ?, ?)

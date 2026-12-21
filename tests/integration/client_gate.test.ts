@@ -3,6 +3,7 @@
 // names the server's release.
 import { afterEach, expect, test } from "bun:test";
 import { TestServer } from "../support/server.ts";
+import { drained } from "../support/repo_sql.ts";
 import { accessAudits, auditOrigins } from "../support/audit.ts";
 import { issueOAuth } from "../helpers/oauth.ts";
 import { HOSTED_CLIENT, HOSTED_SCOPES } from "../support/hosted_session.ts";
@@ -26,6 +27,35 @@ function mcp(token: string, release?: string) {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: meta } }),
   });
 }
+
+test("Users follows admitted client traffic across credentials and clears a missing version", async () => {
+  let now = Date.now() - 10_000;
+  srv = await TestServer.open({}, { now: () => now });
+  const email = "alice@example.com";
+  const token = await srv.login(email);
+  const hosted = await grant(HOSTED_CLIENT);
+  const generic = await grant("test-native");
+  const repo = srv.app.repo;
+  async function pair() {
+    await drained(srv);
+    const user = (await repo.admin.users(repo.read, 0, 10)).find(u => u.email === email)!;
+    return [user.last_activity_at, user.client_version];
+  }
+  await srv.api(token, "GET", "/api/whoami", undefined, { release: BELOW });
+  await mcp(hosted, BELOW);
+  expect(await pair()).toEqual([null, null]);
+  await srv.api(token, "GET", "/api/whoami", undefined, { release: "v99.0.0" });
+  expect(await pair()).toEqual([now, "99.0.0"]);
+  now++;
+  await mcp(hosted, RELEASE);
+  expect(await pair()).toEqual([now, RELEASE]);
+  now++;
+  await fetch(`${srv.base}/mcp/attachments/1`, { headers: { Authorization: `Bearer ${hosted}`, [RELEASE_HEADER]: "99.0.0" } });
+  expect(await pair()).toEqual([now, "99.0.0"]);
+  now++;
+  await mcp(generic);
+  expect(await pair()).toEqual([now, null]);
+});
 
 test("/api answers 426 below the floor and to a CLI session with no header, and serves the current release", async () => {
   srv = await TestServer.open();

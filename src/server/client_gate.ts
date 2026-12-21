@@ -13,9 +13,9 @@ import { behind, isRelease, versionOrder } from "../shared/semver.ts";
 // gets its 401 first. The floor is a UX mechanism, not an authorization control: the header is self-asserted.
 
 // Who a gated request authenticated as: a CLI session token (/api), or an OAuth grant (MCP and attachments).
-export type GateCaller =
+export type GateCaller = { userId: number } & (
   | { kind: "session"; id: number; email: string; service: boolean }
-  | { kind: "grant"; id: string; clientId: string; email: string };
+  | { kind: "grant"; id: string; clientId: string; email: string });
 export type GateSurface = "api" | "mcp";
 
 // Longer than any release version; a header past it is refused unparsed.
@@ -60,7 +60,7 @@ function streakRelease(key: string): string | null {
 
 export type ClientGate = ReturnType<typeof createClientGate>;
 
-export function createClientGate(repo: Repo, opts: { floor: string; release?: string; now?: () => number; onRelease?: (caller: GateCaller, release: string) => void; streakKeys?: number }) {
+export function createClientGate(repo: Repo, opts: { floor: string; release?: string; now?: () => number; onAccepted?: (caller: GateCaller, release: string | null) => void; streakKeys?: number }) {
   const server = opts.release ?? RELEASE;
   // One streak per (credential, declared release): its first refusal writes client.refused, its end client.refusal_ended
   // with the count. Past STREAK_KEYS live streaks a refusal is still answered and counted, but writes no row.
@@ -90,17 +90,16 @@ export function createClientGate(repo: Repo, opts: { floor: string; release?: st
 
   return {
     floor: opts.floor,
-    /** The 426 for a request below the floor, else null (and a declared release is recorded through onRelease). */
+    /** The 426 for a request below the floor, else null (onAccepted sees the admitted request). */
     check(req: Request, caller: GateCaller, surface: GateSurface): Response | null {
       const declared = declaredRelease(req);
       if (declared === null) {
         // Only a grayboard release authenticates as a person's CLI session or a first-party OAuth client; one of them
         // sending no header predates it. Any other client without the header is not judged, so generic MCP clients keep working.
         const firstParty = caller.kind === "session" ? !caller.service : FIRST_PARTY_CLIENT_IDS.has(caller.clientId);
-        return firstParty ? refuse(req, caller, surface, null) : null;
-      }
-      if (declared === "unparsable" || versionOrder(declared, opts.floor) < 0) return refuse(req, caller, surface, declared);
-      opts.onRelease?.(caller, declared);
+        if (firstParty) return refuse(req, caller, surface, null);
+      } else if (declared === "unparsable" || versionOrder(declared, opts.floor) < 0) return refuse(req, caller, surface, declared);
+      opts.onAccepted?.(caller, declared);
       return null;
     },
     sweep() { streaks.sweep(); },

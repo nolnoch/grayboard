@@ -52,5 +52,7 @@ Principle 12 deletes old routes and field names with no deprecation window. With
 
 ## 7. Which releases are connected
 
+The fleet sample cannot order a user’s version switches within an hour. The Users view samples admitted requests separately (server-admin-dashboard.md §2).
+
 - `client_releases` (credential kind and ID, release, OAuth client ID, `seen_at`) records each (credential, parsed release) at most once an hour from authenticated requests, with at most 8 releases per credential in the in-memory map (one grant may carry agents on several releases, principle 8; bounded work, principle 13). Rows unseen for 30 days are pruned. Additive on SQLite; Postgres migration `0010_client_releases.sql`.
 - `GET /api/admin/client-releases` (the dashboard's **Releases** view) counts live credentials seen in the last 7 days per (client, release), capped at 500 groups, with the floor and how many fall below it. A credential counts once per below-floor release group. `AdminOverview` stays O(1).

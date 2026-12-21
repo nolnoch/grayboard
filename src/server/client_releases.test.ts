@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { GateCaller } from "./client_gate.ts";
+import { createUserActivity } from "./user_activity.ts";
 import {
   CLIENT_RELEASE_TOUCH_MS, CLIENT_RELEASES_PER_CREDENTIAL, clientReleasesView, createClientReleaseRecorder,
 } from "./client_releases.ts";
@@ -21,8 +22,43 @@ function open() {
     { credential_kind: string; credential_id: string; release: string; client_id: string | null; seen_at: number }[];
   return { db, repo, rows };
 }
-const cli: GateCaller = { kind: "session", id: 7, email: "a@example.com", service: false };
-const pi: GateCaller = { kind: "grant", id: "g1", clientId: "grayboard-pi", email: "a@example.com" };
+const cli: GateCaller = { userId: 1, kind: "session", id: 7, email: "a@example.com", service: false };
+const pi: GateCaller = { userId: 1, kind: "grant", id: "g1", clientId: "grayboard-pi", email: "a@example.com" };
+
+test("activity coalesces repeats, bounds alternating versions and flushes the trailing pair after failure", async () => {
+  const { db, repo } = open();
+  try {
+    await seed(db, () => { db.run("INSERT INTO users (email, created_at) VALUES ('a@example.com', 0)"); });
+    const read = async () => (await repo.admin.users(repo.read, 0, 1))[0]!;
+    const { id } = await read();
+    let t = 1000, fail = true;
+    const clocked = new Proxy(repo, {
+      get: (target, key, receiver) => key === "now" ? () => t : key === "write" && fail ? () => Promise.reject(new Error("disk full")) : Reflect.get(target, key, receiver),
+    });
+    const activity = createUserActivity(clocked, () => t);
+    await activity.record(id, "4.2.0");
+    expect((await read()).last_activity_at).toBeNull();
+    fail = false;
+    t += 60_000;
+    await activity.sweep();
+    expect(await read()).toMatchObject({ last_activity_at: 1000, client_version: "4.2.0" });
+    for (let i = 0; i < 9; i++) {
+      t++;
+      await activity.record(id, i % 2 ? "4.3.0" : "4.2.0");
+    }
+    expect(await read()).toMatchObject({ last_activity_at: t - 1, client_version: "4.3.0" });
+    const last = t;
+    t += 60_000;
+    await activity.sweep();
+    expect(await read()).toMatchObject({ last_activity_at: last, client_version: "4.2.0" });
+    await activity.record(id, null);
+    t++;
+    await activity.record(id, null);
+    expect((await read()).last_activity_at).toBe(t - 1);
+    await activity.sweep(true);
+    expect(await read()).toMatchObject({ last_activity_at: t, client_version: null });
+  } finally { await repo.close(); }
+});
 
 test("one write per (credential, release) an hour: a repeat inside the hour writes nothing, the next past it moves seen_at", async () => {
   const { repo, rows } = open();

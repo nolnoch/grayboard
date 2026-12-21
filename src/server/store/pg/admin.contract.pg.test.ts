@@ -3,6 +3,7 @@
 import { describePg, pgDatabase } from "../../../../tests/support/pg.ts";
 import { adminContract, type AdminBackend, type AdminHarness } from "../admin.contract.ts";
 import { makePgAdmin } from "./admin.ts";
+import { makePgClientReleases } from "./client_releases.ts";
 import { int8 } from "./sql.ts";
 import { makePgTransactions } from "./tx.ts";
 
@@ -14,6 +15,7 @@ const pgAdminBackend: AdminBackend = {
     const sql = db.sql;
     return {
       admin: makePgAdmin(),
+      observe: (id, at, version) => s.write(tx => makePgClientReleases().observe(tx, id, at, version)),
       read: s.read,
       async insert(table, row) {
         // access_log.detail is jsonb: bind the parsed object, as the audit store does.
