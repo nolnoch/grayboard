@@ -1,0 +1,26 @@
+{
+  "source": "message",
+  "typed": "@name hello",
+  "text": "<@U0EXAMPLE1> hello",
+  "blocks": [
+    {
+      "type": "rich_text",
+      "block_id": "9AQeY",
+      "elements": [
+        {
+          "type": "rich_text_section",
+          "elements": [
+            {
+              "type": "user",
+              "user_id": "U0EXAMPLE1"
+            },
+            {
+              "type": "text",
+              "text": " hello"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

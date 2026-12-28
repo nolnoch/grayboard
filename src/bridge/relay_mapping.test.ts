@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Relay, type Bus, type ChannelParams, type RelayStore } from "./relay.ts";
 import { Store } from "./store.ts";
 import { SlackWeb, type Fetch } from "./web.ts";
+import { until } from "../../tests/support/until.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -50,6 +51,9 @@ function fixture(kind: "dm" | "board" = "dm", opts: { wrap?: (s: Store) => Relay
     },
     attachment: async () => { throw new Error("unexpected attachment"); },
     withFiles: async (_files, send) => send({}),
+    reachable: async () => [],
+    reachableById: async () => undefined,
+    postable: async () => [],
   };
   const fetch: Fetch = async (url, init) => {
     const body = JSON.parse(String(init.body));
@@ -286,3 +290,42 @@ test("mapping: a publish's async thread write lands before a waiting reply reads
     f.store.close();
   }
 });
+
+// #1736 §5: a command's send that lands but whose anchor can't be mapped is reported as sent, unthreaded, never as a
+// failure the user would retry into a second send.
+for (const verb of ["dm", "post"] as const) {
+  test(`mapping: a ${verb} command whose anchor mapping fails reports it sent, not failed (#1736)`, async () => {
+    const store = new Store(":memory:");
+    const calls: string[] = [];
+    const answers: string[] = [];
+    const logs: string[] = [];
+    const bus: Bus = {
+      call: async (name) => (calls.push(name), { ok: true, value: { message_id: 7, post_id: 7, delivered_now: true, board: "ops" } }),
+      attachment: async () => { throw new Error("unexpected attachment"); },
+      withFiles: async (_files, send) => send({}),
+      reachable: async () => [],
+      reachableById: async () => undefined,
+      postable: async () => [],
+    };
+    const fetch: Fetch = async (url, init) => {
+      if (url.startsWith("http://hooks.slack.test/")) answers.push(JSON.parse(String(init.body)).text);
+      return Response.json({ ok: true, ts: "anchor.0" });
+    };
+    const wrap: RelayStore = { ...delegate(store), addThread: async () => { throw new Error("disk full"); } };
+    const relay = new Relay(wrap, bus, new SlackWeb("xoxb-test", "http://slack.test/api/", fetch), {
+      channel: "G1", owner: "U1", onFatal: () => {}, retryMs: 1, log: (m) => logs.push(m),
+    });
+    try {
+      await relay.onCommand({ text: verb === "dm" ? "dm be ship it" : "post #ops ship it", response_url: "http://hooks.slack.test/1", user_id: "U1" });
+      await until(() => answers.length > 0);
+      expect(calls).toEqual([verb === "dm" ? "dm_send" : "board_post"]);
+      expect(answers).toHaveLength(1);
+      expect(answers[0]).toContain("but the bridge couldn't open its thread");
+      expect(answers[0]).not.toContain("failed");
+      expect(logs).toContain("slack: couldn't map a conversation's anchor: disk full");
+    } finally {
+      relay.stop();
+      store.close();
+    }
+  });
+}

@@ -3,9 +3,10 @@
 // under pg/ may import it (pg/isolation.test.ts); db.ts re-exports every name.
 import type { ScopeKind } from "../../core/addresses.ts";
 import type { AliasScopeRow } from "../../core/boards.ts";
+import type { Reacher, ReachRow } from "../../core/reach.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
-export type { AliasScopeRow };
+export type { AliasScopeRow, Reacher, ReachRow };
 
 // An alias (#284): a name in a scope, `<scope_ref>/<name>`. A person scope's
 // ref is the user's email; a team or service scope's is the principal's name.
@@ -46,4 +47,14 @@ export interface AliasesStore {
   scopesOf(r: Read, addresses: string[]): Promise<Map<string, AliasScopeRow>>;
   // Of handles, those carrying the human mark (core humansAmong) (#807 P3 B5b2).
   humansAmong(r: Read, handles: string[]): Promise<Set<string>>;
+  // The aliases whose address or name starts with `prefix` (lowercased) that the viewer's `human` may reach (#1736 §4):
+  // a strict subset of what prepareSend accepts from it. Every person-scope name but another user's `human`, which
+  // only a shared unarchived team or reachAll admits; the names of the unarchived teams the viewer is a member of; the
+  // names of the services the viewer may invoke, directly or through an unarchived member team; a team's or service's
+  // `human` only with reachAll. The own-scope probe runs for any prefix; the address and name probes only for one of
+  // REACH_MIN_PREFIX or more (core/reach.ts). Each probe is one index range with LIMIT `limit`; the rows come merged,
+  // each once, unranked (rankReach ranks them): at most 3 × limit.
+  reachable(r: Read, q: { prefix: string; viewer: Reacher; limit: number }): Promise<ReachRow[]>;
+  // The alias with this id when the same predicate admits it; an unknown id and a hidden one read alike (#348).
+  reachableById(r: Read, id: number, viewer: Reacher): Promise<ReachRow | undefined>;
 }

@@ -39,6 +39,7 @@ import {
   type AliasMetaSet, type Board, type CoreDb, type PendingRef, type ReadResult, type SnapshotOptions, type UnboundPeer,
 } from "../core/boards.ts";
 import { addressParts, aliasScope, type AliasScope, type ParsedAddress } from "../core/addresses.ts";
+import { rankReach, type PostableBoard, type ReachRow } from "../core/reach.ts";
 import { CoreError } from "../core/errors.ts";
 import { countActorRefusal, countRefusal } from "./metrics.ts";
 import type { Principal } from "../core/resolver.ts";
@@ -1741,6 +1742,22 @@ export function createApplication(repo: Repo, opts: ApplicationOptions = {}) {
     },
     // The server's one BoardAccess: HTTP's claim calls judge boards with it, as the hub's tools do (#807 P3 B5b3c).
     access: hub.access,
+    // The handles a Slack user's human may reach starting with `prefix` (lowercased), ranked as the pickers show them
+    // (#1736 §4): a strict subset of what send accepts from that human, read live on the read connection, never through
+    // the write queue, so typeahead doesn't wait on writes.
+    async reachable(email: string, prefix: string, limit: number): Promise<ReachRow[]> {
+      const rows = await hub.repo.aliases.reachable(hub.repo.read, { prefix, viewer: { email, reachAll: hub.humanReach === "all" }, limit });
+      return rankReach(rows, { own: email, online: a => hub.registry.get(a)?.active === true, limit });
+    },
+    // The alias with this id if that human may reach it (a picker option past Slack's value cap, #1736 §3): undefined
+    // alike for an unknown id and a hidden one.
+    async reachableById(email: string, id: number): Promise<ReachRow | undefined> {
+      return hub.repo.aliases.reachableById(hub.repo.read, id, { email, reachAll: hub.humanReach === "all" });
+    },
+    // The unarchived boards that human may post to starting with `prefix`, in name order (#1736 §4).
+    async postable(email: string, prefix: string, limit: number): Promise<PostableBoard[]> {
+      return hub.repo.boards.postable(hub.repo.read, { prefix, viewer: { email, reachAll: hub.humanReach === "all" }, limit });
+    },
     // Trusted committed domain operations, not client-supplied invalidations; called after their commit, so effects run now.
     // Its fan-out is background work a server's stop waits for (#1493): the retention pass's posts step starts one.
     boardsChanged: (boards: string[]) => boardsChanged(backgroundCommit("board change"), boards),

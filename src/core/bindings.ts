@@ -680,10 +680,11 @@ function distance(a: string, b: string): number {
   return row[b.length]!;
 }
 
-/** The `limit` names closest to `name`, nearest first. */
-export function closestNames(name: string, known: string[], limit = 5): string[] {
+/** The `limit` names closest to `name`, nearest first; with `cutoff`, none farther than it. */
+export function closestNames(name: string, known: string[], limit = 5, cutoff = Infinity): string[] {
   return known
     .map((k) => ({ k, d: distance(name, k) }))
+    .filter((x) => x.d <= cutoff)
     .sort((x, y) => x.d - y.d || x.k.localeCompare(y.k))
     .slice(0, limit)
     .map((x) => x.k);

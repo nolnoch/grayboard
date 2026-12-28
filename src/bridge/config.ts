@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { isValidIdentityName } from "../shared/addressing.ts";
+import { COMMAND_NAME, DEFAULT_COMMAND } from "./commands.ts";
 import { SLACK_API } from "./web.ts";
 
 export type BridgeConfig = {
@@ -19,6 +20,8 @@ export type BridgeConfig = {
   /** The bridge's own SQLite file. */
   dbPath: string;
   apiUrl: string;
+  /** The slash command the app's manifest declares (#1736). */
+  command: string;
 };
 
 export class ConfigError extends Error {}
@@ -58,9 +61,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     handle: get("handle").toLowerCase(),
     dbPath: env.GRAYBOARD_SLACK_DB ?? join(homedir(), ".grayboard", "slack-bridge.db"),
     apiUrl: env.SLACK_API_URL ?? SLACK_API,
+    command: file.command === undefined ? DEFAULT_COMMAND : String(file.command),
   };
   if (!cfg.appToken.startsWith("xapp-")) throw new ConfigError(`app_token should be an app-level token (xapp-…)`);
   if (!cfg.botToken.startsWith("xoxb-")) throw new ConfigError(`bot_token should be a bot token (xoxb-…)`);
   if (!isValidIdentityName(cfg.handle)) throw new ConfigError(`handle "${cfg.handle}" isn't a valid grayboard handle ([a-z0-9_-], 1-32 chars)`);
+  if (!COMMAND_NAME.test(cfg.command)) throw new ConfigError(`command "${cfg.command}" isn't a slash command name (/ and 1-31 chars of a-z 0-9 _ -)`);
   return cfg;
 }

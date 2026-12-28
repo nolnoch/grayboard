@@ -1,0 +1,6 @@
+{
+  "source": "command",
+  "command": "/grayboard",
+  "typed": "dm @name.surname@example.com/lane hello",
+  "text": "dm @name name.surname@example.com/lane hello"
+}

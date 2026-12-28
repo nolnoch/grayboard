@@ -106,6 +106,29 @@ export class SlackWeb {
     return u.protocol === api.protocol && u.port === api.port && (u.hostname === api.hostname || u.hostname.endsWith(`.${api.hostname}`));
   }
 
+  /**
+   * Answers a slash command through its response_url (#1736 §5). Only to the API's own host or a subdomain of it
+   * (hooks.slack.com for slack.com), judged on the parsed URL as downloads are, never by string prefix; with no token,
+   * and no redirect followed, so the URL a payload names can't steer the answer elsewhere.
+   */
+  async respond(url: string, body: Record<string, unknown>): Promise<void> {
+    if (!this.ownsUrl(url)) throw new SlackError("response_url", "untrusted_host");
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      });
+    } catch (e) {
+      throw new SlackUnavailable(`slack response_url: ${describeFetchError(e, HTTP_TIMEOUT_MS)}`);
+    }
+    if (res.status >= 500 || res.status === 429) throw new SlackUnavailable(`slack response_url: HTTP ${res.status}`);
+    if (res.status !== 200) throw new SlackError("response_url", `HTTP ${res.status}`);
+  }
+
   /** Sends a file's bytes to the upload_url files.getUploadURLExternal gave. */
   async upload(url: string, data: Uint8Array): Promise<void> {
     const ms = transferTimeoutMs(data.length);

@@ -15,13 +15,14 @@ import type {
   RedeliveryFacts, SnapshotOptions, SubMode, ThreadFacts, WhoRow,
 } from "../../core/boards.ts";
 import type { Uploader } from "../../core/attachments.ts";
+import type { PostableBoard, Reacher } from "../../core/reach.ts";
 import type { Post } from "../../shared/notifications.ts";
 import type { AttachmentInfo, AttachmentLimits } from "../../shared/attachments.ts";
 import type { Read, Tx } from "./tx_base.ts";
 
 export type {
   Board, BoardSnapshot, BoardSummary, BoardView, DigestRow, NewPost, PendingRef, PostTarget, PushRow, ReadResult,
-  RedeliveryFacts, SnapshotOptions, SubMode, ThreadFacts, WhoRow,
+  RedeliveryFacts, SnapshotOptions, SubMode, ThreadFacts, WhoRow, PostableBoard,
 };
 
 export interface BoardsStore {
@@ -38,6 +39,11 @@ export interface BoardsStore {
   // Up to CATALOG_PAGE (100) boards named after `cursor` ("" for the first), in name order, archived ones included
   // (core catalogPage).
   catalogPage(r: Read, cursor: string): Promise<Board[]>;
+  // The unarchived boards whose name starts with `prefix` (lowercased) that the viewer may post to (#1736 §4), in name
+  // order, at most `limit`: an open board, a board of an unarchived team the viewer is a member of, or of a service the
+  // viewer may invoke (directly or through an unarchived member team). One range on the primary key, bounded for any
+  // prefix.
+  postable(r: Read, q: { prefix: string; viewer: Reacher; limit: number }): Promise<PostableBoard[]>;
   // A page of a board already judged visible (core snapshotPage): its options checked first (a CoreError: "snapshot
   // limit must be an integer from 1 to 100", "snapshot before_id must be a positive safe integer"), then up to `limit`
   // (default 20) posts before `before_id` (or the newest), oldest first, with their attachments; next_before_id is the

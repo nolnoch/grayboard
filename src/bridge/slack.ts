@@ -17,10 +17,13 @@ import { humanHandles } from "../core/boards.ts";
 import { declareLocalHuman } from "../local/binding.ts";
 import { deliverEnded } from "../local/wakeup.ts";
 import { localDbPath, openLocalDb } from "../local/open.ts";
+import { aliasByIdIn, aliasPrefixProbes, postableBoards, rankReach } from "../core/reach.ts";
+import { openReader } from "../core/sqlite.ts";
 import { sockDir } from "../shared/sockdir.ts";
 import { ConfigError, configPath, loadConfig } from "./config.ts";
-import { Relay, type Bus, type ChannelParams } from "./relay.ts";
+import { Relay, lateAnswer, type Bus, type ChannelParams } from "./relay.ts";
 import { SocketMode } from "./socket.ts";
+import { ephemeralAck } from "./views.ts";
 import { Store } from "./store.ts";
 import { SlackError, SlackWeb } from "./web.ts";
 import pkg from "../../package.json" with { type: "json" };
@@ -69,6 +72,8 @@ export async function startSlackBridge(
 
   const me = await web.call<{ user_id: string; team?: string }>("auth.test");
   const store = new Store(cfg.dbPath);
+  // declareBridgeHuman opened the bus, so its schema exists for a read-only connection.
+  const reader = openReader(localDbPath(env));
   // Files cross the tool boundary as paths, the way an agent's do, through
   // one private directory the bridge owns and declares to its child as an
   // attach root; nothing else under the temp directory is readable to it.
@@ -91,6 +96,7 @@ export async function startSlackBridge(
     await client.close().catch(() => {});
     await relay?.settled();
     store.close();
+    reader.close();
     await rm(scratchRoot, { recursive: true, force: true });
     finish(code);
   };
@@ -101,10 +107,14 @@ export async function startSlackBridge(
     // The scratch path means nothing to the Slack owner the error goes to.
     if (r.isError) {
       const raw = text.replace(/^error:\s*/, "").replaceAll(`${scratchRoot}/`, "");
-      // A local refusal reads `<code>: <detail>` (core/session_end.ts Undeliverable); the relay words a few codes
-      // (#428). The code travels apart and the Slack reader sees the detail alone, as from the org bridge (#779).
-      const code = /^(id_ended|not_found|no_delivery|child_session): /.exec(raw)?.[1];
-      return code ? { ok: false, error: raw.slice(code.length + 2), code } : { ok: false, error: raw };
+      // An undeliverable session's refusal reads `<code>: <detail>` (core/session_end.ts Undeliverable); the relay words
+      // a few codes (#428). The code travels apart and the Slack reader sees the detail alone, as from the org bridge
+      // (#779). Other refusals carry their code in structuredContent (local/mcp.ts refusal): not_found starts
+      // did-you-mean (#1736).
+      const prefixed = /^(id_ended|not_found|no_delivery|child_session): /.exec(raw)?.[1];
+      if (prefixed) return { ok: false, error: raw.slice(prefixed.length + 2), code: prefixed };
+      const code = (r.structuredContent as { code?: unknown } | undefined)?.code;
+      return typeof code === "string" ? { ok: false, error: raw, code } : { ok: false, error: raw };
     }
     try {
       return { ok: true, value: JSON.parse(text) };
@@ -142,16 +152,28 @@ export async function startSlackBridge(
         }
         return send({ attachments: paths });
       }),
+    // Local mode is one user's: every handle is reachable, so the probes run with no predicate and no own scope, on a
+    // read-only connection to the bus the child serves. Ranked without presence: local presence is a probe of each peer's
+    // wakeup socket, which wakes it, too much for a keystroke.
+    reachable: async (prefix, limit) =>
+      rankReach(aliasPrefixProbes(reader, { prefix, limit }), { own: null, online: () => false, limit }),
+    reachableById: async (id) => aliasByIdIn(reader, id),
+    postable: async (prefix, limit) => postableBoards(reader, { prefix, limit }),
   };
 
   relay = new Relay(store, bus, web, {
     channel: cfg.channel,
+    command: cfg.command,
+    bot: me.user_id,
     owner: cfg.owner,
     log,
     debug,
     onFatal: (reason) => void stop(1, `stopping: ${reason}`),
     // Local mode has no audit log; the bridge's log is the trail.
     onFileSent: (f) => log(`attachment ${f.attachment} (sha256 ${f.sha256}) → Slack file ${f.slack_file} in thread ${f.thread_ts ?? "unknown"}`),
+    home: "this bridge's channel",
+    onCommandOutcome: (r) =>
+      log(`${r.kind} ${r.callback_id ?? r.verb}${r.target ? ` → ${r.target}` : ""}: ${r.outcome}${r.code ? ` (${r.code})` : ""}`),
   });
 
   // Pushes can arrive as soon as the handshake completes.
@@ -170,6 +192,7 @@ export async function startSlackBridge(
     await client.connect(transport);
   } catch (e) {
     store.close();
+    reader.close();
     await rm(scratchRoot, { recursive: true, force: true });
     throw new Error(`couldn't start grayboard as "${cfg.handle}" (is another session using that handle?): ${(e as Error).message}`);
   }
@@ -181,6 +204,18 @@ export async function startSlackBridge(
   socket = new SocketMode({
     open: async () => (await app.call<{ url: string }>("apps.connections.open")).url,
     onEvent: (payload) => relay!.onEvent(payload),
+    // Commands and pickers answer only the owner, as messages do; anyone else gets an empty ack (#1736 §7).
+    onEnvelope: async (type, payload) => {
+      const user = type === "slash_commands" ? payload.user_id : payload.user?.id;
+      if (user !== cfg.owner) return undefined;
+      if (type === "interactive") return relay!.onInteraction(payload);
+      if (payload.command !== cfg.command) {
+        log(`config: Slack sent ${String(payload.command)}, but slack.json's command is ${cfg.command}; fix the manifest or the config`);
+        return ephemeralAck(`this bridge answers ${cfg.command}`);
+      }
+      return relay!.onCommand(payload);
+    },
+    onUnacked: (type, payload, answer) => void lateAnswer(web, type, payload, answer, { channel: cfg.channel, user: cfg.owner }, log),
     onFatal: (reason) => void stop(1, `stopping: ${reason}`),
     log,
     debug,

@@ -7,7 +7,7 @@ import { until } from "../../tests/support/until.ts";
 
 import { sha256Hex } from "../shared/hash.ts";
 import { ConfigError, loadConfig } from "./config.ts";
-import { Relay, format, fromSlack, type Bus, type RelayOptions } from "./relay.ts";
+import { Relay, format, lateAnswer, type Bus, type RelayOptions } from "./relay.ts";
 import { SocketMode } from "./socket.ts";
 import { Store } from "./store.ts";
 import { SlackError, SlackUnavailable, SlackWeb, type Fetch } from "./web.ts";
@@ -19,16 +19,6 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 // ── text ─────────────────────────────────────────────────────────────────────
-
-test("fromSlack unwraps links and unescapes entities", () => {
-  expect(fromSlack("a &lt;b&gt; &amp; c")).toBe("a <b> & c");
-  expect(fromSlack("see <https://x.dev/a|the doc> and <https://x.dev/b>")).toBe("see the doc (https://x.dev/a) and https://x.dev/b");
-  expect(fromSlack("<https://x.dev|https://x.dev>")).toBe("https://x.dev");
-  expect(fromSlack("<#C123|e2e> status")).toBe("#e2e status");
-  expect(fromSlack("<mailto:a@b.co|a@b.co>")).toBe("a@b.co");
-  expect(fromSlack("<!here> ping")).toBe("@here ping");
-  expect(fromSlack("@be plain")).toBe("@be plain");
-});
 
 test("format leads with the handle, names the board on a new thread, and truncates", () => {
   expect(format("be", null, "one line", 1)).toBe("**be** one line");
@@ -91,6 +81,15 @@ test("config: env overrides tokens; handle is lowercased; wrong token kinds are 
   expect(() => loadConfig(cfgEnv())).toThrow(/missing "owner"/);
 });
 
+test("config: the slash command defaults to /grayboard; a malformed one is refused (#1736)", () => {
+  writeCfg(GOOD);
+  expect(loadConfig(cfgEnv()).command).toBe("/grayboard");
+  writeCfg({ ...GOOD, command: "/gb" });
+  expect(loadConfig(cfgEnv()).command).toBe("/gb");
+  writeCfg({ ...GOOD, command: "/Not Ok" });
+  expect(() => loadConfig(cfgEnv())).toThrow(/isn't a slash command name/);
+});
+
 test("config: a file group or others can read is refused", () => {
   writeCfg(GOOD, 0o640);
   expect(() => loadConfig(cfgEnv())).toThrow(/chmod 600/);
@@ -134,10 +133,49 @@ test("SlackWeb sends the bot token only to the API's host or its subdomains", as
   expect(seen).toEqual(["https://files.slack.com/files-pri/T1-F1/download/a.txt Bearer xoxb-t"]);
 });
 
+test("lateAnswer: a command's by its response_url, a submission's refusal ephemerally, else logged (#1736 §7)", async () => {
+  const seen: { url: string; body: any }[] = [];
+  const web = new SlackWeb("xoxb-t", "https://slack.com/api/", async (url, init) => {
+    const raw = String(init.body ?? "");
+    seen.push({ url, body: raw.startsWith("{") ? JSON.parse(raw) : Object.fromEntries(new URLSearchParams(raw)) });
+    return Response.json({ ok: true });
+  });
+  const logs: string[] = [];
+  const log = (m: string) => logs.push(m);
+  const to = { channel: "D1", user: "U1" };
+  await lateAnswer(web, "slash_commands", { response_url: "https://hooks.slack.com/commands/1" }, { response_type: "ephemeral", text: "peers: …" }, to, log);
+  await lateAnswer(web, "interactive", { type: "view_submission" }, { response_action: "errors", errors: { to: "⚠️ not sent: no such handle" } }, to, log);
+  await lateAnswer(web, "interactive", { type: "view_submission" }, { response_action: "errors", errors: { text: "write a message" } }, to, log);
+  await lateAnswer(web, "interactive", { type: "block_suggestion" }, { options: [] }, to, log);
+  await lateAnswer(web, "interactive", { type: "view_submission" }, { response_action: "errors", errors: { to: "link first" } }, null, log);
+  expect(seen.map((s) => [s.url, s.body.text, s.body.channel, s.body.user])).toEqual([
+    ["https://hooks.slack.com/commands/1", "peers: …", undefined, undefined],
+    ["https://slack.com/api/chat.postEphemeral", "⚠️ not sent: no such handle", "D1", "U1"],
+    ["https://slack.com/api/chat.postEphemeral", "⚠️ not sent: write a message", "D1", "U1"],
+  ]);
+  expect(logs).toEqual(["slack: a late submission refusal had nowhere to go: link first"]);
+});
+
+test("SlackWeb answers a response_url only on Slack's hooks host, with no token and no redirects", async () => {
+  const seen: { url: string; init: RequestInit }[] = [];
+  const web = new SlackWeb("xoxb-t", "https://slack.com/api/", async (url, init) => (seen.push({ url, init }), new Response("ok")));
+  await web.respond("https://hooks.slack.com/commands/T1/1/abc", { text: "hi" });
+  for (const bad of ["https://hooks.slack.com.evil.example/commands/1", "https://hooks.slack.com@evil.example/commands/1", "http://hooks.slack.com/c", "https://evil.example/c", "nope"]) {
+    expect(await web.respond(bad, { text: "hi" }).catch((e) => e)).toMatchObject({ code: "untrusted_host" });
+  }
+  expect(seen.map((s) => s.url)).toEqual(["https://hooks.slack.com/commands/T1/1/abc"]);
+  expect((seen[0]!.init.headers as Record<string, string>).Authorization).toBeUndefined();
+  expect(seen[0]!.init.redirect).toBe("error");
+  expect(JSON.parse(String(seen[0]!.init.body))).toEqual({ text: "hi" });
+});
+
 // ── outbox ───────────────────────────────────────────────────────────────────
 
-// A bus for tests that carry no files.
-const noFiles: Pick<Bus, "attachment" | "withFiles"> = {
+// A bus for tests that carry no files and suggest no handles.
+const noFiles: Pick<Bus, "attachment" | "withFiles" | "reachable" | "reachableById" | "postable"> = {
+  reachableById: async () => undefined,
+  postable: async () => [],
+  reachable: async () => [],
   attachment: async () => {
     throw new Error("no attachments here");
   },
@@ -207,6 +245,9 @@ function withAttachment(slack: { upload?: number; complete?: string | number; ag
     },
     attachment: async (id) => ({ id, filename: "shot.png", type: "image/png", size: 3, sha256: sha256Hex(new Uint8Array([1, 2, 3])), data: new Uint8Array([1, 2, 3]) }),
     withFiles: noFiles.withFiles,
+    reachable: noFiles.reachable,
+    reachableById: noFiles.reachableById,
+    postable: noFiles.postable,
   };
   const calls: string[] = [];
   const said: string[] = [];
@@ -696,4 +737,129 @@ test("socket: link_disabled is fatal; a bad app token is fatal", async () => {
   });
   await expect(sm2.start()).rejects.toThrow(/invalid_auth/);
   expect(fatal2).toContain("invalid_auth");
+});
+
+// A Socket Mode server that says hello, sends `frames` and records each ack whole.
+function envelopeServer(frames: Record<string, unknown>[], opts: { closeAfterMs?: number } = {}) {
+  const acks: Record<string, any>[] = [];
+  let conns = 0;
+  let first: { send(s: string): unknown } | null = null;
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no")),
+    websocket: {
+      open(ws) {
+        ws.send(JSON.stringify({ type: "hello" }));
+        if (conns++) return; // only the first connection gets the frames
+        first = ws;
+        for (const f of frames) ws.send(JSON.stringify(f));
+        if (opts.closeAfterMs !== undefined) setTimeout(() => ws.close(), opts.closeAfterMs);
+      },
+      message(_ws, m) {
+        acks.push(JSON.parse(String(m)));
+      },
+    },
+  });
+  return { url: `ws://localhost:${server.port}/`, acks, conns: () => conns, send: (f: unknown) => first!.send(JSON.stringify(f)), stop: () => server.stop(true) };
+}
+
+test("socket: a command's answer rides on its ack", async () => {
+  const srv = envelopeServer([{ type: "slash_commands", envelope_id: "c1", payload: { command: "/grayboard", text: "help" } }]);
+  const seen: string[] = [];
+  const sm = new SocketMode({
+    open: async () => srv.url,
+    onEvent: async () => {},
+    onEnvelope: async (type, p) => (seen.push(`${type}:${p.text}`), { text: "usage" }),
+    onFatal: () => {},
+  });
+  await sm.start();
+  await until(() => srv.acks.length === 1);
+  sm.stop();
+  srv.stop();
+  expect(seen).toEqual(["slash_commands:help"]);
+  expect(srv.acks).toEqual([{ envelope_id: "c1", payload: { text: "usage" } }]);
+});
+
+test("socket: a handler past the ack budget, or one that fails, is acked empty and logged; a late answer goes to onUnacked", async () => {
+  const srv = envelopeServer([
+    { type: "interactive", envelope_id: "i1", payload: { type: "view_submission" } },
+    { type: "slash_commands", envelope_id: "c2", payload: { text: "boom" } },
+  ]);
+  const logs: string[] = [];
+  const unacked: unknown[] = [];
+  let late: (v: Record<string, unknown>) => void = () => {};
+  const sm = new SocketMode({
+    open: async () => srv.url,
+    onEvent: async () => {},
+    onEnvelope: (type, p) => (p.type === "view_submission" ? new Promise((r) => (late = r)) : type === "interactive" ? Promise.resolve({ ok: 1 }) : Promise.reject(new Error("boom"))),
+    onUnacked: (type, p, answer) => unacked.push({ type, p, answer }),
+    onFatal: () => {},
+    log: (m) => logs.push(m),
+    ackBudgetMs: 100,
+  });
+  await sm.start();
+  await until(() => srv.acks.length === 2);
+  // The answer that arrives after the budget is not sent as a second ack.
+  // A barrier envelope after it: one socket keeps order, so a stray ack would arrive first.
+  late({ text: "too late" });
+  srv.send({ type: "interactive", envelope_id: "i2", payload: { type: "block_actions" } });
+  await until(() => srv.acks.length === 3);
+  sm.stop();
+  srv.stop();
+  expect(srv.acks).toEqual([{ envelope_id: "c2" }, { envelope_id: "i1" }, { envelope_id: "i2", payload: { ok: 1 } }]);
+  expect(logs.some((l) => l.includes("interactive handler took over 100ms"))).toBe(true);
+  expect(logs.some((l) => l.includes("slash_commands handler failed: boom"))).toBe(true);
+  // The late answer, and only it (the failure resolved to nothing), goes to the bridge to deliver another way.
+  expect(unacked).toEqual([{ type: "interactive", p: { type: "view_submission" }, answer: { text: "too late" } }]);
+});
+
+test("socket: a redelivered command is acked empty and never reaches the handler twice", async () => {
+  const cmd = { type: "slash_commands", envelope_id: "c3", payload: { text: "dm be hi" } };
+  const srv = envelopeServer([cmd, { ...cmd, retry_attempt: 1 }]);
+  let calls = 0;
+  const sm = new SocketMode({ open: async () => srv.url, onEvent: async () => {}, onEnvelope: async () => (calls++, { text: "sent" }), onFatal: () => {} });
+  await sm.start();
+  await until(() => srv.acks.length === 2);
+  sm.stop();
+  srv.stop();
+  expect(calls).toBe(1);
+  expect(srv.acks).toContainEqual({ envelope_id: "c3" });
+  expect(srv.acks).toContainEqual({ envelope_id: "c3", payload: { text: "sent" } });
+});
+
+test("socket: a connection that closes mid-handler drops the ack, logs it and hands the answer to onUnacked", async () => {
+  const srv = envelopeServer([{ type: "slash_commands", envelope_id: "c4", payload: {} }], { closeAfterMs: 20 });
+  const logs: string[] = [];
+  const unacked: unknown[] = [];
+  let answer: (v: Record<string, unknown>) => void = () => {};
+  const sm = new SocketMode({
+    open: async () => srv.url,
+    onEvent: async () => {},
+    onEnvelope: () => new Promise((r) => (answer = r)),
+    onUnacked: (type, _p, a) => unacked.push({ type, a }),
+    onFatal: () => {},
+    log: (m) => logs.push(m),
+    maxBackoffMs: 50,
+  });
+  await sm.start();
+  await until(() => srv.conns() === 2); // the first closed; the client reconnected
+  answer({ text: "done" });
+  await until(() => logs.some((l) => l.includes("c4's connection closed before its ack")));
+  sm.stop();
+  srv.stop();
+  expect(srv.acks).toEqual([]);
+  expect(unacked).toEqual([{ type: "slash_commands", a: { text: "done" } }]);
+});
+
+test("socket: without onEnvelope a command is acked empty at once; events_api still acks before its handler", async () => {
+  const srv = envelopeServer([
+    { type: "slash_commands", envelope_id: "c5", payload: {} },
+    { type: "events_api", envelope_id: "e5", payload: { event_id: "Ev5" } },
+  ]);
+  const sm = new SocketMode({ open: async () => srv.url, onEvent: () => new Promise(() => {}), onFatal: () => {} });
+  await sm.start();
+  await until(() => srv.acks.length === 2);
+  sm.stop();
+  srv.stop();
+  expect(srv.acks).toEqual([{ envelope_id: "c5" }, { envelope_id: "e5" }]);
 });

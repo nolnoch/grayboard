@@ -162,6 +162,15 @@ test("top-level @handle and #board start conversations; mistakes get an answer",
 
   const unknown = slack.say("@nobody hi");
   expect((await until(() => slack.posts().find((p) => p.thread_ts === unknown.ts))).markdown_text).toMatch(/^⚠️ not sent: no agent "nobody" has ever connected/);
+  // #1736 §4: a near miss names the handle, read from the bus the bridge serves.
+  const typo = slack.say("@bee hi");
+  expect((await until(() => slack.posts().find((p) => p.thread_ts === typo.ts))).markdown_text).toMatch(/^⚠️ not sent: no agent "bee" has ever connected.* Did you mean `be`\?$/);
+
+  // #1736 §6: a handle Slack turned into a mention is refused, nothing guessed; the bot's own mention is stripped.
+  const mangled = slack.say("<@U0EXAMPLE>e hi");
+  expect((await until(() => slack.posts().find((p) => p.thread_ts === mangled.ts))).markdown_text).toStartWith("⚠️ not sent: Slack turned the start of that handle into a mention");
+  slack.say("<@UBOT>: dm be via the bot");
+  await until(() => be.pushes.find((p) => p.content === "via the bot"));
 
   const post = slack.say("#e2e status? @be");
   await until(() => be.pushes.find((p) => p.content === "status? @be" && p.meta.board === "e2e"));
@@ -418,3 +427,56 @@ function slackTsOf(post: Record<string, any>): string {
   if (!ts) throw new Error("post not found");
   return ts;
 }
+
+// #1736: the slash command on the local bridge: only its owner, its conversations in the bridge's channel.
+test("#1736: /grayboard dm and post send and anchor in the channel; the picker offers bare names; a non-owner gets an empty ack", async () => {
+  const be = await agent("be");
+  await startBridge();
+  const answer = (url: string) => until(() => slack.responses.get(new URL(url).pathname)?.[0]?.text as string | undefined, 5000);
+  const ack = (envelope: string) => until(() => slack.acks.includes(envelope) && { payload: slack.ackPayloads.get(envelope) }, 5000);
+
+  const dm = slack.command("dm be rerun the soak");
+  expect(await answer(dm.responseUrl)).toBe("sent to be; replies thread in this bridge's channel.");
+  const got = await until(() => be.pushes.find((p) => p.content === "rerun the soak"));
+  expect(got.meta).toMatchObject({ from: "alex", human: "true" });
+  const anchor = await until(() => slack.posts().find((p) => p.text === "→ be: rerun the soak"));
+  expect(anchor.channel).toBe(CHANNEL);
+  await call(be.c, "dm_send", { to: "alex", body: "on it", parent_id: Number(got.meta.message_id) });
+  expect((await until(() => slack.posts().find((p) => p.markdown_text === "**be** on it"))).thread_ts).toBe(slackTsOf(anchor));
+
+  await call(be.c, "board_create", { name: "e2e", purpose: "fixtures" });
+  const post = slack.command("post #e2e by command");
+  expect(await answer(post.responseUrl)).toBe("posted on #e2e; replies thread in this bridge's channel.");
+  await until(() => slack.posts().find((p) => p.text === "→ #e2e: by command"));
+  // A purpose is any agent's text: a <url|label> in it is escaped, never the bridge's own link (#1736 audit 5).
+  await call(be.c, "board_create", { name: "lure", purpose: "see <https://evil.example|the docs>" });
+  const boards = slack.command("boards lu");
+  expect((await ack(boards.envelope)).payload).toEqual({ response_type: "ephemeral", text: "Boards you can post to starting with \"lu\":\n• #lure: see &lt;https://evil.example|the docs&gt;" });
+
+  const typed = slack.interact({ type: "block_suggestion", action_id: "to", block_id: "to", value: "be", view: { callback_id: "gb_dm" } });
+  expect(((await ack(typed)).payload as { options: unknown[] }).options).toEqual([{ text: { type: "plain_text", text: "be" }, value: "be" }]);
+
+  const pushed = be.pushes.length;
+  const stranger = slack.command("dm be not the owner", { user: "U0OTHER" });
+  expect((await ack(stranger.envelope)).payload).toBeUndefined();
+  const other = slack.command("dm be wrong name", { command: "/other" });
+  expect((await ack(other.envelope)).payload).toEqual({ response_type: "ephemeral", text: "this bridge answers /grayboard" });
+  await new Promise((r) => setTimeout(r, 200));
+  expect(be.pushes.length).toBe(pushed);
+}, 30_000);
+
+test("#1736: a mention Slack made of a command's target is refused, and the text's escaping is decoded", async () => {
+  const be = await agent("be");
+  await startBridge();
+  const { responseUrl, envelope } = slack.command("dm <@U0EXAMPLE>.surname hi", { raw: true });
+  await until(() => slack.acks.includes(envelope));
+  const text = await until(() => (slack.ackPayloads.get(envelope)?.text as string | undefined) ?? slack.responses.get(new URL(responseUrl).pathname)?.[0]?.text, 5000);
+  expect(text).toBe("⚠️ not sent: Slack turned that into a Slack mention or channel link; type the handle (or #board) without picking it from Slack's autocomplete (/grayboard dm <handle> <text>)");
+  expect(be.pushes).toEqual([]);
+
+  // In the text, Slack's escaping is decoded and a mention reads as @name.
+  slack.command("dm be a<b & c");
+  expect((await until(() => be.pushes.find((p) => p.content.startsWith("a<b")))).content).toBe("a<b & c");
+  slack.command("dm be ask <@U0EXAMPLE|alex> &amp; co", { raw: true });
+  expect((await until(() => be.pushes.find((p) => p.content.startsWith("ask")))).content).toBe("ask @alex & co");
+}, 30_000);
